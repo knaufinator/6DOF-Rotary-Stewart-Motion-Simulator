@@ -28,7 +28,7 @@ struct Rng {
     uint32_t next(){s^=s<<13;s^=s>>17;s^=s<<5;return s;}
 };
 
-enum Pattern {RANDOM=0,DENSE=1,EMPTY=2,SEAM=3};
+enum Pattern {RANDOM=0,DENSE=1,EMPTY=2,SEAM=3,LIVE=4,PAIR=5};
 // A sample is 16 bits wide; the pad bit is written to both bytes, so the level of data lines
 // 0..2 does not depend on the byte order of the bus.
 inline uint16_t pad_bits(int pad){return uint16_t((1u<<pad)|(1u<<(pad+8)));}
@@ -41,8 +41,12 @@ inline void put_high(uint16_t* block,int at,int samples,int pad){const uint16_t 
 //   DENSE   250 pulses, one every 4 samples: 500 kpps.
 //   SEAM    for the width histogram, index%8: 0 and 6 a pulse at 996, 1 a 50 us high from
 //           sample 0 (the low across the seam before it stays readable), 5 a pulse at 0.
+//   LIVE    for the long live chain (build 14), sections of 64 blocks (32 ms) by index:
+//           dense, all low, random, all low.
+//   PAIR    not rendered here (render_pair).
 inline uint32_t render_pad(uint16_t* block,Pattern pattern,uint32_t index,int pad,Rng& rng) {
     uint32_t n=0;
+    if(pattern==LIVE){const uint32_t k=(index>>6)&3;return k==0?render_pad(block,DENSE,index,pad,rng):k==2?render_pad(block,RANDOM,index,pad,rng):0;}
     if(pattern==DENSE) {
         for(int at=0;at+kPulseSamples<=kBlockSamples;at+=kPulseSamples){put_high(block,at,2,pad);++n;}
     } else if(pattern==SEAM) {
@@ -67,6 +71,36 @@ inline uint32_t render_pad(uint16_t* block,Pattern pattern,uint32_t index,int pa
 inline void render(uint16_t* block,Pattern pattern,uint32_t index,uint32_t pad_mask,Rng& rng,uint32_t counts[kPads]) {
     std::memset(block,0,kBlockSamples*sizeof(uint16_t));
     for(int pad=0;pad<kPads;++pad)counts[pad]=((pad_mask>>pad)&1)?render_pad(block,pattern,index,pad,rng):0;
+}
+
+// Build 14, blocks whose words are not the same in both bytes: they show which memory bit
+// each LCD line plays (the bit walk) and put two lines high in the same word (skew).
+//   render_bit   `pulses` pulses of 1.0 us, 1.0 us apart, from word 100, on memory bit `bit`.
+//   render_pair  one 4.0 us high from word 100 on the memory bits a and b (one bit if a==b).
+constexpr int kWalkLines=16,kWalkPulses=5,kRawAt=100,kPairWords=8;
+inline void render_bit(uint16_t* block,int bit,int pulses) {
+    std::memset(block,0,kBlockSamples*sizeof(uint16_t));
+    for(int k=0;k<pulses;++k)for(int i=0;i<2;++i)block[kRawAt+k*kPulseSamples+i]=uint16_t(1u<<bit);
+}
+inline void render_pair(uint16_t* block,int a,int b) {
+    std::memset(block,0,kBlockSamples*sizeof(uint16_t));
+    for(int i=0;i<kPairWords;++i)block[kRawAt+i]=uint16_t((1u<<a)|(1u<<b));
+}
+// The verdict of the bit walk. map[line]: the memory bits that came out on that LCD line.
+// 0: every line plays its own bit (the layout of R14StreamModel.h holds); 1: every line
+// plays the bit of the other byte (the byte order setting is the wrong one); -1: neither.
+inline int walk_order(const uint16_t map[kWalkLines]) {
+    bool same=true,swapped=true;
+    for(int l=0;l<kWalkLines;++l){if(map[l]!=uint16_t(1u<<l))same=false;if(map[l]!=uint16_t(1u<<(l^8)))swapped=false;}
+    return same?0:swapped?1:-1;
+}
+// The verdict of the skew test. lo, hi: the least and the greatest reading (capture of one
+// line minus that of the other, in capture ticks); tps: capture ticks in one 0.5 us word.
+// Passes when no reading is 50 ns or more from zero: a tenth of a word, less one tick for
+// the reading itself (3 ticks of 12.5 ns at 80 MHz).
+inline bool skew_ok(int32_t lo,int32_t hi,uint32_t tps) {
+    const int32_t limit=int32_t(tps/10)-1;
+    return tps>=20 && lo<=hi && lo>=-limit && hi<=limit;
 }
 
 // What a pin shows for a sample stream: rising edges and the run lengths of both levels.
@@ -166,6 +200,7 @@ struct Chain {
     struct Block {bool used=false,staged=false;int64_t lo=0,hi=0;uint32_t seq=0;uint32_t count[kPads]={};};
     struct Patch {int desc,next;};
     int64_t origin=0;int32_t guard=1000,settle=0;
+    int32_t block_us=kBlockUs;        // build 14: a block of 500 or 2000 words (STREAM LEAD only) is 250 or 1000 us
     int next[kDescs];
     Block block[kRing];
     bool live=false;int tail=-1;int64_t tail_lo=-1,tail_hi=-1;
@@ -175,8 +210,8 @@ struct Chain {
     uint32_t seq=0,entries=0,missed=0;
     uint64_t linked[kPads],retired[kPads],blocks=0;
     Chain(){reset(0,1000);}
-    void reset(int64_t origin_us,int32_t guard_us,int32_t settle_us=0) {
-        origin=origin_us;guard=guard_us;settle=settle_us;
+    void reset(int64_t origin_us,int32_t guard_us,int32_t settle_us=0,int32_t one_block_us=kBlockUs) {
+        origin=origin_us;guard=guard_us;settle=settle_us;block_us=one_block_us;
         for(int i=0;i<kDescs;++i)next[i]=i<kRing?kIdleY:i;
         for(int i=0;i<kRing;++i)block[i]=Block();
         live=false;tail=-1;tail_lo=tail_hi=-1;idle=kIdleX;restore=-1;restore_slot=0;
@@ -184,12 +219,12 @@ struct Chain {
         seq=entries=missed=0;blocks=0;
         for(int p=0;p<kPads;++p)linked[p]=retired[p]=0;
     }
-    int64_t start(int64_t slot) const {return origin+slot*kBlockUs;}
+    int64_t start(int64_t slot) const {return origin+slot*block_us;}
     // Smallest slot whose start is at or after t.
-    int64_t slot_from(int64_t t) const {const int64_t d=t-origin;return d<=0?0:(d+kBlockUs-1)/kBlockUs;}
-    int64_t slot_now(int64_t now) const {const int64_t d=now-origin;return d<0?-1:d/kBlockUs;}
+    int64_t slot_from(int64_t t) const {const int64_t d=t-origin;return d<=0?0:(d+block_us-1)/block_us;}
+    int64_t slot_now(int64_t now) const {const int64_t d=now-origin;return d<0?-1:d/block_us;}
     // Slots the tail is kept ahead of now, and the blocks an entry is made with.
-    int want() const {const int n=guard/kBlockUs+3;return n<kRing?n:kRing;}
+    int want() const {const int n=guard/block_us+3;return n<kRing?n:kRing;}
     int64_t ahead(int64_t now) const {return live?tail_lo-slot_now(now):0;}
     // Blocks whose slot is surely over and whose link is surely read (the read may fall on
     // the very end of the slot, so: later than that) leave the ring; the idle entered from
@@ -268,6 +303,82 @@ struct Chain {
     }
 };
 
+// Which block is at the pin, by the descriptor address (DESIGN-STREAM-ENGINE.md 2.7). With
+// the end-of-frame flag on every data descriptor the DMA register eof_des_addr names the
+// last data block it has read to the end. Measured (STREAM LEAD, option 1): the flag comes
+// 47 to 50 us before that block ends on the pin; taken here as kEofLeadMin..kEofLeadMax.
+// The address was read at t_prev (another block) and at t (block d): d was read to its end
+// in (t_prev, t], so its slot s ends on the pin in (t_prev+min, t+max], and in slot time
+// (the pins lag it by 0..settle): start(s+1) in (t_prev+min-settle, t+max].
+// lo..hi: the slots of d's time bound that agree with that. False: none does, the address
+// and the time bound disagree (or d is not a linked block). For both chain types.
+constexpr int32_t kEofLeadMin=40,kEofLeadMax=60;
+inline int64_t floor_div(int64_t a,int64_t b){const int64_t q=a/b;return (a%b<0)?q-1:q;}
+template<class C> inline bool eof_window(const C& c,int d,int64_t t_prev,int64_t t,int64_t& lo,int64_t& hi) {
+    if(d<0 || d>=kRing || !c.block[d].used || c.block[d].staged)return false;
+    const int64_t us=c.start(1)-c.start(0),origin=c.start(0);
+    lo=floor_div(t_prev+kEofLeadMin-c.settle-origin,us);      // smallest s with start(s+1) above the first
+    hi=floor_div(t+kEofLeadMax-origin,us)-1;                  // largest s with start(s+1) at or below the last
+    if(lo<c.block[d].lo)lo=c.block[d].lo;
+    if(hi>c.block[d].hi)hi=c.block[d].hi;
+    return lo<=hi;
+}
+// The block the service renders next while the address is watched: the lowest free one that
+// is not `avoid`, the descriptor the DMA named last. The address then changes with every
+// block that plays, also with the first block of a chain that follows an idle (the lowest
+// free block is otherwise the one that played last, and its address would say nothing).
+template<class C> inline int free_other(const C& c,int avoid){for(int i=0;i<kRing;++i)if(i!=avoid && !c.block[i].used)return i;return -1;}
+// Coverage of the address watch: of `blocks` linked, `seen` were held against their time
+// bound. A block is not seen when two end between two reads of the service (a late call);
+// one in kAddrMissPer may go that way, and the last block or two of a run.
+constexpr uint32_t kAddrMissPer=1000;
+inline bool addr_covered(uint64_t seen,uint64_t blocks) {
+    if(!seen || seen>blocks)return false;
+    return blocks-seen<=blocks/kAddrMissPer+2;
+}
+// STOPS (S1.4): the latest a pulse may be seen after a stop request, us. The stop takes
+// back what starts kStopLeadUs or more from now, so the block playing (one block) and the
+// lead may still come, seen up to `settle` late. With the address (narrow) that is all:
+// 100 + 500 + 100 = 700. With the time bound alone a block may play up to the guard
+// (rounded up to blocks) after the first slot of its bound: 2700 at a guard of 2000.
+constexpr int32_t kStopLeadUs=100;      // r14stream::kRevokeLeadUs (checked in R14Probe.cpp)
+inline uint32_t stops_limit(bool narrow,int32_t guard,int32_t settle) {
+    const int32_t wide=narrow?0:(guard+kBlockUs-1)/kBlockUs*kBlockUs;
+    return uint32_t(kStopLeadUs+kBlockUs+settle+wide);
+}
+// The slots above one in the widest time bound of a block that a stop at `now` leaves
+// intact (it starts less than `lead` from now) and that holds a pulse and is not surely
+// over: what the stop cannot know. 0: every such block is known to its slot (or none is).
+template<class C> inline int stop_width(const C& c,int64_t now,int32_t lead) {
+    int w=0;
+    for(int i=0;i<kRing;++i) {
+        const auto& b=c.block[i];
+        if(!b.used || b.staged || c.start(b.lo)>=now+lead || c.over(b,now))continue;
+        bool pulse=false;
+        for(size_t a=0;a<sizeof(b.pos)/sizeof(b.pos[0]);++a)if(b.pos[a] || b.neg[a])pulse=true;
+        if(pulse && int(b.hi-b.lo)>w)w=int(b.hi-b.lo);
+    }
+    return w;
+}
+// The verdict of STOPS from its counts. Every stop asked for was made, each on a live chain
+// (none), each cleared a block or more (cleared_min), none read wrong (bad), none let more
+// pulses through than the doubt figure (over), none was late or stuck, the pad count is the
+// link count and pulses were linked at all, no FIFO underflow. With the end-of-frame flag
+// the address may not disagree with the time bound (addr_ok); with narrow the bound was
+// also cut once or more per stop (every stop is on a chain of its own).
+struct StopsSum {
+    uint32_t asked=0,n=0,bad=0,over=0,late=0,none=0,stuck=0,live_bad=0,cleared_min=0,narrows=0;
+    bool narrow=false,eof=false,exact=false,linked=false,addr_ok=false,udf=false;
+};
+inline bool stops_ok(const StopsSum& v) {
+    if(!v.asked || v.n!=v.asked)return false;
+    if(v.bad || v.over || v.late || v.none || v.stuck || v.live_bad || !v.cleared_min)return false;
+    if(!v.exact || !v.linked || v.udf)return false;
+    if(v.narrow && (!v.eof || v.narrows<v.n))return false;
+    if((v.narrow || v.eof) && !v.addr_ok)return false;
+    return true;
+}
+
 // 1c. The waveform: up-down count to peak 4 at 2 MHz, compare A=1, B=3: HIGH at A counting
 // up, LOW at B up, HIGH at B down, LOW at A down. Two 1.0 us pulses in one 4 us interval
 // (zero to zero); peak and zero both fall in the middle of a low.
@@ -285,7 +396,8 @@ inline bool gate_latch_ok(int latch){return latch==kLatchNow || latch==kLatchTez
 
 // The command grammar after "COM:PRB". Parsing and admission are the same code on the PC.
 enum Verb {V_NONE=0,V_STATUS,V_ENTER,V_EXIT,V_RESULT,V_LAST,V_HIST,V_OPEN,V_CLOSE,V_RUN,V_WIDTH,
-           V_LEAD,V_STALL,V_CYCLE,V_STOP,V_PANIC,V_HANG,V_RESET,V_GATE};
+           V_LEAD,V_STALL,V_CYCLE,V_STOP,V_PANIC,V_HANG,V_RESET,V_GATE,
+           V_WALK,V_ADDR,V_STOPS,V_LIVE,V_UNDER,V_RENDER,V_SKEW};      // build 14 (stage S1 of the stream engine)
 struct Command {
     Verb verb=V_NONE;
     uint32_t a[8]={};      // arguments in the order of the grammar
@@ -331,10 +443,12 @@ inline bool parse(const char* text,Command& c) {
            !arg(p,c.a[7],1,4000) || c.a[6]<c.a[5])return false;
     } else if(word(p,"STREAM")) {
         if(word(p,"OPEN")) {
-            // OPEN [options: 1 = end-of-frame flag on every data block, 2 = descriptor write-back] [guard_us]
-            v=V_OPEN;c.a[1]=2000;
-            if(*p && !arg(p,c.a[0],0,3))return false;
+            // OPEN [options: 1 = end-of-frame flag on every data block, 2 = descriptor write-back,
+            //       4 = the two bytes of a word swapped on the way out] [guard_us] [block words: 500|1000|2000]
+            v=V_OPEN;c.a[1]=2000;c.a[2]=kBlockSamples;
+            if(*p && !arg(p,c.a[0],0,7))return false;
             if(*p && !arg(p,c.a[1],100,4000))return false;
+            if(*p && (!arg(p,c.a[2],500,2000) || (c.a[2]!=500 && c.a[2]!=1000 && c.a[2]!=2000)))return false;
         } else if(word(p,"CLOSE"))v=V_CLOSE;
         else if(word(p,"STOP"))v=V_STOP;
         else if(word(p,"RUN")) {
@@ -355,6 +469,27 @@ inline bool parse(const char* text,Command& c) {
             // STALL <ms> <mode 0 renderer only|1 interrupts off>
             v=V_STALL;
             if(!arg(p,c.a[0],1,1000) || !arg(p,c.a[1],0,1) || (c.a[1]==1 && c.a[0]>100))return false;
+        } else if(word(p,"WALK")) {
+            // WALK <reps>
+            v=V_WALK;if(!arg(p,c.a[0],1,1000))return false;
+        } else if(word(p,"ADDR")) {
+            // ADDR <pulses on pad 0> <blocks between pauses>
+            v=V_ADDR;if(!number(p,c.pulses,1,4000000000000ull) || !arg(p,c.a[1],1,10000000))return false;
+        } else if(word(p,"STOPS")) {
+            // STOPS <n> <mode 0 time bound|1 bound narrowed by the descriptor address> <seed>
+            v=V_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,1) || !arg(p,c.a[2],1,UINT32_MAX))return false;
+        } else if(word(p,"LIVE")) {
+            // LIVE <seconds> <seed>
+            v=V_LIVE;if(!arg(p,c.a[0],1,86400) || !arg(p,c.a[1],1,UINT32_MAX))return false;
+        } else if(word(p,"UNDER")) {
+            // UNDER <n> <mode 0 as designed|1 control: the idle buffers keep their first DIR word> <seed>
+            v=V_UNDER;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,1) || !arg(p,c.a[2],1,UINT32_MAX))return false;
+        } else if(word(p,"RENDER")) {
+            // RENDER <ms> <us a stand-in for the track tick burns every 500 us>
+            v=V_RENDER;if(!arg(p,c.a[0],10,3600000) || !arg(p,c.a[1],0,300))return false;
+        } else if(word(p,"SKEW")) {
+            // SKEW <LCD line on pad 0> <LCD line on pad 1> <readings>
+            v=V_SKEW;if(!arg(p,c.a[0],0,kWalkLines-1) || !arg(p,c.a[1],0,kWalkLines-1) || !arg(p,c.a[2],1,1000000))return false;
         } else if(word(p,"CYCLE")) {
             // CYCLE <n> <mode 0 stop in idle|1 stop in data|2 reset in data>
             v=V_CYCLE;if(!arg(p,c.a[0],1,100000) || !arg(p,c.a[1],0,2))return false;
@@ -372,18 +507,21 @@ inline bool parse(const char* text,Command& c) {
 }
 // Refusals, in this order. hold: COM:PRB ENTER was granted (phase OFF, engine parked).
 // open: the stream hardware is set up. busy: a test is running.
-enum Refusal {R_OK=0,R_NO_HOLD,R_BUSY,R_NOT_OPEN,R_OPEN};
-inline Refusal admit(Verb v,bool hold,bool open,bool busy) {
+// odd: the stream is open with blocks that are not 1000 words; only LEAD is made for that.
+enum Refusal {R_OK=0,R_NO_HOLD,R_BUSY,R_NOT_OPEN,R_OPEN,R_BLOCK};
+inline Refusal admit(Verb v,bool hold,bool open,bool busy,bool odd=false) {
     if(v==V_STATUS || v==V_RESULT || v==V_LAST || v==V_HIST)return R_OK;     // read-only, any time
     if(!hold)return R_NO_HOLD;
     if(v==V_STOP)return R_OK;
     if(busy)return R_BUSY;
     if(v==V_OPEN || v==V_GATE)return open?R_OPEN:R_OK;
     if(v==V_CLOSE)return R_OK;
-    return open?R_OK:R_NOT_OPEN;      // RUN WIDTH LEAD STALL CYCLE PANIC HANG RESET
+    if(!open)return R_NOT_OPEN;       // RUN WIDTH LEAD STALL CYCLE PANIC HANG RESET and the build 14 tests
+    return odd && v!=V_LEAD?R_BLOCK:R_OK;
 }
 inline const char* refusal_text(Refusal r) {
-    return r==R_NO_HOLD?"no hold (COM:PRB ENTER)":r==R_BUSY?"test running":r==R_NOT_OPEN?"stream not open":r==R_OPEN?"stream open":"";
+    return r==R_NO_HOLD?"no hold (COM:PRB ENTER)":r==R_BUSY?"test running":r==R_NOT_OPEN?"stream not open":r==R_OPEN?"stream open":
+           r==R_BLOCK?"block size not 1000 (only LEAD; CLOSE and OPEN again)":"";
 }
 // The start of a test (console task) and COM:PRB EXIT (poll task) exclude each other: both
 // claim `busy` first, and the start looks at the hold again once it has the claim. A test

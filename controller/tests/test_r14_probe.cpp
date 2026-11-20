@@ -385,7 +385,7 @@ static void grammar() {
     require(verb("?")==V_STATUS && verb(" ENTER")==V_ENTER && verb(" EXIT")==V_EXIT && verb(" RESULT?")==V_RESULT && verb(" LAST?")==V_LAST,"plain words");
     require(verb(" STREAM CLOSE")==V_CLOSE && verb(" STREAM STOP")==V_STOP,"stream words");
     require(parse(" STREAM OPEN",c) && c.verb==V_OPEN && c.a[0]==0 && c.a[1]==2000,"open defaults");
-    require(parse(" STREAM OPEN 3 400",c) && c.a[0]==3 && c.a[1]==400,"open");
+    require(parse(" STREAM OPEN 3 400",c) && c.a[0]==3 && c.a[1]==400 && c.a[2]==1000,"open");
     require(parse(" STREAM RUN 77 1000000000 2000 5",c) && c.verb==V_RUN && c.a[0]==77 && c.pulses==1000000000ull && c.a[1]==2000 && c.a[2]==5 && c.a[3]==7,"run");
     require(parse(" STREAM RUN 77 4000000000000 1 0 1",c) && c.pulses==4000000000000ull && c.a[3]==1,"run, long, pad 0 only");
     require(parse(" STREAM WIDTH 1 2 9 5000",c) && c.verb==V_WIDTH && c.a[0]==1 && c.a[1]==2 && c.a[2]==9 && c.a[3]==5000,"width");
@@ -396,7 +396,7 @@ static void grammar() {
     require(verb(" STREAM PANIC REBOOT")==V_PANIC && verb(" STREAM HANG REBOOT")==V_HANG && verb(" STREAM RESET REBOOT")==V_RESET,"restart tests");
     require(parse(" GATE 1 2 1 1000 3 0 4000 250",c) && c.verb==V_GATE && c.a[0]==1 && c.a[1]==2 && c.a[2]==1 && c.a[3]==1000 && c.a[4]==3 && c.a[5]==0 && c.a[6]==4000 && c.a[7]==250,"gate");
     require(parse(" HIST? 1 48",c) && c.verb==V_HIST && c.a[0]==1 && c.a[1]==48,"hist");
-    const char* refused[]={"",""," ","X"," ENTER 1"," ENTERX"," enter"," STREAM"," STREAM OPEN 4"," STREAM OPEN 0 99"," STREAM OPEN 0 4001",
+    const char* refused[]={"",""," ","X"," ENTER 1"," ENTERX"," enter"," STREAM"," STREAM OPEN 8"," STREAM OPEN 0 99"," STREAM OPEN 0 4001",
         " STREAM OPEN 1 1000 2"," STREAM RUN"," STREAM RUN 0 100 10 0"," STREAM RUN 1 0 10 0"," STREAM RUN 1 100 0 0"," STREAM RUN 1 100 10 8",
         " STREAM RUN 1 100 10 0 6"," STREAM RUN 1 100 10 0 8"," STREAM RUN 1 4000000000001 10 0"," STREAM RUN 1 -5 10 0"," STREAM RUN 1 1e9 10 0",
         " STREAM RUN 1 99999999999999999999 10 0"," STREAM WIDTH 3 0 1 100"," STREAM WIDTH 0 3 1 100"," STREAM WIDTH 0 0 1 9"," STREAM LEAD 0",
@@ -419,6 +419,150 @@ static void grammar() {
     require(admit(V_CLOSE,true,false,false)==R_OK && admit(V_CLOSE,true,true,false)==R_OK,"close");
     for(Refusal r:{R_NO_HOLD,R_BUSY,R_NOT_OPEN,R_OPEN})require(refusal_text(r)[0]!=0,"refusal without a text");
     require(kPadGpio[0]==3 && kPadGpio[1]==45 && kPadGpio[2]==46,"pads");
+}
+
+// ── Build 14 (stage S1 of the stream engine) ─────────────────────────────────────────────
+static int rises(const std::vector<uint16_t>& b,int bit){int n=0;for(size_t i=1;i<b.size();++i)if(((b[i]>>bit)&1) && !((b[i-1]>>bit)&1))++n;return n;}
+static void build14() {
+    Command c;
+    // The blocks of the bit walk and of the skew test.
+    std::vector<uint16_t> b(kBlockSamples,0xffff);
+    for(int bit=0;bit<kWalkLines;++bit) {
+        render_bit(b.data(),bit,kWalkPulses);
+        int high=0;
+        for(int i=0;i<kBlockSamples;++i){require(!(b[i]&~(1u<<bit)),"bit walk: another bit set");if(b[i])++high;}
+        require(rises(b,bit)==kWalkPulses && high==2*kWalkPulses && !b[0] && !b[kRawAt-1] && b[kRawAt] && b[kRawAt+1] && !b[kRawAt+2] && !b[kRawAt+3] && b[kRawAt+4] &&
+            !b[kBlockSamples-1],"bit walk: five pulses of 1.0 us, 1.0 us apart");
+    }
+    render_pair(b.data(),3,11);
+    for(int i=0;i<kBlockSamples;++i)require(b[i]==((i>=kRawAt && i<kRawAt+kPairWords)?uint16_t((1u<<3)|(1u<<11)):0),"pair: one high on both bits in the same words");
+    render_pair(b.data(),5,5);
+    require(b[kRawAt]==(1u<<5) && rises(b,5)==1,"pair of one line");
+    // The verdict of the walk.
+    uint16_t map[kWalkLines];
+    for(int l=0;l<kWalkLines;++l)map[l]=uint16_t(1u<<l);
+    require(walk_order(map)==0,"walk: every line its own bit");
+    map[4]=uint16_t(1u<<5);require(walk_order(map)==-1,"walk: one line wrong");
+    map[4]=uint16_t((1u<<4)|(1u<<12));require(walk_order(map)==-1,"walk: one line plays two bits");
+    for(int l=0;l<kWalkLines;++l)map[l]=uint16_t(1u<<(l^8));
+    require(walk_order(map)==1,"walk: the bytes swapped");
+    map[0]=0;require(walk_order(map)==-1,"walk: a dead line");
+    // LIVE: 64 blocks dense, 64 all low, 64 random, 64 all low.
+    {
+        Rng rng(5);uint32_t n[kPads];uint64_t random_total=0;
+        for(uint32_t i=0;i<512;++i) {
+            render(b.data(),LIVE,i,7,rng,n);
+            const uint32_t k=(i>>6)&3;
+            for(int p=0;p<kPads;++p) {
+                require(uint32_t(rises(b,p)+((b[0]>>p)&1))==n[p],"live: count against the samples");
+                if(k==0)require(n[p]==250,"live: dense section");
+                if(k==1 || k==3)require(n[p]==0,"live: low section");
+                if(k==2)random_total+=n[p];
+            }
+        }
+        require(random_total>1000,"live: random section empty");
+    }
+    // A chain of 250 us or 1000 us blocks (STREAM LEAD at 500 or 2000 words).
+    {
+        Chain q;q.reset(1000,2000,100,250);Chain::Patch p[4];uint32_t n1[kPads]={1,1,1};
+        require(q.start(4)==2000 && q.slot_from(1001)==1 && q.slot_from(1250)==1 && q.slot_now(1249)==0 && q.slot_now(1250)==1 && q.want()==11,"250 us slots");
+        require(q.link(3000,0,n1,p)==1 && q.enter(3000,p)==1 && q.block[0].lo==8 && q.block[0].hi==q.block[0].lo+8,"250 us blocks: the guard is eight slots");
+        require(!q.quiet(q.start(q.block[0].hi+1)+99) && q.quiet(q.start(q.block[0].hi+1)+100),"250 us blocks: quiet");
+        q.reset(1000,2000,100,1000);
+        require(q.start(4)==5000 && q.want()==5 && q.link(3000,0,n1,p)==1 && q.enter(3000,p)==1 && q.block[0].lo==2 && q.block[0].hi==4,"1000 us blocks");
+        Chain plain;plain.reset(0,1000);
+        require(plain.block_us==kBlockUs && plain.start(3)==1500,"the block of a plain chain");
+    }
+    // The descriptor address against the time bound.
+    {
+        Chain q;q.reset(0,2000,100);Chain::Patch p[4];uint32_t n1[kPads]={1,1,1};int64_t lo=0,hi=0;
+        require(q.link(5000,0,n1,p)==1 && q.link(5000,1,n1,p)==2 && q.enter(5000,p)==1,"address: chain");
+        const int64_t l0=q.block[0].lo,h0=q.block[0].hi;
+        require(l0==10 && h0==14,"address: time bound of the first block");
+        require(!eof_window(q,-1,0,6000,lo,hi) && !eof_window(q,kRing,0,6000,lo,hi) && !eof_window(q,5,0,6000,lo,hi),"address: no linked block");
+        // Block 0 truly in slot 12: ends on the pin at 6500, flag 47..50 us before. Read at 6400 (not yet) and 6460.
+        require(eof_window(q,0,6400,6460,lo,hi) && lo==12 && hi==12,"address: one slot");
+        // Reads 250 us apart with the pins 100 us late at most: still one or two slots, and the true one among them.
+        for(int64_t late=0;late<=100;late+=10)for(int64_t at=0;at<250;at+=7) {
+            const int64_t flag=q.start(13)+late-48,t2=flag+at,t1=t2-250;
+            require(eof_window(q,0,t1,t2,lo,hi) && lo<=12 && hi>=12 && hi-lo<=1,"address: the true slot is inside, two slots at most");
+        }
+        // The address names the block long before or after its time bound: disagreement.
+        require(!eof_window(q,0,3000,3250,lo,hi),"address: before the bound");
+        require(!eof_window(q,0,9000,9250,lo,hi),"address: after the bound");
+        // A long gap between reads (a stall): the whole bound again, never more.
+        require(eof_window(q,0,0,20000,lo,hi) && lo==l0 && hi==h0,"address: a stalled reader learns nothing");
+        Chain s;s.reset(0,2000,100);
+        require(s.link(5000,3,n1,p)==1 && !eof_window(s,3,5000,6000,lo,hi),"address: a staged block");
+    }
+    // The block rendered while the address is watched is never the one the DMA named last.
+    {
+        Chain q;q.reset(0,2000,100);Chain::Patch p[4];uint32_t n1[kPads]={1,1,1};
+        require(q.free_block()==0 && free_other(q,0)==1 && free_other(q,1)==0 && free_other(q,-1)==0 && free_other(q,kRing)==0,"free_other: an empty ring");
+        require(q.link(5000,1,n1,p)==1 && free_other(q,0)==2 && free_other(q,2)==0 && free_other(q,1)==0,"free_other: used blocks are skipped");
+        for(int i=0;i<kRing;++i)q.block[i].used=i!=7;
+        require(free_other(q,3)==7 && free_other(q,7)<0,"free_other: the last free block");
+    }
+    // Coverage of the address watch.
+    require(!addr_covered(0,0) && !addr_covered(0,10) && !addr_covered(11,10),"coverage: nothing seen, or more seen than linked");
+    require(addr_covered(10,10) && addr_covered(8,10) && !addr_covered(7,10),"coverage: two blocks at the end of a run");
+    require(addr_covered(57600000ull-57602,57600000ull) && !addr_covered(57600000ull-57603,57600000ull),"coverage: one block in a thousand");
+    require(!addr_covered(28800000ull,57600000ull),"coverage: every other block unseen");
+    // The limits and the verdict of STOPS.
+    require(stops_limit(true,2000,100)==700 && stops_limit(false,2000,100)==2700 && stops_limit(false,1900,100)==2700 && stops_limit(false,2001,100)==3200 &&
+        stops_limit(false,0,0)==600 && stops_limit(true,5000,0)==600,"STOPS limit");
+    {
+        StopsSum g;g.asked=g.n=100;g.cleared_min=1;g.exact=g.linked=true;
+        require(stops_ok(g),"STOPS: a clean run by the time bound");
+        StopsSum v=g;v.none=1;require(!stops_ok(v),"STOPS: a stop that found no chain live");
+        v=g;v.cleared_min=0;require(!stops_ok(v),"STOPS: a stop that cleared nothing");
+        v=g;v.late=1;require(!stops_ok(v),"STOPS: a late pulse counts in mode 0 too");
+        v=g;v.bad=1;require(!stops_ok(v),"STOPS: bad");
+        v=g;v.over=1;require(!stops_ok(v),"STOPS: over");
+        v=g;v.stuck=1;require(!stops_ok(v),"STOPS: stuck");
+        v=g;v.live_bad=1;require(!stops_ok(v),"STOPS: live_bad");
+        v=g;v.exact=false;require(!stops_ok(v),"STOPS: counts differ");
+        v=g;v.linked=false;require(!stops_ok(v),"STOPS: no pulse linked at all");
+        v=g;v.udf=true;require(!stops_ok(v),"STOPS: FIFO underflow");
+        v=g;v.n=99;require(!stops_ok(v),"STOPS: not every stop made");
+        v=g;v.asked=v.n=0;require(!stops_ok(v),"STOPS: none asked");
+        v=g;v.eof=true;require(!stops_ok(v),"STOPS: end-of-frame flag on and the address disagreed, mode 0");
+        v.addr_ok=true;require(stops_ok(v),"STOPS: mode 0 with the address agreeing");
+        v=g;v.narrow=true;v.addr_ok=true;v.narrows=100;require(!stops_ok(v),"STOPS: mode 1 without the flag");
+        v.eof=true;require(stops_ok(v),"STOPS: a clean run with the address");
+        v.narrows=99;require(!stops_ok(v),"STOPS: a chain the address never cut");
+        v.narrows=100;v.addr_ok=false;require(!stops_ok(v),"STOPS: mode 1 and the address disagreed");
+    }
+    // Grammar.
+    require(parse(" STREAM OPEN 5 2000 500",c) && c.verb==V_OPEN && c.a[0]==5 && c.a[2]==500 && parse(" STREAM OPEN 7 100 2000",c) && c.a[2]==2000 &&
+        parse(" STREAM OPEN 4",c) && c.a[0]==4 && c.a[1]==2000 && c.a[2]==1000,"open with the block size");
+    require(parse(" STREAM WALK 3",c) && c.verb==V_WALK && c.a[0]==3,"walk");
+    require(parse(" STREAM ADDR 1000000000 2000",c) && c.verb==V_ADDR && c.pulses==1000000000ull && c.a[1]==2000,"addr");
+    require(parse(" STREAM STOPS 10000 1 7",c) && c.verb==V_STOPS && c.a[0]==10000 && c.a[1]==1 && c.a[2]==7,"stops");
+    require(parse(" STREAM LIVE 28800 9",c) && c.verb==V_LIVE && c.a[0]==28800 && c.a[1]==9,"live");
+    require(parse(" STREAM UNDER 10000 0 3",c) && c.verb==V_UNDER && c.a[0]==10000 && c.a[1]==0 && c.a[2]==3,"under");
+    require(parse(" STREAM RENDER 60000 150",c) && c.verb==V_RENDER && c.a[0]==60000 && c.a[1]==150,"render");
+    require(parse(" STREAM SKEW 1 7 1000",c) && c.verb==V_SKEW && c.a[0]==1 && c.a[1]==7 && c.a[2]==1000,"skew");
+    const char* refused[]={" STREAM OPEN 0 2000 1001"," STREAM OPEN 0 2000 250"," STREAM OPEN 0 2000 1000 1"," STREAM WALK"," STREAM WALK 0"," STREAM WALK 1001",
+        " STREAM WALK 1 1"," STREAM ADDR"," STREAM ADDR 0 10"," STREAM ADDR 100"," STREAM ADDR 100 0"," STREAM ADDR 4000000000001 10"," STREAM STOPS 0 0 1",
+        " STREAM STOPS 10 2 1"," STREAM STOPS 10 0 0"," STREAM STOPS 10 0"," STREAM STOPS 1000001 0 1"," STREAM LIVE 0 1"," STREAM LIVE 86401 1"," STREAM LIVE 10 0",
+        " STREAM LIVE 10"," STREAM UNDER 0 0 1"," STREAM UNDER 10 2 1"," STREAM UNDER 10 0 0"," STREAM UNDER 10 0"," STREAM RENDER 9 0"," STREAM RENDER 100 301",
+        " STREAM RENDER 100"," STREAM SKEW 16 0 10"," STREAM SKEW 0 16 10"," STREAM SKEW 0 1 0"," STREAM SKEW 0 1"," STREAM SKEW 0 1 10 1"};
+    for(const char* r:refused)require(verb(r)==V_NONE,std::string("taken: '")+r+"'");
+    // Refusals: the new tests are stream tests; with blocks that are not 1000 words only LEAD runs.
+    const Verb tests[]={V_WALK,V_ADDR,V_STOPS,V_LIVE,V_UNDER,V_RENDER,V_SKEW};
+    for(Verb v:tests) {
+        for(int s=0;s<8;++s)require(admit(v,false,s&1,s&2,s&4)==R_NO_HOLD,"build 14 test taken without the hold");
+        require(admit(v,true,true,true)==R_BUSY && admit(v,true,false,false)==R_NOT_OPEN && admit(v,true,true,false)==R_OK,"build 14 test and the open state");
+        require(admit(v,true,true,false,true)==R_BLOCK,"build 14 test with odd blocks");
+    }
+    for(Verb v:{V_RUN,V_WIDTH,V_STALL,V_CYCLE,V_PANIC,V_HANG,V_RESET})require(admit(v,true,true,false,true)==R_BLOCK,"stream test with odd blocks");
+    require(admit(V_LEAD,true,true,false,true)==R_OK && admit(V_CLOSE,true,true,false,true)==R_OK && admit(V_STOP,true,true,true,true)==R_OK &&
+        admit(V_STATUS,false,true,true,true)==R_OK,"what odd blocks leave");
+    require(refusal_text(R_BLOCK)[0]!=0,"refusal without a text");
+    // The verdict of the skew test: under 50 ns, in ticks of 12.5 ns.
+    require(skew_ok(0,0,40) && skew_ok(-3,3,40) && skew_ok(3,3,40) && !skew_ok(-4,0,40) && !skew_ok(0,4,40) && !skew_ok(1,0,40) && !skew_ok(0,0,0) &&
+        !skew_ok(INT32_MAX,INT32_MIN,40),"skew verdict");
 }
 
 // --parse: full command lines on stdin ("COM:PRB ..."), one per line; each is printed with
@@ -457,6 +601,6 @@ int main(int argc,char** argv){try{
             chain_run(seed,1000,0,1000,0,20000,stalls,2);
         }
     }
-    widths();width_verdict();claims();down();gate();grammar();
+    widths();width_verdict();claims();down();gate();grammar();build14();
     std::printf("r14 probe model: ok, %ld checks\n",checks);return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"r14 probe model: FAILED: %s\n",e.what());return 1;}}

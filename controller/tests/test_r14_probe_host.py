@@ -49,6 +49,8 @@ class Board:
         self.pending = None
         self.fail = set()             # words of commands whose test answers ok=0
         self.hang = set()             # words of commands whose test never ends (until STOP)
+        self.lines = {}               # verb: the result lines (after "PRB:<VERB> ") its tests answer, in order; the last one stays
+        self.polls_of = {}            # verb: status polls its test takes (else polls)
         self.silent = False
         self.polls = 2
         self.closed = 0
@@ -147,7 +149,10 @@ class Board:
             self.open = False
         ok = 0 if verb in self.fail else 1
         self.pending = f"PRB:{verb} ok={ok} n=5 cnt0=100 lnk0=100"
-        self.busy = 10**6 if verb in self.hang else self.polls
+        if verb in self.lines:
+            scripted = self.lines[verb]
+            self.pending = f"PRB:{verb} " + (scripted.pop(0) if len(scripted) > 1 else scripted[0])
+        self.busy = 10**6 if verb in self.hang else self.polls_of.get(verb, self.polls)
 
 
 def run(board, sequences, **kw):
@@ -498,6 +503,444 @@ class Source(unittest.TestCase):
         s = self.text("R14Probe.cpp")
         self.assertGreaterEqual(s.count("dma=0x%lx udf=0x%lx"), 6)
         self.assertNotIn(" udf=%lu", s)
+
+
+class StageS1(unittest.TestCase):
+    """The sequences of stage S1 of the stream engine (rev 11 build 14)."""
+
+    def test_s1_is_the_short_six(self):
+        board = Board(build=14)
+        result = run(board, ["s1"])
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual(result["sequences"], ["walk", "lead", "skew", "render", "under", "stops"])
+        want = [c for name in probe.S1_SHORT for c, _ in probe.sequence_s1(name, True)]
+        self.assertEqual([s["command"] for s in result["steps"]], want)
+        self.assertEqual((board.seen.count("COM:PRB ENTER"), board.seen.count("COM:PRB EXIT"), board.seen[-1]), (1, 1, "COM:PRB EXIT"))
+        self.assertFalse(board.hold or board.open)
+        opens = [c for c in want if " OPEN " in c]
+        self.assertEqual(len(opens), want.count("COM:PRB STREAM CLOSE"), "every sequence closes what it opened")
+        self.assertEqual(result["s1"], {"swap_bytes": False, "live_s": 28800, "tick_us": 150, "items": {
+            "S1.1": "not run", "S1.2": "quick", "S1.3": "not run", "S1.4": "quick", "S1.5": "quick", "S1.6": "not run",
+            "S1.7": "quick", "S1.8": "quick", "S1.9": "quick"}}, "a quick run passes no item of the design")
+        self.assertEqual({s["sequence"] for s in result["steps"]}, set(probe.S1_SHORT))
+        names = {s["test"] for s in result["steps"]}
+        self.assertEqual(names, {"OPEN", "CLOSE", "WALK", "LEAD", "SKEW", "RENDER", "UNDER", "STOPS"})
+        json.dumps(result)
+
+    def test_long_ones_by_name(self):
+        board = Board(build=14)
+        result = run(board, ["addr", "live"])
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual([s["command"] for s in result["steps"]],
+                         ["COM:PRB STREAM OPEN 1 2000", "COM:PRB STREAM ADDR 2000000 2000", "COM:PRB STREAM CLOSE",
+                          "COM:PRB STREAM OPEN 1 2000", "COM:PRB STREAM LIVE 5 1", "COM:PRB STREAM CLOSE"])
+
+    def test_acceptance_run_sizes(self):
+        def full(name, **kw):
+            return [c for c, _ in probe.sequence_s1(name, False, **kw)]
+        self.assertEqual(full("walk"), ["COM:PRB STREAM OPEN 0 2000", "COM:PRB STREAM WALK 3", "COM:PRB STREAM CLOSE"])
+        self.assertEqual(full("addr")[:2], ["COM:PRB STREAM OPEN 1 2000", "COM:PRB STREAM ADDR 1000000000 2000"])
+        self.assertEqual(full("stops")[:3], ["COM:PRB STREAM OPEN 1 2000", "COM:PRB STREAM STOPS 10000 1 1", "COM:PRB STREAM STOPS 10000 0 2"])
+        self.assertEqual([c for c in full("lead") if " OPEN " in c],
+                         [f"COM:PRB STREAM OPEN {o} 2000 {w}" for w in (500, 2000) for o in (0, 1)])
+        self.assertEqual(sum(c == "COM:PRB STREAM LEAD 200" for c in full("lead")), 4)
+        self.assertEqual(full("live")[:2], ["COM:PRB STREAM OPEN 1 2000", "COM:PRB STREAM LIVE 28800 1"])
+        self.assertEqual(full("live", live_s=60)[1], "COM:PRB STREAM LIVE 60 1")
+        self.assertEqual(full("under")[1:3], ["COM:PRB STREAM UNDER 200 1 1", "COM:PRB STREAM UNDER 10000 0 2"], "the control first")
+        self.assertEqual(full("render")[1:3], ["COM:PRB STREAM RENDER 60000 0", "COM:PRB STREAM RENDER 60000 150"])
+        self.assertEqual(full("render", tick_us=200)[2], "COM:PRB STREAM RENDER 60000 200")
+        self.assertEqual(full("skew")[1:-1], [f"COM:PRB STREAM SKEW {a} {b} 1000" for a, b in
+                                              ((1, 1), (1, 7), (7, 1), (0, 5), (5, 0), (1, 9), (9, 1), (0, 11), (11, 0))])
+        # The engine has its STEP lines in one byte of the word and DIR lines in both: the skew
+        # is measured inside a byte and across the two, both ways round.
+        pairs = [tuple(int(v) for v in c.split()[3:5]) for c in full("skew")[1:-1]]
+        across = [(a, b) for a, b in pairs if (a < 8) != (b < 8)]
+        self.assertGreaterEqual(len(across), 4)
+        self.assertEqual(set(across), {(b, a) for a, b in across}, "every pair across the byte boundary both ways round")
+        self.assertTrue(all(0 <= a <= 11 and 0 <= b <= 11 for a, b in pairs), "the twelve lines of the engine")
+        # The address tests need the end-of-frame flag on every block.
+        for name in ("addr", "live", "stops"):
+            self.assertTrue(all(int(c.split()[3]) & 1 for c in full(name) if " OPEN " in c), name)
+        # Every timeout is longer than the test can take at its design rate.
+        times = {c: s for name in probe.S1 for c, s in probe.sequence_s1(name, False)}
+        self.assertGreater(times["COM:PRB STREAM ADDR 1000000000 2000"], 1_000_000_000 / 500000 * 1.2)
+        self.assertGreater(times["COM:PRB STREAM LIVE 28800 1"], 28800)
+
+    def test_swapped_bytes_in_every_open(self):
+        for name in probe.S1:
+            opens = [c for c, _ in probe.sequence_s1(name, True, True) if " OPEN " in c]
+            self.assertTrue(opens and all(int(c.split()[3]) & 4 for c in opens), name)
+            plain = [c for c, _ in probe.sequence_s1(name, True, False) if " OPEN " in c]
+            self.assertEqual([int(c.split()[3]) & 3 for c in opens], [int(c.split()[3]) for c in plain], name)
+        board = Board(build=14)
+        result = run(board, ["walk"], swap=True)
+        self.assertTrue(result["pass"], result["error"])
+        self.assertIn("COM:PRB STREAM OPEN 4 2000", board.seen)
+        self.assertTrue(result["s1"]["swap_bytes"])
+
+    def test_build_13_is_asked_for_nothing(self):
+        for build in (6, 13):
+            board = Board(build=build)
+            result = run(board, ["stream", "walk"])
+            self.assertFalse(result["pass"])
+            self.assertIn("need rev 11 build 14", result["error"])
+            self.assertEqual(board.seen, ["COM:BUILD?", "COM:STATUS"], "no probe command before the build is known to be new enough")
+            self.assertEqual(result["steps"], [])
+
+    def test_failed_test_does_not_pass(self):
+        board = Board(build=14)
+        board.fail = {"UNDER"}
+        result = run(board, ["s1"])
+        self.assertFalse(result["pass"])
+        self.assertIsNone(result["error"])
+        self.assertEqual([s["ok"] for s in result["steps"] if " UNDER " in s["command"]], [False, False])
+        self.assertEqual(result["steps"][-1]["command"], "COM:PRB STREAM CLOSE", "the run goes on after a failed test")
+        self.assertFalse(board.hold or board.open)
+
+    def test_walk_not_ok_ends_the_run(self):
+        board = Board(build=14)
+        board.lines["WALK"] = ["ok=0 reps=1 lost=0 part=0 unstable=0 order=1 dma=0x8 udf=0x0 aborted=0"]
+        result = run(board, ["s1"])
+        self.assertFalse(result["pass"])
+        self.assertIn("WALK not ok (order=1)", result["error"])
+        self.assertIn("--swap-bytes", result["error"])
+        self.assertEqual([s["command"] for s in result["steps"]], ["COM:PRB STREAM OPEN 0 2000", "COM:PRB STREAM WALK 1"],
+                         "no S1 test after a walk that is not ok")
+        self.assertFalse(any(" LEAD " in c or " SKEW " in c or " STOPS " in c for c in board.seen))
+        self.assertEqual(board.seen[-1], "COM:PRB EXIT")
+        self.assertFalse(board.hold or board.open, "closed and the hold given back")
+        self.assertEqual(result["s1"]["items"]["S1.2"], "fail")
+        self.assertEqual(result["s1"]["items"]["S1.4"], "not run")
+        # order=2 (lines mixed): no hint at the swap.
+        board = Board(build=14)
+        board.lines["WALK"] = ["ok=0 reps=1 lost=3 part=0 unstable=0 order=2 dma=0x8 udf=0x0 aborted=0"]
+        result = run(board, ["walk", "skew"])
+        self.assertIn("WALK not ok (order=2)", result["error"])
+        self.assertNotIn("--swap-bytes", result["error"])
+        self.assertFalse(any(" SKEW " in c for c in board.seen))
+
+    def test_ok_0_in_the_middle_is_seen_in_the_content(self):
+        # One test of several answers ok=0 with the fields of the real line: the step, the
+        # run and the item fail; the others stay ok and the run goes on to its end.
+        board = Board(build=14)
+        board.lines["SKEW"] = ["ok=1 a=1 b=1 n=20 min=-1 max=1 dma=0x8 udf=0x0 aborted=0",
+                               "ok=0 a=1 b=7 n=20 min=-9 max=2 dma=0x8 udf=0x0 aborted=0",
+                               "ok=1 a=7 b=1 n=20 min=-1 max=1 dma=0x8 udf=0x0 aborted=0"]
+        result = run(board, ["s1"])
+        self.assertFalse(result["pass"])
+        self.assertIsNone(result["error"])
+        skew = [s for s in result["steps"] if s.get("test") == "SKEW"]
+        self.assertEqual([s["ok"] for s in skew], [True, False] + [True] * 7)
+        self.assertEqual(skew[1]["result"]["min"], "-9")
+        self.assertEqual(sum(not s["ok"] for s in result["steps"]), 1)
+        self.assertEqual(result["steps"][-1]["command"], "COM:PRB STREAM CLOSE")
+        items = result["s1"]["items"]
+        self.assertEqual((items["S1.9"], items["S1.2"], items["S1.4"]), ("fail", "quick", "quick"))
+
+    def test_fifo_underflow_fails_a_test_that_says_ok(self):
+        for verb, name in (("UNDER", "under"), ("STOPS", "stops"), ("RENDER", "render"), ("ADDR", "addr"), ("LIVE", "live"),
+                           ("SKEW", "skew"), ("WALK", "walk")):
+            board = Board(build=14)
+            board.lines[verb] = ["ok=1 n=5 none=0 cleared=1,7 dma=0x28 udf=0x20 aborted=0"]
+            result = run(board, [name])
+            self.assertFalse(result["pass"], verb)
+            bad = [s for s in result["steps"] if s.get("test") == verb]
+            self.assertTrue(bad and not any(s["ok"] for s in bad), verb)
+            self.assertIn("FIFO underflow (udf=0x20)", bad[0]["note"])
+        # The stage-1 tests too: their firmware verdict never looked at the bits.
+        board = Board()
+        board.lines["RUN"] = ["ok=1 pulses=5 dma=0x88 udf=0x80"]
+        result = run(board, ["stream"])
+        self.assertFalse(result["pass"])
+        self.assertTrue(all(not s["ok"] and "FIFO underflow" in s["note"] for s in result["steps"] if s.get("test") == "RUN"))
+        # udf=0x0 and a line without the field stay ok; a field that is no number does not pass.
+        self.assertIsNone(probe.refuse("RUN", {"ok": "1", "udf": "0x0"}))
+        self.assertIsNone(probe.refuse("OPEN", {"ok": "1"}))
+        self.assertIn("number", probe.refuse("RUN", {"ok": "1", "udf": "zz"}))
+
+    def test_stops_that_stopped_nothing_do_not_pass(self):
+        good = "ok=1 n=50 mode=1 seed=1 bad=0 over=0 late=0 none=0 stuck=0 after_max=412 limit=700 doubt_max=250 cleared=3,6 crit_us=40 udf=0x0"
+        for line, why in ((good.replace("none=0", "none=50"), "no chain live"), (good.replace("cleared=3,6", "cleared=0,6"), "cleared no block"),
+                          (good.replace("cleared=3,6", "cleared=0,0"), "cleared no block")):
+            board = Board(build=14)
+            board.lines["STOPS"] = [line, good]
+            result = run(board, ["stops"])
+            self.assertFalse(result["pass"], line)
+            stops = [s for s in result["steps"] if s.get("test") == "STOPS"]
+            self.assertEqual([s["ok"] for s in stops], [False, True])
+            self.assertIn(why, stops[0]["note"])
+            self.assertEqual(result["s1"]["items"]["S1.4"], "fail")
+        board = Board(build=14)
+        board.lines["STOPS"] = [good]
+        self.assertTrue(run(board, ["stops"])["pass"])
+
+    def test_items_of_the_design(self):
+        def full(sequences, **kw):
+            clock = Clock()
+            board = Board(build=14)
+            return probe.execute(probe.Link(board, clock.now, clock.sleep), sequences, quick=False, poll=0.01, **kw)
+        result = full(["stream", "s1", "addr", "live"])
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual(result["s1"]["items"], {f"S1.{i}": "pass" for i in range(1, 10)})
+        # S1.1 is the stream sequence at full length under load 3, nothing less.
+        self.assertEqual(full(["s1"])["s1"]["items"]["S1.1"], "not run")
+        self.assertEqual(full(["stream", "walk"], load=1)["s1"]["items"]["S1.1"], "quick")
+        self.assertEqual(run(Board(build=14), ["stream", "walk"])["s1"]["items"]["S1.1"], "quick")
+        # A live run under 8 h is no pass of S1.6.
+        self.assertEqual(full(["live"], live_s=3600)["s1"]["items"]["S1.6"], "quick")
+        self.assertEqual(full(["live"])["s1"]["items"]["S1.6"], "pass")
+        # A sequence cut short by an error is a fail, not a pass of what ran.
+        clock = Clock()
+        board = Board(build=14)
+        board.hang = {"UNDER"}
+        cut = probe.execute(probe.Link(board, clock.now, clock.sleep), ["s1"], quick=False, poll=1.0)
+        self.assertIn("test still running", cut["error"])
+        self.assertEqual(cut["steps"][-1]["status"]["busy"], "1", "the last status of the test that did not end is kept")
+        self.assertEqual((cut["s1"]["items"]["S1.7"], cut["s1"]["items"]["S1.4"], cut["s1"]["items"]["S1.2"]), ("fail", "not run", "pass"))
+
+    def test_every_new_test_is_stopped_when_it_does_not_end(self):
+        for verb, name in (("WALK", "walk"), ("LEAD", "lead"), ("SKEW", "skew"), ("RENDER", "render"), ("UNDER", "under"),
+                           ("STOPS", "stops"), ("ADDR", "addr")):
+            board = Board(build=14)
+            board.hang = {verb}
+            result = run(board, [name])
+            self.assertFalse(result["pass"], verb)
+            self.assertIn("test still running", result["error"], verb)
+            self.assertEqual(board.stops, 1, verb)
+            self.assertEqual(board.seen[-1], "COM:PRB EXIT", verb)
+            self.assertFalse(board.hold or board.open, verb)
+            self.assertEqual(result["release"], [], verb)
+
+    def test_interrupt_in_a_new_test_stops_closes_exits(self):
+        board = Board(build=14)
+        board.polls_of["STOPS"] = 50
+        clock = Clock()
+        calls = [0]
+
+        def sleep(seconds):
+            calls[0] += 1
+            if calls[0] == 30 and board.busy:
+                raise KeyboardInterrupt
+            clock.sleep(seconds)
+        board.polls_of["OPEN"] = 1
+        result = probe.execute(probe.Link(board, clock.now, sleep), ["stops"], quick=True, poll=0.01)
+        self.assertEqual(result["error"], "interrupted")
+        self.assertFalse(result["pass"])
+        self.assertEqual(board.stops, 1)
+        self.assertEqual(board.seen[-1], "COM:PRB EXIT")
+        self.assertFalse(board.hold or board.open)
+
+    def test_long_wait_log_is_thinned_and_the_result_is_handed_out(self):
+        board = Board(build=14)
+        board.polls_of["LIVE"] = 1500
+        clock = Clock()
+        saved = []
+        result = probe.execute(probe.Link(board, clock.now, clock.sleep), ["live"], quick=False, poll=1.0, live_s=2000,
+                               checkpoint=lambda doc: saved.append(json.loads(json.dumps(doc))))
+        self.assertTrue(result["pass"], result["error"])
+        sent = board.seen.count("COM:PRB?")
+        logged = sum(1 for entry in result["log"] if entry[1] == "tx" and entry[2] == "COM:PRB?")
+        answers = sum(1 for entry in result["log"] if entry[1] == "rx" and entry[2].startswith("PRB:hold="))
+        self.assertGreater(sent, 1500)
+        self.assertLess(logged, 60 + 1500 // 10 + 30)
+        self.assertGreater(logged, 60 + 1500 // 10 - 30)
+        self.assertEqual(answers, logged, "a poll and its answer are logged together or not at all")
+        self.assertEqual(result["log_thinned"], 2 * (sent - logged))
+        # Everything that is not a status poll is in the log, and the last poll of the test (busy=0) is.
+        self.assertEqual([e[2] for e in result["log"] if e[1] == "tx" and e[2] != "COM:PRB?"],
+                         [c for c in board.seen if c != "COM:PRB?"])
+        live_at = min(i for i, e in enumerate(result["log"]) if e[2].startswith("PRB:LIVE"))
+        self.assertEqual([e[2] for e in result["log"][live_at - 1:live_at + 2]],
+                         ["COM:PRB?", "PRB:LIVE ok=1 n=5 cnt0=100 lnk0=100", "PRB:hold=1 open=1 busy=0 test=none"])
+        # Handed out after every test and every 300 s of the wait, with the state of the test running.
+        self.assertGreaterEqual(len(saved), 3 + 1500 // 300 - 1)
+        self.assertTrue(all(doc["partial"] and "steps" in doc and "log" in doc and "s1" in doc for doc in saved))
+        during = [doc for doc in saved if doc["steps"] and "status" in doc["steps"][-1]]
+        self.assertGreaterEqual(len(during), 4)
+        self.assertEqual(during[0]["steps"][-1]["command"], "COM:PRB STREAM LIVE 2000 1")
+        self.assertEqual(during[0]["steps"][-1]["status"]["busy"], "1")
+        self.assertFalse(during[0]["pass"])
+        self.assertEqual(during[0]["s1"]["items"]["S1.6"], "running")
+        self.assertNotIn("partial", result)
+        self.assertFalse(any("status" in step for step in result["steps"]))
+        # A stage-1 sequence is logged in full, as before.
+        board = Board()
+        board.polls = 200
+        clock = Clock()
+        old = probe.execute(probe.Link(board, clock.now, clock.sleep), ["eof"], quick=True, poll=1.0)
+        self.assertEqual(old["log_thinned"], 0)
+        self.assertEqual(sum(1 for e in old["log"] if e[1] == "tx" and e[2] == "COM:PRB?"), board.seen.count("COM:PRB?"))
+
+    def test_main_leaves_the_result_so_far_beside_the_result(self):
+        import contextlib
+        import io
+        board = Board(build=14)
+        clock = Clock()
+        saved = probe.open_port, probe.Link, probe.os.remove
+        removed = []
+        try:
+            probe.open_port = lambda name: board
+            probe.Link = lambda port: saved[1](port, clock.now, clock.sleep)
+            with tempfile.TemporaryDirectory() as folder:
+                out = os.path.join(folder, "probe.json")
+                def remove(path):
+                    with open(path, encoding="utf-8") as f:
+                        removed.append((path, os.path.exists(path), json.load(f)))
+                probe.os.remove = remove
+                with contextlib.redirect_stdout(io.StringIO()) as text:
+                    code = probe.main(["--port", "FAKE", "--out", out, "--seq", "walk", "--seq", "skew", "--quick"])
+                probe.os.remove = saved[2]
+                self.assertEqual(code, 0)
+                self.assertEqual([(path, there) for path, there, _ in removed], [(out + ".partial", True)])
+                partial = removed[0][2]
+                self.assertTrue(partial["partial"])
+                self.assertEqual((partial["port"], len(partial["steps"])), ("FAKE", 3 + 11))
+                self.assertFalse(os.path.exists(out + ".partial.tmp"))
+                os.remove(out + ".partial")
+                with open(out, encoding="utf-8") as f:
+                    doc = json.load(f)
+                self.assertNotIn("partial", doc)
+                self.assertIn("S1.9: quick", text.getvalue())
+                # Without the patch the file is gone when the run ends.
+                with contextlib.redirect_stdout(io.StringIO()):
+                    probe.main(["--port", "FAKE", "--out", out, "--seq", "walk", "--quick"])
+                self.assertEqual(sorted(os.listdir(folder)), ["probe.json"])
+        finally:
+            probe.open_port, probe.Link, probe.os.remove = saved
+
+    def test_test_that_does_not_end_is_stopped_and_closed(self):
+        board = Board(build=14)
+        board.hang = {"LIVE"}
+        result = run(board, ["live"])
+        self.assertFalse(result["pass"])
+        self.assertIn("test still running", result["error"])
+        self.assertEqual(board.stops, 1)
+        self.assertEqual(board.seen[-2:], ["COM:PRB?", "COM:PRB EXIT"])
+        self.assertFalse(board.hold or board.open)
+
+    def test_not_with_the_drive_sequences(self):
+        board = Board(build=14)
+        clock = Clock()
+        with self.assertRaises(probe.ProbeError):
+            probe.execute(probe.Link(board, clock.now, clock.sleep), ["walk", "burst"])
+        self.assertEqual(board.seen, [])
+
+    def test_main_lists_and_runs(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as text:
+            code = probe.main(["--list", "--seq", "s1", "--seq", "addr", "--seq", "live", "--live-s", "120", "--tick-us", "100", "--swap-bytes"])
+        listed = text.getvalue()
+        self.assertEqual(code, 0)
+        for line in ("COM:PRB STREAM WALK 3", "COM:PRB STREAM OPEN 5 2000 500", "COM:PRB STREAM SKEW 1 7 1000", "COM:PRB STREAM RENDER 60000 100",
+                     "COM:PRB STREAM UNDER 10000 0 2", "COM:PRB STREAM STOPS 10000 1 1", "COM:PRB STREAM ADDR 1000000000 2000",
+                     "COM:PRB STREAM LIVE 120 1"):
+            self.assertIn(line, listed)
+        board = Board(build=14)
+        clock = Clock()
+        saved = probe.open_port, probe.Link
+        try:
+            probe.open_port = lambda name: board
+            probe.Link = lambda port: saved[1](port, clock.now, clock.sleep)
+            with tempfile.TemporaryDirectory() as folder:
+                out = os.path.join(folder, "probe.json")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = probe.main(["--port", "FAKE", "--out", out, "--seq", "render", "--quick", "--tick-us", "120"])
+                with open(out, encoding="utf-8") as f:
+                    doc = json.load(f)
+        finally:
+            probe.open_port, probe.Link = saved
+        self.assertEqual((code, doc["pass"], doc["sequences"], doc["board"]["build"]), (0, True, ["render"], 14))
+        self.assertIn("COM:PRB STREAM RENDER 2000 120", board.seen)
+        self.assertEqual(doc["s1"]["tick_us"], 120)
+
+    def test_main_bounds(self):
+        import contextlib
+        import io
+        for more in (["--live-s", "0"], ["--live-s", "86401"], ["--tick-us", "301"], ["--tick-us", "-1"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                probe.main(["--list", "--seq", "s1", *more])
+
+
+class StageS1Source(unittest.TestCase):
+    """What S1 must not do, read from the source: no LCD line on a pad that has a net."""
+
+    def text(self, name):
+        return (TOOL.parent.parent / "main" / name).read_text(encoding="utf-8")
+
+    def test_lcd_lines_reach_the_three_free_pads_only(self):
+        transport, probe_cpp = self.text("R14LcdStream.cpp"), self.text("R14Probe.cpp")
+        self.assertIn("constexpr int kFreePads[3]={3,45,46};", transport)
+        self.assertEqual(transport.count("esp_rom_gpio_connect_out_signal"), 1, "one place connects an LCD line")
+        route = transport[transport.index("bool route(int gpio,int line) {"):]
+        self.assertLess(route.index("if(!free_pad || line<0 || line>=kLines)return false;"), route.index("esp_rom_gpio_connect_out_signal"))
+        self.assertNotIn("LCD_DATA_OUT", probe_cpp, "the probe connects LCD lines through route() only")
+        self.assertNotIn("esp_rom_gpio_connect_out_signal", probe_cpp)
+        calls = probe_cpp.count("r14lcd::route(")
+        self.assertGreater(calls, 0)
+        self.assertEqual(probe_cpp.count("r14lcd::route(kPadGpio["), calls, "every route is to a probe pad")
+
+    def test_byte_order_is_written_at_open(self):
+        transport = self.text("R14LcdStream.cpp")
+        opened = transport[transport.index("int open(int words,uint32_t options) {"):transport.index("void start(uint16_t idle_word) {")]
+        self.assertIn("lcd_ll_enable_swizzle(dev(),false);", opened)
+        self.assertIn("lcd_ll_swap_dma_data_byte_order(dev(),(options&kSwapBytes)!=0);", opened)
+
+    def test_two_idle_buffers(self):
+        header = (TOOL.parent.parent / "main" / "R14LcdStream.h").read_text(encoding="utf-8")
+        self.assertIn("constexpr int kIdleX=kRing,kIdleY=kRing+1,kDescs=kRing+2;", header)
+        self.assertIn("x.buffer=hw.blk[d];", header, "every descriptor on its own buffer, the two idles too")
+
+    def test_new_tests_are_stream_tests(self):
+        s = self.text("R14Probe.cpp")
+        for name in ("walk", "addr", "stops", "live", "under", "render", "skew"):
+            self.assertEqual(s.count(f"void test_{name}(const Command& c) {{"), 1, name)
+            self.assertIn(f"PRB:{name.upper()} ok=%d", s)
+            body = s[s.index(f"void test_{name}(const Command& c) {{"):]
+            body = body[:body.index("\n}\n")]
+            self.assertIn("stop.load()", body, name + ": abortable")
+            self.assertIn("aborted=%d", body, name)
+            self.assertIn("dma=0x%lx udf=0x%lx", body, name)
+        self.assertGreaterEqual(s.count("dma=0x%lx udf=0x%lx"), 13)
+
+    def body(self, name):
+        s = self.text("R14Probe.cpp")
+        body = s[s.index(f"void test_{name}(const Command& c) {{"):]
+        return body[:body.index("\n}\n")]
+
+    def test_fifo_underflow_is_in_every_new_verdict(self):
+        for name in ("walk", "addr", "live", "under", "render", "skew"):
+            verdict = [line for line in self.body(name).splitlines() if "const bool ok=" in line or "const bool common=" in line or " && !stop.load();" in line]
+            self.assertTrue(any("!udf_bits(" in line for line in verdict), name)
+        self.assertIn("v.udf=udf_bits(flags)!=0;", self.body("stops"))
+        model = (TOOL.parent.parent / "include" / "R14ProbeModel.h").read_text(encoding="utf-8")
+        self.assertIn("if(!v.exact || !v.linked || v.udf)return false;", model)
+
+    def test_stops_is_judged_by_the_model_and_bounds_its_wait(self):
+        body, model = self.body("stops"), (TOOL.parent.parent / "include" / "R14ProbeModel.h").read_text(encoding="utf-8")
+        self.assertIn("const bool ok=stops_ok(v) && !stop.load();", body)
+        for field in ("v.none=none;", "v.cleared_min=uint32_t(cl_min);", "v.late=late;", "v.linked=lnk>0;", "v.addr_ok=sum.ok;"):
+            self.assertIn(field, body)
+        self.assertIn("if(us>limit)++late;", body, "late is counted in both modes")
+        self.assertNotIn("if(narrow && us>limit)", body)
+        self.assertIn("if(v.bad || v.over || v.late || v.none || v.stuck || v.live_bad || !v.cleared_min)return false;", model)
+        # The interrupts stay off for the stop and a bounded wait, never for 10 ms.
+        self.assertIn("u-t<wait_us", body)
+        self.assertNotIn("u-t<10000", body)
+        self.assertIn("const int64_t wait_us=int64_t(limit)+kSettleUs+r14stream::kBlockUs;", body)
+        for field in (" design=%lu,%lu", " wide=%lu", " hold_us=%lu", " wait_us=%lu", " none=%lu", " cleared=%d,%d"):
+            self.assertIn(field, body)
+
+    def test_address_disagreement_ends_and_fails_the_address_tests(self):
+        s = self.text("R14Probe.cpp")
+        for name in ("addr", "live"):
+            body = self.body(name)
+            self.assertIn("addr_fault()", body, name)
+            self.assertIn("sum.ok && sum.covered", body, name)
+        self.assertIn("if(s.engine && s.narrow && !s.e.narrow(d,lo,hi))bad=true;", s, "a slot the chain does not take counts")
+        self.assertIn("if(bad && !s.addr_bad++)s.addr_first=", s)
+        self.assertEqual(s.count("?free_for("), 2, "both services keep off the descriptor the address stands at")
+        self.assertIn(" addr_miss=%llu addr_first=%llu", s)
 
 
 class Tool(unittest.TestCase):

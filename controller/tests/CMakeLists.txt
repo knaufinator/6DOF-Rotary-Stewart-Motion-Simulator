@@ -281,6 +281,12 @@ add_test(NAME commission_rate_limit COMMAND r14-rate-limit)
 add_executable(r14-probe test_r14_probe.cpp)
 target_include_directories(r14-probe PRIVATE ../include)
 add_test(NAME commission_probe COMMAND r14-probe)
+# Stream engine model (R14StreamModel.h): renderer, planner and chain rules against a pin model
+# and a model of the DMA. The long random run is 500000 blocks here; --long 10000000 is the full one.
+add_executable(r14-stream-model test_r14_stream_model.cpp)
+target_include_directories(r14-stream-model PRIVATE ../include)
+add_test(NAME commission_stream_model COMMAND r14-stream-model)
+set_tests_properties(commission_stream_model PROPERTIES TIMEOUT 300)
 
 # Cue stage of the commissioning profile (rev 11): telemetry frames through the cue engine of
 # stewart-core to pose packets. Unit tests, and the PC replay the host tool calls before motion.

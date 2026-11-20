@@ -14,7 +14,8 @@ Sequences:
            repeated or dropped sample shows), lead measurement, renderer stalls 1/3/10/300 ms and
            interrupts-off stalls, stop/start/reset cycles, the counted run again under load, close.
            In every result line dma= is the raw event word of the DMA and udf= its two FIFO-underflow
-           bits; only udf counts against a test.
+           bits; only udf counts against a test: a result with udf other than 0 fails here whatever
+           its ok= says (the S1 tests of build 14 also fail it on the board).
   eof      1b with the end-of-frame flag on every data block (firmware option 1): lead and a short run.
            Whether the stream runs at all with that flag is one of the things this measures.
   gate     1c: every latch option (immediate, TEZ, TEP, TEA, TEB) x transition type (release, forced
@@ -26,6 +27,50 @@ Sequences:
            (all three; a plain restart has no other reading), nothing counted past what was linked,
            nothing still counting, and the three pads released by that boot (rel=1 en_now=0).
            A record with judged=0 is reported as recorded, not judged, and does not pass.
+
+Stage S1 of the stream engine (DESIGN-STREAM-ENGINE.md 6; rev 11 build 14). No motion either: the same
+three free pads, the same hold. Each opens the stream for itself and closes it.
+Item S1.1 of the design (the 10^9 pulse run again, under load) is not one of these: it is the sequence
+stream at its full length with --load 3 (the default), so the acceptance run of S1 is
+  --seq stream --seq s1 --seq addr --seq live      (without --quick).
+The result says for every item S1.1 to S1.9 what this run showed (s1.items: pass, fail, not run,
+quick = ran short and was ok, which is no pass of the item).
+  walk     S1.2: every LCD line on pad 0 in turn, five pulses on each memory bit alone: which bit a line
+           plays (order=0: its own; 1: the bit of the other byte, then run the S1 sequences with
+           --swap-bytes and this one must read order=0).
+  lead     S1.5: the lead measurement with blocks of 500 and of 2000 words, without and with the
+           end-of-frame flag.
+  skew     S1.9: two LCD lines high in the same word, both captured (12.5 ns a tick): the same line on
+           both pads first (the input paths alone), then lines 1 and 7 and lines 0 and 5 both ways round
+           (one byte of the word), then lines 1 and 9 and lines 0 and 11 both ways round (one line in
+           each byte: the skew across the byte boundary, which the engine has between its six STEP
+           lines 0-5 and its DIR lines 6-11).
+  render   S1.8: six lanes at 250 pulses a block rendered in the esp_timer task, alone and beside a
+           stand-in for the track tick (--tick-us, default 150 us every 500 us): the worst block under
+           150 us, more than 1024 bytes of that task's stack never used.
+  under    S1.7: the chain is made to run out again and again with the direction turning at random; a
+           gated counter counts DIR edges inside setup or hold of a STEP. The control comes first
+           (idle buffers that keep their first word, as the stage-1 probe had: it must count some),
+           then 10000 underruns with the two idle buffers of the design (it must count none).
+  stops    S1.4: 10000 hard stops at a random phase with the bound narrowed by the descriptor address
+           (the last pulse within 700 us: 100 lead, the block playing, 100 settle), then 10000 with
+           the time bound alone (within 2700 us: the guard more). Every stop must find a chain live
+           (none=0) and clear a block or more (cleared=min,max with min above 0); this tool checks
+           those two itself as well. design=600,<stops above 600 us> is reported, not judged.
+  addr     S1.3: 10^9 dense pulses with the descriptor address read at every service (about 35 min).
+           Ends at the first disagreement of address and time bound; fails also when the address
+           was not seen for the blocks (addr_miss).
+  live     S1.6: one chain live for --live-s seconds (default 28800, 8 h) with dense, low and random
+           sections; one entry, no bound fault, the address never moving against the timer. Ends
+           at the first disagreement of address and time bound.
+  s1       walk lead skew render under stops, in this order (35 to 45 min by the counts of the tests;
+           not timed on a board yet); addr and live are asked for by name.
+A walk that is not ok ends the run there: with the lines out of order every later S1 test would
+measure another line than it names. The other tests of a run go on after one that is not ok.
+While a test of an S1 sequence runs, the status polls go into the log in full for the first 60 s
+and then once in 10 s (log_thinned in the result counts the rest), and the result so far is written
+to <out>.partial after every test and every 5 min (removed when the run ends and <out> is written):
+an 8 h live run that ends with the PC or the port lost leaves that file.
 
 
 Drive-facing sequences. They move arms, need --motion-ok (the owner at the bench, the arms at the
@@ -55,6 +100,7 @@ Exit status: 0 every test ok, 1 a test not ok, 2 the run could not be made.
 """
 
 import argparse
+import os
 import json
 import sys
 import time
@@ -65,6 +111,18 @@ MIN_BUILD_MOTION = (11, 5)           # COM:WIDTH, COM:BURST
 MIN_BUILD_BURST = (11, 10)           # DIR0 read before every burst (builds 5 to 9 can send one the wrong way)
 MIN_BUILD_BURST_LONG = (11, 12)      # n above 200, hold_ms
 MIN_BUILD_PADS = (11, 13)            # COM:PADSEL / COM:PADS? / COM:PADREC?: STEP pin counters of axes 1-5
+MIN_BUILD_S1 = (11, 14)              # WALK ADDR STOPS LIVE UNDER RENDER SKEW, OPEN with a block size
+S1 = ("walk", "lead", "skew", "render", "under", "stops", "addr", "live")
+S1_SHORT = S1[:6]                    # what the name s1 stands for
+LIVE_S = 28800
+SKEW_PAIRS = ((1, 1), (1, 7), (7, 1), (0, 5), (5, 0), (1, 9), (9, 1), (0, 11), (11, 0))   # from the sixth on: across the byte boundary
+LOG_FULL_S = 60                      # S1 tests: every status poll is logged this long,
+LOG_EVERY_S = 10                     # then one in this many seconds
+CHECKPOINT_S = 300                   # the result so far is handed out this often while a test runs
+# The pass items of the design (6, S1) and the sequence that measures each.
+S1_ITEMS = (("S1.1", "stream"), ("S1.2", "walk"), ("S1.3", "addr"), ("S1.4", "stops"), ("S1.5", "lead"), ("S1.6", "live"),
+            ("S1.7", "under"), ("S1.8", "render"), ("S1.9", "skew"))
+TICK_US = 150
 PIN_UNREAD = 2147483647              # a pin count the firmware could not read
 MOTION = ("width", "burst")
 STROKE = 1389                        # 2 deg at 694.4445 pulses/deg
@@ -80,7 +138,8 @@ LATCHES = (0, 1, 2, 4, 8)            # immediate, TEZ, TEP, TEA, TEB
 STALLS_MS = (1, 3, 10, 300)
 LEADS_US = (450, 400, 350, 300, 250, 200, 150, 100, 75, 50, 40, 30, 20, 15, 10, 5)   # order of full/none/part in PRB:LEAD
 RESULT_NAME = {"OPEN": "OPEN", "CLOSE": "CLOSE", "RUN": "RUN", "WIDTH": "WIDTH", "LEAD": "LEAD", "STALL": "STALL",
-               "CYCLE": "CYCLE", "GATE": "GATE"}
+               "CYCLE": "CYCLE", "GATE": "GATE", "WALK": "WALK", "ADDR": "ADDR", "STOPS": "STOPS", "LIVE": "LIVE",
+               "UNDER": "UNDER", "RENDER": "RENDER", "SKEW": "SKEW"}
 
 
 def encode(data):
@@ -147,10 +206,15 @@ class Link:
         self.board_start = self.board_end = None   # COM:LINK? after connecting and at the end (main)
         self.after_repeat = []        # COM:LINK? right after every query that had to be sent again
         self.no_link = False          # the board refused COM:LINK? (before build 11): not asked again
+        self.quiet = False            # status polls (COM:PRB? and its answer) are counted, not logged
+        self.thinned = 0              # log entries left out that way
         self.t0 = clock()
 
     def send(self, command):
-        self.log.append([round(self.clock() - self.t0, 4), "tx", command])
+        if self.quiet and command == "COM:PRB?":
+            self.thinned += 1
+        else:
+            self.log.append([round(self.clock() - self.t0, 4), "tx", command])
         self.port.write(encode(bytes([2]) + command.encode()) + b"\0")
 
     def lines(self):
@@ -174,7 +238,10 @@ class Link:
                 continue
             for text in data[1:].decode("utf-8", "replace").replace("\r", "").split("\n"):
                 if text:
-                    self.log.append([round(self.clock() - self.t0, 4), "rx", text])
+                    if self.quiet and text.startswith("PRB:hold="):
+                        self.thinned += 1
+                    else:
+                        self.log.append([round(self.clock() - self.t0, 4), "rx", text])
                     if text.startswith(EVENTS):
                         self.events.append(text)
                     out.append(text)
@@ -277,6 +344,53 @@ def sequence_gate(quick):
     return steps
 
 
+def sequence_s1(name, quick, swap=False, live_s=LIVE_S, tick_us=TICK_US):
+    """(command, timeout_s) of one S1 sequence. swap: option 4 of OPEN (the two bytes of a word swapped) in all of them."""
+    plain, eof = (4 if swap else 0), (5 if swap else 1)
+    close = ("COM:PRB STREAM CLOSE", 10)
+    if name == "walk":
+        reps = 1 if quick else 3
+        return [(f"COM:PRB STREAM OPEN {plain} 2000", 10), (f"COM:PRB STREAM WALK {reps}", reps * 10 + 30), close]
+    if name == "lead":
+        reps = 5 if quick else 200
+        steps = []
+        for words in (500, 2000):
+            for options in (plain, eof):
+                steps += [(f"COM:PRB STREAM OPEN {options} 2000 {words}", 10), (f"COM:PRB STREAM LEAD {reps}", reps * 16 * 0.5 + 30), close]
+        return steps
+    if name == "skew":
+        n = 20 if quick else 1000
+        return ([(f"COM:PRB STREAM OPEN {plain} 2000", 10)] + [(f"COM:PRB STREAM SKEW {a} {b} {n}", n * 0.1 + 30) for a, b in SKEW_PAIRS]
+                + [close])
+    if name == "render":
+        ms = 2000 if quick else 60000
+        return [(f"COM:PRB STREAM OPEN {plain} 2000", 10), (f"COM:PRB STREAM RENDER {ms} 0", ms / 1000 + 30),
+                (f"COM:PRB STREAM RENDER {ms} {tick_us}", ms / 1000 + 30), close]
+    if name == "under":
+        control, n = (20, 50) if quick else (200, 10000)
+        return [(f"COM:PRB STREAM OPEN {plain} 2000", 10), (f"COM:PRB STREAM UNDER {control} 1 1", control * 0.1 + 60),
+                (f"COM:PRB STREAM UNDER {n} 0 2", n * 0.1 + 60), close]
+    if name == "stops":
+        n = 50 if quick else 10000
+        return [(f"COM:PRB STREAM OPEN {eof} 2000", 10), (f"COM:PRB STREAM STOPS {n} 1 1", n * 0.05 + 30),
+                (f"COM:PRB STREAM STOPS {n} 0 2", n * 0.05 + 30), close]
+    if name == "addr":
+        pulses = 2_000_000 if quick else 1_000_000_000
+        return [(f"COM:PRB STREAM OPEN {eof} 2000", 10), (f"COM:PRB STREAM ADDR {pulses} 2000", pulses / 400000 + 120), close]
+    if name == "live":
+        seconds = 5 if quick else live_s
+        return [(f"COM:PRB STREAM OPEN {eof} 2000", 10), (f"COM:PRB STREAM LIVE {seconds} 1", seconds + 60), close]
+    raise ProbeError(f"unknown sequence {name}")
+
+
+def expand(sequences):
+    """The name s1 stands for its short sequences."""
+    out = []
+    for name in sequences:
+        out += list(S1_SHORT) if name == "s1" else [name]
+    return out
+
+
 DOWN = {"panic": "COM:PRB STREAM PANIC REBOOT", "hang": "COM:PRB STREAM HANG REBOOT", "reset": "COM:PRB STREAM RESET REBOOT"}
 
 
@@ -287,6 +401,53 @@ def all_commands(quick=False, load=3):
     out += [f"COM:PRB HIST? {t} {first}" for t in (0, 1) for first in (0, 16, 32, 48, 64)]
     out += [c for c, _ in sequence_stream(quick, load) + sequence_eof(quick) + sequence_gate(quick)]
     out += list(DOWN.values())
+    for swap in (False, True):
+        for name in S1:
+            out += [c for c, _ in sequence_s1(name, quick, swap, LIVE_S, 0 if quick else 300)]
+    return out
+
+
+def refuse(name, result):
+    """What this tool holds against a result line whatever its ok= says; None: nothing.
+    udf: the FIFO-underflow bits of the DMA (the stream ran empty), in every test that prints them.
+    STOPS: a stop that found no chain live, or one that cleared no block, stopped nothing."""
+    try:
+        if "udf" in result and int(result["udf"], 16) != 0:
+            return "FIFO underflow (udf=" + result["udf"] + ")"
+        if name == "STOPS":
+            if int(result.get("none", "0")) != 0:
+                return "stops that found no chain live (none=" + result["none"] + ")"
+            if "cleared" in result and int(result["cleared"].split(",")[0]) < 1:
+                return "a stop cleared no block (cleared=" + result["cleared"] + ")"
+    except ValueError:
+        return "a field of the result does not read as a number"
+    return None
+
+
+def s1_items(sequences, steps, quick, load, live_s, error):
+    """For every pass item of the design what this run showed: "pass", "fail", "not run", "quick"
+    (every test of it ran and was ok, but short: --quick, a load other than 3 for S1.1, a live run
+    under 8 h; no pass of the item), or, in the result so far only, "running"."""
+    out = {}
+    for item, name in S1_ITEMS:
+        mine = [step for step in steps if step.get("sequence") == name]
+        if name not in sequences or not mine:
+            out[item] = "not run"
+            continue
+        if name in S1:
+            wanted = len(sequence_s1(name, quick, False, live_s, TICK_US))
+        else:
+            wanted = len(sequence_stream(quick, load))
+        if "status" in mine[-1] and "error" not in mine[-1] and all(step["ok"] for step in mine[:-1]):
+            out[item] = "running"
+        elif not all(step["ok"] for step in mine):
+            out[item] = "fail"
+        elif len(mine) < wanted:
+            out[item] = "fail" if error else "not run"
+        elif quick or (name == "stream" and load != 3) or (name == "live" and live_s < LIVE_S):
+            out[item] = "quick"
+        else:
+            out[item] = "pass"
     return out
 
 
@@ -297,6 +458,10 @@ class Runner:
         self.hold = False
         self.touched = False          # a probe command that changes something was sent
         self.entered_foreign = False
+        self.sequence = None          # the sequence the next tests belong to (kept in every step)
+        self.thin = False             # S1: the status polls of a long wait are thinned in the log
+        self.checkpoint = None        # called after every test and every CHECKPOINT_S of a wait
+        self.running = None           # the step a test is waited for, for its last status
 
     def status(self):
         return fields(self.link.ask("COM:PRB?", ("PRB:hold=",), tries=3))
@@ -320,22 +485,43 @@ class Runner:
         self.hold = True
 
     def wait_idle(self, timeout):
-        end = self.link.clock() + timeout
-        while True:
-            s = self.status()
-            if s.get("busy") == "0":
-                return s
-            if self.link.clock() >= end:
-                raise ProbeError("test still running")
-            self.link.sleep(self.poll)
+        start = self.link.clock()
+        end, logged, saved = start + timeout, start, start
+        try:
+            while True:
+                now = self.link.clock()
+                if self.thin and now - start >= LOG_FULL_S:
+                    self.link.quiet = now - logged < LOG_EVERY_S
+                if not self.link.quiet:
+                    logged = now
+                s = self.status()
+                if self.running is not None:
+                    self.running["status"] = s        # the last one: done= and of= of a test that never ended
+                if s.get("busy") == "0":
+                    return s
+                if self.link.clock() >= end:
+                    raise ProbeError("test still running")
+                if self.checkpoint and now - saved >= CHECKPOINT_S:
+                    saved = now
+                    self.checkpoint()
+                self.link.sleep(self.poll)
+        finally:
+            self.link.quiet = False
 
     def test(self, command, timeout):
         """One test: started, waited for, result read. Never raises for a test that answers ok=0."""
         step = {"command": command, "t": round(self.link.clock() - self.link.t0, 3), "ok": False}
+        if self.sequence:
+            step["sequence"] = self.sequence
         self.steps.append(step)
         try:
             step["start"] = self.link.ask(command, ("PRB:START",), 3.0)
-            self.wait_idle(timeout)
+            self.running = step
+            try:
+                self.wait_idle(timeout)
+            finally:
+                self.running = None           # the last status stays in the step of a test that did not end
+            step.pop("status", None)
             line = self.link.ask("COM:PRB RESULT?", ("PRB:",), 3.0)
             step["line"] = line
             name = line.split(" ", 1)[0][4:]
@@ -345,6 +531,10 @@ class Runner:
             if name != wanted:
                 raise ProbeError(f"result of another test: {line}")
             step["ok"] = step["result"].get("ok") == "1"
+            why = refuse(name, step["result"])
+            if why:
+                step["ok"] = False
+                step["note"] = why
             if name == "WIDTH":
                 step["hist"] = self.histogram()
             if name == "LEAD":
@@ -354,6 +544,8 @@ class Runner:
             raise
         finally:
             step["seconds"] = round(self.link.clock() - self.link.t0 - step["t"], 3)
+            if self.checkpoint:
+                self.checkpoint()
         return step
 
     def histogram(self):
@@ -368,9 +560,15 @@ class Runner:
         return out
 
     def run(self, steps):
-        """The tests in order. A test that is not ok does not end the run; one that does not answer does."""
+        """The tests in order. A test that is not ok does not end the run; one that does not answer does,
+        and so does a WALK that is not ok: every later S1 test names LCD lines, and with the lines out
+        of order it would measure another line than it says."""
         for command, timeout in steps:
-            self.test(command, timeout)
+            step = self.test(command, timeout)
+            if step.get("test") == "WALK" and not step["ok"]:
+                raise ProbeError("WALK not ok (order=" + str(step["result"].get("order")) + "): the LCD lines are not where the S1 "
+                                 "tests take them to be; the later tests were not run"
+                                 + (" (order=1: run again with --swap-bytes)" if step["result"].get("order") == "1" else ""))
 
     def down(self, kind):
         """A deliberate panic, hang or restart with the stream running; LAST? after the board is back."""
@@ -442,25 +640,55 @@ class Runner:
         return problems
 
 
-def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None, poll=0.2, reboot_wait=4.0):
-    """Runs the sequences; returns the result document. Nothing is sent for a reboot sequence without reboot_ok."""
+def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None, poll=0.2, reboot_wait=4.0, swap=False,
+            live_s=LIVE_S, tick_us=TICK_US, checkpoint=None):
+    """Runs the sequences; returns the result document. Nothing is sent for a reboot sequence without reboot_ok.
+    checkpoint(document): called with the result so far ("partial": true) after every test and every
+    CHECKPOINT_S while one runs."""
+    sequences = expand(sequences)
     for name in sequences:
         if name in MOTION:
             raise ProbeError(f"sequence {name} moves the drives: it runs alone (execute_motion), not with the pad probes")
         if name in DOWN and not reboot_ok:
             raise ProbeError(f"sequence {name} restarts the board: give --reboot-ok")
-        if name not in DOWN and name not in ("stream", "eof", "gate"):
+        if name not in DOWN and name not in ("stream", "eof", "gate") + S1:
             raise ProbeError(f"unknown sequence {name}")
     runner = Runner(link, poll, connect, reboot_wait)
     result = {"tool": "r14_probe", "version": TOOL_VERSION, "sequences": list(sequences), "quick": bool(quick), "load": load,
               "error": None, "release": [], "steps": runner.steps, "pass": False}
+    s1 = any(name in S1 for name in sequences)
+    if s1:
+        result["s1"] = {"swap_bytes": bool(swap), "live_s": live_s, "tick_us": tick_us}
+        runner.thin = True
+
+    def finish():
+        result["pass"] = (result["error"] is None and not result["release"] and bool(runner.steps)
+                          and all(step["ok"] for step in runner.steps))
+        if s1:
+            result["s1"]["items"] = s1_items(sequences, runner.steps, quick, load, live_s, result["error"])
+        result["link"] = link.report()
+        result["log"] = link.log
+        result["log_thinned"] = link.thinned
+
+    if checkpoint:
+        def save():
+            finish()
+            checkpoint(dict(result, partial=True))
+        runner.checkpoint = save
     try:
         try:
             result["board"] = runner.preflight()
+            got = (result["board"]["rev"], result["board"]["build"])
+            if any(name in S1 for name in sequences) and got < MIN_BUILD_S1:
+                raise ProbeError(f"firmware rev {got[0]} build {got[1]}: the S1 sequences need rev {MIN_BUILD_S1[0]} "
+                                 f"build {MIN_BUILD_S1[1]}; nothing was sent to the probe")
             for name in sequences:
                 if not runner.hold:
                     runner.enter()
-                if name == "stream":
+                runner.sequence = name
+                if name in S1:
+                    runner.run(sequence_s1(name, quick, swap, live_s, tick_us))
+                elif name == "stream":
                     runner.run(sequence_stream(quick, load))
                 elif name == "eof":
                     runner.run(sequence_eof(quick))
@@ -473,11 +701,9 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
         except KeyboardInterrupt:
             result["error"] = "interrupted"
     finally:
+        runner.checkpoint = None
         result["release"] = runner.release()
-    result["pass"] = (result["error"] is None and not result["release"] and bool(runner.steps)
-                      and all(step["ok"] for step in runner.steps))
-    result["link"] = link.report()
-    result["log"] = link.log
+    finish()
     return result
 
 def burst_bounds(n, reps, period_ms, sym, alt, hold_ms=None):
@@ -870,8 +1096,15 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="USB console of the board, e.g. COM10")
     ap.add_argument("--out", help="result file (JSON)")
-    ap.add_argument("--seq", action="append", choices=["stream", "eof", "gate", "panic", "hang", "reset", "width", "burst"],
+    ap.add_argument("--seq", action="append",
+                    choices=["stream", "eof", "gate", "panic", "hang", "reset", "width", "burst", "s1", *S1],
                     help="sequence to run; may be given more than once (default: stream gate)")
+    ap.add_argument("--swap-bytes", action="store_true",
+                    help="S1 sequences: open the stream with option 4 (the two bytes of a word swapped on the way out); "
+                         "for a board whose walk reads order=1")
+    ap.add_argument("--live-s", type=int, default=LIVE_S, help="live: seconds the chain stays live (default 28800)")
+    ap.add_argument("--tick-us", type=int, default=TICK_US,
+                    help="render: us the stand-in for the track tick burns every 500 us in the second run (default 150)")
     ap.add_argument("--quick", action="store_true", help="short tests: a smoke run, not the acceptance run")
     ap.add_argument("--load", type=int, default=3, choices=range(8),
                     help="load mask of the run under load: 1 settings-store writes, 2 console output, "
@@ -898,7 +1131,9 @@ def main(argv=None):
                          "0 the host flag reads false, 1 it has read false for 50 ms (the board's default)")
     ap.add_argument("--list", action="store_true", help="print the commands of the chosen sequences and exit; no port is opened")
     args = ap.parse_args(argv)
-    sequences = args.seq or ["stream", "gate"]
+    sequences = expand(args.seq or ["stream", "gate"])
+    if not 1 <= args.live_s <= 86400 or not 0 <= args.tick_us <= 300:
+        ap.error("--live-s 1..86400, --tick-us 0..300")
     moving = [name for name in sequences if name in MOTION]
     if moving and len(moving) != len(sequences):
         ap.error("width and burst move the drives: not in one run with the pad probes")
@@ -923,7 +1158,9 @@ def main(argv=None):
                       + f" x {args.burst_runs}")
         for name in [] if moving else sequences:
             steps = (sequence_stream(args.quick, args.load) if name == "stream" else sequence_eof(args.quick) if name == "eof"
-                     else sequence_gate(args.quick) if name == "gate" else [("COM:PRB STREAM OPEN 0 2000", 10), (DOWN[name], 30)])
+                     else sequence_gate(args.quick) if name == "gate"
+                     else sequence_s1(name, args.quick, args.swap_bytes, args.live_s, args.tick_us) if name in S1
+                     else [("COM:PRB STREAM OPEN 0 2000", 10), (DOWN[name], 30)])
             for command, timeout in steps:
                 print(f"{name:7s} {timeout:8.0f} s  {command}")
         return 0
@@ -932,6 +1169,18 @@ def main(argv=None):
     if not args.reboot_ok and any(name in DOWN for name in sequences):
         ap.error("panic, hang and reset restart the board: give --reboot-ok")
     started = time.strftime("%Y-%m-%dT%H:%M:%S")
+    partial = args.out + ".partial"
+
+    def checkpoint(document):
+        # The result so far, whole or not at all: written beside and moved into place.
+        document["started"], document["port"] = started, args.port
+        try:
+            with open(partial + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(document, f, indent=1)
+            os.replace(partial + ".tmp", partial)
+        except OSError as error:
+            print(f"checkpoint: {error}", file=sys.stderr)
+
     try:
         link = Link(open_port(args.port))
     except Exception as error:
@@ -947,7 +1196,8 @@ def main(argv=None):
                                     (*args.burst, args.burst_alt), args.burst_runs, burst_hold=args.burst_hold,
                                     pads_set=args.pads_set)
         else:
-            result = execute(link, sequences, args.quick, args.load, args.reboot_ok, lambda: open_port(args.port))
+            result = execute(link, sequences, args.quick, args.load, args.reboot_ok, lambda: open_port(args.port),
+                             swap=args.swap_bytes, live_s=args.live_s, tick_us=args.tick_us, checkpoint=checkpoint)
         link.board_end = link.board_link()
         result["link"] = link.report()
     except ProbeError as error:
@@ -961,8 +1211,15 @@ def main(argv=None):
     result["started"], result["port"] = started, args.port
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)
+    try:
+        os.remove(partial)
+    except OSError:
+        pass
     for step in result["steps"]:
-        print(("ok   " if step["ok"] else "FAIL ") + step.get("line", step.get("error") or step["command"]))
+        print(("ok   " if step["ok"] else "FAIL ") + step.get("line", step.get("error") or step["command"])
+              + (f"   [{step['note']}]" if step.get("note") and "line" in step else ""))
+    for item, verdict in result.get("s1", {}).get("items", {}).items():
+        print(f"{item}: {verdict}")
     for problem in result["release"]:
         print("RELEASE: " + problem, file=sys.stderr)
     if result["error"]:

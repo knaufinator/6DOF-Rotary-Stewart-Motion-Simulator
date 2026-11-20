@@ -340,7 +340,11 @@ int main(){try{
  require(!M::burst_bounds(100,101,20,10,false) && M::burst_bounds(100,100,20,10,false) && M::burst_bounds(100,101,20,10,true),"burst walk bound");
  {struct Burst:Fixture {
    // Engine and pad follow the count of the model, as the glue and the hardware do.
-   void follow(){in.position=in.target=in.pad_count=in.span=m.issued;}
+   // DIR0 is left the way of the last step; stuck: DIR0 stays the other way of every lead.
+   bool stuck=false;
+   void follow(){if(m.issued!=in.position)in.dir0=m.issued>in.position?1:-1;
+    if(stuck && m.issued)in.dir0=-m.burst_dir;
+    in.position=in.target=in.pad_count=in.span=m.issued;}
    M::Action step(uint64_t us=500){now+=us;if(now%50000<us)m.keep(123,m.arm_id,now);return m.tick(now,in);}
    void up(){require(m.reference(123,now,in,1),"axis-0 reference");arm();}
    // Runs to the FIRE of the next burst; returns false when the run ended first.
@@ -388,6 +392,28 @@ int main(){try{
     require(f.m.burst_done==uint32_t(rep+1) && a==(rep==2?M::STOP:M::NONE),"repeat not counted at rest at the reference");}
    require(f.m.phase==M::OFF && f.m.referenced && f.m.burst_bad==0 && !std::strcmp(f.m.reason,"BURST_DONE_DISARMED"),"run did not end disarmed with its reference");
    f.in.pulse=false;f.arm();f.move(5);}
+  // DIR0 the other way at rest after the lead (the engine stepped an extra lead pulse back):
+  // no FIRE; back to the reference and the lead again, then the burst as ever.
+  for(int alt=0;alt<2;++alt){Burst f;f.up();
+   require(f.m.burst(123,f.m.arm_id,100,2,20,10,alt!=0,f.now,f.in),"burst run refused");
+   for(int rep=0;rep<2;++rep){
+    const int dir=alt && rep==1?-1:1;
+    M::Action a=M::NONE;while((a=f.step())==M::NONE);
+    require(a==M::STEP && f.m.issued==dir && f.m.burst_stage==M::B_LEAD,"lead step");
+    f.follow();f.in.dir0=-dir;const uint64_t t0=f.now;
+    while((a=f.step())==M::NONE);
+    require(a==M::STEP && f.m.issued==0 && f.m.burst_stage==M::B_BACK && f.now-t0>=M::kBurstLeadUs && f.m.burst_relead==uint32_t(rep+1),"no way back with DIR0 the other way");
+    f.follow();require(f.step()==M::STEP && f.m.issued==dir && f.m.burst_stage==M::B_LEAD,"lead not done again");
+    f.follow();require(f.in.dir0==dir && f.to_fire() && f.m.burst_stage==M::B_FIRE,"no burst after the lead done again");
+    require(f.m.burst_result(100*dir,true,f.now)==M::NONE,"exact burst not booked");f.follow();
+    while((a=f.step())==M::NONE);require(a==M::STEP && f.m.issued==0,"way back");f.follow();
+    a=f.step();require(a==(rep==1?M::STOP:M::NONE) && f.m.burst_done==uint32_t(rep+1),"repeat not counted");}
+   require(f.m.phase==M::OFF && f.m.referenced && f.m.burst_bad==0 && f.m.burst_relead==2,"run with leads done again did not end disarmed");}
+  // DIR0 never right: kBurstLeadTries leads done again, then a fault, and never a FIRE.
+  {Burst f;f.up();f.stuck=true;
+   require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in) && !f.to_fire(),"FIRE with DIR0 the other way");
+   require(f.m.phase==M::FAULT && !std::strcmp(f.m.reason,"BURST_DIR_NOT_SET") && f.m.burst_relead==M::kBurstLeadTries &&
+           f.m.issued==1 && f.m.burst_done==0 && f.m.burst_bad==0,"DIR0 fault figures");}
   // A count that is not exactly n: nothing booked, fault, reference gone.
   for(int k=0;k<4;++k){Burst f;f.up();
    require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in) && f.to_fire(),"burst fault setup");

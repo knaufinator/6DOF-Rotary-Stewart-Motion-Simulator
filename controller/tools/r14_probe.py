@@ -2,7 +2,7 @@
 
 The sequences stream, eof, gate, panic, hang and reset make no motion: the firmware grants them only in
 phase OFF with the engine stopped and drives only the module pads IO3, IO45 and IO46, which connect to
-nothing on the board. The sequences width and burst (rev 11 build 5) MOVE THE DRIVES; see below.
+nothing on the board. The sequences width (rev 11 build 5) and burst (build 10) MOVE THE DRIVES; see below.
 This tool takes the hold
 (COM:PRB ENTER), runs the tests of the chosen sequences one after the other, and gives the hold back
 (stream closed, COM:PRB EXIT) also when a test fails, times out or the run is interrupted. Every test
@@ -41,7 +41,9 @@ reference) and are never mixed with the sequences above in one run:
   burst    1d: COM:BURST OPEN, axis-0 reference, arm, then --burst-runs runs of
            COM:BURST n reps period_ms sym [alt]: n pulses at 500 kHz on STEP0, counted on the pad,
            booked only if exactly n, each followed by the way back on the engine. The run ends
-           disarmed with done == reps, or in a fault with the count (BURST:FAULT). The board takes
+           disarmed with done == reps, or in a fault with the count (BURST:FAULT). The board reads
+           DIR0 before every burst and does the lead step again if it stands the other way
+           (relead counts these; BURST_DIR_NOT_SET after 8 in one repeat). The board takes
            several of its 5 ms ticks per burst, so a short period_ms is not the period it runs at:
            the tool waits as long as bursts keep being counted (no burst for period_ms + 5 s ends
            the run) and reports the period it saw (period_ms_measured, host clock, 50 ms polls).
@@ -58,6 +60,7 @@ import time
 TOOL_VERSION = 1
 MIN_BUILD = (11, 6)                  # WIDTH mode 2, dma=/udf=, the verdict of LAST?
 MIN_BUILD_MOTION = (11, 5)           # COM:WIDTH, COM:BURST
+MIN_BUILD_BURST = (11, 10)           # DIR0 read before every burst (builds 5 to 9 can send one the wrong way)
 MOTION = ("width", "burst")
 STROKE = 1389                        # 2 deg at 694.4445 pulses/deg
 RATES = (50000, 100000, 200000)
@@ -631,7 +634,7 @@ class Mover:
     def run_burst(self, n, reps, period_ms, sym, alt, runs):
         if not burst_bounds(n, reps, period_ms, sym, alt):
             raise ProbeError(f"burst n={n} reps={reps} period_ms={period_ms} sym={sym} alt={int(bool(alt))}: outside the firmware bounds")
-        summary = {"n": n, "reps": reps, "period_ms": period_ms, "sym": sym, "alt": int(bool(alt)), "runs": 0, "bursts": 0, "pulses": 0}
+        summary = {"n": n, "reps": reps, "period_ms": period_ms, "sym": sym, "alt": int(bool(alt)), "runs": 0, "bursts": 0, "pulses": 0, "relead": 0}
         if self.burst_status()["open"] != "1":
             self.request("COM:BURST OPEN", 17)
         self.request(f"COM:REF {self.token} 1", 1)
@@ -672,8 +675,10 @@ class Mover:
                               b["bad"] == "0" and b["book"] == "0" and not faults)
                 summary["bursts"] += int(b["done"])
                 summary["pulses"] += int(b["done"]) * n
+                summary["relead"] += int(b.get("relead", 0))
                 if not step["ok"]:
-                    raise ProbeError(f"burst run ended state={b['state']} reason={b['reason']} done={b['done']} last={b['last']} bad={b['bad']}")
+                    raise ProbeError(f"burst run ended state={b['state']} reason={b['reason']} done={b['done']} last={b['last']} bad={b['bad']} "
+                                     f"relead={b.get('relead', '-')}")
                 summary["runs"] += 1
             except ProbeError as error:
                 step["error"] = str(error)
@@ -697,6 +702,9 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
             if got < MIN_BUILD_MOTION:
                 raise ProbeError(f"firmware rev {got[0]} build {got[1]}: width and burst need rev {MIN_BUILD_MOTION[0]} "
                                  f"build {MIN_BUILD_MOTION[1]}")
+            if "burst" in sequences and got < MIN_BUILD_BURST:
+                raise ProbeError(f"firmware rev {got[0]} build {got[1]}: burst needs rev {MIN_BUILD_BURST[0]} build {MIN_BUILD_BURST[1]} "
+                                 f"(DIR0 checked before every burst)")
             state = fields(link.ask("COM:STATUS", ("COM:state=",)))
             if state.get("state") != OFF:
                 raise ProbeError(f"board not in phase OFF (state={state.get('state')}): disarm first; nothing was sent")

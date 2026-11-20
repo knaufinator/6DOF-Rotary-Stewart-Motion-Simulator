@@ -84,6 +84,8 @@ bool all_step_low();
 bool timer_running();
 uint64_t pulse_width_cycles();      // high width the generators emit (falling compare in force): 240 or 480
 void external_pulses(int axis,int n);   // 1 us / 1 us pulses on a STEP pin from another source
+bool dir_level(int axis);               // level of the DIR pin
+void force_dir(int axis,bool high);     // fault injection: the DIR pin written from outside the engine
 void note(const std::string&,int axis=-1,int64_t value=0);
 void save(const std::string& path,const std::string& scenario,const std::string& error,
           const std::array<int32_t,6>& counted,int fault_code,bool stop_timing_fault);

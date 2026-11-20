@@ -224,6 +224,8 @@ uint64_t pulse_width_cycles(){return fall_cycles()-240;}
 // n pulses of 1 us high / 1 us low on a STEP pin from a source other than the modeled
 // generators (the pad re-pointed to a finite 500 kHz burst). The generator of that pin must
 // be idle; DIR setup is checked as for any rising edge. Model time advances by 2 us a pulse.
+bool dir_level(int axis){require(axis>=0 && axis<6,"dir level: axis");return gpio[dir_pin(axis)];}
+void force_dir(int axis,bool high){require(axis>=0 && axis<6,"force dir: axis");set_pin(dir_pin(axis),high);}
 void external_pulses(int axis,int n) {
     require(axis>=0 && axis<6 && n>=0,"external pulses: axis or count");
     for(int k=0;k<n;++k) {

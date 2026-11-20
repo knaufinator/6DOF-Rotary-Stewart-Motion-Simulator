@@ -21,6 +21,7 @@ public:
         bool other_axes_zero=true; // every axis 1-5 outside the referenced mask is at 0/0
         int32_t span=0;            // largest |position| or |target| over the masked axes
         int32_t pad_error=0;       // axis-0 engine count outside two bracketing pad reads
+        int32_t dir0=0;            // sign the pad counter gives a STEP0 edge now (the DIR0 pad): +1 or -1
         // The parts of healthy, split so a stop can tell an E-stop from a lost supply.
         bool io_ok=false;          // board I/O fresh, engine ready, pad counter readable
         bool estop=false;          // E-stop input asserted
@@ -48,7 +49,13 @@ public:
     static constexpr int kBurstMax=200, kBurstRepsMax=10000, kBurstSymMax=40, kBurstLoopsMax=1023, kBurstAvgMax=50000;
     static constexpr uint32_t kBurstPeriodMaxMs=10000;
     static constexpr uint64_t kBurstLeadUs=2000, kBurstHoldUs=2000, kBurstRepTimeoutUs=500000;
-    enum BurstStage { B_LEAD, B_SETTLE, B_FIRE, B_HOLD, B_RETURN, B_GAP };
+    // A lead step at rest with exact counts does not prove DIR: the engine may have put out
+    // one pulse more than asked, booked it and stepped it back, which leaves DIR the other way
+    // (rev 11 build 9 on the bench: one burst in about 178 counted -200 for +200). The DIR0 pad
+    // is read before every burst; if it is the other way the lead is done again (B_BACK: to the
+    // reference, then the lead step), at most kBurstLeadTries times a repeat.
+    static constexpr uint32_t kBurstLeadTries=8;
+    enum BurstStage { B_LEAD, B_SETTLE, B_FIRE, B_HOLD, B_RETURN, B_GAP, B_BACK };
     static bool burst_bounds(int32_t n,uint32_t reps,uint32_t period_ms,uint32_t sym,bool alt) {
         if(n<1 || n>kBurstMax || reps<1 || reps>uint32_t(kBurstRepsMax) || period_ms<1 || period_ms>kBurstPeriodMaxMs) return false;
         if(sym<1 || sym>uint32_t(kBurstSymMax) || uint32_t(n)%sym || uint32_t(n)/sym<2 || uint32_t(n)/sym>uint32_t(kBurstLoopsMax)) return false;
@@ -74,6 +81,7 @@ public:
     // it was; burst_bad counts bursts whose pad count was not exactly the pulses sent.
     int32_t burst_n=0, burst_dir=1, burst_last=0;
     uint32_t burst_reps=0, burst_done=0, burst_bad=0, burst_sym=0;
+    uint32_t burst_relead=0; // leads done again in this run because DIR0 stood the other way
     bool burst_alt=false;
     BurstStage burst_stage=B_LEAD;
 
@@ -180,7 +188,7 @@ public:
         if(phase!=ARMED || away || mask!=1 || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
            !in.other_axes_zero || issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
         if(!burst_bounds(n,reps,period_ms,sym,alt)) return false;
-        burst_n=n;burst_reps=reps;burst_sym=sym;burst_alt=alt;burst_done=burst_bad=0;burst_last=0;burst_dir=1;
+        burst_n=n;burst_reps=reps;burst_sym=sym;burst_alt=alt;burst_done=burst_bad=burst_relead=burst_try=0;burst_last=0;burst_dir=1;
         burst_period=uint64_t(period_ms)*1000;
         phase=BURST;last_keep=now;reason="BURST_500K_AXIS0";
         burst_stage=B_GAP;burst_first=true;burst_start=now;burst_deadline=now+kBurstRepTimeoutUs;return true;
@@ -278,7 +286,15 @@ public:
                 if(rest) {burst_stage=B_SETTLE;burst_t=now;}
             } else if(burst_stage==B_SETTLE) {
                 if(!rest) return fault("BURST_REST_MISMATCH");
-                if(now-burst_t>=kBurstLeadUs) {burst_stage=B_FIRE;return FIRE;}
+                if(now-burst_t>=kBurstLeadUs) {
+                    if(in.dir0!=burst_dir) {
+                        if(++burst_try>kBurstLeadTries) return fault("BURST_DIR_NOT_SET");
+                        ++burst_relead;issued=0;burst_stage=B_BACK;return STEP;
+                    }
+                    burst_stage=B_FIRE;return FIRE;
+                }
+            } else if(burst_stage==B_BACK) {
+                if(rest) {issued=burst_dir;burst_stage=B_LEAD;return STEP;}
             } else if(burst_stage==B_FIRE) {
                 return fault("BURST_STATE"); // the caller owes burst_result() in the tick of FIRE
             } else if(burst_stage==B_HOLD) {
@@ -357,11 +373,12 @@ private:
         return out*1000+in*500+kParkExtraUs;
     }
     void burst_lead(uint64_t now) {
-        issued=burst_dir;burst_stage=B_LEAD;burst_start=now;burst_deadline=now+burst_period+kBurstRepTimeoutUs;
+        issued=burst_dir;burst_stage=B_LEAD;burst_try=0;burst_start=now;burst_deadline=now+burst_period+kBurstRepTimeoutUs;
     }
     uint64_t entered=0,last_keep=0,next_step=0,deadline=0;
     uint64_t burst_period=0,burst_start=0,burst_deadline=0,burst_t=0,burst_home=0;
     int direction=1;
     bool burst_first=false;
+    uint32_t burst_try=0;
 };
 }

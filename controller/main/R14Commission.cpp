@@ -96,7 +96,7 @@ struct StatusPub {
     int phase=Model::OFF; bool ref=false,away=false,exact=false;
     const char* reason="BOOT_LOCKED"; int64_t us=0; PadPeak peak;
     // Burst diagnostic (COM:BURST?): the run in hand or the last one.
-    struct Burst { int32_t n=0,last=0,dir=1,book=0; uint32_t reps=0,done=0,bad=0,sym=0; int stage=0; bool alt=false; } burst;
+    struct Burst { int32_t n=0,last=0,dir=1,book=0; uint32_t reps=0,done=0,bad=0,sym=0,relead=0; int stage=0; bool alt=false; } burst;
 } status_pub;
 portMUX_TYPE status_lock=portMUX_INITIALIZER_UNLOCKED;
 // inputs() reads the engine count and the pad counter of axis 0 under sample_lock, so nothing
@@ -166,6 +166,8 @@ void inhibit() {
     portEXIT_CRITICAL(&permission_lock);
 }
 int32_t count() {int n=0;if(!counter || pcnt_unit_get_count(counter,&n)!=ESP_OK)return INT32_MAX;return n;}
+// The sign the pad counter gives a STEP0 edge now: its level input, the DIR0 pad (high counts up).
+int32_t dir0() {return gpio_get_level(GPIO_NUM_10)?1:-1;}
 // Replies longer than the 255 characters serial_printf carries.
 void wide_printf(const char* format,...) {
     char line[448];va_list args;va_start(args,format);
@@ -325,7 +327,7 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
         // its own core, moves on by what it steps in those few reads, which the bracket bounds).
         portENTER_CRITICAL(&sample_lock);
         const int32_t before=count();
-        in.position=p->position(0);in.target=p->target(0);in.pad_count=count();
+        in.position=p->position(0);in.target=p->target(0);in.pad_count=count();in.dir0=dir0();
         sample_at=esp_timer_get_time();
         portEXIT_CRITICAL(&sample_lock);
         const int32_t lo=before<in.pad_count?before:in.pad_count,hi=before<in.pad_count?in.pad_count:before;
@@ -358,7 +360,7 @@ void publish(const Model::Inputs& in) {
     s.us=sample_at;s.peak=pad_peak;
     s.burst.n=model.burst_n;s.burst.last=model.burst_last;s.burst.dir=model.burst_dir;s.burst.book=book0.load();
     s.burst.reps=model.burst_reps;s.burst.done=model.burst_done;s.burst.bad=model.burst_bad;s.burst.sym=model.burst_sym;
-    s.burst.stage=model.burst_stage;s.burst.alt=model.burst_alt;
+    s.burst.stage=model.burst_stage;s.burst.alt=model.burst_alt;s.burst.relead=model.burst_relead;
     portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;portEXIT_CRITICAL(&status_lock);
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
@@ -405,15 +407,18 @@ void apply(Model::Action action,bool hard=false) {
 // after; only a count of exactly the pulses sent, in the direction set, is booked. Anything
 // else is a fault that books nothing and reports the count.
 void fire() {
+    // DIR0 once more, right at the burst: the other way, nothing is sent.
+    const int32_t dir=dir0();
     const int32_t before=count();
-    const bool sent=before!=INT32_MAX && r14_burst_fire(uint32_t(model.burst_n),model.burst_sym);
+    const bool sent=before!=INT32_MAX && dir==model.burst_dir && r14_burst_fire(uint32_t(model.burst_n),model.burst_sym);
     const int32_t after=count();
     const bool read=before!=INT32_MAX && after!=INT32_MAX;
     const int32_t counted=read?after-before:0;
     if(model.burst_result(counted,sent && read,esp_timer_get_time())==Model::STOP) {
         stopped(true);
-        serial_printf("BURST:FAULT reason=%s rep=%lu want=%ld counted=%ld sent=%d read=%d booked=0\r\n",model.reason,
-            (unsigned long)(model.burst_done+1),(long)(model.burst_dir*model.burst_n),(long)counted,sent?1:0,read?1:0);
+        serial_printf("BURST:FAULT reason=%s rep=%lu want=%ld counted=%ld sent=%d read=%d booked=0 dir=%ld dir_after=%ld relead=%lu\r\n",model.reason,
+            (unsigned long)(model.burst_done+1),(long)(model.burst_dir*model.burst_n),(long)counted,sent?1:0,read?1:0,
+            (long)dir,(long)dir0(),(unsigned long)model.burst_relead);
     } else book0.fetch_add(counted);
 }
 // COM:STOP, ESTOP:FULL or the E-stop monitor; the gate is already closed. Idle, held or
@@ -828,10 +833,10 @@ bool r14_commission_command(const char* command,int source) {
         // Read-only, any phase: the burst source, the bounds, and the run in hand or the last
         // one (one sample of the poll task). last: pad count of the last burst, signed.
         portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
-        serial_printf("BURST:open=%d state=%d stage=%d n=%ld sym=%lu reps=%lu done=%lu last=%ld bad=%lu alt=%d dir=%ld book=%ld"
+        serial_printf("BURST:open=%d state=%d stage=%d n=%ld sym=%lu reps=%lu done=%lu last=%ld bad=%lu alt=%d dir=%ld book=%ld relead=%lu"
             " n_max=%d reps_max=%d sym_max=%d avg_max=%d reason=%s\r\n",
             r14_burst_ready()?1:0,c.phase,c.burst.stage,(long)c.burst.n,(unsigned long)c.burst.sym,(unsigned long)c.burst.reps,
-            (unsigned long)c.burst.done,(long)c.burst.last,(unsigned long)c.burst.bad,c.burst.alt?1:0,(long)c.burst.dir,(long)c.burst.book,
+            (unsigned long)c.burst.done,(long)c.burst.last,(unsigned long)c.burst.bad,c.burst.alt?1:0,(long)c.burst.dir,(long)c.burst.book,(unsigned long)c.burst.relead,
             Model::kBurstMax,Model::kBurstRepsMax,Model::kBurstSymMax,Model::kBurstAvgMax,c.reason);
         return true;
     }

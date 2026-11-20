@@ -552,7 +552,7 @@ class MotionBoard:
 
     SIGN = (1, -1, 1, -1, 1, -1)
 
-    def __init__(self, build=5, state=0):
+    def __init__(self, build=10, state=0):
         self.build, self.state = build, state
         self.out = bytearray()
         self.seen = []
@@ -792,6 +792,11 @@ class Width(unittest.TestCase):
         result = move(board, ["width", "burst"])
         self.assertIn("build 4", result["error"])
         self.assertEqual(board.seen, ["COM:BUILD?"])
+        # Builds 5 to 9 have COM:BURST without the DIR0 check: width only.
+        board = MotionBoard(build=9)
+        result = move(board, ["width", "burst"])
+        self.assertIn("burst needs rev 11 build 10", result["error"])
+        self.assertEqual(board.seen, ["COM:BUILD?"])
         for state in (4, 6, 7, 9, 10):
             board = MotionBoard(state=state)
             result = move(board, ["width"])
@@ -879,7 +884,7 @@ class Burst(unittest.TestCase):
         runs = [c for c in board.seen if c.startswith("COM:BURST 77 ")]
         self.assertEqual(runs, [f"COM:BURST 77 {i} 100 100 20 10" for i in (1, 2, 3)])
         self.assertEqual(result["burst"], {"n": 100, "reps": 100, "period_ms": 20, "sym": 10, "alt": 0, "runs": 3, "bursts": 300,
-                                           "pulses": 30000})
+                                           "pulses": 30000, "relead": 0})
         self.assertTrue(all(s["ok"] and s["result"]["done"] == "100" for s in result["steps"]))
         self.assertGreaterEqual(board.keeps, 9, "the lease is kept while a run is in hand")
         self.assertEqual((board.state, board.ref), (0, 1))
@@ -1017,7 +1022,7 @@ class MotionConsent(unittest.TestCase):
             probe.open_port, probe.Link = saved
         self.assertEqual(code, 0)
         self.assertTrue(doc["pass"])
-        self.assertEqual((doc["burst"]["bursts"], doc["board"]["build"]), (50, 5))
+        self.assertEqual((doc["burst"]["bursts"], doc["board"]["build"]), (50, 10))
         self.assertTrue(text.startswith("ok   BURST:open=1 state=0"))
         token = doc["token"]
         self.assertTrue(0 < token < 2**31)

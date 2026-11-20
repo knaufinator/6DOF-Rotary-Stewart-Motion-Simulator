@@ -3,7 +3,7 @@
 // engine's (plant_sdk.h): the two permission pins, the E-stop input, the pad counter, the
 // request queue and the 2 kHz timer. Only r14-plant-commission includes this directory.
 #include <plant_sdk.h>
-enum {GPIO_NUM_21=21,GPIO_NUM_47=47,GPIO_NUM_48=48};
+enum {GPIO_NUM_10=10,GPIO_NUM_21=21,GPIO_NUM_47=47,GPIO_NUM_48=48};
 int gpio_get_level(gpio_num_t);
 // The permission pins belong to the simulated board, not to the plant's STEP/DIR pins.
 int glue_gpio_set_level(gpio_num_t,int);

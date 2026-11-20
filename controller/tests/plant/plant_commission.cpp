@@ -1036,7 +1036,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==9,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==10,"build query");
     // Armed: a run is active, nothing of it changes.
     require(phase()==Model::ARMED,"not armed");
     require(rejected("COM:RATEMAX 100000",13),"working maximum changed while armed");
@@ -1168,6 +1168,9 @@ bool probe_open=false,probe_busy=false;int probe_aborts=0,probe_starts=0;bool pr
 int burst_opens=0,burst_fires=0,burst_fail_at=0,burst_skew_at=0,burst_skew=0;
 uint32_t burst_fire_n=0,burst_fire_sym=0;
 bool burst_is_open=false,burst_open_fails=false,burst_fire_phase=false;
+// The DIR0 read of the poll sample (inside its critical section) answers high whatever the pin:
+// DIR0 changed between the sample and the burst.
+bool dir_sample_high=false;
 Fields width(){return query("COM:WIDTH?","WIDTH:");}
 Fields burst_status(){return query("COM:BURST?","BURST:");}
 // COM:WIDTH: only disarmed with every count 0, never before the engine has run; both widths
@@ -1388,6 +1391,68 @@ void burst_fault() {
         arm();
     }
     require(request("COM:DISARM "+ids(),6),"disarm");
+}
+// DIR0 the other way at a burst with the counts exact (on the board: the engine put out one
+// lead pulse too many and stepped it back). The lead is done again and nothing leaves the
+// wrong way; a DIR0 that never comes right ends the run before any burst.
+void burst_relead() {
+    burst_up();
+    const uint64_t narrow=plant::axes[0].narrow_pulses,edges=edges0();
+    require(request("COM:BURST "+ids()+" 100 3 20 10",18),"burst refused");
+    int forced=0;
+    for(int t=0;t<2000 && phase()==Model::BURST;++t) {
+        const Fields b=burst_status();
+        // Once in the first repeat and once in the second, during the rest before the burst.
+        if(forced<2 && num(b,"stage")==Model::B_SETTLE && num(b,"done")==forced){plant::force_dir(0,false);++forced;}
+        if(t%50==0)keep();
+        run_ms(1);
+    }
+    Fields b=burst_status();
+    require(phase()==Model::OFF && b["reason"]=="BURST_DONE_DISARMED","run with DIR0 forced: "+reason());
+    require(forced==2 && num(b,"relead")==2 && num(b,"done")==3 && num(b,"bad")==0 && num(b,"last")==100 && num(b,"book")==0,"figures of the run with two leads done again");
+    require(burst_fires==3 && plant::axes[0].narrow_pulses-narrow==300,"bursts of the run with two leads done again");
+    require(edges0()-edges==3*202+2*2,"pulses: 3 x (1 lead + 100 burst + 101 back) and 2 x (1 back + 1 lead)");
+    at_home(true);
+    // DIR0 held the other way: no burst, a fault that names it, counts as they are.
+    arm();
+    burst_fires=0;
+    const size_t mark=lines.size();
+    require(request("COM:BURST "+ids()+" 100 3 20 10",18),"burst refused");
+    for(int t=0;t<2000 && phase()==Model::BURST;++t) {
+        if(num(burst_status(),"stage")==Model::B_SETTLE && plant::dir_level(0))plant::force_dir(0,false);
+        if(t%50==0)keep();
+        run_ms(1);
+    }
+    Fields s=status();b=burst_status();
+    require(phase()==Model::FAULT && s["reason"]=="BURST_DIR_NOT_SET","DIR0 never right: "+s["reason"]);
+    require(burst_fires==0 && num(b,"done")==0 && num(b,"bad")==0 && num(b,"relead")==long(Model::kBurstLeadTries),"a burst left with DIR0 the other way");
+    require(num(s,"pos")==1 && num(s,"target")==1 && num(s,"pad")==1 && plant::axes[0].narrow_pulses-narrow==300,"counts after the DIR0 fault");
+    for(size_t i=mark;i<lines.size();++i)require(lines[i].rfind("BURST:FAULT",0)!=0,"BURST:FAULT line without a burst");
+    require(!board.pulse && board.pin47==1 && !engine.isRunning() && plant::all_step_low(),"gate or engine on after the DIR0 fault");
+    // DIR0 right in the sample of the tick and the other way at the burst itself: nothing is sent.
+    require(request("COM:REF "+std::to_string(kToken)+" 1",1),"reference after the DIR0 fault");
+    plant::force_dir(0,true); // the pin back as the engine left it
+    arm();
+    const size_t mark2=lines.size();
+    require(request("COM:BURST "+ids()+" 100 3 20 10",18),"burst refused");
+    dir_sample_high=true;
+    for(int t=0;t<2000 && phase()==Model::BURST;++t) {
+        if(num(burst_status(),"stage")==Model::B_SETTLE && plant::dir_level(0))plant::force_dir(0,false);
+        if(t%50==0)keep();
+        run_ms(1);
+    }
+    dir_sample_high=false;
+    s=status();b=burst_status();
+    require(phase()==Model::FAULT && s["reason"]=="BURST_SEND_FAILED","DIR0 changed at the burst: "+s["reason"]);
+    require(burst_fires==0 && num(b,"relead")==0 && num(b,"bad")==0 && num(s,"pos")==1 && num(s,"pad")==1,"a burst left with DIR0 changed after the sample");
+    bool told=false;
+    for(size_t i=mark2;i<lines.size();++i)if(lines[i].rfind("BURST:FAULT",0)==0) {
+        const Fields f=fields(lines[i]);
+        told=num(f,"sent")==0 && num(f,"counted")==0 && num(f,"dir")==-1 && num(f,"want")==100 && num(f,"booked")==0;
+    }
+    require(told,"no BURST:FAULT line with DIR0 at the burst");
+    require(request("COM:REF "+std::to_string(kToken)+" 1",1) && engine.getPosition(0)==0,"reference after the fault");
+    watch.burst=false;
 }
 void probe_hold() {
     store.clear();
@@ -4341,7 +4406,10 @@ const std::vector<Case>& all_cases() {
 
 // ── SDK and board surfaces of the firmware source ─────────────────────────────────────
 GlueMcpwmSignals glue_mcpwm_signals;
-int gpio_get_level(gpio_num_t pin){plant::require(pin==GPIO_NUM_21,"unexpected input pin");return board.estop?1:0;}
+int gpio_get_level(gpio_num_t pin) {
+    if(pin==GPIO_NUM_10)return (plant::dir_level(0) || (dir_sample_high && glue_critical_depth>0))?1:0; // the DIR0 pad, as the level input of the pad counter
+    plant::require(pin==GPIO_NUM_21,"unexpected input pin");return board.estop?1:0;
+}
 int glue_gpio_set_level(gpio_num_t pin,int level) {
     if(pin==GPIO_NUM_47){board.pin47=level?1:0;if(level)board.pulse=false;}
     else if(pin==GPIO_NUM_48) {
@@ -4653,6 +4721,7 @@ int main(int argc,char** argv) {
         else if(name=="width_profile")width_profile();
         else if(name=="burst_run")burst_run();
         else if(name=="burst_fault")burst_fault();
+        else if(name=="burst_relead")burst_relead();
         else {std::fprintf(stderr,"unknown scenario\n");return 2;}
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
         uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];

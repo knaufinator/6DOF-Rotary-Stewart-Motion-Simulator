@@ -177,7 +177,8 @@ class Framing(unittest.TestCase):
         clock = Clock()
 
         class Port:
-            chunks = [b"", probe.encode(bytes([9]) + b"noise") + b"\0", probe.encode(bytes([4]) + b"PRB:hold=1 open=0 busy=0")[:5],
+            chunks = [b"", probe.encode(bytes([9]) + b"noise") + b"\0" + probe.encode(bytes([4])) + b"\0",
+                      probe.encode(bytes([4]) + b"PRB:hold=1 open=0 busy=0")[:5],
                       probe.encode(bytes([4]) + b"PRB:hold=1 open=0 busy=0")[5:] + b"\0"]
 
             def write(self, data):
@@ -189,6 +190,7 @@ class Framing(unittest.TestCase):
         link = probe.Link(Port(), clock.now, clock.sleep)
         self.assertEqual(link.ask("COM:PRB?", ("PRB:hold=",)), "PRB:hold=1 open=0 busy=0")
         self.assertEqual(link.port.sent, probe.encode(b"\x02COM:PRB?") + b"\0")
+        self.assertEqual((link.other_frames, link.bad_frames), (2, 0))
 
 
 class Sequences(unittest.TestCase):
@@ -543,6 +545,163 @@ class Tool(unittest.TestCase):
         done = subprocess.run([parser, "--parse"], input="\n".join(bad) + "\n", capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 1)
         self.assertTrue(all(line.startswith("0 ") for line in done.stdout.splitlines()))
+
+
+class LinkBoard(Board):
+    """A rev 11 build 11 board: COM:LINK? and COM:LINK <0|1>; drop: commands it leaves unanswered once each."""
+
+    def __init__(self, drop=()):
+        super().__init__(build=11)
+        self.rule, self.skip, self.drop = 1, 0, list(drop)
+
+    def command(self, c):
+        if c in self.drop:
+            self.drop.remove(c)
+            self.seen.append(c)
+            self.skip += 1
+            return None
+        if c in ("COM:LINK?", "COM:LINK 0", "COM:LINK 1"):
+            self.seen.append(c)
+            self.rule = self.rule if c.endswith("?") else int(c[-1])
+            return self.say(f"LINK:rule={self.rule} rx={len(self.seen)} rxbad=0 rxovf=0 tx={len(self.seen) - 1} skip={self.skip} "
+                            "flap=0 short=0 down=0")
+        return super().command(c)
+
+
+class BoardLink(unittest.TestCase):
+    KEYS = {"rule", "rx", "rxbad", "rxovf", "tx", "skip", "flap", "short", "down"}
+
+    def main(self, board, *more):
+        clock = Clock()
+        saved = probe.open_port, probe.Link
+        try:
+            probe.open_port = lambda name: board
+            probe.Link = lambda port: saved[1](port, clock.now, clock.sleep)
+            with tempfile.TemporaryDirectory() as folder:
+                out = os.path.join(folder, "probe.json")
+                import contextlib
+                import io
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = probe.main(["--port", "FAKE", "--out", out, "--seq", "gate", "--quick", *more])
+                doc = None
+                if os.path.exists(out):
+                    with open(out, encoding="utf-8") as f:
+                        doc = json.load(f)
+        finally:
+            probe.open_port, probe.Link = saved
+        return code, doc
+
+    def test_counters_as_ints(self):
+        clock = Clock()
+        link = probe.Link(LinkBoard(), clock.now, clock.sleep)
+        got = link.board_link()
+        self.assertEqual(set(got), self.KEYS)
+        self.assertEqual((got["rule"], got["rx"], got["tx"], got["skip"]), (1, 1, 0, 0))
+        self.assertEqual(link.after_repeat, [])
+
+    def test_board_without_the_command(self):
+        clock = Clock()
+        board = Board()
+        link = probe.Link(board, clock.now, clock.sleep)
+        self.assertEqual((link.board_link(), link.board_link(), board.seen), (None, None, ["COM:LINK?"]), "refused: asked once")
+        board = Board()
+        board.silent = True
+        link = probe.Link(board, clock.now, clock.sleep)
+        self.assertIsNone(link.board_link())
+        self.assertEqual((board.seen, link.repeats, link.after_repeat), (["COM:LINK?"] * 3, 2, []))
+        self.assertFalse(link.no_link, "silence is not a refusal")
+
+    def test_port_error_in_the_read(self):
+        class Port:
+            def read(self, n):
+                return b""
+
+            def write(self, data):
+                raise OSError("write failed")
+
+        clock = Clock()
+        link = probe.Link(Port(), clock.now, clock.sleep)
+        self.assertIsNone(link.board_link())
+        self.assertFalse(link.no_link)
+
+    def test_read_after_a_query_that_stays_unanswered(self):
+        clock = Clock()
+        link = probe.Link(LinkBoard(drop=["COM:PRB?"] * 3), clock.now, clock.sleep)
+        with self.assertRaises(probe.ProbeError):
+            link.ask("COM:PRB?", ("PRB:hold=",), tries=3)
+        self.assertEqual((link.repeats, len(link.after_repeat)), (2, 1))
+        self.assertEqual((link.after_repeat[0]["command"], link.after_repeat[0]["link"]["skip"]), ("COM:PRB?", 3))
+
+    def test_read_after_a_repeated_query(self):
+        board = LinkBoard(drop=["COM:PRB?"])
+        result = run(board, ["gate"])
+        self.assertTrue(result["pass"], result["error"])
+        at = board.seen.index("COM:PRB?")
+        self.assertEqual(board.seen[at:at + 3], ["COM:PRB?", "COM:PRB?", "COM:LINK?"])
+        self.assertEqual(board.seen.count("COM:LINK?"), 1, "execute alone reads the counters only after a repeat")
+        link = result["link"]
+        self.assertEqual((link["repeats"], link["bad_frames"], link["other_frames"]), (1, 0, 0))
+        self.assertEqual((link["board_start"], link["board_end"], len(link["after_repeat"])), (None, None, 1))
+        entry = link["after_repeat"][0]
+        self.assertEqual((entry["command"], entry["link"]["skip"], set(entry["link"])), ("COM:PRB?", 1, self.KEYS))
+        self.assertGreater(entry["t"], 2.0)
+
+    def test_repeat_on_a_board_without_the_command(self):
+        board = Board()
+        drop, real = ["COM:PRB?"], board.command
+        board.command = lambda c: board.seen.append(c) if c in drop and not drop.remove(c) else real(c)
+        result = run(board, ["gate"])
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual([(e["command"], e["link"]) for e in result["link"]["after_repeat"]], [("COM:PRB?", None)])
+
+    def test_main_reads_at_both_ends(self):
+        board = LinkBoard()
+        code, doc = self.main(board)
+        self.assertEqual((code, doc["pass"]), (0, True))
+        self.assertEqual((board.seen[0], board.seen[-1], board.seen.count("COM:LINK?")), ("COM:LINK?", "COM:LINK?", 2))
+        link = doc["link"]
+        self.assertEqual((link["board_start"]["rx"], link["board_end"]["rx"]), (1, len(board.seen)))
+        self.assertEqual((link["board_start"]["rule"], link["after_repeat"], link["repeats"], link["other_frames"]), (1, [], 0, 0))
+
+    def test_main_sets_the_rule_first(self):
+        board = LinkBoard()
+        code, doc = self.main(board, "--link-rule", "0")
+        self.assertEqual(code, 0)
+        self.assertEqual(board.seen[:3], ["COM:LINK 0", "COM:LINK?", "COM:BUILD?"])
+        self.assertEqual((doc["link"]["board_start"]["rule"], doc["link"]["board_end"]["rule"]), (0, 0))
+
+    def test_main_repeats_a_lost_rule_reply(self):
+        board = LinkBoard(drop=["COM:LINK 0"])
+        code, doc = self.main(board, "--link-rule", "0")
+        self.assertEqual((code, doc["pass"]), (0, True))
+        self.assertEqual(board.seen[:4], ["COM:LINK 0", "COM:LINK 0", "COM:LINK?", "COM:LINK?"])
+        link = doc["link"]
+        self.assertEqual((link["board_start"]["rule"], link["repeats"]), (0, 1))
+        self.assertEqual([(e["command"], e["link"]["skip"]) for e in link["after_repeat"]], [("COM:LINK 0", 1)])
+
+    def test_main_checks_the_reboot_consent_first(self):
+        board = LinkBoard()
+        with self.assertRaises(SystemExit):
+            self.main(board, "--seq", "panic", "--link-rule", "0")
+        self.assertEqual((board.seen, board.rule), ([], 1))
+
+    def test_main_on_an_older_board(self):
+        board = Board()
+        code, doc = self.main(board)
+        self.assertEqual((code, doc["pass"]), (0, True))
+        self.assertEqual((doc["link"]["board_start"], doc["link"]["board_end"]), (None, None))
+        self.assertEqual(board.seen.count("COM:LINK?"), 1, "refused once: not asked again")
+        board = Board()
+        drop, real = ["COM:PRB?"], board.command
+        board.command = lambda c: board.seen.append(c) if c in drop and not drop.remove(c) else real(c)
+        code, doc = self.main(board)
+        self.assertEqual((code, doc["pass"], board.seen.count("COM:LINK?")), (0, True, 1))
+        self.assertEqual([(e["command"], e["link"]) for e in doc["link"]["after_repeat"]], [("COM:PRB?", None)])
+        board = Board()
+        code, doc = self.main(board, "--link-rule", "1")
+        self.assertEqual((code, doc, board.seen), (2, None, ["COM:LINK 1"]), "a rule the board cannot take: nothing else is sent")
+        with self.assertRaises(SystemExit):
+            self.main(Board(), "--link-rule", "2")
 
 
 class MotionBoard:

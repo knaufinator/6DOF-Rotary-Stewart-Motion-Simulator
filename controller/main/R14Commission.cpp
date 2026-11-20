@@ -780,6 +780,20 @@ bool r14_commission_command(const char* command,int source) {
         serial_printf("BUILD:rev=11 build=%d\r\n",kR14CommissionBuild);
         return true;
     }
+    if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
+        // Any phase, moves nothing: the console link counters from boot (CobsTransport.h) and the
+        // rule by which a frame is kept off the USB console (0 = as build 10, 1 = down for 50 ms).
+        if(command[8]==' ') {
+            const char* q=command+9;int32_t rule=0;
+            if(!signed_value(q,rule,0,1) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            cobs_link_set_rule(rule);
+        }
+        cobs_link_stats_t l;cobs_link_stats(&l);
+        serial_printf("LINK:rule=%d rx=%lu rxbad=%lu rxovf=%lu tx=%lu skip=%lu flap=%lu short=%lu down=%lu\r\n",l.rule,
+            (unsigned long)l.rx,(unsigned long)l.rxbad,(unsigned long)l.rxovf,(unsigned long)l.tx,(unsigned long)l.skip,
+            (unsigned long)l.flap,(unsigned long)l.short_,(unsigned long)l.down);
+        return true;
+    }
     if(!std::strcmp(command,"COM:PERR?")) {
         // Read-only, any phase: peak hold of the axis-0 pad error over the tracking and parking
         // of the present arm (cleared when an arm is accepted), as the poll task last published

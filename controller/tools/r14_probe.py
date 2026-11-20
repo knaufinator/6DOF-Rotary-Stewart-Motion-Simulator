@@ -136,6 +136,10 @@ class Link:
         self.events = []              # lines nobody asked for that a run must not miss (EVENTS)
         self.bad_frames = 0           # frames that did not decode
         self.repeats = 0              # queries sent again after a silence (ask(tries > 1))
+        self.other_frames = 0         # frames that decoded but are no reply line (not type 4/5, or under 2 bytes)
+        self.board_start = self.board_end = None   # COM:LINK? after connecting and at the end (main)
+        self.after_repeat = []        # COM:LINK? right after every query that had to be sent again
+        self.no_link = False          # the board refused COM:LINK? (before build 11): not asked again
         self.t0 = clock()
 
     def send(self, command):
@@ -159,6 +163,7 @@ class Link:
                 self.bad_frames += 1
                 continue
             if len(data) < 2 or data[0] not in (4, 5):
+                self.other_frames += 1
                 continue
             for text in data[1:].decode("utf-8", "replace").replace("\r", "").split("\n"):
                 if text:
@@ -171,7 +176,17 @@ class Link:
     def ask(self, command, prefixes, timeout=2.0, tries=1):
         """Send; the first line that starts with one of the prefixes. A COM:ERR line or silence raises.
         tries > 1 only for a query that changes nothing: after a silence it is sent again (measured on
-        build 10: about one COM:PRB? in 7000 stays unanswered while the next one is answered at once)."""
+        build 10: about one COM:PRB? in 7000 stays unanswered while the next one is answered at once).
+        Whenever it had to be sent again, the board's link counters are read and kept (after_repeat)."""
+        before = self.repeats
+        try:
+            return self._ask(command, prefixes, timeout, tries)
+        finally:
+            if self.repeats != before and command != "COM:LINK?":
+                t = round(self.clock() - self.t0, 4)
+                self.after_repeat.append({"t": t, "command": command, "link": self.board_link()})
+
+    def _ask(self, command, prefixes, timeout, tries):
         self.lines()
         for left in range(tries - 1, -1, -1):
             self.send(command)
@@ -188,6 +203,22 @@ class Link:
             if left:
                 self.repeats += 1
         raise ProbeError(f"{command}: no answer in {timeout} s" + (f", {tries} times" if tries > 1 else ""))
+
+    def board_link(self):
+        """COM:LINK? (rev 11 build 11) as ints: the board's own count of console frames in, out, skipped and
+        cut short. None from a board that does not know the command or does not answer."""
+        if self.no_link:
+            return None
+        try:
+            return {key: int(value) for key, value in fields(self.ask("COM:LINK?", ("LINK:",), 0.5, tries=3)).items()}
+        except (ProbeError, ValueError, OSError) as error:
+            self.no_link = "COM:ERR" in str(error)   # a late COM:ERR of a repeat would fail the next query
+            return None
+
+    def report(self):
+        """The "link" object of a result document."""
+        return {"bad_frames": self.bad_frames, "repeats": self.repeats, "other_frames": self.other_frames,
+                "board_start": self.board_start, "board_end": self.board_end, "after_repeat": self.after_repeat}
 
 
 def sequence_stream(quick, load):
@@ -438,7 +469,7 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
         result["release"] = runner.release()
     result["pass"] = (result["error"] is None and not result["release"] and bool(runner.steps)
                       and all(step["ok"] for step in runner.steps))
-    result["link"] = {"bad_frames": link.bad_frames, "repeats": link.repeats}
+    result["link"] = link.report()
     result["log"] = link.log
     return result
 
@@ -751,7 +782,7 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
             result["release"].append(f"the arms are {mover.away} pulses from home and the board's counts do not show it: "
                                      "bring them home and reference again")
     result["pass"] = result["error"] is None and not result["release"] and bool(steps) and all(step["ok"] for step in steps)
-    result["link"] = {"bad_frames": link.bad_frames, "repeats": link.repeats}
+    result["link"] = link.report()
     result["log"] = link.log
     return result
 
@@ -787,6 +818,9 @@ def main(argv=None):
                     help="burst: pulses per burst, bursts per run, period, pulses per hardware loop pass (default 100 100 20 10)")
     ap.add_argument("--burst-alt", action="store_true", help="burst: the direction alternates from burst to burst")
     ap.add_argument("--burst-runs", type=int, default=1, help="burst: runs, each armed anew")
+    ap.add_argument("--link-rule", type=int, choices=(0, 1),
+                    help="COM:LINK N after connecting (rev 11 build 11): when the board keeps a frame off the USB console, "
+                         "0 the host flag reads false, 1 it has read false for 50 ms (the board's default)")
     ap.add_argument("--list", action="store_true", help="print the commands of the chosen sequences and exit; no port is opened")
     args = ap.parse_args(argv)
     sequences = args.seq or ["stream", "gate"]
@@ -819,6 +853,8 @@ def main(argv=None):
         return 0
     if not args.port or not args.out:
         ap.error("--port and --out are required")
+    if not args.reboot_ok and any(name in DOWN for name in sequences):
+        ap.error("panic, hang and reset restart the board: give --reboot-ok")
     started = time.strftime("%Y-%m-%dT%H:%M:%S")
     try:
         link = Link(open_port(args.port))
@@ -826,12 +862,17 @@ def main(argv=None):
         print(f"port: {error}", file=sys.stderr)
         return 2
     try:
+        if args.link_rule is not None:
+            link.ask(f"COM:LINK {args.link_rule}", ("LINK:",), tries=3)
+        link.board_start = link.board_link()
         if moving:
             import secrets
             result = execute_motion(link, sequences, secrets.randbelow(2**31 - 1) + 1, args.rates, args.cycles, args.mask, args.dwell,
                                     (*args.burst, args.burst_alt), args.burst_runs)
         else:
             result = execute(link, sequences, args.quick, args.load, args.reboot_ok, lambda: open_port(args.port))
+        link.board_end = link.board_link()
+        result["link"] = link.report()
     except ProbeError as error:
         print(error, file=sys.stderr)
         return 2

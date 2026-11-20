@@ -73,6 +73,22 @@ typedef struct {
 
 void cobs_motion_stats(cobs_motion_stats_t *out);
 
+// Console link bookkeeping (COM:LINK?). Counted from boot, never reset.
+typedef struct {
+    int      rule;    // skip rule: 0 = host flag false at that instant, 1 = false for 50 ms (default)
+    uint32_t rx;      // console frames decoded and dispatched
+    uint32_t rxbad;   // console frames that did not decode
+    uint32_t rxovf;   // accumulator overflows
+    uint32_t tx;      // frames for the USB console
+    uint32_t skip;    // of tx: not written, link judged down
+    uint32_t flap;    // of tx: written although the host flag read false (rule 1)
+    uint32_t short_;  // of tx: the 0-tick write took less than the frame
+    uint32_t down;    // true->false steps of the host flag as sampled at send and read: about a lower bound
+} cobs_link_stats_t;
+
+void cobs_link_stats(cobs_link_stats_t *out);
+void cobs_link_set_rule(int rule);
+
 #ifdef __cplusplus
 }
 #endif

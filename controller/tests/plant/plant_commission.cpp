@@ -1030,13 +1030,24 @@ void rate_max_setting() {
     require(hard==250000,"hard limit of this build");
     // What the store holds at boot: a boot value, a preset, and a preset that is not a rate.
     store.clear();store["pose_rmax"]=180000;store["pose_rmax3"]=90000;store["pose_rmax2"]=hard+1;
+    // Before the engine is ready the link counters answer; a probe query does not.
+    query("COM:LINK?","LINK:rule=1 ");
+    require(r14_commission_command("COM:PRB?",COBS_SRC_SERIAL) && lines.back()=="COM:ERR commissioning engine not ready","ready before bring-up");
+    lines.pop_back();
     bring_up();
     Fields f=rate_max();
     require(num(f,"cur")==180000 && num(f,"hard")==hard && num(f,"min")==floor && num(f,"tune_rate")==kRate &&
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==10,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==11,"build query");
+    // Build 11: the console link counters and the skip rule, in any phase (armed here).
+    Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
+    require(l.size()==9,"link query");
+    l=query("COM:LINK 0","LINK:rule=0 rx=11 ");require(num(l,"rule")==0,"link rule not set");
+    expect_err("COM:LINK 2");expect_err("COM:LINK -1");expect_err("COM:LINK 1 1");expect_err("COM:LINK ");expect_err("COM:LINK");
+    require(num(query("COM:LINK?","LINK:"),"rule")==0,"link rule changed by a refused command");
+    l=query("COM:LINK 1","LINK:rule=1 rx=11 ");require(phase()==Model::ARMED,"link command changed the phase");
     // Armed: a run is active, nothing of it changes.
     require(phase()==Model::ARMED,"not armed");
     require(rejected("COM:RATEMAX 100000",13),"working maximum changed while armed");
@@ -1048,6 +1059,7 @@ void rate_max_setting() {
     require(phase()==Model::PARKING && rejected("COM:RATEMAX 100000",13),"working maximum changed while parking");
     park_wait();
     require(phase()==Model::OFF,"park did not end: "+reason());
+    require(num(query("COM:LINK?","LINK:rule=1 "),"down")==18,"link query in phase OFF");
     f=rate_max();
     require(num(f,"cur")==180000 && num(f,"p1")==-1 && store_writes==0 && store.size()==3,"a refused request left a trace");
     at_home(true);
@@ -4612,6 +4624,10 @@ void cobs_send(uint8_t channel,const uint8_t* payload,int length) {
     plant::require(channel==COBS_CH_RESP && length>0 && length<=511,"reply frame");
     sent(std::string(reinterpret_cast<const char*>(payload),size_t(length)));
 }
+// The console link counters as the commissioning side sees them (CobsTransport.cpp is not in this build).
+static int link_rule=1;
+void cobs_link_stats(cobs_link_stats_t* out){*out=cobs_link_stats_t{link_rule,11,12,13,14,15,16,17,18};}
+void cobs_link_set_rule(int rule){link_rule=rule;}
 }
 
 namespace {

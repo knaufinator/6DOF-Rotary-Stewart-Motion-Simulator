@@ -6,6 +6,10 @@ The ESP32-S3 controller provides Ethernet, six differential STEP/DIR outputs, in
 
 [Design decisions](DECISIONS.md) · [Design philosophy](DESIGN_PHILOSOPHY.md) · [Review method](REVIEW_METHOD.md) · [Firmware evidence](FIRMWARE_STATUS.md) · [Bring-up](BRINGUP.md) · [C2 order record](ORDER_RECORD_C2.json) · [Original order record](ORDER_RECORD.json)
 
+## J12 and the home-sensor collector board
+
+J12 "HALL COLLECTOR" is the 8P8C jack for the six home sensors. Contact 1 is ground, contact 2 is the protected `FIELD_12V` sensor feed and contacts 3 to 8 are `HALL_0_FIELD` to `HALL_5_FIELD`. A straight-through cable connects it to the separate [home-sensor collector board](../sensor_collector/README.md), where each sensor lands on its own screw terminal. That package holds the hook-up guide (wire colours, screw order, meter and first power-up checks) and the original collector schematic, PCB and Gerbers. Because contact 2 carries 12 V, the cable must never be plugged into J10 "NETWORK".
+
 ## PCB and schematic
 
 ![R14C2 top copper and silkscreen from the final Gerbers](images/r14c2-pcb-top.png)

@@ -36,6 +36,10 @@ learned along the way—not just the latest PCB package.
 > [design philosophy](hardware/pcb/6dof2_r14/DESIGN_PHILOSOPHY.md) and
 > [firmware evidence](hardware/pcb/6dof2_r14/FIRMWARE_STATUS.md).
 
+> **2026-11-19:** The six home sensors reach the controller through the
+> [home-sensor collector board](hardware/pcb/sensor_collector/README.md) on J12;
+> its hook-up is documented from the drawings and still needs a meter check.
+
 Heavy rotating machinery can cause serious injury or death. Independent emergency
 stop hardware must be in place before powered operation; the app's E-STOP button
 is not a substitute for a physical safety system. Earlier working builds and
@@ -66,6 +70,71 @@ locked until physical qualification.
 
 These are crops of the native schematic, retaining named-net stubs and source
 label placement. Use the linked vector PDF/SVG to inspect the complete sheet.
+
+</details>
+
+## Home-sensor collector board
+
+[![Home-sensor hook-up: three sensor wires per terminal, six terminals onto J12](hardware/pcb/sensor_collector/images/collector-wiring.svg)](hardware/pcb/sensor_collector/README.md)
+
+[Hook-up guide](hardware/pcb/sensor_collector/README.md) ·
+[Schematic](hardware/pcb/sensor_collector/exports/Schematic_Sensor_array.png) ·
+[PCB top view](hardware/pcb/sensor_collector/exports/PCB_Sensor_Array.png) ·
+[Gerber/drill ZIP](hardware/pcb/sensor_collector/exports/Sensor_Array_Gerber_PCB.zip) ·
+[Recovered files and hashes](hardware/pcb/sensor_collector/exports/README.md) ·
+[Sensor selection](hardware/pcb/6dof2_r14/SENSOR_IO_SELECTION.md)
+
+The six arm home sensors do not wire to the controller directly. They land on
+this small collector board (the original 2020 "Sensor array for 6dof" REV 1.0:
+one RJ45 and six 3-pole screw terminals), and one straight-through 8P8C cable
+carries all six to R14C2 jack **J12 "HALL COLLECTOR"**. The sensors selected
+for R14 are NJK-5002D: M12, 3-wire, NPN, normally closed. Every sensor is wired
+the same way (wire colours are assumed from the NJK-5002C datasheet and are not
+yet confirmed for the NJK-5002D):
+
+| Sensor wire (assumed) | Screw on the collector | Function |
+| --- | --- | --- |
+| Brown | `V+` (middle screw) | +12 V sensor supply, shared (J12 contact 2) |
+| Blue | `Gnd` | 0 V, shared (J12 contact 1) |
+| Black | `Out` | Switched output, one J12 contact per sensor |
+
+| Motor | Collector terminal | J12 contact | R14 net | `hall_nc` status bit |
+| ---: | :---: | ---: | --- | --- |
+| 0 | M1 | 3 | `HALL_0_FIELD` | `0x01` |
+| 1 | M2 | 4 | `HALL_1_FIELD` | `0x02` |
+| 2 | M3 | 5 | `HALL_2_FIELD` | `0x04` |
+| 3 | M4 | 6 | `HALL_3_FIELD` | `0x08` |
+| 4 | M5 | 7 | `HALL_4_FIELD` | `0x10` |
+| 5 | M6 | 8 | `HALL_5_FIELD` | `0x20` |
+
+- **Wire colours are not yet confirmed for the NJK-5002D.** They come from
+  datasheets for the normally-open NJK-5002C. Read the label on your sensor,
+  follow it if it differs, and confirm it says NJK-5002D (NPN, normally closed);
+  an NJK-5002C reads inverted.
+- **J12 contact 2 carries +12 V.** Never plug the collector cable into J10
+  "NETWORK" or any Ethernet device, and do not use a crossover cable or the old
+  R13 crossover adapter.
+- **Meter before powering.** The pin mapping is traced from the collector
+  schematic, its Gerber copper and the R14C2 netlist; the physical board and
+  cable have not been continuity-checked, and no powered sensor test has run.
+- **Do not plug, unplug or wire J12 during a run.** A short from `V+` to `Gnd`
+  trips the field supply and stops motion.
+
+The [hook-up guide](hardware/pcb/sensor_collector/README.md) has the screw order
+on each row, the meter check, the first power-up check and the full chain from
+sensor to status bit and LED. The current firmware reports the sensors but does
+not yet use them for homing.
+
+<details>
+<summary>Collector schematic and board — six terminals to one RJ45</summary>
+
+![Collector schematic: terminals M1 to M6 to RJ45 contacts 1 to 8](hardware/pcb/sensor_collector/images/collector-schematic.png)
+
+![Collector PCB top view](hardware/pcb/sensor_collector/images/collector-pcb-top.png)
+
+Terminal pin 1 is ground (RJ45 contact 1), pin 2 is 12 V (contact 2) and pin 3
+is that terminal's output (M1 to M6 on contacts 3 to 8). Silkscreen at every
+terminal reads `Out V+ Gnd` from the wire-entry side.
 
 </details>
 
@@ -148,6 +217,12 @@ alarm inputs and a supervised stop/inhibit circuit. R13 has one-axis bench evide
 remote Hall power and additional monitoring; its new circuits and six-axis
 firmware still need physical qualification.
 
+The six arm home sensors (NJK-5002D Hall switches) wire to a separate
+**[home-sensor collector board](#home-sensor-collector-board)**, which a single
+straight-through 8P8C cable connects to R14 jack J12. The
+[hook-up guide](hardware/pcb/sensor_collector/README.md) gives the wire, screw
+and contact mapping.
+
 ![R14 control boundaries](hardware/pcb/6dof2_r14/images/r14-permission-paths.svg)
 
 The [Mini-6DOF variant](controller/mini/README.md) uses an ESP32 and six hobby
@@ -190,6 +265,8 @@ hardware acceptance tests.
 3. **Review the PCB:** use the [R14 overview](hardware/pcb/6dof2_r14/README.md),
    [review evidence](hardware/pcb/6dof2_r14/review/README.md),
    and [bench qualification plan](hardware/pcb/6dof2_r14/BRINGUP.md).
+   Wire the home sensors with the
+   [collector board hook-up guide](hardware/pcb/sensor_collector/README.md).
    Buying and bench-use guidance is indexed in [Hardware](hardware/README.md);
    R14C2 is **ordered, awaiting physical testing**.
 

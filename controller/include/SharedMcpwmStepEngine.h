@@ -213,6 +213,8 @@
 #define SMSE_WRITE_MAX_CYC       96
 // DIR timing in latch events, see the header comment.
 #define SMSE_DIR_QUIET_LATCHES   2
+// Latch events every gate must have been LOW before the pulse width may change (setPulseWidthUs).
+#define SMSE_WIDTH_QUIET_LATCHES 2
 #define SMSE_DIR_SETUP_LATCHES   2
 // Run-time copy of SMSE_FORCE_UPMETHOD (COM:LATCHCAL).
 static DRAM_ATTR uint32_t _smse_upmethod = SMSE_FORCE_UPMETHOD;
@@ -577,6 +579,24 @@ public:
         for (int op = 0; op < 3; op++) MCPWM0.operators[op].gen_force.val = (1u << 6) | (1u << 8);
         _stopTimingFault = true;
     }
+    // Pulse high width (the falling-edge compare): SMSE_PULSE_US (the default, set by
+    // start()) or 1 us, for all six motors. RAM only: a reboot is back at the default.
+    // Taken only with the engine stopped by a stop() that drained in time (timer halted,
+    // every gate forced LOW) and after each of the six gates had been latched LOW for
+    // SMSE_WIDTH_QUIET_LATCHES latch events or more by the period body: the count the DIR
+    // quiet time is taken from. An engine that has not run since boot has counted none and
+    // refuses. The period body is not touched: the compare value is the only thing changed.
+    bool setPulseWidthUs(uint32_t us) {
+        if (us != 1u && us != (uint32_t)SMSE_PULSE_US) return false;
+        if (!_initialized || _running || _stopTimingFault || !_timer) return false;
+        for (int i = 0; i < SMSE_NUM_MOTORS; i++)
+            if (_quiet[i] < (uint8_t)SMSE_WIDTH_QUIET_LATCHES || !_cmpr[i]) return false;
+        for (int op = 0; op < 3; op++)
+            if (mcpwm_comparator_set_compare_value(_cmpr[2 * op + 1], SMSE_PULSE_START + us) != ESP_OK) return false;
+        _pulseUs = us;
+        return true;
+    }
+    uint32_t pulseWidthUs() const { return _pulseUs; }
 private:
     bool _resume() {
         if (!_initialized || _running || _stopTimingFault) return false;
@@ -942,6 +962,7 @@ private:
     bool         _running;
     StepQuiescence _quiescence;
     bool _stopTimingFault = false;
+    uint32_t _pulseUs = SMSE_PULSE_US;   // falling-edge compare in force (setPulseWidthUs)
 
     mcpwm_timer_handle_t _timer;
     intr_handle_t        _intr = nullptr;

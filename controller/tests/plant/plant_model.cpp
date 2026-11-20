@@ -63,6 +63,16 @@ void sched_platch() {
 int operators=0,comparators=0,generators=0;
 int comparator_value[6]{},comparator_op[6]{},generator_op[6]{},generator_pin[6]{};
 int high_comparator[6]{},low_comparator[6]{};
+// High width of the pulse being emitted, in cycles: the falling compare of the generators
+// (start() sets 3: 480 cycles) or 240 for pulses of another source (external_pulses).
+uint64_t width_now=480;
+// Falling compare in force, in cycles after the pulse-frame start (the three operators agree).
+uint64_t fall_cycles() {
+    const int v=comparator_value[low_comparator[0]];
+    for(int i=1;i<generators;++i)require(comparator_value[low_comparator[i]]==v,"falling compares differ between operators");
+    require(v==2 || v==3,"unmodeled falling compare");
+    return uint64_t(v)*240;
+}
 void (*irq)(void*)=nullptr;
 void* irq_arg=nullptr;
 int id(void* p,int limit) {int i=int(reinterpret_cast<uintptr_t>(p))-1;require(i>=0&&i<limit,"unknown SDK handle");return i;}
@@ -78,10 +88,24 @@ void set_pin(int pin,bool high) {
     }
     gpio[pin]=high;
 }
+// Pad re-pointed to another source (external_pulses): the generator no longer reaches it.
+int repointed=-1;
+void pad_edge(int i,bool high);
 void edge(int i,bool high) {
+    if(i==repointed){require(!high,"generator pulse on a re-pointed STEP pad");return;}
+    pad_edge(i,high);
+}
+void pad_edge(int i,bool high) {
     auto& a=axes[i];if(a.step_high==high)return;
     a.step_high=high;
-    if(!high){++a.falling_edges;require(cycle-a.last_rise==480,"modeled pulse width differs from 2 us");return;}
+    if(!high) {
+        // Two widths are allowed (1 us and 2 us); the one seen must be the one in force.
+        const uint64_t w=cycle-a.last_rise;
+        ++a.falling_edges;a.last_width=w;if(w==240)++a.narrow_pulses;
+        require(w==240 || w==480,"modeled pulse width is neither 1 us nor 2 us");
+        require(w==width_now,"modeled pulse width differs from the width in force");
+        return;
+    }
     require(!a.dir_changed || cycle-a.last_dir>=1920,"modeled DIR setup below 8 us");
     a.last_rise=cycle;++a.rising_edges;
     // Decode the pin with the independently specified nominal interface
@@ -132,7 +156,7 @@ void until(uint64_t target) {
             if(!ring.empty()){int32_t released=0;for(int i=0;i<generators;++i)
                     if(!(latched[generator_op[i]]&(1u<<(i%2?8:6))))released|=1<<i;
                 trace('L',0,released);}}
-        if(tez){next_rise=at+240;next_fall=at+720;next_latch+=period;}
+        if(tez){const uint64_t fall=fall_cycles();width_now=fall-240;next_rise=at+240;next_fall=at+fall;next_latch+=period;}
         if(at==next_rise){for(int i=0;i<generators;++i) {
                 uint32_t bit=1u<<(i%2?8:6);
                 if(!(latched[generator_op[i]]&bit))edge(i,true);
@@ -196,6 +220,25 @@ void independent_inhibit(bool value){inhibited=value;note("independent_inhibit",
 bool hall_closed(int i){return axes[i].hall_fault==1 || (axes[i].hall_fault!=2 && axes[i].physical<axes[i].hall_at);}
 bool all_step_low(){for(const auto& a:axes)if(a.step_high)return false;return true;}
 bool timer_running(){return running;}
+uint64_t pulse_width_cycles(){return fall_cycles()-240;}
+// n pulses of 1 us high / 1 us low on a STEP pin from a source other than the modeled
+// generators (the pad re-pointed to a finite 500 kHz burst). The generator of that pin must
+// be idle; DIR setup is checked as for any rising edge. Model time advances by 2 us a pulse.
+void external_pulses(int axis,int n) {
+    require(axis>=0 && axis<6 && n>=0,"external pulses: axis or count");
+    for(int k=0;k<n;++k) {
+        require(!axes[axis].step_high,"external pulse on a STEP pin that is high");
+        const uint64_t keep=width_now;
+        repointed=axis;
+        pad_edge(axis,true);advance(240);
+        // The train is timed by its own hardware: model time an interrupt handler took meanwhile
+        // does not stretch the pulse.
+        axes[axis].last_rise=cycle-240;
+        width_now=240;pad_edge(axis,false);width_now=keep;
+        advance(240);
+        repointed=-1;
+    }
+}
 void register_write(RegisterKind kind,int index,uint32_t value) {
     if(kind!=GATE){for(int bit=0;bit<32;++bit)if(value&(1u<<bit))set_pin(index*32+bit,kind==GPIO_SET);return;}
     require(index>=0&&index<3,"unknown operator register");
@@ -243,7 +286,11 @@ int mcpwm_new_timer(const mcpwm_timer_config_t* c,void** out){plant::require(c->
 int mcpwm_new_operator(const mcpwm_operator_config_t* c,void** out){plant::require(c->group_id==0&&plant::operators<3,"operator config");*out=plant::handle(plant::operators++);return ESP_OK;}
 int mcpwm_operator_connect_timer(void* op,void* timer){plant::id(op,3);plant::id(timer,1);return ESP_OK;}
 int mcpwm_new_comparator(void* op,const mcpwm_comparator_config_t*,void** out){int i=plant::comparators++;plant::require(i<6,"comparator overflow");plant::comparator_op[i]=plant::id(op,3);*out=plant::handle(i);return ESP_OK;}
-int mcpwm_comparator_set_compare_value(void* h,uint32_t v){plant::comparator_value[plant::id(h,6)]=int(v);return ESP_OK;}
+int mcpwm_comparator_set_compare_value(void* h,uint32_t v){
+    // A compare value moves only with the timer halted: no pulse can be cut or stretched by it.
+    plant::require(!plant::running,"compare value written with the timer running");
+    plant::require(v>=1 && v<=3,"unmodeled compare value");
+    plant::comparator_value[plant::id(h,6)]=int(v);return ESP_OK;}
 int mcpwm_new_generator(void* op,const mcpwm_generator_config_t* c,void** out){int i=plant::generators++;plant::require(i<6&&c->gen_gpio_num==10+i,"generator wiring");plant::generator_op[i]=plant::id(op,3);plant::generator_pin[i]=c->gen_gpio_num;*out=plant::handle(i);return ESP_OK;}
 int mcpwm_generator_set_action_on_compare_event(void* g,mcpwm_gen_compare_event_action_t action){int i=plant::id(g,6),c=plant::id(action.comparator,6);plant::require(action.direction==MCPWM_TIMER_DIRECTION_UP&&plant::comparator_op[c]==plant::generator_op[i],"compare routing");if(action.action==MCPWM_GEN_ACTION_HIGH){plant::require(plant::comparator_value[c]==1,"unmodeled rising compare");plant::high_comparator[i]=c;}else{plant::require(action.action==MCPWM_GEN_ACTION_LOW&&plant::comparator_value[c]==3,"unmodeled falling compare");plant::low_comparator[i]=c;}return ESP_OK;}
 int mcpwm_timer_enable(void*){return ESP_OK;}

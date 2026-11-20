@@ -1,4 +1,4 @@
-"""tools/r14_probe.py on a fake port (rev 11 build 4): no serial module, no port, no board.
+"""tools/r14_probe.py on a fake port (rev 11 build 4 and 5): no serial module, no port, no board.
 
 The fake board answers with the firmware's line shapes (main/R14Probe.cpp, main/R14Commission.cpp) and
 keeps the states the tool depends on: hold, stream open, test running. With R14_PROBE_PARSER set (ctest
@@ -454,6 +454,456 @@ class Tool(unittest.TestCase):
         done = subprocess.run([parser, "--parse"], input="\n".join(bad) + "\n", capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 1)
         self.assertTrue(all(line.startswith("0 ") for line in done.stdout.splitlines()))
+
+
+class MotionBoard:
+    """The console of a rev 11 build 5 board for the drive-facing sequences: the request kinds and line
+    shapes of main/R14Commission.cpp, and the rules the tool depends on (width only in phase OFF at 0
+    counts after the engine has run once; the pose window clamps the stroke; a stop keeps the counts)."""
+
+    SIGN = (1, -1, 1, -1, 1, -1)
+
+    def __init__(self, build=5, state=0):
+        self.build, self.state = build, state
+        self.out = bytearray()
+        self.seen = []
+        self.reason = "BOOT"
+        self.token = self.arm_id = 0
+        self.ref = 0
+        self.mask = 1
+        self.pos = [0] * 6
+        self.width = 2
+        self.ran = False              # the engine has run since boot
+        self.window = self.rate = 0
+        self.poses = 0
+        self.rate_max = 250000
+        self.hold = 0
+        self.narrow = [0] * 6         # pulses of 1 us per arm
+        self.wide = [0] * 6
+        self.short = {}               # stroke number (from 1) -> pulses the window clamp falls short on arm 0
+        self.fault_at = 0             # stroke number that ends in a fault instead of moving
+        self.strokes = 0
+        self.inexact = False
+        self.open = 0
+        self.burst = None             # [n, reps, polls left]
+        self.b = {"n": 0, "sym": 0, "reps": 0, "done": 0, "last": 0, "bad": 0, "alt": 0, "dir": 1, "book": 0}
+        self.bad_run = 0              # burst run (from 1) whose second burst counts one pulse short
+        self.runs = 0
+        self.stuck = False            # a burst run that never ends
+        self.keeps = 0
+        self.width_stuck = False
+
+    def write(self, data):
+        for frame in bytes(data).split(b"\0"):
+            if frame:
+                payload = probe.decode(frame)
+                assert payload[0] == 2, "command channel"
+                self.command(payload[1:].decode())
+        return len(data)
+
+    def read(self, n):
+        chunk = bytes(self.out[:n])
+        del self.out[:n]
+        return chunk
+
+    def close(self):
+        pass
+
+    def say(self, text):
+        self.out += probe.encode(bytes([4]) + text.encode()) + b"\0"
+
+    def answer(self, ok, kind):
+        self.say(f"COM:{'ACCEPT' if ok else 'REJECT'} kind={kind} token={self.token} arm_id={self.arm_id}")
+
+    def command(self, c):
+        self.seen.append(c)
+        w = c.split()
+        if c == "COM:BUILD?":
+            return self.say(f"BUILD:rev=11 build={self.build}")
+        if c == "COM:STATUS":
+            g = 1000 if self.poses >= 3 else 300 * self.poses
+            return self.say(f"COM:state={self.state} ready=1 ref={self.ref} token={self.token} arm_id={self.arm_id} pos={self.pos[0]} "
+                            f"target={self.pos[0]} pad={self.pos[0]} reason={self.reason} eng={2 if self.poses >= 3 else 1} g={g} away=0 exact=1")
+        if c == "COM:PRB?":
+            return self.say(f"PRB:hold={self.hold} open=0 busy=0 test=none")
+        if c == "COM:RATEMAX?":
+            return self.say(f"RATEMAX:cur={self.rate_max} hard=250000 min=2000 tune_rate={self.rate}")
+        if c == "COM:AXES?":
+            text = ",".join(str(v) for v in self.pos)
+            unc = "3,0,0,0,0,0" if self.inexact else "0,0,0,0,0,0"
+            return self.say(f"AXES:phase={self.state} ref={self.ref} away={int(self.state == 9)} exact={int(not self.inexact)} "
+                            f"pos={text} tgt={text} stop={text} unc={unc}")
+        if w[0] == "COM:IK?":
+            z = int(w[3])
+            counts = [self.SIGN[i] * z * 2 // 5 for i in range(6)]      # 0.4 pulses per um: past 1439 from 4 mm
+            return self.say("IK:" + " ".join(f"c{i}={v}" for i, v in enumerate(counts)) + " lim=0 us=40")
+        if c == "COM:WIDTH?":
+            return self.say(f"WIDTH:us={self.width}")
+        if w[0] == "COM:WIDTH":
+            ok = self.state == 0 and not any(self.pos) and self.ran and not self.hold and not self.width_stuck
+            if ok:
+                self.width = int(w[1])
+            self.say(f"WIDTH:us={self.width}")
+            return self.answer(ok, 16)
+        if c == "COM:STOP":
+            if self.state == 7:
+                self.state, self.reason = 9, "STOP_OR_EXTERNAL_HELD"
+            elif self.state in (4, 10):
+                self.state, self.reason, self.ref, self.burst = 6, "STOP_OR_EXTERNAL_FAULT", 0, None
+            return self.say("COM:STOP requested; pulse inhibit asserted")
+        if c == "COM:BURST?":
+            if self.burst and not self.stuck:
+                self.burst[2] -= 1
+                self.b["done"] = min(self.b["reps"], self.b["done"] + 1 + self.b["reps"] // 3)
+                if self.bad_run == self.runs and self.b["done"] >= 2:
+                    self.b.update(done=1, last=self.b["n"] - 1, bad=1)
+                    self.state, self.reason, self.ref, self.burst = 6, "BURST_COUNT_MISMATCH", 0, None
+                    self.say(f"BURST:FAULT reason=BURST_COUNT_MISMATCH rep=2 want={self.b['n']} counted={self.b['n'] - 1} sent=1 read=1 booked=0")
+                elif self.burst[2] <= 0:
+                    self.b.update(done=self.b["reps"], last=self.b["n"] * self.b["dir"])
+                    self.state, self.reason, self.burst = 0, "BURST_DONE_DISARMED", None
+            b = self.b
+            return self.say(f"BURST:open={self.open} state={self.state} stage=0 n={b['n']} sym={b['sym']} reps={b['reps']} done={b['done']} "
+                            f"last={b['last']} bad={b['bad']} alt={b['alt']} dir={b['dir']} book={b['book']} n_max=200 reps_max=10000 "
+                            f"sym_max=40 avg_max=50000 reason={self.reason}")
+        if c == "COM:BURST OPEN":
+            ok = self.state == 0 and not self.hold
+            self.open = self.open or int(ok)
+            return self.answer(ok, 17)
+        if w[0] == "COM:BURST":
+            token, arm_id, n, reps, period, sym = (int(v) for v in w[1:7])
+            alt = len(w) > 7 and w[7] == "1"
+            if not probe.burst_bounds(n, reps, period, sym, alt) or len(w) > 8:
+                return self.say("COM:ERR invalid command or bounds")
+            ok = (self.state == 4 and self.open and token == self.token and arm_id == self.arm_id and self.mask == 1 and
+                  not any(self.pos))
+            if ok:
+                self.runs += 1
+                self.state, self.reason = 10, "BURST_500K_AXIS0"
+                self.b.update(n=n, sym=sym, reps=reps, done=0, last=0, bad=0, alt=int(alt), dir=-1 if alt and reps % 2 == 0 else 1)
+                self.burst = [n, reps, 3]
+            return self.answer(ok, 18)
+        if w[0] == "COM:TUNE":
+            ok = self.state in (0, 9) and len(w) == 16 and int(w[1]) <= self.rate_max
+            if ok:
+                self.rate, self.window = int(w[1]), int(w[2])
+            return self.answer(ok, 7)
+        if w[0] == "COM:REF":
+            ok = self.state in (0, 6, 9) and not self.hold
+            if ok:
+                self.token, self.mask = int(w[1]), int(w[2]) if len(w) > 2 else 1
+                self.state, self.ref, self.pos, self.reason = 0, 1, [0] * 6, "MANUAL_RELATIVE_REFERENCE"
+            return self.answer(ok, 1)
+        if w[0] == "COM:ARM":
+            ok = self.state == 0 and self.ref and int(w[1]) == self.token and not any(self.pos)
+            if ok:
+                self.arm_id += 1
+                self.state, self.reason, self.ran, self.poses = 4, "ARMED", True, 0
+            return self.answer(ok, 2)
+        if w[0] == "COM:KEEP":
+            self.keeps += 1
+            return self.answer(self.state in (4, 7, 10) and int(w[2]) == self.arm_id, 3)
+        if w[0] == "COM:DISARM":
+            ok = self.state == 4 and int(w[2]) == self.arm_id
+            if ok:
+                self.state, self.reason = 0, "DISARMED_REFERENCE_KEPT"
+            return self.answer(ok, 6)
+        if w[0] == "COM:POSE":
+            if self.state not in (4, 7) or int(w[2]) != self.arm_id:
+                return self.answer(False, 8)
+            self.state, self.reason = 7, "TRACKING_POSE_IK"
+            self.poses += 1
+            z = int(w[6])
+            if self.poses > 3 and z and not any(self.pos):
+                self.strokes += 1
+                if self.fault_at == self.strokes:
+                    self.state, self.reason, self.ref = 6, "TRACK_PAD_MISMATCH", 0
+                    return
+                for i in range(6):
+                    if self.mask >> i & 1:
+                        want = max(-self.window, min(self.window, self.SIGN[i] * z * 2 // 5))
+                        if i == 0:
+                            want -= self.short.get(self.strokes, 0) * (1 if want > 0 else -1)
+                        self.pos[i] = want
+                        (self.narrow if self.width == 1 else self.wide)[i] += abs(want)
+            return
+        return self.say("COM:ERR invalid command or bounds")
+
+
+def move(board, sequences, **kw):
+    clock = Clock()
+    link = probe.Link(board, clock.now, clock.sleep)
+    kw.setdefault("dwell", 0.05)
+    return probe.execute_motion(link, sequences, 77, poll=0.01, **kw)
+
+
+def words(board, first):
+    return [c for c in board.seen if c.split()[0] == first]
+
+
+class Width(unittest.TestCase):
+    def test_out_narrow_back_wide(self):
+        board = MotionBoard()
+        result = move(board, ["width"])
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual(board.seen[:3], ["COM:BUILD?", "COM:STATUS", "COM:PRB?"])
+        strokes = result["steps"]
+        self.assertEqual([(s["us"], s["rate"]) for s in strokes],
+                         [(1, 50000), (2, 50000), (1, 100000), (2, 100000), (1, 200000), (2, 200000)])
+        self.assertTrue(all(s["ok"] and s["test"] == "STROKE" for s in strokes))
+        # Every arm: 1389 out and 1389 back per rate; out all narrow, back all wide.
+        self.assertEqual(board.narrow, [3 * probe.STROKE] * 6)
+        self.assertEqual(board.wide, [3 * probe.STROKE] * 6)
+        self.assertEqual(strokes[0]["axes"]["pos"], [1389, -1389, 1389, -1389, 1389, -1389])
+        self.assertEqual(strokes[1]["axes"]["pos"], [-1389, 1389, -1389, 1389, -1389, 1389])
+        self.assertEqual(result["width"]["narrow_pulses_per_arm"], 3 * probe.STROKE)
+        self.assertEqual((result["width"]["cycles"], result["width"]["away"], result["width"]["z_um"]), (3, False, 4000))
+        # The order of one leg, and the tune the plant test of the firmware uses for this profile.
+        self.assertEqual(words(board, "COM:TUNE"), [probe.tune_line(r) for r in (50000, 50000, 100000, 100000, 200000, 200000)])
+        self.assertEqual(probe.tune_line(200000), "COM:TUNE 200000 1389 0 707 0 2 0 0 0 0 500 500 200 50000 20000")
+        chain = [c.split()[0] + (" " + c.split()[1] if c.startswith("COM:WIDTH ") else "") for c in board.seen
+                 if c.split()[0] in ("COM:REF", "COM:WIDTH", "COM:TUNE", "COM:ARM", "COM:STOP", "COM:DISARM")]
+        # Since boot the engine has not run: the first width change needs one arm and disarm at the reference.
+        self.assertEqual(chain[:12], ["COM:REF", "COM:WIDTH 1", "COM:ARM", "COM:DISARM", "COM:WIDTH 1", "COM:TUNE", "COM:ARM", "COM:STOP",
+                                      "COM:REF", "COM:WIDTH 2", "COM:TUNE", "COM:ARM"])
+        self.assertEqual(chain.count("COM:DISARM"), 1)
+        self.assertEqual(chain[-2:], ["COM:STOP", "COM:REF"])
+        self.assertEqual(len(words(board, "COM:REF")), 7)
+        self.assertEqual((board.state, board.width, board.ref, board.pos), (0, 2, 1, [0] * 6))
+        self.assertEqual(result["end"], {"state": "0", "reason": "MANUAL_RELATIVE_REFERENCE", "ref": "1", "width_us": "2"})
+        # The stream: the home pose until the stage follows, then the step in one pose.
+        poses = words(board, "COM:POSE")
+        self.assertTrue(poses[0].endswith(" 20 0 0 0 0 0 0") and any(c.endswith(" 20 0 0 4000 0 0 0") for c in poses)
+                        and any(c.endswith(" 20 0 0 -4000 0 0 0") for c in poses))
+        json.dumps(result)
+
+    def test_mask_and_cycles(self):
+        board = MotionBoard()
+        result = move(board, ["width"], rates=(50000,), cycles=4, mask=0b100001)
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual(board.narrow, [4 * 1389, 0, 0, 0, 0, 4 * 1389])
+        self.assertEqual(len(result["steps"]), 8)
+        self.assertTrue(all(c == "COM:REF 77 33" for c in words(board, "COM:REF")))
+
+    def test_old_firmware_and_state(self):
+        board = MotionBoard(build=4)
+        result = move(board, ["width", "burst"])
+        self.assertIn("build 4", result["error"])
+        self.assertEqual(board.seen, ["COM:BUILD?"])
+        for state in (4, 6, 7, 9, 10):
+            board = MotionBoard(state=state)
+            result = move(board, ["width"])
+            self.assertIn("phase OFF", result["error"])
+            self.assertEqual(board.seen, ["COM:BUILD?", "COM:STATUS"], "nothing is sent to a board that is not idle")
+        board = MotionBoard()
+        board.hold = 1
+        result = move(board, ["burst"])
+        self.assertIn("probe hold", result["error"])
+        self.assertEqual(board.seen, ["COM:BUILD?", "COM:STATUS", "COM:PRB?"])
+
+    def test_rate_limit_is_not_raised(self):
+        board = MotionBoard()
+        board.rate_max = 100000
+        result = move(board, ["width"])
+        self.assertIn("COM:RATEMAX", result["error"])
+        self.assertFalse(result["pass"])
+        self.assertEqual(words(board, "COM:REF") + words(board, "COM:RATEMAX") + words(board, "COM:ARM"), [])
+
+    def test_stroke_short_on_the_way_out(self):
+        board = MotionBoard()
+        board.short = {1: 1}
+        result = move(board, ["width"])
+        self.assertFalse(result["pass"])
+        self.assertIn("stroke", result["error"])
+        self.assertIn("COM:STOP", board.seen)
+        self.assertEqual(len(result["steps"]), 1)
+        # The board still shows where the arms are: nothing hidden. The width is left at 1 us and that is said.
+        self.assertFalse(result["width"]["away"])
+        self.assertEqual(board.pos[0], 1388)
+        self.assertEqual(result["end"]["width_us"], "1")
+        self.assertTrue(any("COM:WIDTH 2" in r for r in result["release"]))
+
+    def test_failure_on_the_way_back_reports_the_hidden_offset(self):
+        board = MotionBoard()
+        board.fault_at = 2
+        result = move(board, ["width"])
+        self.assertFalse(result["pass"])
+        self.assertEqual([s["ok"] for s in result["steps"]], [True, False])
+        self.assertTrue(result["width"]["away"])
+        self.assertEqual(result["width"]["away_counts"], [1389, -1389, 1389, -1389, 1389, -1389])
+        self.assertTrue(any("from home" in r for r in result["release"]))
+        self.assertEqual(result["end"]["state"], "6")
+
+    def test_stop_counts_must_be_exact(self):
+        board = MotionBoard()
+        board.inexact = True
+        result = move(board, ["width"])
+        self.assertFalse(result["pass"])
+        self.assertIn("stop counts", result["error"])
+
+    def test_width_refused_twice(self):
+        board = MotionBoard()
+        board.width_stuck = True
+        result = move(board, ["width"])
+        self.assertIn("COM:WIDTH 1: rejected", result["error"])
+        self.assertEqual(words(board, "COM:POSE"), [], "no stroke without the width asked for")
+        self.assertEqual(len(words(board, "COM:WIDTH")), 2)
+
+    def test_pose_refused(self):
+        board = MotionBoard()
+        original = board.command
+
+        def command(c):
+            if c.startswith("COM:POSE ") and len(words(board, "COM:POSE")) >= 2:
+                board.seen.append(c)
+                return board.answer(False, 8)
+            original(c)
+
+        board.command = command
+        result = move(board, ["width"])
+        self.assertFalse(result["pass"])
+        self.assertIn("pose refused", result["error"])
+        self.assertIn("COM:STOP", board.seen)
+
+
+class Burst(unittest.TestCase):
+    def test_run(self):
+        board = MotionBoard()
+        result = move(board, ["burst"], burst=(100, 100, 20, 10, False), burst_runs=3)
+        self.assertTrue(result["pass"], result["error"])
+        self.assertLess(board.seen.index("COM:BURST?"), board.seen.index("COM:BURST OPEN"))
+        self.assertEqual(board.seen.count("COM:BURST OPEN"), 1)
+        self.assertEqual(words(board, "COM:REF"), ["COM:REF 77 1"])
+        runs = [c for c in board.seen if c.startswith("COM:BURST 77 ")]
+        self.assertEqual(runs, [f"COM:BURST 77 {i} 100 100 20 10" for i in (1, 2, 3)])
+        self.assertEqual(result["burst"], {"n": 100, "reps": 100, "period_ms": 20, "sym": 10, "alt": 0, "runs": 3, "bursts": 300,
+                                           "pulses": 30000})
+        self.assertTrue(all(s["ok"] and s["result"]["done"] == "100" for s in result["steps"]))
+        self.assertGreaterEqual(board.keeps, 9, "the lease is kept while a run is in hand")
+        self.assertEqual((board.state, board.ref), (0, 1))
+        self.assertNotIn("COM:STOP", board.seen)
+        self.assertEqual([c for c in board.seen if c.startswith("COM:WIDTH")], ["COM:WIDTH?"], "the burst sequence leaves the engine width alone")
+
+    def test_open_once(self):
+        board = MotionBoard()
+        board.open = 1
+        result = move(board, ["burst"], burst=(200, 1000, 9, 40, True))
+        self.assertTrue(result["pass"], result["error"])
+        self.assertNotIn("COM:BURST OPEN", board.seen)
+        self.assertIn("COM:BURST 77 1 200 1000 9 40 1", board.seen)
+
+    def test_miscount_ends_the_run(self):
+        board = MotionBoard()
+        board.bad_run = 2
+        result = move(board, ["burst"], burst_runs=3)
+        self.assertFalse(result["pass"])
+        self.assertEqual([s["ok"] for s in result["steps"]], [True, False], "no run after the one that miscounted")
+        bad = result["steps"][1]
+        self.assertEqual((bad["fault"]["counted"], bad["fault"]["want"], bad["fault"]["booked"]), ("99", "100", "0"))
+        self.assertTrue(bad["line"].startswith("BURST:FAULT"))
+        self.assertIn("BURST_COUNT_MISMATCH", result["error"])
+        self.assertEqual(result["burst"] if "burst" in result else None, None)
+        self.assertEqual(result["end"]["state"], "6")
+
+    def test_run_that_does_not_end_is_stopped(self):
+        board = MotionBoard()
+        board.stuck = True
+        result = move(board, ["burst"], burst=(100, 3, 20, 10, False))
+        self.assertIn("did not end", result["error"])
+        self.assertIn("COM:STOP", board.seen)
+        self.assertEqual(board.state, 6)
+
+    def test_bounds_are_the_firmware_bounds(self):
+        ok = [(100, 3, 20, 10, False), (200, 4, 9, 40, True), (2, 1, 1, 1, False), (200, 50, 9, 40, False), (200, 10000, 9, 40, True),
+              (100, 3, 5, 10, False), (100, 100, 20, 10, False), (100, 101, 20, 10, True)]
+        bad = [(201, 1, 20, 3, False), (0, 1, 20, 1, False), (-5, 1, 20, 1, False), (100, 0, 20, 10, False), (100, 10001, 20, 10, True),
+               (100, 3, 20, 7, False), (100, 3, 20, 100, False), (100, 3, 20, 41, False), (100, 3, 20, 0, False), (1, 1, 20, 1, False),
+               (200, 3, 8, 40, False), (100, 3, 4, 10, False), (100, 3, 0, 10, False), (100, 3, 10001, 10, False), (100, 101, 20, 10, False)]
+        # The same rows as tests/test_r14_commission_model.cpp (Model::burst_bounds).
+        self.assertTrue(all(probe.burst_bounds(*row) for row in ok))
+        self.assertFalse(any(probe.burst_bounds(*row) for row in bad))
+        board = MotionBoard()
+        result = move(board, ["burst"], burst=(100, 3, 4, 10, False))
+        self.assertIn("outside the firmware bounds", result["error"])
+        self.assertEqual(words(board, "COM:REF") + words(board, "COM:ARM"), [])
+
+    def test_both_sequences(self):
+        board = MotionBoard()
+        result = move(board, ["width", "burst"], rates=(50000,))
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual([s["test"] for s in result["steps"]], ["STROKE", "STROKE", "BURST"])
+        self.assertEqual(board.width, 2)
+
+
+class MotionConsent(unittest.TestCase):
+    def quiet(self, argv):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()) as text, contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                code = probe.main(argv)
+            except SystemExit as stop:
+                code = ("exit", stop.code)
+        return code, text.getvalue(), out.getvalue()
+
+    def test_no_port_without_consent(self):
+        saved = probe.open_port
+        opened = []
+        probe.open_port = lambda name: opened.append(name)
+        try:
+            for argv in (["--port", "FAKE", "--out", "x.json", "--seq", "width"],
+                         ["--port", "FAKE", "--out", "x.json", "--seq", "burst"],
+                         ["--port", "FAKE", "--out", "x.json", "--seq", "width", "--seq", "gate", "--motion-ok"],
+                         ["--port", "FAKE", "--out", "x.json", "--seq", "burst", "--motion-ok", "--burst", "100", "3", "4", "10"],
+                         ["--port", "FAKE", "--out", "x.json", "--seq", "width", "--motion-ok", "--rates", "300000"],
+                         ["--port", "FAKE", "--out", "x.json", "--seq", "width", "--motion-ok", "--mask", "64"]):
+                code, text, _ = self.quiet(argv)
+                self.assertEqual(code, ("exit", 2), argv)
+        finally:
+            probe.open_port = saved
+        self.assertEqual(opened, [])
+
+    def test_list_opens_nothing(self):
+        code, _, out = self.quiet(["--seq", "width", "--seq", "burst", "--list"])
+        self.assertEqual(code, 0)
+        self.assertIn("COM:TUNE 200000 1389", out)
+        self.assertIn("COM:BURST <token> <arm> 100 100 20 10", out)
+
+    def test_pad_probe_runner_refuses_motion(self):
+        board = Board()
+        for name in ("width", "burst"):
+            with self.assertRaises(probe.ProbeError):
+                run(board, [name])
+        self.assertEqual(board.seen, [])
+
+    def test_main_runs_the_burst(self):
+        board = MotionBoard()
+        clock = Clock()
+        saved = probe.open_port, probe.Link
+        try:
+            probe.open_port = lambda name: board
+            probe.Link = lambda port: saved[1](port, clock.now, clock.sleep)
+            with tempfile.TemporaryDirectory() as folder:
+                out = os.path.join(folder, "burst.json")
+                code, _, text = self.quiet(["--port", "FAKE", "--out", out, "--seq", "burst", "--motion-ok", "--burst", "100", "50", "20", "10"])
+                with open(out, encoding="utf-8") as f:
+                    doc = json.load(f)
+        finally:
+            probe.open_port, probe.Link = saved
+        self.assertEqual(code, 0)
+        self.assertTrue(doc["pass"])
+        self.assertEqual((doc["burst"]["bursts"], doc["board"]["build"]), (50, 5))
+        self.assertTrue(text.startswith("ok   BURST:open=1 state=0"))
+        token = doc["token"]
+        self.assertTrue(0 < token < 2**31)
+        self.assertIn(f"COM:BURST {token} 1 100 50 20 10", board.seen)
+
+    def test_motion_commands_are_the_ones_sent(self):
+        board = MotionBoard()
+        move(board, ["width", "burst"], rates=(50000,))
+        sent = {c.split()[0] for c in board.seen}
+        listed = {c.split()[0] for c in probe.motion_commands()}
+        self.assertEqual(sent - listed, set())
 
 
 if __name__ == "__main__":

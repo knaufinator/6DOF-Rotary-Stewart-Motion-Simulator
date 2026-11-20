@@ -11,12 +11,17 @@
 // Rev 11 build 3: the working maximum of the pose rate is a setting (COM:RATEMAX, R14RateLimit.h),
 // COM:STATUS is one sample (state, reason, pos, target and pad of one instant, published as a
 // whole), and the pad error of a run is peak-held (COM:PERR?).
+// Rev 11 build 5: the two drive-facing stage-1 probes of the 500 kpps plan, both off until asked
+// for. COM:WIDTH sets the STEP high time of the engine (2 us, or 1 us; RAM only). COM:BURST
+// sends 500 kHz bursts on STEP0 from an RMT channel (R14Burst.h), counted by the pad counter
+// and booked only when the count is exact; the way back is the engine's.
 #include "R14Commission.h"
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
 #include "R14RateLimit.h"
 #include "R14Probe.h"
+#include "R14Burst.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "debug_uart.h"
@@ -41,6 +46,21 @@ using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
     uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; };
 std::atomic<const R14CommissionOps*> ops{nullptr};
+// Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
+// (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
+// added to the engine's axis-0 count and target wherever this file reads them and taken off
+// wherever it sets a target. ops is this wrapped table; raw_ops is the caller's. book0 is 0
+// unless a burst run is in hand, and then the table is the caller's in effect. Written by the
+// poll task only, with axis 0 at rest; zeroed with the engine's count (reference, end of a run).
+const R14CommissionOps* raw_ops=nullptr;
+R14CommissionOps booked_ops;
+std::atomic<int32_t> book0{0};
+int32_t booked_position(int i){const int32_t v=raw_ops->position(i);return i?v:v+book0.load();}
+int32_t booked_target(int i){const int32_t v=raw_ops->target(i);return i?v:v+book0.load();}
+bool booked_set_axis0(int32_t v){return raw_ops->set_axis0(v-book0.load());}
+bool booked_set_target(int i,int32_t v){return raw_ops->set_target(i,i?v:v-book0.load());}
+void booked_reset_axis0(){raw_ops->reset_axis0();book0.store(0);}
+void booked_reset_axis(int i){raw_ops->reset_axis(i);if(!i)book0.store(0);}
 std::atomic<bool> abort_requested{false}, ready{false};
 // COM:PRB ENTER granted (phase OFF, engine stopped): the stage-1 probes may run and every
 // other request is refused until COM:PRB EXIT. Off at boot; nothing else sets it.
@@ -75,6 +95,8 @@ struct StatusPub {
     uint32_t token=0,arm_id=0; int32_t pos=0,target=0,pad=0,goal=0,span=0,perr=0; int mask=1;
     int phase=Model::OFF; bool ref=false,away=false,exact=false;
     const char* reason="BOOT_LOCKED"; int64_t us=0; PadPeak peak;
+    // Burst diagnostic (COM:BURST?): the run in hand or the last one.
+    struct Burst { int32_t n=0,last=0,dir=1,book=0; uint32_t reps=0,done=0,bad=0,sym=0; int stage=0; bool alt=false; } burst;
 } status_pub;
 portMUX_TYPE status_lock=portMUX_INITIALIZER_UNLOCKED;
 // inputs() reads the engine count and the pad counter of axis 0 under sample_lock, so nothing
@@ -334,6 +356,9 @@ void publish(const Model::Inputs& in) {
     s.goal=model.track_goal;s.span=in.span;s.perr=in.pad_error;s.mask=model.mask;s.reason=model.reason;
     s.phase=model.phase;s.ref=model.referenced;s.away=model.away;s.exact=in.exact && !model.inexact;
     s.us=sample_at;s.peak=pad_peak;
+    s.burst.n=model.burst_n;s.burst.last=model.burst_last;s.burst.dir=model.burst_dir;s.burst.book=book0.load();
+    s.burst.reps=model.burst_reps;s.burst.done=model.burst_done;s.burst.bad=model.burst_bad;s.burst.sym=model.burst_sym;
+    s.burst.stage=model.burst_stage;s.burst.alt=model.burst_alt;
     portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;portEXIT_CRITICAL(&status_lock);
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
@@ -374,6 +399,22 @@ void apply(Model::Action action,bool hard=false) {
     if(acting && abort_requested.load() && model.phase!=Model::OFF && model.phase!=Model::HELD && model.phase!=Model::FAULT) {
         model.fault("STOP_DURING_ACTION");stopped(true);
     }
+}
+// Model::FIRE: one burst on STEP0 from the burst source, with axis 0 at rest at the lead count
+// and the engine idle (its gate low, no target ahead). The pad counter is read before and
+// after; only a count of exactly the pulses sent, in the direction set, is booked. Anything
+// else is a fault that books nothing and reports the count.
+void fire() {
+    const int32_t before=count();
+    const bool sent=before!=INT32_MAX && r14_burst_fire(uint32_t(model.burst_n),model.burst_sym);
+    const int32_t after=count();
+    const bool read=before!=INT32_MAX && after!=INT32_MAX;
+    const int32_t counted=read?after-before:0;
+    if(model.burst_result(counted,sent && read,esp_timer_get_time())==Model::STOP) {
+        stopped(true);
+        serial_printf("BURST:FAULT reason=%s rep=%lu want=%ld counted=%ld sent=%d read=%d booked=0\r\n",model.reason,
+            (unsigned long)(model.burst_done+1),(long)(model.burst_dir*model.burst_n),(long)counted,sent?1:0,read?1:0);
+    } else book0.fetch_add(counted);
 }
 // COM:STOP, ESTOP:FULL or the E-stop monitor; the gate is already closed. Idle, held or
 // faulted there is nothing to stop. Otherwise the model keeps the counts and the
@@ -432,13 +473,16 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     inhibit();
     if(!callbacks || !callbacks->ready())return;
     callbacks->stop();callbacks->clear_targets();
+    raw_ops=callbacks;booked_ops=*callbacks;
+    booked_ops.position=booked_position;booked_ops.target=booked_target;booked_ops.set_axis0=booked_set_axis0;
+    booked_ops.set_target=booked_set_target;booked_ops.reset_axis0=booked_reset_axis0;booked_ops.reset_axis=booked_reset_axis;
     requests=xQueueCreate(8,sizeof(Request));
     if(!requests || !setup_counter())return;
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
     // The saved working maximum of the pose rate, read once; the tune stands under it.
     rate_limit.load(callbacks->setting_get);tune.rate=rate_limit.bound(tune.rate);rate_pub=rate_limit;
-    ops.store(callbacks);ready.store(true);
+    ops.store(&booked_ops);ready.store(true);
 }
 void r14_commission_abort() {
     // Immediate electrical inhibition, regardless of the poll task's scheduling.
@@ -641,6 +685,24 @@ void r14_commission_tick() {
                 tune.rate=rate_limit.bound(tune.rate);
                 serial_printf("RATEMAX:cur=%ld hard=%ld tune_rate=%ld\r\n",(long)rate_limit.cur,(long)r14::PoseTune::kRateCeiling,(long)tune.rate);
             }
+        } else if(r.kind==16) {
+            // COM:WIDTH: the STEP high time of the engine, 2 us (as built) or 1 us. Only
+            // disarmed (phase OFF: gate closed, engine stopped) with all six counts and targets
+            // 0; the engine itself takes it only stopped, with every gate latched LOW for its
+            // counted latch events (never before the first arm since boot). RAM only: a boot
+            // brings 2 us back. The three operators share it: all six motors together.
+            accepted=model.phase==Model::OFF && p->engine_width!=nullptr;
+            for(int i=0;i<6 && accepted;++i)accepted=now_pos[i]==0 && now_tgt[i]==0;
+            if(accepted)accepted=p->engine_width(r.n)==r.n;
+            if(p->engine_width)serial_printf("WIDTH:us=%lu\r\n",(unsigned long)p->engine_width(0));
+        } else if(r.kind==17) {
+            // COM:BURST OPEN: the burst source is made (one RMT transmit channel; it stays for
+            // this boot). Only disarmed: making it re-points STEP0 for a moment.
+            accepted=model.phase==Model::OFF && r14_burst_open();
+        } else if(r.kind==18) {
+            // COM:BURST: a run of 500 kHz bursts on axis 0 (Model::burst). Its first lead step is this tick's action.
+            accepted=r14_burst_ready() && book0.load()==0 &&
+                model.burst(r.token,r.id,r.count,r.n,r.interval,uint32_t(r.op),r.cue_what!=0,now,in);
         }
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
         if((r.kind!=5 && r.kind!=8 && r.kind!=11) || !accepted)
@@ -652,7 +714,11 @@ void r14_commission_tick() {
     // Peak hold of the pad error, on the sample the model judges in this tick.
     hold_peak(in);
     const Model::Action action=model.tick(now,in);
-    apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
+    if(action==Model::FIRE)fire();
+    else apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
+    // A burst run that ended at the reference: the engine is stopped with its own count off by
+    // what was booked. Both are zeroed together, so the next arm starts as after a reference.
+    if(model.phase==Model::OFF && book0.load()!=0 && p->position(0)==0 && p->target(0)==0)p->reset_axis0();
     // An abort that arrived while this tick ran is taken now, not a tick later.
     if(abort_requested.exchange(false)){in=inputs(board,esp_timer_get_time(),model.mask);aborted(in);}
     // A cued run that reaches the arm window or an IK servo limit is ended by the firmware: it
@@ -742,6 +808,52 @@ bool r14_commission_command(const char* command,int source) {
         if(!std::strcmp(command+7," ENTER"))c.kind=14;
         else if(!std::strcmp(command+7," EXIT"))c.kind=15;
         else {r14_probe_command(command+7,probe_hold.load());return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:WIDTH?")) {
+        // Read-only, any phase: the STEP high time in force, us.
+        auto p=ops.load();
+        serial_printf("WIDTH:us=%lu\r\n",(unsigned long)(p && p->engine_width?p->engine_width(0):0));
+        return true;
+    }
+    if(!std::strncmp(command,"COM:WIDTH ",10)) {
+        // COM:WIDTH <1|2>: a request (kind 16), answered WIDTH:us=<in force> and COM:ACCEPT / COM:REJECT.
+        const char* q=command+10;Request c;c.kind=16;
+        if(!unsigned_value(q,c.n) || !ending(q) || (c.n!=1 && c.n!=2)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:BURST?")) {
+        // Read-only, any phase: the burst source, the bounds, and the run in hand or the last
+        // one (one sample of the poll task). last: pad count of the last burst, signed.
+        portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
+        serial_printf("BURST:open=%d state=%d stage=%d n=%ld sym=%lu reps=%lu done=%lu last=%ld bad=%lu alt=%d dir=%ld book=%ld"
+            " n_max=%d reps_max=%d sym_max=%d avg_max=%d reason=%s\r\n",
+            r14_burst_ready()?1:0,c.phase,c.burst.stage,(long)c.burst.n,(unsigned long)c.burst.sym,(unsigned long)c.burst.reps,
+            (unsigned long)c.burst.done,(long)c.burst.last,(unsigned long)c.burst.bad,c.burst.alt?1:0,(long)c.burst.dir,(long)c.burst.book,
+            Model::kBurstMax,Model::kBurstRepsMax,Model::kBurstSymMax,Model::kBurstAvgMax,c.reason);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:BURST OPEN")) {
+        Request c;c.kind=17;
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strncmp(command,"COM:BURST ",10)) {
+        // COM:BURST token arm_id n reps period_ms sym [alt]: reps bursts of n pulses at 500 kHz
+        // (1 us high, 1 us low) on STEP0, one every period_ms, each followed by the way back
+        // on the engine. sym: pulses of one hardware loop pass (n = sym x loop count, 2..1023
+        // passes). alt 1: the direction alternates from repeat to repeat. Bounds:
+        // Model::burst_bounds. A request (kind 18), answered COM:ACCEPT / COM:REJECT.
+        const char* q=command+10;Request c;c.kind=18;c.rx=esp_timer_get_time();
+        uint32_t n=0,sym=0,alt=0;
+        bool ok=unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && unsigned_value(q,n) &&
+            unsigned_value(q,c.n) && unsigned_value(q,c.interval) && unsigned_value(q,sym);
+        if(ok && !ending(q))ok=unsigned_value(q,alt) && alt<=1;
+        ok=ok && ending(q) && n<=uint32_t(Model::kBurstMax) && Model::burst_bounds(int32_t(n),c.n,c.interval,sym,alt!=0);
+        if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        c.count=int(n);c.op=int(sym);c.cue_what=int(alt);
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

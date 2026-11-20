@@ -783,6 +783,11 @@ void setupMotorPins() {
                     if(nvs_open("stewart",NVS_READWRITE,&nvs)!=ESP_OK)return false;
                     const bool ok=nvs_set_i32(nvs,key,value)==ESP_OK && nvs_commit(nvs)==ESP_OK;
                     nvs_close(nvs);return ok;
+                },
+                [](uint32_t us){
+                    auto& engine=SharedMcpwmStepEngine::instance();
+                    if(us)engine.setPulseWidthUs(us);
+                    return engine.pulseWidthUs();
                 }
             };
             r14_commission_init(&commissionOps);

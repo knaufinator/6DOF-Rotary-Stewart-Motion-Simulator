@@ -11,8 +11,10 @@ namespace r14 {
 // FAULT always means the reference is dropped.
 class CommissionModel {
 public:
-    enum Phase { OFF, TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT, ARMED, MOVING, FAULT, TRACKING, PARKING, HELD };
-    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP };
+    enum Phase { OFF, TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT, ARMED, MOVING, FAULT, TRACKING, PARKING, HELD, BURST };
+    // FIRE: the caller sends the burst (burst_n pulses from the burst source, axis 0), reads
+    // the pad counter before and after, and reports through burst_result() in the same tick.
+    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE };
     struct Inputs {
         bool healthy=false, torque=false, pulse=false;
         int32_t position=0, target=0, pad_count=0; // axis 0
@@ -35,6 +37,25 @@ public:
     static constexpr uint64_t kHeartbeatUs=250000, kStepIntervalUs=10000;
     // A park must rest at the reference this long; its deadline is out + in/2 + this extra.
     static constexpr uint64_t kParkSettleUs=50000, kParkExtraUs=2000000;
+    // 500 kHz burst diagnostic (stage 1d of the 500 kpps plan), axis 0 only. One repeat: one
+    // lead step by the engine (it sets DIR), a rest of kBurstLeadUs, the burst of n pulses
+    // from the burst source, a rest of kBurstHoldUs at the booked count, the way back to the
+    // reference by the engine. Per repeat 2n+2 pulses leave the board, so the period bound
+    // keeps the average at or under kBurstAvgMax pulses/s. sym is the number of pulses of one
+    // hardware loop pass: n is sym times a loop count of 2..kBurstLoopsMax. Without alt every
+    // repeat goes the same way and the count of the engine runs away from the booked one by n
+    // per repeat: reps*n stays inside the track window. Integers only.
+    static constexpr int kBurstMax=200, kBurstRepsMax=10000, kBurstSymMax=40, kBurstLoopsMax=1023, kBurstAvgMax=50000;
+    static constexpr uint32_t kBurstPeriodMaxMs=10000;
+    static constexpr uint64_t kBurstLeadUs=2000, kBurstHoldUs=2000, kBurstRepTimeoutUs=500000;
+    enum BurstStage { B_LEAD, B_SETTLE, B_FIRE, B_HOLD, B_RETURN, B_GAP };
+    static bool burst_bounds(int32_t n,uint32_t reps,uint32_t period_ms,uint32_t sym,bool alt) {
+        if(n<1 || n>kBurstMax || reps<1 || reps>uint32_t(kBurstRepsMax) || period_ms<1 || period_ms>kBurstPeriodMaxMs) return false;
+        if(sym<1 || sym>uint32_t(kBurstSymMax) || uint32_t(n)%sym || uint32_t(n)/sym<2 || uint32_t(n)/sym>uint32_t(kBurstLoopsMax)) return false;
+        if(uint64_t(period_ms)*1000*kBurstAvgMax < uint64_t(2*n+2)*1000000) return false;
+        if(!alt && uint64_t(reps)*uint32_t(n)>uint64_t(kTrackWindow-kWindow)) return false;
+        return true;
+    }
     Phase phase=OFF;
     bool referenced=false;
     uint32_t token=0, arm_id=0;
@@ -48,6 +69,13 @@ public:
     uint64_t park_deadline=0, parked_since=0;
     bool torque_seen=false; // torque readback was true at some time under this reference
     uint32_t in_ms=3000, out_ms=3000; // the caller copies the pose-stage ramp times here
+    // Burst diagnostic: the run in hand or the last one. burst_done counts repeats that came
+    // back to the reference; burst_last is the pad count of the last burst (signed), whatever
+    // it was; burst_bad counts bursts whose pad count was not exactly the pulses sent.
+    int32_t burst_n=0, burst_dir=1, burst_last=0;
+    uint32_t burst_reps=0, burst_done=0, burst_bad=0, burst_sym=0;
+    bool burst_alt=false;
+    BurstStage burst_stage=B_LEAD;
 
     // The caller evaluates in.other_axes_zero against the requested mask, then zeroes
     // axis 0, the pad counter and every masked axis. Also the way out of HELD by hand.
@@ -145,7 +173,29 @@ public:
         if(phase==TRACKING && (track_goal!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
         phase=OFF; track_goal=0; away=false; reason="DISARMED_REFERENCE_KEPT"; return true;
     }
-    bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING;}
+    // A run of 500 kHz bursts on axis 0. Only from ARMED on axis 0 alone, at the untouched
+    // reference, at rest, with torque and pulse permission. The first lead step is the STEP
+    // of the next tick. The host heartbeat (keep) must run for the whole of it.
+    bool burst(uint32_t value,uint32_t id,int32_t n,uint32_t reps,uint32_t period_ms,uint32_t sym,bool alt,uint64_t now,const Inputs& in) {
+        if(phase!=ARMED || away || mask!=1 || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
+           !in.other_axes_zero || issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
+        if(!burst_bounds(n,reps,period_ms,sym,alt)) return false;
+        burst_n=n;burst_reps=reps;burst_sym=sym;burst_alt=alt;burst_done=burst_bad=0;burst_last=0;burst_dir=1;
+        burst_period=uint64_t(period_ms)*1000;
+        phase=BURST;last_keep=now;reason="BURST_500K_AXIS0";
+        burst_stage=B_GAP;burst_first=true;burst_start=now;burst_deadline=now+kBurstRepTimeoutUs;return true;
+    }
+    // The pad count of the burst just sent (after minus before; signed by DIR). Exactly the
+    // pulses sent: they are booked (the caller adds counted to its axis-0 count, the model to
+    // issued). Anything else: fault, nothing booked, burst_last keeps the count.
+    Action burst_result(int32_t counted,bool sent,uint64_t now) {
+        if(phase!=BURST || burst_stage!=B_FIRE) return fault("BURST_STATE");
+        burst_last=counted;
+        if(!sent) return fault("BURST_SEND_FAILED");
+        if(counted!=burst_dir*burst_n) {++burst_bad;return fault("BURST_COUNT_MISMATCH");}
+        issued+=counted;burst_stage=B_HOLD;burst_t=now;return NONE;
+    }
+    bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING || phase==BURST;}
     Action fault(const char* why) {
         phase=FAULT;referenced=false;away=false;torque_seen=false;park_kind=0;reason=why;return STOP;
     }
@@ -218,6 +268,44 @@ public:
             if(now>park_deadline) return hold("PARK_TIMEOUT",in);
             return NONE;
         }
+        if(phase==BURST) {
+            // No hold from here: a count may be in flight. Exact counts are asked at every rest.
+            if(!in.torque || !in.pulse) return fault("HARDWARE_PERMISSION_LOST");
+            if(in.target!=issued) return fault("COUNT_OR_TARGET_MISMATCH");
+            if(now>burst_deadline) return fault("BURST_TIMEOUT");
+            const bool rest=in.position==issued && in.pad_count==issued;
+            if(burst_stage==B_LEAD) {
+                if(rest) {burst_stage=B_SETTLE;burst_t=now;}
+            } else if(burst_stage==B_SETTLE) {
+                if(!rest) return fault("BURST_REST_MISMATCH");
+                if(now-burst_t>=kBurstLeadUs) {burst_stage=B_FIRE;return FIRE;}
+            } else if(burst_stage==B_FIRE) {
+                return fault("BURST_STATE"); // the caller owes burst_result() in the tick of FIRE
+            } else if(burst_stage==B_HOLD) {
+                if(!rest) return fault("BURST_BOOK_MISMATCH");
+                if(now-burst_t>=kBurstHoldUs) {issued=0;burst_stage=B_RETURN;burst_home=0;return STEP;}
+            } else if(burst_stage==B_RETURN) {
+                // The engine is on its way back; the pad is judged once its count stands at 0.
+                // The last edge may still be on its way when the count already reads 0: the pad gets
+                // kBurstHoldUs from then.
+                if(in.position==0 && in.pad_count!=0) {
+                    if(!burst_home) burst_home=now+1;
+                    else if(now+1-burst_home>=kBurstHoldUs) return fault("BURST_RETURN_PAD_MISMATCH");
+                } else if(in.position==0) {
+                    ++burst_done;
+                    if(burst_done>=burst_reps) {phase=OFF;reason="BURST_DONE_DISARMED";return STOP;}
+                    burst_stage=B_GAP;
+                }
+            } else {
+                if(!rest) return fault("BURST_REST_MISMATCH");
+                if(burst_first || now-burst_start>=burst_period) {
+                    if(burst_alt && !burst_first) burst_dir=-burst_dir;
+                    burst_first=false;
+                    burst_lead(now);return STEP;
+                }
+            }
+            return NONE;
+        }
         if(away) {
             // Armed at held counts: nothing may have moved since the stop.
             if(in.moved || ((mask&1) && (int64_t(in.pad_count)-in.position>1 || int64_t(in.position)-in.pad_count>1)))
@@ -268,7 +356,12 @@ private:
         const uint64_t out=out_ms>20000?20000:out_ms, in=in_ms>20000?20000:in_ms;
         return out*1000+in*500+kParkExtraUs;
     }
+    void burst_lead(uint64_t now) {
+        issued=burst_dir;burst_stage=B_LEAD;burst_start=now;burst_deadline=now+burst_period+kBurstRepTimeoutUs;
+    }
     uint64_t entered=0,last_keep=0,next_step=0,deadline=0;
+    uint64_t burst_period=0,burst_start=0,burst_deadline=0,burst_t=0,burst_home=0;
     int direction=1;
+    bool burst_first=false;
 };
 }

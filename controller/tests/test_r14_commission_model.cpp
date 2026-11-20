@@ -326,5 +326,107 @@ int main(){try{
  {Fixture f;f.ref();f.estop();
   require(f.m.tick(f.now,f.in)==M::NONE && f.m.referenced,"E-stop while idle dropped the reference");
   f.release();f.arm();}
- std::printf("PASS axis-0 commissioning model: %d checks; finite counts, direction, caps, stale commands, health faults, timeouts, streamed-target tracking, IK pose mode, parking, held stops and re-arm\n",checks);return 0;
+ // ---- 500 kHz burst on axis 0 (stage 1d): bounds, refusals, booking only of an exact count
+ require(M::burst_bounds(100,3,20,10,false) && M::burst_bounds(200,4,9,40,true) && M::burst_bounds(2,1,1,1,false) &&
+         M::burst_bounds(200,50,9,40,false) && M::burst_bounds(200,10000,9,40,true),"burst bounds refused a legal run");
+ require(!M::burst_bounds(201,1,20,3,false) && !M::burst_bounds(0,1,20,1,false) && !M::burst_bounds(-5,1,20,1,false) &&
+         !M::burst_bounds(100,0,20,10,false) && !M::burst_bounds(100,10001,20,10,true),"burst count or repeat bound");
+ require(!M::burst_bounds(100,3,20,7,false) && !M::burst_bounds(100,3,20,100,false) && !M::burst_bounds(100,3,20,41,false) &&
+         !M::burst_bounds(100,3,20,0,false) && !M::burst_bounds(1,1,20,1,false),"burst loop pass bound");
+ // Average rate: (2n + 2) pulses per period (lead, burst, way back) at most 50000 per second.
+ require(!M::burst_bounds(200,3,8,40,false) && M::burst_bounds(200,3,9,40,false) && !M::burst_bounds(100,3,4,10,false) &&
+         M::burst_bounds(100,3,5,10,false) && !M::burst_bounds(100,3,0,10,false) && !M::burst_bounds(100,3,10001,10,false),"burst average rate bound");
+ // One way only, the lead steps add up: reps * n stays inside the window.
+ require(!M::burst_bounds(100,101,20,10,false) && M::burst_bounds(100,100,20,10,false) && M::burst_bounds(100,101,20,10,true),"burst walk bound");
+ {struct Burst:Fixture {
+   // Engine and pad follow the count of the model, as the glue and the hardware do.
+   void follow(){in.position=in.target=in.pad_count=in.span=m.issued;}
+   M::Action step(uint64_t us=500){now+=us;if(now%50000<us)m.keep(123,m.arm_id,now);return m.tick(now,in);}
+   void up(){require(m.reference(123,now,in,1),"axis-0 reference");arm();}
+   // Runs to the FIRE of the next burst; returns false when the run ended first.
+   bool to_fire(){
+    for(int i=0;i<100000;++i){const M::Action a=step();
+     if(a==M::FIRE)return true;
+     if(a==M::STEP)follow();
+     else if(a==M::STOP)return false;
+     else require(a==M::NONE,"unexpected action in a burst run");}
+    throw std::runtime_error("burst run stuck");}
+  };
+  // Refusals: every armed condition.
+  {Burst f;require(!f.m.burst(123,1,100,3,20,10,false,f.now,f.in),"burst at boot");
+   f.ref();require(!f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in),"burst disarmed");
+   f.arm();const uint32_t id=f.m.arm_id;
+   require(!f.m.burst(124,id,100,3,20,10,false,f.now,f.in) && !f.m.burst(123,id+1,100,3,20,10,false,f.now,f.in),"burst wrong token or arm");
+   require(!f.m.burst(123,id,201,3,20,40,false,f.now,f.in) && !f.m.burst(123,id,100,3,4,10,false,f.now,f.in),"burst out of bounds");
+   for(int k=0;k<8;++k){M::Inputs in=f.in;
+    if(k==0)in.healthy=false;if(k==1)in.torque=false;if(k==2)in.pulse=false;if(k==3)in.other_axes_zero=false;
+    if(k==4)in.position=1;if(k==5)in.target=1;if(k==6)in.pad_count=1;if(k==7)in.span=1;
+    require(!f.m.burst(123,id,100,3,20,10,false,f.now,in) && f.m.phase==M::ARMED,"burst admitted with a condition missing");}
+   require(f.m.burst(123,id,100,3,20,10,false,f.now,f.in) && f.m.phase==M::BURST && f.m.active(),"burst refused armed at the reference");
+   require(!f.m.burst(123,id,100,3,20,10,false,f.now,f.in) && !f.m.move(123,id,1,f.now,f.in) && !f.m.disarm(123,id,f.in) &&
+           !f.m.track(123,id,10,10,f.now,f.in) && !f.m.reference(123,f.now,f.in),"a request taken in a burst run");}
+  // Six axes referenced, or away from the reference: not a burst.
+  {Burst f;require(f.m.reference(123,f.now,f.in,63),"six-axis reference");f.arm();
+   require(!f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in),"burst with six axes referenced");}
+  {Burst f;f.ref();f.arm();f.move(10);f.arm();
+   require(!f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in),"burst away from the reference");}
+  // A run: lead step by the engine, 2 ms of rest, FIRE, exact count booked, 2 ms, way back, next.
+  for(int alt=0;alt<2;++alt){Burst f;f.up();
+   require(f.m.burst(123,f.m.arm_id,100,3,20,10,alt!=0,f.now,f.in),"burst run refused");uint64_t fired=0;
+   for(int rep=0;rep<3;++rep){
+    const int dir=alt && rep==1?-1:1;
+    require(f.to_fire(),"run ended before its bursts");
+    require(f.m.issued==dir && f.m.burst_dir==dir && f.m.burst_stage==M::B_FIRE,"lead step or direction of a burst");
+    require(rep==0 || f.now-fired>=20000,"bursts closer than the period");fired=f.now;
+    require(f.m.burst_result(100*dir,true,f.now)==M::NONE && f.m.issued==101*dir && f.m.burst_last==100*dir,"exact burst not booked");
+    f.follow();const uint64_t t1=f.now;
+    M::Action a=M::NONE;while((a=f.step())==M::NONE);
+    require(a==M::STEP && f.m.issued==0 && f.now-t1>=M::kBurstHoldUs,"way back not ordered after the hold");
+    f.in.target=0;require(f.step()==M::NONE && f.m.burst_done==uint32_t(rep),"repeat counted before the engine was back");
+    f.in.position=0;f.in.span=0;require(f.step()==M::NONE && f.m.burst_done==uint32_t(rep),"repeat counted with the pad not back");
+    f.in.pad_count=0;a=f.step();
+    require(f.m.burst_done==uint32_t(rep+1) && a==(rep==2?M::STOP:M::NONE),"repeat not counted at rest at the reference");}
+   require(f.m.phase==M::OFF && f.m.referenced && f.m.burst_bad==0 && !std::strcmp(f.m.reason,"BURST_DONE_DISARMED"),"run did not end disarmed with its reference");
+   f.in.pulse=false;f.arm();f.move(5);}
+  // A count that is not exactly n: nothing booked, fault, reference gone.
+  for(int k=0;k<4;++k){Burst f;f.up();
+   require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in) && f.to_fire(),"burst fault setup");
+   const int32_t counted=k==0?99:k==1?101:k==2?-100:100;
+   require(f.m.burst_result(counted,k!=3,f.now)==M::STOP && f.m.phase==M::FAULT && !f.m.referenced && f.m.issued==1 &&
+           f.m.burst_last==counted && f.m.burst_bad==(k==3?0u:1u) && f.m.burst_done==0,"a wrong burst count was booked");
+   require(!std::strcmp(f.m.reason,k==3?"BURST_SEND_FAILED":"BURST_COUNT_MISMATCH"),"burst fault reason");
+   require(!f.m.arm(123,f.now,f.in),"arm after a burst fault without a reference");}
+  // burst_result outside its moment is a fault, and so is a FIRE left unanswered.
+  {Burst f;f.up();require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in),"setup");
+   require(f.m.burst_result(100,true,f.now)==M::STOP && !std::strcmp(f.m.reason,"BURST_STATE"),"burst result with no burst sent");}
+  {Burst f;f.ref();f.arm();require(f.m.burst_result(100,true,f.now)==M::STOP && f.m.phase==M::FAULT,"burst result while armed");}
+  {Burst f;f.up();require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in) && f.to_fire(),"setup");
+   require(f.step()==M::STOP && !std::strcmp(f.m.reason,"BURST_STATE"),"an unanswered FIRE went on");}
+  // Faults of the run: 0 no lead step, 1 torque, 2 gate, 3 target moved, 4 rest lost in the
+  // settle, 5 booked count not on the pad, 6 pad not back, 7 host silent, 8 health.
+  for(int k=0;k<9;++k){Burst f;f.up();
+   require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in),"setup");
+   const char* why="";M::Action a=M::NONE;
+   if(k==0){require(f.step()==M::STEP,"lead step");f.in.target=1;
+    for(int i=0;i<2000 && a==M::NONE;++i)a=f.step();why="BURST_TIMEOUT";}
+   else if(k==1 || k==2 || k==3 || k==7 || k==8){require(f.step()==M::STEP,"lead step");f.follow();
+    if(k==1)f.in.torque=false;if(k==2)f.in.pulse=false;if(k==3)f.in.target=5;if(k==8)f.in.healthy=false;
+    if(k==7){f.now+=M::kHeartbeatUs+1;a=f.m.tick(f.now,f.in);}else a=f.step();
+    why=k==3?"COUNT_OR_TARGET_MISMATCH":k==7?"HOST_HEARTBEAT_LOST":k==8?"INPUT_OR_OTHER_AXIS_FAULT":"HARDWARE_PERMISSION_LOST";}
+   else if(k==4){require(f.step()==M::STEP,"lead step");f.follow();require(f.step()==M::NONE && f.m.burst_stage==M::B_SETTLE,"settle");
+    f.in.pad_count=2;a=f.step();why="BURST_REST_MISMATCH";}
+   else if(k==5){require(f.to_fire() && f.m.burst_result(100,true,f.now)==M::NONE,"booking");
+    f.in.position=f.in.target=101;f.in.pad_count=100;a=f.step();why="BURST_BOOK_MISMATCH";}
+   else {require(f.to_fire() && f.m.burst_result(100,true,f.now)==M::NONE,"booking");f.follow();
+    while((a=f.step())==M::NONE);require(a==M::STEP,"way back");
+    f.in.position=f.in.target=f.in.span=0;f.in.pad_count=1;a=M::NONE;
+    for(int i=0;i<20 && a==M::NONE;++i)a=f.step();why="BURST_RETURN_PAD_MISMATCH";}
+   require(a==M::STOP && f.m.phase==M::FAULT && !f.m.referenced && !std::strcmp(f.m.reason,why),why);}
+  // The E-stop in a burst run is a fault, never a held stop: a count may be in flight.
+  {Burst f;f.up();require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in) && f.step()==M::STEP,"setup");f.follow();
+   f.estop();require(f.step()==M::STOP && f.m.phase==M::FAULT,"E-stop in a burst run held the counts");}
+  {Burst f;f.up();require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in) && f.step()==M::STEP,"setup");f.follow();
+   require(f.m.abort(f.in)==M::STOP && f.m.phase==M::FAULT && !std::strcmp(f.m.reason,"STOP_OR_EXTERNAL_FAULT"),"COM:STOP in a burst run held the counts");}
+ }
+ std::printf("PASS axis-0 commissioning model: %d checks; finite counts, direction, caps, stale commands, health faults, timeouts, streamed-target tracking, IK pose mode, parking, held stops, re-arm and the 500 kHz burst booking\n",checks);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

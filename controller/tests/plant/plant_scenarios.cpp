@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace {
 using plant::require;
@@ -312,6 +313,55 @@ void scenario(const std::string& name) {
         require(edges()==before,"stop/resume replayed a discarded target");
         for(int i=0;i<6;++i)engine.setTarget(i,engine.getPosition(i)+5);
         plant::run_us(100);stop_clean();agree();
+    } else if(name=="pulse_width") {
+        // Stage 1a of the 500 kpps plan: the falling-edge compare as a run-time value, 2 us
+        // (default) or 1 us. Booking is the same with either; the change is taken only with
+        // the engine stopped and drained, never while it runs or after a stop timing fault.
+        const auto move=[&](int32_t to,uint64_t width,const char* what) {
+            uint64_t narrow[6],rises[6];
+            for(int i=0;i<6;++i){narrow[i]=plant::axes[i].narrow_pulses;rises[i]=plant::axes[i].rising_edges;}
+            const int32_t from=engine.getPosition(0);
+            for(int i=0;i<6;++i)require(engine.setTarget(i,(i%2)?-to:to),"width move target rejected");
+            const uint64_t n=uint64_t(std::abs(to-from));
+            plant::run_us(4*n+1000);
+            for(int i=0;i<6;++i) {
+                const auto& a=plant::axes[i];
+                require(a.rising_edges-rises[i]==n,std::string(what)+": pulse count");
+                require(a.last_width==width,std::string(what)+": pulse width on the pin");
+                require(a.narrow_pulses-narrow[i]==(width==240?n:0),std::string(what)+": count of 1 us pulses");
+            }
+        };
+        require(engine.pulseWidthUs()==2,"default width is not 2 us");
+        require(!engine.setPulseWidthUs(1) && engine.pulseWidthUs()==2,"width changed before the engine ever ran");
+        require(engine.start(),"engine start failed");run_until_locked();
+        require(plant::pulse_width_cycles()==480,"modeled default width");
+        require(!engine.setPulseWidthUs(1) && !engine.setPulseWidthUs(2),"width change accepted with the engine running");
+        move(137,480,"default");
+        require(!engine.setPulseWidthUs(1),"width change accepted with the engine running after a move");
+        stop_clean();agree();
+        for(uint32_t bad:{0u,3u,4u,480u})require(!engine.setPulseWidthUs(bad),"width outside 1 us / 2 us accepted");
+        require(engine.pulseWidthUs()==2 && plant::pulse_width_cycles()==480,"a refused width changed the compare");
+        // Out narrow.
+        require(engine.setPulseWidthUs(1) && engine.pulseWidthUs()==1 && plant::pulse_width_cycles()==240,"1 us refused when stopped and drained");
+        engine.resume();run_until_locked();
+        move(137+1389,240,"narrow out");
+        stop_clean();agree();
+        // Back wide.
+        require(engine.setPulseWidthUs(2) && engine.pulseWidthUs()==2 && plant::pulse_width_cycles()==480,"2 us refused when stopped and drained");
+        engine.resume();run_until_locked();
+        move(137,480,"wide back");
+        stop_clean();agree();
+        // Narrow both ways, then the default again: the count stays exact.
+        require(engine.setPulseWidthUs(1),"1 us refused the second time");
+        engine.resume();run_until_locked();move(-200,240,"narrow reverse");move(0,240,"narrow home");
+        stop_clean();agree();
+        for(int i=0;i<6;++i)require(plant::axes[i].physical==0 && engine.getPosition(i)==0,"width round trips lost travel");
+        // A stop that did not drain: the gates' history is not known, the width stays.
+        engine.resume();run_until_locked();
+        plant::independent_inhibit(true);plant::mask_irq(true);engine.stop();
+        require(engine.stopTimingFault(),"masked stop did not latch the timing fault");
+        require(!engine.setPulseWidthUs(2) && engine.pulseWidthUs()==1,"width change accepted after a stop timing fault");
+        return;
     } else seek(name);
 }
 }

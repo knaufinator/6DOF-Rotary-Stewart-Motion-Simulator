@@ -48,9 +48,13 @@ struct R14CommissionOps {
     // asks for one only between runs. Null: nothing is kept (COM:RATEMAX SAVE is refused).
     bool (*setting_get)(const char* key,int32_t* value);
     bool (*setting_set)(const char* key,int32_t value);
+    // STEP high time of the engine in us (COM:WIDTH). 0 reads it; 1 or 2 asks for it
+    // (SharedMcpwmStepEngine::setPulseWidthUs: only stopped, every gate latched LOW for the
+    // counted latch events). Returns the width in force afterwards. Null: COM:WIDTH is refused.
+    uint32_t (*engine_width)(uint32_t us);
 };
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
-constexpr int kR14CommissionBuild=4;
+constexpr int kR14CommissionBuild=5;
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 bool r14_commission_command(const char*,int);

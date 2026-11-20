@@ -149,6 +149,7 @@ const R14CommissionOps ops_table={
         // As the firmware's store: no flash write with the engine running.
         if(store_fails || engine.isRunning())return false;
         store[key]=value;++store_writes;return true;},
+    [](uint32_t us){if(us)engine.setPulseWidthUs(us);return engine.pulseWidthUs();},
 };
 
 // ── Rate watch: STEP edges of each axis per 500 us tick ───────────────────────────────
@@ -156,6 +157,8 @@ struct Watch {
     uint64_t edges[6]={},at=0,total[6]={};
     int worst=0;       // most edges of one axis in one regular tick
     int limit=0;       // tighter per-tick bound a scenario may set for a stretch (0 = rate cap only)
+    bool burst=false;  // axis 0 is in a burst run: its edges are not bound by the pose rate
+    int rate=0;        // pose rate of the tune in force when it is not kRate (0 = kRate)
 } watch;
 void watch_reset(){for(int i=0;i<6;++i)watch.edges[i]=plant::axes[i].rising_edges;watch.at=now_us();}
 void watch_tick() {
@@ -164,10 +167,10 @@ void watch_tick() {
         const uint64_t d=plant::axes[i].rising_edges-watch.edges[i];
         watch.edges[i]+=d;watch.total[i]+=d;
         // The stage issues at most rate * elapsed per tick; the engine may carry a step over.
-        const uint64_t cap=uint64_t(kRate)*dt/1000000+2;
-        if(d>cap)throw std::runtime_error("step burst above the rate cap: axis "+std::to_string(i)+" "+std::to_string(d)+
+        const uint64_t cap=uint64_t(watch.rate?watch.rate:kRate)*dt/1000000+2;
+        if(d>cap && !(watch.burst && i==0))throw std::runtime_error("step burst above the rate cap: axis "+std::to_string(i)+" "+std::to_string(d)+
             " edges in "+std::to_string(dt)+" us");
-        if(dt<=600) {
+        if(dt<=600 && !(watch.burst && i==0)) {
             if(int(d)>watch.worst)watch.worst=int(d);
             if(watch.limit && int(d)>watch.limit)throw std::runtime_error("step burst above the ramp bound: axis "+
                 std::to_string(i)+" "+std::to_string(d)+" edges in one tick, bound "+std::to_string(watch.limit));
@@ -1033,7 +1036,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==4,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==5,"build query");
     // Armed: a run is active, nothing of it changes.
     require(phase()==Model::ARMED,"not armed");
     require(rejected("COM:RATEMAX 100000",13),"working maximum changed while armed");
@@ -1161,6 +1164,231 @@ void rate_max_default() {
 bool probe_open=false,probe_busy=false;int probe_aborts=0,probe_starts=0;bool probe_hold_seen=false;
 // ENTER only in phase OFF; under the hold every other request is refused and nothing moves;
 // EXIT only with the probe idle; afterwards everything is as before.
+// ── Rev 11 build 5: COM:WIDTH and COM:BURST ───────────────────────────────────────────
+int burst_opens=0,burst_fires=0,burst_fail_at=0,burst_skew_at=0,burst_skew=0;
+uint32_t burst_fire_n=0,burst_fire_sym=0;
+bool burst_is_open=false,burst_open_fails=false,burst_fire_phase=false;
+Fields width(){return query("COM:WIDTH?","WIDTH:");}
+Fields burst_status(){return query("COM:BURST?","BURST:");}
+// COM:WIDTH: only disarmed with every count 0, never before the engine has run; both widths
+// drive a pose run with the counts exact.
+void width_cmd() {
+    store.clear();
+    after_init=[]{
+        // Boot: 2 us, and no change before the first arm (no gate has been latched LOW yet).
+        require(num(width(),"us")==2,"width at boot");
+        require(rejected("COM:WIDTH 1",16) && num(width(),"us")==2,"width changed on an engine that never ran");
+    };
+    bring_up();
+    require(after_init==nullptr,"boot check not run");
+    expect_err("COM:WIDTH");expect_err("COM:WIDTH 0");expect_err("COM:WIDTH 3");expect_err("COM:WIDTH 1 2");expect_err("COM:WIDTH -1");
+    // Armed: refused.
+    require(phase()==Model::ARMED && rejected("COM:WIDTH 1",16) && num(width(),"us")==2,"width changed while armed");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    // Under the probe hold: refused.
+    require(request("COM:PRB ENTER",14) && rejected("COM:WIDTH 1",16) && request("COM:PRB EXIT",15),"width changed under the probe hold");
+    // Disarmed at the reference: taken, and the answer names the width in force.
+    size_t mark=lines.size();
+    require(request("COM:WIDTH 1",16),"width refused disarmed at the reference");
+    bool told=false;for(size_t i=mark;i<lines.size();++i)if(lines[i]=="WIDTH:us=1")told=true;
+    require(told && num(width(),"us")==1 && plant::pulse_width_cycles()==240,"1 us not in force");
+    at_home(true);
+    arm();
+    const uint64_t narrow0=plant::axes[0].narrow_pulses,edges0=plant::axes[0].rising_edges;
+    stream_sine(60);wait_run(1500,nullptr,true);stream_sine(60);
+    require(plant::axes[0].rising_edges>edges0+100,"no motion in the narrow run");
+    require(plant::axes[0].narrow_pulses-narrow0==plant::axes[0].rising_edges-edges0,"a pulse of the narrow run was not 1 us");
+    counts_agree(true);
+    // At a held stop (counts away from 0): refused.
+    command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD && rejected("COM:WIDTH 2",16) && num(width(),"us")==1,"width changed at a held stop");
+    // A new reference where the arms stand: the counts are 0 again and the width goes back.
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference at the held counts");
+    require(request("COM:WIDTH 2",16) && num(width(),"us")==2 && plant::pulse_width_cycles()==480,"2 us not back in force");
+    arm();
+    const uint64_t narrow1=plant::axes[0].narrow_pulses,edges1=plant::axes[0].rising_edges;
+    wave_t=0;stream_sine(60);wait_run(1500,nullptr,true);stream_sine(60);
+    require(plant::axes[0].rising_edges>edges1+100 && plant::axes[0].narrow_pulses==narrow1,"a pulse of the wide run was 1 us");
+    command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD,"held stop");
+    for(int i=0;i<6;++i)require(plant::axes[i].physical==plant::axes[i].pin_steps,"a step did not reach the drive");
+}
+// The host profile of stage 1a as tools/r14_probe.py makes it ("out narrow, back wide"), on all six
+// arms at 50k, 100k and 200k: reference, COM:WIDTH 1, a pose step into the window (1389 pulses,
+// 2 deg), COM:STOP, reference at the far end, COM:WIDTH 2, the step back, COM:STOP, reference.
+void width_profile() {
+    store.clear();
+    bring_up(200000);
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    const long stroke=1389;
+    // The heave the tool would choose: the first whole millimetre past the stroke on every arm, both ways.
+    long z=0;int sign[6]={};
+    for(long mm=1;mm<=50 && !z;++mm) {
+        const Fields up=query(("COM:IK? 0 0 "+std::to_string(mm*1000)+" 0 0 0").c_str(),"IK:"),down=query(("COM:IK? 0 0 "+std::to_string(-mm*1000)+" 0 0 0").c_str(),"IK:");
+        bool all=num(up,"lim")==0 && num(down,"lim")==0;
+        for(int i=0;i<6;++i) {
+            const std::string key="c"+std::to_string(i);
+            const long c=num(up,key.c_str()),d=num(down,key.c_str());
+            all=all && std::labs(c)>=stroke+50 && std::labs(d)>=stroke+50 && (c>0)!=(d>0);
+            sign[i]=c>0?1:-1;
+        }
+        if(all)z=mm*1000;
+    }
+    require(z>0,"no heave takes every arm past the stroke");
+    int64_t base[6];for(int i=0;i<6;++i)base[i]=plant::axes[i].physical;
+    for(int rate:{50000,100000,200000}) {
+        for(int leg=0;leg<2;++leg) {
+            require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference where the arms stand: "+reason());
+            require(request(leg?"COM:WIDTH 2":"COM:WIDTH 1",16) && num(width(),"us")==(leg?2:1),"width of the leg refused");
+            require(request("COM:TUNE "+std::to_string(rate)+" 1389 0 707 0 2 0 0 0 0 500 500 200 50000 20000",7),"tune of the profile refused");watch.rate=rate;
+            arm();
+            const float home[6]={0,0,0,0,0,0},far[6]={0,0,float(leg?-z:z)/1000.0f,0,0,0};
+            stream(home,40);
+            const Fields s=status();
+            require(num(s,"state")==Model::TRACKING && num(s,"eng")==2 && num(s,"g")==1000,"stage not following after the ramp-in");
+            uint64_t edges[6],narrow[6];int64_t before[6];
+            for(int i=0;i<6;++i){edges[i]=plant::axes[i].rising_edges;narrow[i]=plant::axes[i].narrow_pulses;before[i]=plant::axes[i].physical;}
+            stream(far,25);
+            command("COM:STOP");run_ms(20);
+            const Fields a=axes();
+            const std::vector<long> pos=list(a,"pos"),tgt=list(a,"tgt"),unc=list(a,"unc");
+            require(num(a,"phase")==Model::HELD && num(a,"exact")==1,"stop of a stroke not held exact: "+reason());
+            for(int i=0;i<6;++i) {
+                const long want=(leg?-1:1)*sign[i]*stroke;
+                require(pos[i]==want && tgt[i]==want && unc[i]==0,"stroke end, axis "+std::to_string(i)+": "+std::to_string(pos[i]));
+                require(plant::axes[i].rising_edges-edges[i]==uint64_t(stroke),"pulses of a stroke, axis "+std::to_string(i));
+                require(plant::axes[i].narrow_pulses-narrow[i]==(leg?0u:uint64_t(stroke)),"width of the pulses of a stroke, axis "+std::to_string(i));
+                require(std::llabs(plant::axes[i].physical-before[i])==stroke,"drive travel of a stroke, axis "+std::to_string(i));
+            }
+        }
+        for(int i=0;i<6;++i)require(plant::axes[i].physical==base[i],"out narrow and back wide did not end at home, axis "+std::to_string(i));
+    }
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1) && num(width(),"us")==2,"reference at home");
+    arm();
+    require(request("COM:DISARM "+ids(),6),"disarm");
+}
+// Keeps the lease while a burst run is in hand. -> the largest count COM:STATUS showed at rest
+// with pos == target == pad (the booked count of a burst).
+long burst_wait(int end_phase,uint64_t timeout_ms,bool lease=true) {
+    long top=0;
+    for(uint64_t t=0;t<timeout_ms;++t) {
+        const Fields s=status();
+        const long pos=num(s,"pos");
+        if(pos==num(s,"target") && pos==num(s,"pad") && std::labs(pos)>std::labs(top))top=pos;
+        if(num(s,"state")==end_phase)return top;
+        require(num(s,"state")==Model::BURST,"left the burst run: "+reason());
+        if(lease && t%50==0)keep();
+        run_ms(1);
+    }
+    throw std::runtime_error("burst run did not end: "+reason());
+}
+// Axis 0 alone, armed at the reference, with the burst source open.
+void burst_up() {
+    store.clear();burst_opens=burst_fires=burst_fail_at=burst_skew_at=burst_skew=0;burst_is_open=burst_open_fails=false;
+    bring_up();
+    const std::string run=" 100 3 20 10";
+    // Six axes referenced: not a burst. Source not open: not a burst.
+    require(rejected("COM:BURST OPEN",17) && burst_opens==0,"burst source made while armed");
+    require(rejected("COM:BURST "+ids()+run,18),"burst with the source closed");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(rejected("COM:BURST "+ids()+run,18),"burst while disarmed");
+    burst_open_fails=true;
+    require(rejected("COM:BURST OPEN",17) && num(burst_status(),"open")==0,"a failed open reported open");
+    burst_open_fails=false;
+    require(request("COM:BURST OPEN",17) && num(burst_status(),"open")==1,"burst source refused disarmed");
+    arm();
+    require(rejected("COM:BURST "+ids()+run,18),"burst with six axes referenced");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(request("COM:REF "+std::to_string(kToken)+" 1",1),"axis-0 reference");
+    arm();
+    watch.burst=true;
+}
+uint64_t edges0(){return plant::axes[0].rising_edges;}
+void burst_run() {
+    burst_up();
+    const Fields b=burst_status();
+    require(num(b,"n_max")==200 && num(b,"reps_max")==10000 && num(b,"avg_max")==50000 && num(b,"book")==0,"burst bounds");
+    // Grammar and bounds: refused before anything is queued.
+    for(const char* bad:{" 201 1 20 3"," 0 1 20 1"," 100 0 20 10"," 100 10001 20 10 1"," 100 3 20 7"," 100 3 20 100"," 100 3 20 41",
+                         " 200 3 8 40"," 100 3 4 10"," 100 101 20 10"," 100 3 20 10 2"," 100 3 20"," 100 3 20 10 1 1"," 100 3 10001 10"," -5 3 20 1"})
+        expect_err("COM:BURST "+ids()+bad);
+    expect_err("COM:BURST 0 1 100 3 20 10");expect_err("COM:BURST");expect_err("COM:BURST OPENX");
+    require(rejected("COM:BURST "+std::to_string(kToken+1)+" "+std::to_string(arm_id)+" 100 3 20 10",18) &&
+            rejected("COM:BURST "+std::to_string(kToken)+" "+std::to_string(arm_id+1)+" 100 3 20 10",18),"burst with a stale token or arm");
+    require(burst_fires==0 && edges0()==0 && phase()==Model::ARMED,"a refused burst did something");
+    // Three bursts of 100 one way: each booked exactly, each followed by the way back.
+    uint64_t narrow=plant::axes[0].narrow_pulses;
+    require(request("COM:BURST "+ids()+" 100 3 20 10",18) && phase()==Model::BURST,"burst refused");
+    require(rejected("COM:DISARM "+ids(),6) && rejected("COM:MOVE "+ids()+" 5",4) && rejected("COM:WIDTH 1",16) &&
+            rejected("COM:PRB ENTER",14) && rejected("COM:BURST "+ids()+" 100 3 20 10",18),"a request taken during a burst run");
+    long top=burst_wait(Model::OFF,2000);
+    Fields s=burst_status();
+    require(top==101,"booked count never stood at lead + n: "+std::to_string(top));
+    require(num(s,"done")==3 && num(s,"bad")==0 && num(s,"last")==100 && num(s,"book")==0 && s["reason"]=="BURST_DONE_DISARMED","burst run result");
+    require(burst_fires==3 && burst_fire_n==100 && burst_fire_sym==10 && burst_fire_phase,"burst source calls");
+    require(edges0()==3*202 && plant::axes[0].narrow_pulses-narrow==300,"pulses of the run: 3 x (1 lead + 100 burst + 101 back), 300 of them 1 us");
+    require(status()["reason"]=="BURST_DONE_DISARMED" && num(status(),"ref")==1,"reference after the run");
+    at_home(true);
+    // Alternating: the second and fourth burst go the other way.
+    arm();
+    narrow=plant::axes[0].narrow_pulses;
+    require(request("COM:BURST "+ids()+" 200 4 9 40 1",18),"alternating burst refused");
+    top=burst_wait(Model::OFF,2000);
+    s=burst_status();
+    require(num(s,"done")==4 && num(s,"bad")==0 && num(s,"last")==-200 && num(s,"dir")==-1 && num(s,"book")==0,"alternating run result");
+    require(burst_fires==7 && burst_fire_sym==40 && plant::axes[0].narrow_pulses-narrow==800 && std::labs(top)==201,"alternating run pulses");
+    at_home(true);
+    // The board is as after any disarm: it arms and moves by the engine.
+    arm();
+    require(request("COM:MOVE "+ids()+" 5",4),"move after a burst run");
+    wait_phase(Model::OFF,1000);
+    require(engine.getPosition(0)==5 && plant::axes[0].pin_steps==5,"move after a burst run: counts");
+    counts_agree(true);
+}
+// A burst whose pad count is not exactly n books nothing and ends the run in a fault.
+void burst_fault() {
+    burst_up();
+    for(int kind=0;kind<5;++kind) {
+        burst_fires=burst_fail_at=burst_skew_at=burst_skew=0;watch.burst=true;
+        if(kind==0){burst_skew_at=2;burst_skew=-1;}        // one pulse short on the second burst
+        else if(kind==1){burst_skew_at=1;burst_skew=1;}    // one too many on the first
+        else if(kind==2)burst_fail_at=2;                   // the source reports a failed send
+        const size_t mark=lines.size();
+        // The silent-host case needs a run longer than the lease.
+        require(request("COM:BURST "+ids()+(kind==3?" 100 100 20 10":" 100 3 20 10"),18),"burst refused");
+        if(kind==3) {
+            // Host silent: the lease runs out, the run faults.
+            burst_wait(Model::FAULT,2000,false);
+            require(reason()=="HOST_HEARTBEAT_LOST","burst run without a heartbeat: "+reason());
+        } else if(kind==4) {
+            run_ms(3);command("COM:STOP");run_ms(20);
+            require(phase()==Model::FAULT && reason()=="STOP_OR_EXTERNAL_FAULT","COM:STOP in a burst run: "+reason());
+        } else {
+            burst_wait(Model::FAULT,2000);
+            Fields s=status(),b=burst_status();
+            const long sent=kind==0?99:kind==1?101:0;
+            require(s["reason"]==(kind==2?"BURST_SEND_FAILED":"BURST_COUNT_MISMATCH") && num(s,"ref")==0,"burst fault reason: "+s["reason"]);
+            // Nothing booked: the count is the lead step alone, the pad shows what really left.
+            require(num(s,"pos")==1 && num(s,"target")==1 && num(s,"pad")==1+sent,"a miscounted burst was booked");
+            require(num(b,"last")==sent && num(b,"bad")==(kind==2?0:1) && num(b,"done")==(kind==1?0:1),"burst fault figures");
+            bool told=false;
+            for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("BURST:FAULT",0)==0) {
+                const Fields f=fields(lines[i]);
+                told=num(f,"counted")==sent && num(f,"want")==100 && num(f,"booked")==0 && num(f,"rep")==(kind==1?1:2);
+            }
+            require(told,"no BURST:FAULT line with the count");
+            require(burst_fires==(kind==1?1:2),"bursts after the fault");
+        }
+        require(!board.pulse && board.pin47==1 && !engine.isRunning() && plant::all_step_low(),"gate or engine on after a burst fault");
+        require(rejected("COM:ARM "+std::to_string(kToken),2),"arm after a burst fault without a reference");
+        // A new reference clears the booking with the counts.
+        require(request("COM:REF "+std::to_string(kToken)+" 1",1) && num(burst_status(),"book")==0 &&
+                num(status(),"pos")==0 && engine.getPosition(0)==0,"reference after a burst fault");
+        watch.burst=false;
+        arm();
+    }
+    require(request("COM:DISARM "+ids(),6),"disarm");
+}
 void probe_hold() {
     store.clear();
     bring_up();
@@ -4295,6 +4523,17 @@ void r14_probe_command(const char* text,bool hold) {
     sent("PRB:START test="+std::to_string(int(c.verb)));
 }
 bool r14_probe_idle(){return !probe_open && !probe_busy;}
+// The burst source as the commissioning side sees it (R14Burst.h): pulses of 1 us / 1 us on
+// the STEP0 pin of the plant, from outside the engine.
+bool r14_burst_open(){++burst_opens;if(burst_open_fails)return false;burst_is_open=true;return true;}
+bool r14_burst_ready(){return burst_is_open;}
+bool r14_burst_fire(uint32_t n,uint32_t sym) {
+    ++burst_fires;burst_fire_n=n;burst_fire_sym=sym;
+    burst_fire_phase=engine.isRunning() && board.pulse;
+    if(burst_fires==burst_fail_at)return false;
+    plant::external_pulses(0,int(n)+(burst_fires==burst_skew_at?burst_skew:0));
+    return true;
+}
 void r14_probe_abort(){++probe_aborts;}
 extern "C" {
 void cobs_send(uint8_t channel,const uint8_t* payload,int length) {
@@ -4406,6 +4645,10 @@ int main(int argc,char** argv) {
         else if(name=="peak_edges")peak_edges();
         else if(name=="status_whole")status_whole();
         else if(name=="probe_hold")probe_hold();
+        else if(name=="width_cmd")width_cmd();
+        else if(name=="width_profile")width_profile();
+        else if(name=="burst_run")burst_run();
+        else if(name=="burst_fault")burst_fault();
         else {std::fprintf(stderr,"unknown scenario\n");return 2;}
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
         uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];

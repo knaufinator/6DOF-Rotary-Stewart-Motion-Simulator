@@ -127,7 +127,7 @@ target_compile_definitions(r14-plant-scenarios PRIVATE SMSE_FRESH_GAP_CYC=400)
 foreach(scenario vectors wrap trajectory locked limits stop_resume stop_phases irq_gap stop_timeout
         seek stall missed_steps hall_closed hall_open_boot hall_early hall_late
         wrong_direction drive_direction physical_limit estop field_loss stale deadline
-        alarm_0 alarm_1 alarm_2 alarm_3 alarm_4 alarm_5 poll_mode)
+        alarm_0 alarm_1 alarm_2 alarm_3 alarm_4 alarm_5 poll_mode pulse_width)
     add_test(NAME plant_${scenario} COMMAND r14-plant-scenarios ${scenario}
         ${CMAKE_CURRENT_BINARY_DIR}/plant-${scenario}.json)
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 15)
@@ -145,6 +145,8 @@ target_link_libraries(r14-plant-commission PRIVATE stewart_math)
 if(MSVC)
     target_compile_options(r14-plant-commission PRIVATE /FI${CMAKE_CURRENT_SOURCE_DIR}/integration/sdk/compat.h)
 endif()
+# Rev 11 build 5: width_cmd (COM:WIDTH), burst_run and burst_fault (COM:BURST: booking of a
+# counted burst, refusals, a miscounted burst books nothing).
 # Rev 11 build 4: probe_hold (COM:PRB ENTER only in phase OFF, every other request refused
 # under the hold, EXIT only with the probe idle).
 # Rev 11 build 3: rate_max_* (COM:RATEMAX and its store), status_snapshot (COM:STATUS is the
@@ -155,7 +157,8 @@ endif()
 foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_pose
         held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop
         rate_max_setting rate_max_default status_snapshot pad_peak
-        rate_max_boot rate_max_held peak_edges status_whole probe_hold)
+        rate_max_boot rate_max_held peak_edges status_whole probe_hold
+        width_cmd width_profile burst_run burst_fault)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()

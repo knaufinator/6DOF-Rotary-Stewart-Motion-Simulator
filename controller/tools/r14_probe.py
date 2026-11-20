@@ -1,7 +1,9 @@
-"""Stage-1 probes of the 500 kpps plan (PLAN-500K.md 1b, 1c) on an R14 board with rev 11 build 4 or later.
+"""Stage-1 probes of the 500 kpps plan (PLAN-500K.md 1a to 1d) on an R14 board with rev 11 build 4 or later.
 
-No motion: the firmware grants the probes only in phase OFF with the engine stopped and drives only the
-module pads IO3, IO45 and IO46, which connect to nothing on the board. This tool takes the hold
+The sequences stream, eof, gate, panic, hang and reset make no motion: the firmware grants them only in
+phase OFF with the engine stopped and drives only the module pads IO3, IO45 and IO46, which connect to
+nothing on the board. The sequences width and burst (rev 11 build 5) MOVE THE DRIVES; see below.
+This tool takes the hold
 (COM:PRB ENTER), runs the tests of the chosen sequences one after the other, and gives the hold back
 (stream closed, COM:PRB EXIT) also when a test fails, times out or the run is interrupted. Every test
 answers with one line "PRB:<TEST> key=value ..."; all of them go into the result file (--out, JSON).
@@ -18,6 +20,22 @@ Sequences:
            1b step 4: the board is brought down on purpose while the stream runs and restarts.
            Never part of another sequence; each needs --reboot-ok.
 
+
+Drive-facing sequences. They move arms, need --motion-ok (the owner at the bench, the arms at the
+reference) and are never mixed with the sequences above in one run:
+  width    1a: "out narrow, back wide". Per rate (--rates, default 50000 100000 200000 pulses/s) and
+           cycle (--cycles): reference, COM:WIDTH 1, a stroke of 1389 pulses (2 deg) out on every arm of
+           --mask as a pose step under COM:TUNE with the window at 1389, a dwell, COM:STOP (held, counts
+           exact), reference at the far end, COM:WIDTH 2, the same stroke back, COM:STOP, reference.
+           The firmware changes the width only in phase OFF with every count 0, hence the reference
+           at the far end: from then on the host alone carries "1389 out", and a run that ends
+           between the two strokes leaves the arms 2 deg from home (result: away=true).
+           The pose rate limit (COM:RATEMAX?) must already allow the rate; this tool does not raise it.
+  burst    1d: COM:BURST OPEN, axis-0 reference, arm, then --burst-runs runs of
+           COM:BURST n reps period_ms sym [alt]: n pulses at 500 kHz on STEP0, counted on the pad,
+           booked only if exactly n, each followed by the way back on the engine. The run ends
+           disarmed with done == reps, or in a fault with the count (BURST:FAULT).
+
 --quick shortens every test (a smoke run of the tool chain, not the acceptance run).
 Exit status: 0 every test ok, 1 a test not ok, 2 the run could not be made.
 """
@@ -29,6 +47,15 @@ import time
 
 TOOL_VERSION = 1
 MIN_BUILD = (11, 4)
+MIN_BUILD_MOTION = (11, 5)           # COM:WIDTH, COM:BURST
+MOTION = ("width", "burst")
+STROKE = 1389                        # 2 deg at 694.4445 pulses/deg
+RATES = (50000, 100000, 200000)
+OFF, ARMED, FAULT, TRACKING, HELD, BURST_RUN = "0", "4", "6", "7", "9", "10"
+# The firmware bounds of a burst run (R14CommissionModel.h burst_bounds).
+BURST_MAX, BURST_REPS_MAX, BURST_SYM_MAX, BURST_LOOPS_MAX, BURST_AVG_MAX, BURST_PERIOD_MAX_MS = 200, 10000, 40, 1023, 50000, 10000
+BURST_WALK_MAX = 10000               # one way only: the lead steps and bursts stay inside the window
+EVENTS = ("BURST:FAULT", "COM:HELD", "COM:REJECT kind=8 ", "COM:REJECT kind=3 ")
 LATCHES = (0, 1, 2, 4, 8)            # immediate, TEZ, TEP, TEA, TEB
 STALLS_MS = (1, 3, 10, 300)
 LEADS_US = (450, 400, 350, 300, 250, 200, 150, 100, 75, 50, 40, 30, 20, 15, 10, 5)   # order of full/none/part in PRB:LEAD
@@ -93,6 +120,7 @@ class Link:
         self.port, self.clock, self.sleep = port, clock, sleep
         self.raw = bytearray()
         self.log = []                 # every line in both directions: [seconds, "tx"|"rx", text]
+        self.events = []              # lines nobody asked for that a run must not miss (EVENTS)
         self.t0 = clock()
 
     def send(self, command):
@@ -119,6 +147,8 @@ class Link:
             for text in data[1:].decode("utf-8", "replace").replace("\r", "").split("\n"):
                 if text:
                     self.log.append([round(self.clock() - self.t0, 4), "rx", text])
+                    if text.startswith(EVENTS):
+                        self.events.append(text)
                     out.append(text)
         return out
 
@@ -345,6 +375,8 @@ class Runner:
 def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None, poll=0.2, reboot_wait=4.0):
     """Runs the sequences; returns the result document. Nothing is sent for a reboot sequence without reboot_ok."""
     for name in sequences:
+        if name in MOTION:
+            raise ProbeError(f"sequence {name} moves the drives: it runs alone (execute_motion), not with the pad probes")
         if name in DOWN and not reboot_ok:
             raise ProbeError(f"sequence {name} restarts the board: give --reboot-ok")
         if name not in DOWN and name not in ("stream", "eof", "gate"):
@@ -377,6 +409,303 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
     result["log"] = link.log
     return result
 
+def burst_bounds(n, reps, period_ms, sym, alt):
+    """The firmware's own bounds of a burst run; the same arithmetic, integers only."""
+    if not (1 <= n <= BURST_MAX and 1 <= reps <= BURST_REPS_MAX and 1 <= period_ms <= BURST_PERIOD_MAX_MS):
+        return False
+    if not (1 <= sym <= BURST_SYM_MAX) or n % sym or not 2 <= n // sym <= BURST_LOOPS_MAX:
+        return False
+    if period_ms * 1000 * BURST_AVG_MAX < (2 * n + 2) * 1000000:
+        return False
+    return bool(alt) or reps * n <= BURST_WALK_MAX
+
+
+def motion_commands(token=7, arm_id=3, mask=63):
+    """One of every command line the drive-facing sequences send (for the tests)."""
+    return ["COM:WIDTH?", "COM:WIDTH 1", "COM:WIDTH 2", "COM:BURST?", "COM:BURST OPEN", f"COM:BURST {token} {arm_id} 100 100 20 10",
+            f"COM:BURST {token} {arm_id} 200 1000 9 40 1", f"COM:REF {token} {mask}", f"COM:ARM {token}", f"COM:KEEP {token} {arm_id}",
+            f"COM:DISARM {token} {arm_id}", tune_line(200000), f"COM:POSE {token} {arm_id} 20 0 0 -9000 0 0 0", "COM:IK? 0 0 9000 0 0 0",
+            "COM:STOP", "COM:STATUS", "COM:AXES?", "COM:RATEMAX?", "COM:BUILD?", "COM:PRB?"]
+
+
+def tune_line(rate):
+    """Pose path as a rate-capped step: no filter, no slew, no lead; window = the stroke; a step of up to
+    50 mm in one pose; shortest ramps; 200 ms of stream silence before the firmware eases home."""
+    return f"COM:TUNE {rate} {STROKE} 0 707 0 2 0 0 0 0 500 500 200 50000 20000"
+
+
+def six(text):
+    return [int(v) for v in text.split(",")]
+
+
+class Mover:
+    """The drive-facing sequences. Every wait keeps the lease (COM:KEEP or the pose stream) alive."""
+
+    POSE_MS = 20
+
+    def __init__(self, link, steps, token, poll=0.02):
+        self.link, self.steps, self.token, self.poll = link, steps, token, poll
+        self.arm_id = 0
+        self.primed = False           # the engine has run once: its gates have latched low since
+        self.summary = None
+        self.away = None              # counts of the arms from home that only this run knows (after the far-end reference)
+        self.sent = False
+
+    # ---- single commands
+    def request(self, command, kind, timeout=3.0):
+        self.sent = True
+        line = self.link.ask(command, (f"COM:ACCEPT kind={kind} ", f"COM:REJECT kind={kind} "), timeout)
+        if not line.startswith("COM:ACCEPT"):
+            raise ProbeError(f"{command}: rejected")
+        return fields(line)
+
+    def status(self):
+        return fields(self.link.ask("COM:STATUS", ("COM:state=",)))
+
+    def axes(self):
+        f = fields(self.link.ask("COM:AXES?", ("AXES:",)))
+        return {"phase": f["phase"], "exact": f["exact"], "pos": six(f["pos"]), "tgt": six(f["tgt"]), "unc": six(f["unc"])}
+
+    def keep(self):
+        self.link.send(f"COM:KEEP {self.token} {self.arm_id}")
+
+    def wait_state(self, wanted, timeout, keep=False):
+        end = self.link.clock() + timeout
+        while True:
+            s = self.status()
+            if s.get("state") == wanted:
+                return s
+            if s.get("state") == FAULT or self.link.clock() >= end:
+                raise ProbeError(f"state {s.get('state')} ({s.get('reason')}), wanted {wanted}")
+            if keep:
+                self.keep()
+            self.link.sleep(self.poll)
+
+    def stop(self):
+        """COM:STOP; never raises."""
+        try:
+            self.link.ask("COM:STOP", ("COM:STOP requested",))
+        except ProbeError:
+            pass
+
+    def arm(self):
+        self.arm_id = int(self.request(f"COM:ARM {self.token}", 2)["arm_id"])
+        self.wait_state(ARMED, 5.0, keep=True)
+        self.primed = True
+
+    def width(self, us):
+        """Sets the STEP high time. The firmware takes it only stopped, at 0 counts, the gates latched low."""
+        if fields(self.link.ask("COM:WIDTH?", ("WIDTH:us=",)))["us"] == str(us):
+            return
+        for attempt in (0, 1):
+            self.sent = True
+            line = self.link.ask(f"COM:WIDTH {us}", ("COM:ACCEPT kind=16 ", "COM:REJECT kind=16 "), 3.0)
+            if line.startswith("COM:ACCEPT"):
+                break
+            if attempt or self.primed:
+                raise ProbeError(f"COM:WIDTH {us}: rejected")
+            # Since boot the engine has not run: no gate has latched low yet. One arm and disarm at the reference.
+            self.arm()
+            self.request(f"COM:DISARM {self.token} {self.arm_id}", 6)
+            self.wait_state(OFF, 3.0)
+        got = fields(self.link.ask("COM:WIDTH?", ("WIDTH:us=",)))["us"]
+        if got != str(us):
+            raise ProbeError(f"width in force {got} us, wanted {us}")
+
+    # ---- 1a
+    def heave(self, mask):
+        """A heave (um) whose IK count is past the stroke on every driven arm, both ways; the sign per arm."""
+        for z in range(1000, 50001, 1000):
+            up = fields(self.link.ask(f"COM:IK? 0 0 {z} 0 0 0", ("IK:",)))
+            down = fields(self.link.ask(f"COM:IK? 0 0 {-z} 0 0 0", ("IK:",)))
+            if up["lim"] != "0" or down["lim"] != "0":
+                break
+            c = [int(up[f"c{i}"]) for i in range(6)]
+            d = [int(down[f"c{i}"]) for i in range(6)]
+            driven = [i for i in range(6) if mask >> i & 1]
+            if all(abs(c[i]) >= STROKE + 50 and abs(d[i]) >= STROKE + 50 and (c[i] > 0) != (d[i] > 0) for i in driven):
+                return z, [(1 if c[i] > 0 else -1) if i in driven else 0 for i in range(6)]
+        raise ProbeError("no heave within 50 mm takes every driven arm past the stroke without an IK limit")
+
+    def stream(self, z, done, timeout, what):
+        """Streams the pose until done(status) is true. A refused pose, a fault or the time ends it."""
+        end = self.link.clock() + timeout
+        mark = len(self.link.events)
+        while True:
+            self.link.send(f"COM:POSE {self.token} {self.arm_id} {self.POSE_MS} 0 0 {z} 0 0 0")
+            s = self.status()
+            if any(e.startswith(("COM:REJECT kind=8", "COM:HELD")) for e in self.link.events[mark:]):
+                raise ProbeError(f"{what}: pose refused or run stopped by the board")
+            if s.get("state") not in (ARMED, TRACKING):
+                raise ProbeError(f"{what}: state {s.get('state')} ({s.get('reason')})")
+            if done(s):
+                return s
+            if self.link.clock() >= end:
+                raise ProbeError(f"{what}: not reached in {timeout:.1f} s")
+            self.link.sleep(self.POSE_MS / 1000.0)
+
+    def stroke(self, us, rate, mask, z, signs, dwell):
+        """Reference where the arms are, set the width, one stroke of STROKE pulses, stop held. The stop counts."""
+        step = {"command": f"stroke us={us} rate={rate} z_um={z}", "t": round(self.link.clock() - self.link.t0, 3), "ok": False,
+                "test": "STROKE", "us": us, "rate": rate}
+        self.steps.append(step)
+        try:
+            self.request(f"COM:REF {self.token} {mask}", 1)
+            self.width(us)
+            self.request(tune_line(rate), 7)
+            self.arm()
+            self.stream(0, lambda s: s.get("state") == TRACKING and s.get("eng") == "2" and s.get("g") == "1000", 4.0, "ramp-in")
+            want = [sign * STROKE for sign in signs] if z > 0 else [-sign * STROKE for sign in signs]
+            t0 = self.link.clock()
+
+            def there(_):
+                a = self.axes()
+                return a["pos"] == want and a["tgt"] == want
+            self.stream(z, there, STROKE / rate + 3.0, "stroke")
+            step["stroke_s"] = round(self.link.clock() - t0, 3)
+            end = self.link.clock() + dwell
+            self.stream(z, lambda _: self.link.clock() >= end, dwell + 2.0, "dwell")
+            self.link.ask("COM:STOP", ("COM:STOP requested",))
+            self.wait_state(HELD, 3.0)
+            a = self.axes()
+            step["axes"] = a
+            if a["pos"] != want or a["tgt"] != want or a["exact"] != "1" or any(a["unc"]):
+                raise ProbeError(f"stop counts {a['pos']} (unc {a['unc']}), wanted exactly {want}")
+            step["ok"] = True
+            return a["pos"]
+        except ProbeError as error:
+            step["error"] = str(error)
+            raise
+        finally:
+            step["seconds"] = round(self.link.clock() - self.link.t0 - step["t"], 3)
+
+    def run_width(self, rates, cycles, mask, dwell):
+        limit = fields(self.link.ask("COM:RATEMAX?", ("RATEMAX:",)))
+        if int(limit["cur"]) < max(rates):
+            raise ProbeError(f"pose rate limit {limit['cur']} is under {max(rates)}: raise it (COM:RATEMAX) or choose --rates")
+        z, signs = self.heave(mask)
+        summary = {"mask": mask, "z_um": z, "signs": signs, "narrow_pulses_per_arm": 0, "cycles": 0}
+        self.summary = summary            # in the result also when the run ends early
+        try:
+            for rate in rates:
+                for _ in range(cycles):
+                    out = self.stroke(1, rate, mask, z, signs, dwell)
+                    self.away = out               # the far-end reference of the way back zeroes the board's counts
+                    back = self.stroke(2, rate, mask, -z, signs, dwell)
+                    if [-v for v in back] != out:
+                        raise ProbeError(f"way back {back} is not the way out {out} reversed")
+                    self.away = None
+                    summary["narrow_pulses_per_arm"] += STROKE
+                    summary["cycles"] += 1
+            # Home again by the counts: the reference is taken there, the width stays at 2 us.
+            self.request(f"COM:REF {self.token} {mask}", 1)
+        finally:
+            summary["away"] = self.away is not None
+            summary["away_counts"] = self.away
+        return summary
+
+    # ---- 1d
+    def burst_status(self):
+        return fields(self.link.ask("COM:BURST?", ("BURST:open=",)))
+
+    def run_burst(self, n, reps, period_ms, sym, alt, runs):
+        if not burst_bounds(n, reps, period_ms, sym, alt):
+            raise ProbeError(f"burst n={n} reps={reps} period_ms={period_ms} sym={sym} alt={int(bool(alt))}: outside the firmware bounds")
+        summary = {"n": n, "reps": reps, "period_ms": period_ms, "sym": sym, "alt": int(bool(alt)), "runs": 0, "bursts": 0, "pulses": 0}
+        if self.burst_status()["open"] != "1":
+            self.request("COM:BURST OPEN", 17)
+        self.request(f"COM:REF {self.token} 1", 1)
+        for _ in range(runs):
+            step = {"command": "", "t": round(self.link.clock() - self.link.t0, 3), "ok": False, "test": "BURST"}
+            self.steps.append(step)
+            mark = len(self.link.events)
+            try:
+                self.arm()
+                step["command"] = f"COM:BURST {self.token} {self.arm_id} {n} {reps} {period_ms} {sym}" + (" 1" if alt else "")
+                self.request(step["command"], 18)
+                end = self.link.clock() + reps * period_ms / 1000.0 * 1.5 + 5.0
+                while True:
+                    self.keep()
+                    b = self.burst_status()
+                    if b["state"] != BURST_RUN:
+                        break
+                    if self.link.clock() >= end:
+                        raise ProbeError("burst run did not end")
+                    self.link.sleep(0.05)
+                step["result"] = b
+                step["line"] = "BURST:" + " ".join(f"{k}={v}" for k, v in b.items())
+                faults = [e for e in self.link.events[mark:] if e.startswith("BURST:FAULT")]
+                if faults:
+                    step["fault"] = fields(faults[-1])
+                    step["line"] = faults[-1]
+                step["ok"] = (b["state"] == OFF and b["reason"] == "BURST_DONE_DISARMED" and int(b["done"]) == reps and
+                              b["bad"] == "0" and b["book"] == "0" and not faults)
+                summary["bursts"] += int(b["done"])
+                summary["pulses"] += int(b["done"]) * n
+                if not step["ok"]:
+                    raise ProbeError(f"burst run ended state={b['state']} reason={b['reason']} done={b['done']} last={b['last']} bad={b['bad']}")
+                summary["runs"] += 1
+            except ProbeError as error:
+                step["error"] = str(error)
+                raise
+            finally:
+                step["seconds"] = round(self.link.clock() - self.link.t0 - step["t"], 3)
+        return summary
+
+
+def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell=0.5, burst=(100, 100, 20, 10, False), burst_runs=1,
+                   poll=0.02):
+    """Runs width and/or burst; returns the result document. The caller has the owner's word (--motion-ok)."""
+    steps = []
+    mover = Mover(link, steps, token, poll)
+    result = {"tool": "r14_probe", "version": TOOL_VERSION, "sequences": list(sequences), "error": None, "release": [],
+              "steps": steps, "pass": False, "token": token}
+    try:
+        try:
+            build = fields(link.ask("COM:BUILD?", ("BUILD:",)))
+            got = (int(build.get("rev", 0)), int(build.get("build", 0)))
+            if got < MIN_BUILD_MOTION:
+                raise ProbeError(f"firmware rev {got[0]} build {got[1]}: width and burst need rev {MIN_BUILD_MOTION[0]} "
+                                 f"build {MIN_BUILD_MOTION[1]}")
+            state = fields(link.ask("COM:STATUS", ("COM:state=",)))
+            if state.get("state") != OFF:
+                raise ProbeError(f"board not in phase OFF (state={state.get('state')}): disarm first; nothing was sent")
+            if fields(link.ask("COM:PRB?", ("PRB:hold=",))).get("hold") != "0":
+                raise ProbeError("the probe hold is taken (COM:PRB EXIT first); nothing was sent")
+            result["board"] = {"rev": got[0], "build": got[1], "status": state}
+            for name in sequences:
+                if name == "width":
+                    result["width"] = mover.run_width(tuple(rates), cycles, mask, dwell)
+                else:
+                    result["burst"] = mover.run_burst(*burst, burst_runs)
+        except ProbeError as error:
+            result["error"] = str(error)
+        except KeyboardInterrupt:
+            result["error"] = "interrupted"
+    finally:
+        if mover.sent:
+            # Whatever happened: the gate closed. A run that ended well is in phase OFF and stays so.
+            try:
+                s = mover.status()
+                if s.get("state") not in (OFF, HELD, FAULT) or result["error"]:
+                    mover.stop()
+                    s = mover.status()
+                result["end"] = {"state": s.get("state"), "reason": s.get("reason"), "ref": s.get("ref")}
+                result["end"]["width_us"] = fields(link.ask("COM:WIDTH?", ("WIDTH:us=",)))["us"]
+                if result["end"]["width_us"] != "2":
+                    result["release"].append("the STEP high time is 1 us: COM:WIDTH 2 (phase OFF, counts 0) before any other motion")
+            except ProbeError as error:
+                mover.stop()
+                result["release"].append(str(error))
+        if mover.summary is not None:
+            result.setdefault("width", mover.summary)
+        if mover.away is not None:
+            result["release"].append(f"the arms are {mover.away} pulses from home and the board's counts do not show it: "
+                                     "bring them home and reference again")
+    result["pass"] = result["error"] is None and not result["release"] and bool(steps) and all(step["ok"] for step in steps)
+    result["log"] = link.log
+    return result
+
 
 def open_port(name):
     import serial      # here: the tests of this tool run without the module and without a port
@@ -392,18 +721,48 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", help="USB console of the board, e.g. COM10")
     ap.add_argument("--out", help="result file (JSON)")
-    ap.add_argument("--seq", action="append", choices=["stream", "eof", "gate", "panic", "hang", "reset"],
+    ap.add_argument("--seq", action="append", choices=["stream", "eof", "gate", "panic", "hang", "reset", "width", "burst"],
                     help="sequence to run; may be given more than once (default: stream gate)")
     ap.add_argument("--quick", action="store_true", help="short tests: a smoke run, not the acceptance run")
     ap.add_argument("--load", type=int, default=3, choices=range(8),
                     help="load mask of the run under load: 1 settings-store writes, 2 console output, "
                          "4 Ethernet traffic made by the operator (recorded only). Default 3")
     ap.add_argument("--reboot-ok", action="store_true", help="allow the sequences that restart the board")
+    ap.add_argument("--motion-ok", action="store_true",
+                    help="allow width and burst: they MOVE THE DRIVES. The owner is at the bench and the arms are at the reference")
+    ap.add_argument("--rates", type=int, nargs="+", default=list(RATES), help="width: pulse rates of the strokes, pulses/s")
+    ap.add_argument("--cycles", type=int, default=1, help="width: out-and-back cycles per rate (1389 narrow pulses per arm each)")
+    ap.add_argument("--mask", type=int, default=63, help="width: axis mask of the driven arms (default all six)")
+    ap.add_argument("--dwell", type=float, default=0.5, help="width: seconds at each end of a stroke")
+    ap.add_argument("--burst", type=int, nargs=4, default=[100, 100, 20, 10], metavar=("N", "REPS", "PERIOD_MS", "SYM"),
+                    help="burst: pulses per burst, bursts per run, period, pulses per hardware loop pass (default 100 100 20 10)")
+    ap.add_argument("--burst-alt", action="store_true", help="burst: the direction alternates from burst to burst")
+    ap.add_argument("--burst-runs", type=int, default=1, help="burst: runs, each armed anew")
     ap.add_argument("--list", action="store_true", help="print the commands of the chosen sequences and exit; no port is opened")
     args = ap.parse_args(argv)
     sequences = args.seq or ["stream", "gate"]
+    moving = [name for name in sequences if name in MOTION]
+    if moving and len(moving) != len(sequences):
+        ap.error("width and burst move the drives: not in one run with the pad probes")
+    if moving and not args.list:
+        if not args.motion_ok:
+            ap.error("width and burst move the drives: give --motion-ok with the owner at the bench")
+        if (not 1 <= args.mask <= 63 or args.cycles < 1 or args.burst_runs < 1 or not 0 <= args.dwell <= 10 or
+                any(not 2000 <= r <= 250000 for r in args.rates)):
+            ap.error("--mask 1..63, --cycles and --burst-runs from 1, --dwell 0..10, --rates 2000..250000")
+        if "burst" in moving and not burst_bounds(*args.burst, args.burst_alt):
+            ap.error("--burst: outside the firmware bounds (n 1..200, sym divides n with 2..1023 passes, average under 50000 pulses/s, "
+                     "reps x n within 10000 unless --burst-alt)")
     if args.list:
-        for name in sequences:
+        for name in moving:
+            if name == "width":
+                for rate in args.rates:
+                    print(f"width   COM:WIDTH 1; {tune_line(rate)}; stroke out; COM:STOP; COM:REF; COM:WIDTH 2; stroke back; COM:STOP; COM:REF")
+            else:
+                n, reps, period, sym = args.burst
+                print(f"burst   COM:BURST OPEN; COM:BURST <token> <arm> {n} {reps} {period} {sym}" + (" 1" if args.burst_alt else "")
+                      + f" x {args.burst_runs}")
+        for name in [] if moving else sequences:
             steps = (sequence_stream(args.quick, args.load) if name == "stream" else sequence_eof(args.quick) if name == "eof"
                      else sequence_gate(args.quick) if name == "gate" else [("COM:PRB STREAM OPEN 0 1000", 10), (DOWN[name], 30)])
             for command, timeout in steps:
@@ -418,7 +777,12 @@ def main(argv=None):
         print(f"port: {error}", file=sys.stderr)
         return 2
     try:
-        result = execute(link, sequences, args.quick, args.load, args.reboot_ok, lambda: open_port(args.port))
+        if moving:
+            import secrets
+            result = execute_motion(link, sequences, secrets.randbelow(2**31 - 1) + 1, args.rates, args.cycles, args.mask, args.dwell,
+                                    (*args.burst, args.burst_alt), args.burst_runs)
+        else:
+            result = execute(link, sequences, args.quick, args.load, args.reboot_ok, lambda: open_port(args.port))
     except ProbeError as error:
         print(error, file=sys.stderr)
         return 2
@@ -431,7 +795,7 @@ def main(argv=None):
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)
     for step in result["steps"]:
-        print(("ok   " if step["ok"] else "FAIL ") + step.get("line", step.get("error", step["command"])))
+        print(("ok   " if step["ok"] else "FAIL ") + step.get("line", step.get("error") or step["command"]))
     for problem in result["release"]:
         print("RELEASE: " + problem, file=sys.stderr)
     if result["error"]:

@@ -1151,6 +1151,14 @@ bool r14_commission_command(const char* command,int source) {
         t.tune.rate=v[0];t.tune.window=v[1];t.tune.lp_hz=float(v[2])*1e-3f;t.tune.lp_q=float(v[3])*1e-3f;
         t.tune.interp=v[4]!=0;t.tune.div=uint32_t(v[5]);t.tune.slew_lin=float(v[6])*1e-3f;t.tune.slew_ang=float(v[7])*1e-6f;
         t.tune.lead=float(v[8])*1e-6f;t.tune.lead_tau=float(v[9])*1e-6f;
+        // The value at an upper bound is that bound exactly: the board's float division and
+        // product may land one step above it, and valid() would refuse the documented maximum.
+        if(v[2]==200000)t.tune.lp_hz=200.0f;
+        if(v[3]==2000)t.tune.lp_q=2.0f;
+        if(v[8]==100000)t.tune.lead=0.1f;
+        if(v[9]==50000)t.tune.lead_tau=0.05f;
+        if(tail>3 && v[13]==50000)t.tune.jump_lin=50.0f;
+        if(tail>4 && v[14]==500000)t.tune.jump_ang=0.5f;
         if(!ok || !ending(q) || v[4]>1 || !t.tune.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         if(xQueueSend(requests,&t,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;

@@ -27,6 +27,7 @@
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
+#include "R14RateLimit.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
@@ -44,6 +45,7 @@
 #include <string>
 #include <vector>
 
+int glue_critical_depth=0;
 namespace {
 using plant::require;
 using Model=r14::CommissionModel;
@@ -77,6 +79,13 @@ bool abort_mid_tick=false;
 // engine refuses, and a count upset on one axis as the firmware reads it.
 bool stale_io=false,not_ready=false,refuse_target=false;
 int spoof_axis=-1;int32_t spoof=0;
+// Build 3: an offset on the pad counter as the firmware reads it; the settings store behind
+// COM:RATEMAX (a map, a switch that makes every write fail); and what the firmware read of
+// axis 0 inside a critical section (the one sample COM:STATUS has to report).
+int32_t pad_spoof=0;
+std::map<std::string,int32_t> store;
+bool store_fails=false;int store_writes=0;
+struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,target=0,pad=0; uint64_t us=0; } crit;
 int torque_clocks=0;
 // Added hooks: a one-shot action inside the next IK of a stage tick, the pulse permission
 // still read as given until a time (a readback that lags), a torque clock that does not
@@ -105,8 +114,8 @@ const R14CommissionOps ops_table={
     [](){stop_pin47=board.pin47;if(in_stop){const auto hook=in_stop;in_stop=nullptr;hook();}engine.stop();},
     [](){engine.emergencyStop();},
     [](){engine.resetPosition(0);},
-    [](int i){return engine.getPosition(i)+(i==spoof_axis?spoof:0);},
-    [](int i){return engine.getTarget(i);},
+    [](int i){const int32_t v=engine.getPosition(i)+(i==spoof_axis?spoof:0);if(!i && glue_critical_depth>0){++crit.pos_reads;crit.pos=v;}return v;},
+    [](int i){const int32_t v=engine.getTarget(i);if(!i && glue_critical_depth>0)crit.target=v;return v;},
     [](int32_t p){return engine.setTarget(0,p);},
     [](int i){engine.resetPosition(i);},
     [](int i,int32_t p){return !refuse_target && engine.setTarget(i,p);},
@@ -120,6 +129,11 @@ const R14CommissionOps ops_table={
     [](uint32_t,uint32_t,uint32_t){return uint32_t(0);},
     [](int i){return engine.getTotalSteps(i);},
     [](float scale[6]){if(no_scales){for(int i=0;i<6;++i)scale[i]=NAN;return;}AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geometry,0.90f);for(int i=0;i<6;++i)scale[i]=sc.scale[i];},
+    [](const char* key,int32_t* value){auto it=store.find(key);if(it==store.end())return false;*value=it->second;return true;},
+    [](const char* key,int32_t value){
+        // As the firmware's store: no flash write with the engine running.
+        if(store_fails || engine.isRunning())return false;
+        store[key]=value;++store_writes;return true;},
 };
 
 // ── Rate watch: STEP edges of each axis per 500 us tick ───────────────────────────────
@@ -972,6 +986,198 @@ void counters(long gaps,long jumps,long rejoins,const std::string& what) {
     const Fields s=status();
     require(num(s,"gaps")==gaps && num(s,"jumps")==jumps && num(s,"rejoins")==rejoins,what+": gaps="+s.at("gaps")+
         " jumps="+s.at("jumps")+" rejoins="+s.at("rejoins")+", expected "+std::to_string(gaps)+" "+std::to_string(jumps)+" "+std::to_string(rejoins));
+}
+// ── Rev 11 build 3 ────────────────────────────────────────────────────────────────────
+long long wide(const Fields& f,const char* key) {
+    auto it=f.find(key);require(it!=f.end(),std::string("field missing: ")+key);
+    return std::strtoll(it->second.c_str(),nullptr,10);
+}
+Fields rate_max(){return query("COM:RATEMAX?","RATEMAX:");}
+std::string tune_at(int rate) {
+    char tune[160];
+    std::snprintf(tune,sizeof(tune),"COM:TUNE %d 7000 0 707 0 2 0 0 0 0 %d %d 100",rate,kEaseMs,kEaseMs);
+    return tune;
+}
+// COM:RATEMAX: the working maximum of the pose rate. Read from the store at boot, changed and
+// saved only between runs, the bound of a COM:TUNE rate, never above the hard limit.
+void rate_max_setting() {
+    const long hard=r14::PoseTune::kRateCeiling,floor=r14::PoseTune::kRateMin;
+    require(hard==250000,"hard limit of this build");
+    // What the store holds at boot: a boot value, a preset, and a preset that is not a rate.
+    store.clear();store["pose_rmax"]=180000;store["pose_rmax3"]=90000;store["pose_rmax2"]=hard+1;
+    bring_up();
+    Fields f=rate_max();
+    require(num(f,"cur")==180000 && num(f,"hard")==hard && num(f,"min")==floor && num(f,"tune_rate")==kRate &&
+            num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
+            num(f,"nvs")==1,"boot value not taken from the store");
+    const Fields b=query("COM:BUILD?","BUILD:");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==3,"build query");
+    // Armed: a run is active, nothing of it changes.
+    require(phase()==Model::ARMED,"not armed");
+    require(rejected("COM:RATEMAX 100000",13),"working maximum changed while armed");
+    require(rejected("COM:RATEMAX SAVE 1",13) && rejected("COM:RATEMAX LOAD 3",13),"save or load taken while armed");
+    stream_sine(10);wait_run(1500,nullptr,true);
+    require(phase()==Model::TRACKING && rejected("COM:RATEMAX 100000",13),"working maximum changed while tracking");
+    require(rejected("COM:RATEMAX LOAD 3",13) && rejected("COM:RATEMAX SAVE",13),"save or load taken while tracking");
+    park_cmd();
+    require(phase()==Model::PARKING && rejected("COM:RATEMAX 100000",13),"working maximum changed while parking");
+    park_wait();
+    require(phase()==Model::OFF,"park did not end: "+reason());
+    f=rate_max();
+    require(num(f,"cur")==180000 && num(f,"p1")==-1 && store_writes==0 && store.size()==3,"a refused request left a trace");
+    at_home(true);
+    // Between runs. Bounds of the parser first: COM:ERR, nothing queued.
+    for(const char* bad:{"COM:RATEMAX 250001","COM:RATEMAX 1999","COM:RATEMAX -1","COM:RATEMAX","COM:RATEMAX 100000 1",
+                         "COM:RATEMAX SAVE 5","COM:RATEMAX SAVE -1","COM:RATEMAX LOAD","COM:RATEMAX LOAD 5","COM:RATEMAX SAVEX",
+                         "COM:RATEMAX 1e5","COM:RATEMAX LOAD 1 1"}) {
+        if(!std::strcmp(bad,"COM:RATEMAX")) {
+            // Not this command at all: the commissioning parser does not take it.
+            const size_t before=lines.size();
+            r14_commission_command(bad,COBS_SRC_SERIAL);
+            require(lines.size()==before || lines.back().rfind("COM:ERR",0)==0,"bare COM:RATEMAX answered");
+            if(lines.size()>before)lines.pop_back();
+        } else expect_err(bad);
+    }
+    require(num(rate_max(),"cur")==180000,"a refused command changed the working maximum");
+    // The tune rate is taken against the working maximum, and comes down with it.
+    require(rejected(tune_at(180001),7),"a tune rate above the working maximum was accepted");
+    require(request(tune_at(180000),7) && num(query("COM:TUNE?","TUNE:"),"rate")==180000,"a tune rate at the working maximum was refused");
+    size_t mark=lines.size();
+    require(request("COM:RATEMAX 100000",13),"working maximum refused between runs");
+    f=fields(last_line("RATEMAX:"));
+    require(lines.size()>mark && num(f,"cur")==100000 && num(f,"hard")==hard && num(f,"tune_rate")==100000,"answer to COM:RATEMAX");
+    f=rate_max();
+    require(num(f,"cur")==100000 && num(f,"tune_rate")==100000 && num(f,"boot")==180000,"working maximum not set");
+    require(num(query("COM:TUNE?","TUNE:"),"rate")==100000,"tune rate not brought under the working maximum");
+    require(store_writes==0,"setting the working maximum wrote the store");
+    // Raising it again leaves the tune where it is.
+    require(request("COM:RATEMAX 250000",13) && num(rate_max(),"cur")==hard && num(query("COM:TUNE?","TUNE:"),"rate")==100000,"raise to the hard limit");
+    require(request(tune_at(int(hard)),7) && num(query("COM:TUNE?","TUNE:"),"rate")==hard,"tune at the hard limit refused");
+    require(request("COM:RATEMAX 2000",13) && num(rate_max(),"cur")==floor && num(query("COM:TUNE?","TUNE:"),"rate")==floor,"floor");
+    // Presets and the boot value.
+    require(request("COM:RATEMAX 50000",13) && request("COM:RATEMAX SAVE 1",13),"preset save refused");
+    require(store.at("pose_rmax1")==50000 && store_writes==1 && num(rate_max(),"p1")==50000 && store.at("pose_rmax")==180000,"preset 1 not stored");
+    require(request("COM:RATEMAX LOAD 3",13) && num(rate_max(),"cur")==90000,"preset 3 not taken");
+    require(rejected("COM:RATEMAX LOAD 2",13) && rejected("COM:RATEMAX LOAD 4",13) && num(rate_max(),"cur")==90000,"an empty preset was taken");
+    require(request("COM:RATEMAX LOAD 1",13) && num(rate_max(),"cur")==50000,"preset 1 not taken");
+    require(request("COM:RATEMAX LOAD 0",13) && num(rate_max(),"cur")==180000,"boot value not taken");
+    require(request("COM:RATEMAX 120000",13) && request("COM:RATEMAX SAVE",13),"boot value save refused");
+    require(store.at("pose_rmax")==120000 && num(rate_max(),"boot")==120000 && store_writes==2,"boot value not stored");
+    require(request("COM:RATEMAX SAVE 0",13) && store_writes==3,"SAVE 0 is the boot value");
+    // A store that fails: refused, and the readback says nothing was saved.
+    store_fails=true;
+    require(rejected("COM:RATEMAX SAVE 4",13) && num(rate_max(),"p4")==-1 && !store.count("pose_rmax4"),"a failed write was reported as saved");
+    store_fails=false;
+    require(num(rate_max(),"cur")==120000,"a failed save changed the working maximum");
+    // The run after it is a run as before, at a tune under the working maximum.
+    require(request(tune_at(kRate),7),"tune rejected");
+    arm();
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(20);
+    counts_agree(true);
+    park("PARKED_REFERENCE_KEPT",false);
+    at_home(true);ends_referenced();
+    store.clear();
+}
+// Nothing saved: the working maximum is the hard limit, as in every build before this one.
+void rate_max_default() {
+    store.clear();
+    bring_up();
+    const Fields f=rate_max();
+    require(num(f,"cur")==r14::PoseTune::kRateCeiling && num(f,"boot")==-1 && num(f,"p1")==-1 && num(f,"p4")==-1,"default working maximum");
+    require(request("COM:DISARM "+ids(),6),"disarm rejected");
+    require(request(tune_at(r14::PoseTune::kRateCeiling),7),"tune at the hard limit refused with nothing saved");
+    expect_err(tune_at(r14::PoseTune::kRateCeiling+1));   // above the hard limit: not a tune at all
+    require(request(tune_at(kRate),7),"tune rejected");
+    at_home(true);
+}
+// COM:STATUS is one sample: pos, target and pad are what the poll task read of axis 0 inside
+// one critical section, sample_us the time of those reads.
+void status_snapshot() {
+    bring_up();
+    require(crit.pad_outside==0 && crit.pos_reads>0 && crit.pad_reads==2*crit.pos_reads,"the bracket reads are not inside a critical section");
+    require(glue_critical_depth==0,"critical section left open");
+    stream_sine(10);wait_run(1500,nullptr,true);
+    int moving=0;long far=0;
+    for(int i=0;i<400;++i) {
+        stream_sine(1);
+        run_us(uint64_t(137)*uint64_t(i%37));         // status at every phase of the 5 ms poll tick
+        const Fields s=status();
+        require(num(s,"state")==Model::TRACKING,"left tracking: "+s.at("reason"));
+        require(num(s,"pos")==crit.pos && num(s,"target")==crit.target && num(s,"pad")==crit.pad,
+            "status is not the sample of the critical section: pos "+s.at("pos")+" pad "+s.at("pad")+" at "+s.at("sample_us"));
+        require(wide(s,"sample_us")==(long long)crit.us,"sample_us is not the time of the sample");
+        const long long age=wide(s,"time_us")-wide(s,"sample_us");
+        require(age>=0 && age<=5000,"sample older than one poll tick");
+        // The plant's pad counter and the engine count are the same pulses: one sample agrees.
+        require(num(s,"pad")==num(s,"pos") && num(s,"perr")==0,"pad and pos of one sample differ: "+s.at("pos")+" "+s.at("pad"));
+        if(crit.pos!=0)++moving;
+        far=std::max(far,std::labs(num(s,"pos")));
+    }
+    require(moving>300 && far>500,"axis 0 hardly moved: "+std::to_string(moving)+" samples away from zero, farthest "+std::to_string(far));
+    require(crit.pad_outside==0 && crit.pad_reads==2*crit.pos_reads,"a bracket read outside a critical section");
+    char text[64];std::snprintf(text,sizeof(text),"status samples 400, far %ld",far);
+    std::printf("status_snapshot: %s\n",text);
+    park("PARKED_REFERENCE_KEPT",false);
+    at_home(true);ends_referenced();
+}
+// COM:PERR?: the pad error of a run, peak-held with the time of the first maximum, cleared by
+// an arm. The fault threshold is where it was: 64 counts stand, 65 fault.
+void pad_peak() {
+    bring_up();
+    Fields e=query("COM:PERR?","PERR:");
+    require(num(e,"n")==0 && num(e,"peak")==0 && num(e,"diff")==0 && num(e,"tol")==Model::kTrackPadTolerance &&
+            num(e,"tol")==64 && num(e,"arm_id")==long(arm_id),"peak hold not clear after an arm");
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(5);
+    e=query("COM:PERR?","PERR:");
+    const long n0=num(e,"n");
+    require(n0>0 && num(e,"peak")==0 && num(e,"diff")==0,"peak hold of a clean run");
+    // One poll tick with the pad 40 counts ahead.
+    pad_spoof=40;run_us(5000);
+    Fields s=status();
+    const long long first=wide(s,"sample_us");
+    require(num(s,"perr")==40 && num(s,"pad")-num(s,"pos")==40 && num(s,"state")==Model::TRACKING,"pad offset not seen");
+    stream_sine(5);
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==40 && wide(e,"at_us")==first && num(e,"diff")==40 && wide(e,"diff_at_us")==first && num(e,"n")>n0,"peak not held at its first sample");
+    // A smaller error, then the same maximum again: the first one stays.
+    pad_spoof=25;stream_sine(3);
+    require(num(status(),"perr")==25,"status perr is the present error");
+    pad_spoof=40;stream_sine(3);
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==40 && wide(e,"at_us")==first && wide(e,"diff_at_us")==first,"an equal error moved the time of the peak");
+    // The other way, at the tolerance itself: held, and no fault.
+    pad_spoof=-64;run_us(5000);
+    s=status();
+    const long long second=wide(s,"sample_us");
+    require(second>first && num(s,"perr")==64 && num(s,"pad")-num(s,"pos")==-64,"pad offset not seen");
+    stream_sine(3);
+    require(phase()==Model::TRACKING,"64 counts faulted: "+reason());
+    pad_spoof=0;stream_sine(3);
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==64 && wide(e,"at_us")==second && num(e,"diff")==-64 && wide(e,"diff_at_us")==second,"larger peak not taken");
+    require(num(status(),"perr")==0,"status perr after the offset");
+    // Held through the park and after it.
+    const long n1=num(e,"n");
+    park("PARKED_REFERENCE_KEPT",false);
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==64 && wide(e,"at_us")==second && num(e,"n")>n1 && num(e,"arm_id")==long(arm_id),"peak not kept after the park");
+    const long n2=num(e,"n");
+    run_ms(100);
+    require(num(query("COM:PERR?","PERR:"),"n")==n2,"samples counted outside a run");
+    at_home(true);ends_referenced();
+    // The next arm clears it.
+    const uint32_t before=arm_id;
+    arm();
+    e=query("COM:PERR?","PERR:");
+    require(arm_id!=before && num(e,"n")==0 && num(e,"peak")==0 && wide(e,"at_us")==0 && num(e,"diff")==0 && num(e,"arm_id")==long(arm_id),"arm did not clear the peak hold");
+    // The threshold of the run is untouched: one count over the tolerance is the fault it was.
+    stream_sine(10);wait_run(1500,nullptr,true);
+    pad_spoof=65;run_ms(10);
+    s=status();
+    require(num(s,"state")==Model::FAULT && s.at("reason")=="TRACK_PAD_MISMATCH","65 counts did not fault: "+s.at("reason"));
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==65 && num(e,"diff")==65 && num(e,"n")>=1,"peak of the faulting sample");
+    pad_spoof=0;
 }
 struct Case { const char* row;const char* name;void (*fn)(); };
 struct RowName { const char* id;const char* name; };
@@ -3808,7 +4014,11 @@ int pcnt_unit_enable(pcnt_unit_handle_t){return ESP_OK;}
 int pcnt_unit_start(pcnt_unit_handle_t){return ESP_OK;}
 int pcnt_unit_clear_count(pcnt_unit_handle_t){pad_zero=plant::axes[0].pin_steps;return ESP_OK;}
 // The pad counter sees the MCU pin: every STEP0 edge, whether or not the gate let it through.
-int pcnt_unit_get_count(pcnt_unit_handle_t,int* out){*out=int(plant::axes[0].pin_steps-pad_zero);return ESP_OK;}
+int pcnt_unit_get_count(pcnt_unit_handle_t,int* out) {
+    *out=int(plant::axes[0].pin_steps-pad_zero)+pad_spoof;
+    if(glue_critical_depth>0){++crit.pad_reads;crit.pad=*out;crit.us=now_us();} else ++crit.pad_outside;
+    return ESP_OK;
+}
 void esp_rom_gpio_connect_out_signal(int,int,bool,bool){}
 namespace {
 struct Queue {unsigned length,size;std::deque<std::vector<uint8_t>> items;};
@@ -3939,6 +4149,10 @@ int main(int argc,char** argv) {
         else if(name=="fault_gate_first")fault_gate_first();
         else if(name=="estop_in_drain")estop_in_drain();
         else if(name=="reversal_estop")reversal_estop();
+        else if(name=="rate_max_setting")rate_max_setting();
+        else if(name=="rate_max_default")rate_max_default();
+        else if(name=="status_snapshot")status_snapshot();
+        else if(name=="pad_peak")pad_peak();
         else {std::fprintf(stderr,"unknown scenario\n");return 2;}
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
         uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];

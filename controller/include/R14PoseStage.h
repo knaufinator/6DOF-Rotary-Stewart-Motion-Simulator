@@ -22,7 +22,7 @@ struct PoseTune {
     int32_t in_ms=3000,out_ms=3000; // engagement ease toward following and toward home, ms; no bypass value
     int32_t gap_ms=100;          // stream silence after which the stage eases home, ms
     float jump_lin=2.0f,jump_ang=0.02f; // largest pose change accepted in one packet, mm and rad
-    static constexpr int32_t kRateMin=2000,kRateCeiling=200000,kWindowMax=10500;
+    static constexpr int32_t kRateMin=2000,kRateCeiling=250000,kWindowMax=10500;
     static constexpr int32_t kEaseMinMs=500,kEaseMaxMs=20000,kGapMinMs=30,kGapMaxMs=200;
     bool valid() const {
         return rate>=kRateMin && rate<=kRateCeiling && window>=1 && window<=kWindowMax &&

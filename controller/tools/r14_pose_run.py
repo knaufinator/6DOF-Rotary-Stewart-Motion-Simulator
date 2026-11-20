@@ -20,6 +20,16 @@ home pose is still streamed (the pre-roll) extends that wait, twice at most, and
 what the firmware made of it; such a run ends INJECTED_STOP_HELD or INJECTED_STOP_FAULT, exit code 3 or 4, or
 INJECTED_STOP_NOT_TAKEN (exit code 5) when the firmware did not stop on the command and parked by itself.
 
+COM_CONFIG rev 11 (cue stage) runs every rev 10 flow unchanged. --cue PRESET with --m6p FILE plays the file's
+telemetry through the board's own motion cueing: the slice is checked on the PC first (r14_cue: the board's
+C++ as r14-cue-replay, gain search, limits), then MCA:preset:<name>, COM:CUE, COM:CUE? and COM:CUEDRY must
+agree with that replay before the reference is taken; the frames then go out as COM:RAW (frame 0 while the
+firmware ramps in, one frame per 1000 / hz ms, the last frame held), and COM:PARK eases the arms home.
+A clean cued run: primes=1 and dups, held, clip, soft, bound, bad zero in COM:CUE? afterwards.
+
+Pulse-rate limits are read from the board: the ceiling from COM_CONFIG pose_rate_max, the working maximum
+from COM:RATEMAX? (rev 11 build 3 on). This tool holds no figure of its own.
+
 Every run records precision and time: host stream jitter, the firmware capture (pose in, IK
 target, issued target, engine count at the stage rate), the camera angle, and for steps the
 delay, rise, settle and overshoot.
@@ -39,6 +49,7 @@ import numpy as np
 from serial.tools.list_ports import comports
 
 import r14_armcam
+import r14_cue
 import r14_m6p
 from r14_commission_run import fields
 from r14_track_run import PULSES_PER_DEG, USB_SERIAL, Camera, Link, fit_sine, sine_profile
@@ -49,6 +60,9 @@ PAD_TOLERANCE = 64            # firmware kTrackPadTolerance: pad counter against
 WINDOW_MAX = 7000             # firmware clamp of the driven axis, pulses (10.08 deg)
 TICK_S = 0.0005               # firmware pose-stage tick
 CAP_SIZE = 2048
+ENGAGE_REVS = ("10", "11")    # rev 11 = rev 10 plus the cue stage (COM:RAW, COM:CUE); every rev 10 command is unchanged
+RATEMAX_REV = 11              # COM_CONFIG rev that may answer COM:RATEMAX? (build 3 on): the working pulse-rate maximum
+RATE_FLOOR = 2000             # firmware r14::RateLimit: lowest working maximum, pulses/s
 ENGAGE_REV = "10"             # COM_CONFIG rev with firmware ramps, PARKING (8), HELD (9), COM:PARK / COM:REARM / COM:AXES?
 ENG_RUN = "2"                 # pose-stage engagement state RUN: following the stream with full gain (g = 1000)
 PARKED_KEPT = ("PARKED_REFERENCE_KEPT", "HOST_LOST_PARKED_REFERENCE_KEPT")   # park reasons that keep the reference
@@ -98,6 +112,7 @@ class PoseLink(Link):
     stall = None                 # (ms, at_s): sleep this thread once at that profile time (bench hook)
     stalling = False
     stalled = None
+    cue_stream = None            # r14_cue.RawStream: telemetry frames go out as COM:RAW and the board cues them (rev 11)
     inject = None                # (kind, at_s): send that stop command once at that profile time (bench hook)
     injected = None              # the injected stop as sent: kind, command, profile time, host time
 
@@ -111,6 +126,9 @@ class PoseLink(Link):
             if line.startswith("COM:REJECT kind=8"):
                 self.rejects += 1
                 self.abort("POSE_REJECTED_BY_FIRMWARE")
+            elif line.startswith("COM:REJECT kind=11"):
+                self.rejects += 1
+                self.abort("RAW_REJECTED_BY_FIRMWARE")
             elif line.startswith("COM:state=") and self.mode == "pose" and " state=6 " in line.replace("COM:", " "):
                 self.abort("FIRMWARE_FAULT " + fields(line).get("reason", "?"))
             elif line.startswith("COM:state=") and self.engage:
@@ -177,7 +195,19 @@ class PoseLink(Link):
                         self.injected = {"kind": kind, "command": INJECT_COMMANDS[kind], "at_s": sent - self.t0, "host_t": sent}
                     elif now >= self.next_track:
                         t = now - self.t0
-                        if self.preroll or (self.engage and t < 0):
+                        if self.cue_stream is not None:
+                            # Cued playback: frame 0 of the file while the firmware ramps in, then the frame that
+                            # is due now, then the last one. The index is the sample clock of the stream.
+                            if not self.preroll and self.cue_stream.t_slice is None:
+                                self.cue_stream.begin(self.t0)
+                            line = self.cue_stream.line(now, self.token, self.arm_id, self.interval_ms)
+                            if line:
+                                self._send(line)
+                                if self.preroll or t < 0:
+                                    self.prerolled += 1
+                                else:
+                                    self.targets.append((now, t, 0))
+                        elif self.preroll or (self.engage and t < 0):
                             # rev 10: the home pose until the firmware follows with full gain and the profile starts.
                             self._send(f"COM:POSE {self.token} {self.arm_id} {self.interval_ms} 0 0 0 0 0 0")
                             self.prerolled += 1
@@ -840,6 +870,111 @@ def engine_delta(first, last, samples):
     return out
 
 
+def rate_limits(config, ask):
+    """Pulse-rate limits as the board states them; this tool holds no figure of its own.
+
+    hard: the compile-time ceiling (COM_CONFIG pose_rate_max). working: the maximum COM:TUNE takes now
+    (COM:RATEMAX?, rev 11 build 3 on; set with COM:RATEMAX <pps>, kept in NVS with COM:RATEMAX SAVE).
+    A build that does not answer COM:RATEMAX? has no working maximum of its own: the ceiling is both."""
+    try:
+        hard = int(config.get("pose_rate_max", ""))
+    except ValueError:
+        hard = 0
+    if hard < RATE_FLOOR:
+        raise RuntimeError("COM_CONFIG states no pulse-rate ceiling: pose_rate_max=" + str(config.get("pose_rate_max")))
+    limits = {"hard": hard, "working": hard, "source": "COM_CONFIG"}
+    if str(config.get("rev", "")).isdigit() and int(config["rev"]) >= RATEMAX_REV:
+        try:
+            row = fields(ask("COM:RATEMAX?", "RATEMAX:"))
+        except RuntimeError:
+            return limits                             # rev 11 before build 3: no reply
+        try:
+            cur, top = int(row["cur"]), int(row["hard"])
+        except (KeyError, ValueError):
+            raise RuntimeError("COM:RATEMAX? not understood: " + str(row)) from None
+        if top != hard or not RATE_FLOOR <= cur <= hard:
+            raise RuntimeError(f"COM:RATEMAX? (cur {cur}, hard {top}) does not fit COM_CONFIG pose_rate_max {hard}")
+        limits.update(working=cur, source="COM:RATEMAX?", board=row)
+    return limits
+
+
+def rate_refusal(limits, tune_rate, peak_rate=0.0):
+    """None, or why this run does not fit the pulse-rate limits read from the board."""
+    if peak_rate > limits["hard"]:
+        return f"peak rate {peak_rate:.0f} pulses/s above the board's {limits['hard']} pulses/s ceiling"
+    if tune_rate > limits["working"]:
+        return (f"--rate {tune_rate} above the board's working maximum of {limits['working']} pulses/s "
+                f"(COM:RATEMAX <pps> sets it, up to the ceiling of {limits['hard']})")
+    return None
+
+
+def cue_arguments(a):
+    """--cue against the other options: None, or the refusal. Looked at before the port is opened."""
+    if not a.m6p:
+        return "--cue needs --m6p FILE: the telemetry that the board cues"
+    if a.m6p_cue:
+        return "--cue (the board cues) or --m6p-cue (host preview of the cue engine), not both"
+    if a.no_preroll or a.rearm_park or a.rearm_resume or a.inject_stall or a.inject_stop:
+        return "--cue: not with --no-preroll, a re-arm or an injected stall or stop"
+    if a.cue_hz not in (50, 100, 125, 200):
+        return "--cue-hz: 50, 100, 125 or 200 (a whole number of ms per frame)"
+    if a.interval_ms != 1000 // a.cue_hz or abs(a.stream_ms - 1000.0 / a.cue_hz) > 1e-9:
+        return (f"--cue at {a.cue_hz} Hz: the firmware refuses COM:RAW whose interval is not 1000 / hz; "
+                f"--interval-ms and --stream-ms have to be {1000 // a.cue_hz} (or not given)")
+    if a.cue_gain is not None and not 0 < a.cue_gain <= r14_cue.GAIN_MAX:
+        return f"--cue-gain: above 0, up to {r14_cue.GAIN_MAX:g}"
+    if not 10 <= a.cue_limit_pct <= 100 or not (a.cue_in_lp_hz == 0 or 0.5 <= a.cue_in_lp_hz <= 0.4 * a.cue_hz):
+        return "--cue-limit-pct 10..100; --cue-in-lp-hz 0 (off) or 0.5 Hz up to 0.4 * the frame rate"
+    if a.cue_skips < 0:
+        return "--cue-skips: 0 or more"
+    return None
+
+
+def cue_plan(a, config, limits, amp_pulses, window, duration, source=None, say=print):
+    """Pre-check gate of a cued run, on the PC, before anything is sent that moves: the board has the cue
+    stage (COM_CONFIG rev 11, cue=1) and the slice fits the arm limit, the rate (the tune rate, at most the
+    board's working maximum), the jump limits and the cue limit on r14-cue-replay with this run's tune.
+    -> r14_cue.build_cue(); raises r14_cue.Blocked."""
+    r14_cue.config_ok(config)
+    tune = {"rate": a.rate, "window": window, "in_ms": a.in_ms, "out_ms": a.out_ms, "gap_ms": a.gap_ms,
+            "jump_um": int(round(a.jump_mm * 1000)), "jump_urad": int(round(a.jump_rad * 1e6)), "interp": int(a.interp),
+            "div": a.div, "pose_lp_hz": a.lp_hz, "pose_lp_q": a.lp_q}
+    return r14_cue.build_cue(a.m6p, a.m6p_start, duration, a.axis_mask, amp_pulses, min(a.rate, limits["working"]), a.cue,
+                             gain=a.cue_gain, lim_pct=a.cue_limit_pct, in_lp_hz=a.cue_in_lp_hz, hz=a.cue_hz, tune=tune,
+                             say=say, source=source)
+
+
+def cue_expected(built, drive_tau_ms):
+    """Axis 0 of a cued slice as the replay predicts it: frame times, counts, and the arm after the drive lag.
+    The arm starts settled on frame 0: the pre-roll has brought it there."""
+    t, c = built["t"], np.asarray(built["counts"], dtype=float)[:, 0]
+    dt = float(t[1] - t[0])
+    k = dt / (drive_tau_ms / 1000.0 + dt)
+    arm, shaft = np.empty(len(c)), c[0]
+    for i, want in enumerate(c):
+        shaft += k * (want - shaft)
+        arm[i] = shaft
+    return t, c, arm
+
+
+def cue_begin(link, built):
+    """Before COM:REF / COM:ARM: MCA:preset:<name>, COM:CUE, the COM:CUE? readback and the first frames through
+    COM:CUEDRY against the replay (r14_cue.setup; raises r14_cue.Blocked). From then on the link sends the
+    frames as COM:RAW in place of COM:POSE. -> record for the result file."""
+    record = r14_cue.setup(link.ask, link.post, built, sleep=time.sleep)
+    link.cue_stream = r14_cue.RawStream(built["milli"], built["cue"]["hz"])
+    return record
+
+
+def cue_end(link, before, tolerate_skips=0):
+    """After COM:PARK: COM:CUE? -> (record, dirty). Clean (dirty empty): primes=1, no dups, held, clip, soft,
+    bound or bad, and no more skipped indices than tolerated."""
+    record, dirty = r14_cue.after_run(before["cue_before"], link.ask("COM:CUE?", "CUE:"), tolerate_skips)
+    stream = link.cue_stream
+    record.update(raw_sent=stream.sent, raw_prerolled=stream.prerolled, raw_skipped_by_host=stream.skipped, raw_last_n=stream.last_n)
+    return record, dirty
+
+
 class ParkOnly(Exception):
     """--rearm-park is complete: nothing is streamed, the final record follows."""
 
@@ -872,6 +1007,19 @@ def main():
                     help="cue output intensity; the track is scaled to the arm limit afterwards, so this only matters for "
                          "the +-100 %% clamp of the cue program (0.5 keeps race_pro heave unclamped)")
     ap.add_argument("--m6p-cue-exe", default=None, help="m6p_cue program; default build-m6p-cue/Release/m6p_cue.exe")
+    ap.add_argument("--cue", choices=r14_cue.PRESETS, default=None,
+                    help="rev 11: the BOARD cues. The slice of --m6p FILE goes out as telemetry frames (COM:RAW) and the "
+                         "firmware cue stage with this preset turns them into poses; --amp-deg is the largest arm angle "
+                         "allowed. Pre-checked on the PC and against COM:CUE? / COM:CUEDRY before the reference is taken")
+    ap.add_argument("--cue-gain", type=float, default=None,
+                    help="cue gain, above 0 up to 2: checked, never changed; not given = the largest gain that fits, "
+                         "searched on the PC, 1 at most")
+    ap.add_argument("--cue-limit-pct", type=float, default=100.0, help="cue output limit, 10..100 percent")
+    ap.add_argument("--cue-in-lp-hz", type=float, default=0.0, help="low-pass on the telemetry before cueing; 0 = off")
+    ap.add_argument("--cue-hz", type=int, default=100, help="frame rate of the cued stream: 50, 100, 125 or 200")
+    ap.add_argument("--cue-skips", type=int, default=0,
+                    help="skipped frame indices (a late host pass; the firmware interpolates them) a cued run may show "
+                         "and still count as clean")
     ap.add_argument("--track-cache", help="folder that keeps scaled tracks between runs")
     ap.add_argument("--rate", type=int, default=20000, help="firmware count-rate cap, pulses/s")
     ap.add_argument("--lp-hz", type=float, default=0.0, help="pose low-pass cutoff; 0 = off")
@@ -882,8 +1030,9 @@ def main():
     ap.add_argument("--lead-ms", type=float, default=0.0, help="drive-lag lead on the pose; 0 = off")
     ap.add_argument("--lead-tau-ms", type=float, default=4.0, help="smoothing of the pose rate used by the lead")
     ap.add_argument("--drive-tau-ms", type=float, default=24.0, help="drive lag assumed by the camera supervision")
-    ap.add_argument("--stream-ms", type=float, default=10.0, help="host pose period")
-    ap.add_argument("--interval-ms", type=int, default=20, help="interval sent with each pose")
+    ap.add_argument("--stream-ms", type=float, default=None, help="host pose period (default 10; with --cue 1000 / --cue-hz)")
+    ap.add_argument("--interval-ms", type=int, default=None,
+                    help="interval sent with each pose (default 20; with --cue 1000 / --cue-hz, which the firmware demands)")
     ap.add_argument("--axis-mask", type=int, default=1)
     ap.add_argument("--isr-delay", type=int, nargs="+", metavar="CYC",
                     help="diagnostic (rev 6 on): ALL STEP [FALL] extra step-engine ISR cycles on every tick, on stepping "
@@ -944,6 +1093,10 @@ def main():
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x80)
     except Exception:  # noqa: BLE001
         pass
+    if a.stream_ms is None:
+        a.stream_ms = 1000.0 / a.cue_hz if a.cue and a.cue_hz > 0 else 10.0
+    if a.interval_ms is None:
+        a.interval_ms = 1000 // a.cue_hz if a.cue and a.cue_hz > 0 else 20
     rearming = a.rearm_park or a.rearm_resume
     if a.rearm_park and a.rearm_resume:
         ap.error("--rearm-park or --rearm-resume, not both")
@@ -1010,6 +1163,7 @@ def main():
     if not 0 <= a.lead_ms <= 100 or not 0 <= a.lead_tau_ms <= 50:
         ap.error("lead 0..100 ms, lead smoothing 0..50 ms")
     amp_pulses = int(round(a.amp_deg * PULSES_PER_DEG))
+    peak_rate = 0.0               # of a sine, pulses/s: held against the board's ceiling once COM_CONFIG is read
     # On a sine the led target swings wider than the pose; the window has to hold it.
     swing = 1.0 if a.step else math.hypot(1.0, 2 * math.pi * a.hz * (a.lead_ms + a.lead_tau_ms) / 1000.0)
     window = int(amp_pulses * swing * (1.05 if a.lead_ms > 0 else 1.0)) + 56
@@ -1026,6 +1180,8 @@ def main():
              f"stream {a.stream_ms:g} ms interval {a.interval_ms} ms")
     if a.m6p_cue and not a.m6p:
         ap.error("--m6p-cue needs --m6p")
+    if a.cue and cue_arguments(a):
+        ap.error(cue_arguments(a))
     if a.m6p:
         if a.step or a.lead_ms or a.slew_mm_s or not 3 <= a.m6p_duration <= 600 or not 0 < a.amp_deg <= 9.4:
             ap.error("--m6p: no --step, lead or slew; duration 3..600 s; --amp-deg (arm angle limit) up to 9.4")
@@ -1039,14 +1195,20 @@ def main():
             except ValueError as e:
                 ap.error(str(e))
             shape["title"] = f"{Path(a.m6p).name} cue {a.m6p_cue} ({r14_m6p.CUE_LABEL}) limit {a.amp_deg:g} deg, {label}"
+        if a.cue:
+            try:
+                r14_cue.replay_program()                    # refuse before the port is opened
+            except ValueError as e:
+                ap.error(str(e))
+            shape["title"] = (f"{Path(a.m6p).name} cued by the board ({a.cue}, {a.cue_hz} Hz) limit {a.amp_deg:g} deg, "
+                              f"{label}")
     elif a.step:
         profile, duration, edges = step_profile(amp_pulses, a.dwell, a.bipolar, swing=a.swing)
         shape = {"kind": "step", "dwell": a.dwell, "edges": edges, "title": f"{'swing' if a.swing else 'step'} {a.amp_deg:g} deg, {label}"}
     else:
         period = 1.0 / a.hz
         ramp = a.ramp_cycles * period
-        if amp_pulses * 2 * math.pi * a.hz > 200000:
-            ap.error("peak rate above the 200000 pulses/s ceiling")
+        peak_rate = amp_pulses * 2 * math.pi * a.hz
         profile, duration, _ = sine_profile(amp_pulses, period, ramp, a.hold)
         shape = {"kind": "sine", "ramp": ramp, "hold": a.hold, "period": period,
                  "title": f"sine {a.amp_deg:g} deg {a.hz:g} Hz, {label}"}
@@ -1066,6 +1228,7 @@ def main():
     expected = expected_arm = z_um = counts = None
     bases, eng_first, eng_rows, has_eng, has_frame, latch_before, engcal_before = {}, None, [], False, False, None, None
     engage, relaxed = False, False                     # COM_CONFIG rev 10; camera judging the travel limits only
+    limits = built = None                              # pulse-rate limits read from the board; the cued slice
     Camera.every = a.cam_every
     ctypes.windll.winmm.timeBeginPeriod(1)
     try:
@@ -1083,9 +1246,16 @@ def main():
         if fixture.get("hall_mask") != "0" or fixture.get("motion_locked") != "1" or fixture.get("estop_present") != "1":
             raise RuntimeError("wrong fixture build")
         config = fields(link.ask("FIXTURE?", "COM_CONFIG:"))
-        if config.get("rev") not in ("4", "5", "6", "7", "8", "9", ENGAGE_REV) or config.get("track_window") != "10500" or config.get("pose_rate_max") != "200000":
+        if config.get("rev") not in ("4", "5", "6", "7", "8", "9") + ENGAGE_REVS or config.get("track_window") != "10500":
             raise RuntimeError("firmware lacks the IK test mode")
-        engage = config["rev"] == ENGAGE_REV           # firmware ramps, PARKING and HELD, COM:PARK / COM:REARM / COM:AXES?
+        engage = config["rev"] in ENGAGE_REVS          # firmware ramps, PARKING and HELD, COM:PARK / COM:REARM / COM:AXES?
+        limits = rate_limits(config, link.ask)         # the ceiling and the working maximum, as the board states them
+        result["rate_limits"] = limits
+        over_rate = rate_refusal(limits, a.rate, peak_rate)
+        if over_rate:
+            raise RuntimeError(over_rate)
+        if a.cue:
+            r14_cue.config_ok(config)                  # rev 11 with cue=1, before anything else is asked of the board
         if not engage and (ramp_given or a.no_preroll or rearming or a.inject_stall):
             raise RuntimeError("ramp, pre-roll, re-arm and stall options need COM_CONFIG rev " + ENGAGE_REV)
         if not engage and a.inject_stop:
@@ -1152,11 +1322,26 @@ def main():
             eng = fields(link.ask("COM:ENG?", "ENG:"))
             if eng["dir_invert"] != "42":
                 raise RuntimeError("step engine does not invert motors 1, 3 and 5: dir_invert=" + eng["dir_invert"])
-        if a.m6p:
+        if a.cue:
+            # Pre-check gate: the slice through the board's cue code on the PC. Nothing has moved; a slice that
+            # does not fit ends the run here.
+            try:
+                built = cue_plan(a, config, limits, amp_pulses, window, duration)
+            except r14_cue.Blocked as e:
+                result["cue"] = {"preset": a.cue, "blocked": e.reasons,
+                                 "prediction": {k: v for k, v in (e.prediction or {}).items() if k not in ("poses", "counts")}}
+                raise
+            result["cue"] = {"preset": a.cue, "name": built["name"], "start_s": built["start_s"], "frames": len(built["milli"]),
+                             "settings": built["cue"], "tune": built["tune"], "passes": built["passes"],
+                             "prediction": built["prediction"], "figures": built["figures"],
+                             "note": "cued by the board: COM:RAW telemetry frames, firmware cue stage"}
+            np.savez_compressed(out / "track.npz", t=built["t"], pose=built["pose"], counts=built["counts"], milli=built["milli"])
+            profile = lambda t: float(np.interp(t, built["t"], built["counts"][:, 0]))  # noqa: E731 - first and last frame held
+        elif a.m6p:
             def ik(q):
                 row = fields(link.ask("COM:IK? " + " ".join(str(v) for v in q), "IK:"))
                 return [int(row[f"c{i}"]) for i in range(6)], int(row["lim"])
-            track = r14_m6p.build(ik, a.m6p, a.m6p_start, duration, a.axis_mask, amp_pulses, min(a.rate, 200000), a.track_cache,
+            track = r14_m6p.build(ik, a.m6p, a.m6p_start, duration, a.axis_mask, amp_pulses, min(a.rate, limits["working"]), a.track_cache,
                                   cue_preset=a.m6p_cue, cue_exe=a.m6p_cue_exe, cue_intensity=a.m6p_cue_intensity)
             result["track"] = {k: v for k, v in track.items() if k not in ("t", "pose", "counts")}
             if track.get("cue"):
@@ -1167,7 +1352,7 @@ def main():
             profile = lambda t: float(np.interp(t, track["t"], track["counts"][:, 0], left=0, right=0))  # noqa: E731
             link.pose = lambda t: r14_m6p.pose_at(track, t)
         link.heave = lambda t: float(np.interp(profile(t), counts, z_um))
-        if engage:
+        if engage and not a.cue:                       # a cued slice: r14_cue.check has held every frame to the limits
             # The firmware does not apply a pose that differs from the one before by more than the jump limits.
             # The stream starts from the home pose and runs on a little after the profile.
             sent = np.array([(0,) * 6] + [link.pose(k * link.stream_s) if link.pose else (0, 0, int(round(link.heave(k * link.stream_s))), 0, 0, 0)
@@ -1178,8 +1363,11 @@ def main():
             if result["jump_check"]["max_mm_per_pose"] > a.jump_mm or result["jump_check"]["max_rad_per_pose"] > a.jump_rad:
                 raise RuntimeError("the profile changes by more than the jump limit between two poses (--jump-mm, --jump-rad): "
                                    + str(result["jump_check"]))
-        sim_t, sim_c, sim_arm = simulate(profile, duration, z_um, counts, a, window,
-                                         ease_s=a.in_ms / 1000.0 if engage and a.no_preroll else 0.0)
+        if a.cue:
+            sim_t, sim_c, sim_arm = cue_expected(built, a.drive_tau_ms)      # the replay is the model of the stage
+        else:
+            sim_t, sim_c, sim_arm = simulate(profile, duration, z_um, counts, a, window,
+                                             ease_s=a.in_ms / 1000.0 if engage and a.no_preroll else 0.0)
         expected = lambda t: float(np.interp(t, sim_t, sim_c))  # noqa: E731
         expected_arm = lambda t: float(np.interp(t, sim_t, sim_arm))  # noqa: E731
 
@@ -1196,6 +1384,9 @@ def main():
                 raise RuntimeError("tune readback lacks the ramp settings: " + str(result["tune_readback"]))
         if any(int(result["tune_readback"][k]) != v for k, v in want.items()):
             raise RuntimeError("tune not accepted: " + str(result["tune_readback"]))
+        if a.cue:
+            # Preset and cue settings to the board; COM:CUE? and COM:CUEDRY have to be the replay. Still no motion.
+            result["cue"]["setup"] = cue_begin(link, built)
 
         cam = Camera(out, a.camera_index, link.abort)
         link.camera = cam
@@ -1317,6 +1508,10 @@ def main():
                 # The arm has to stay at home while the firmware ramps in.
                 cam.sup = {"t0": preroll_t, "profile": lambda t: 0.0, "lag": a.cam_lag, "scale": a.cam_scale, "sign": a.cam_sign,
                            "tol": a.cam_tol, "limit": a.amp_deg * a.cam_scale + 2.0}
+                if a.cue:
+                    # The firmware ramps the arms from home to the pose of frame 0: travel limits only until t0.
+                    cam.sup["tol"] = 2 * cam.sup["limit"]
+                    cam.blob_sup = {name: (w[0], w[1], None, 0.0, 0.0) for name, w in cam.blob_sup.items()}
             link.preroll = True
             link.next_track = preroll_t
             link.mode = "pose"
@@ -1341,6 +1536,8 @@ def main():
                     bases[name].update(y=y, noise=spread)
                 watch_arms()
             result["capture_armed"] = link.ask(f"COM:CAP {decim} 2", "CAP:armed")   # restarted: the capture is of the profile
+        if a.cue:
+            watch_arms()                                   # back from the travel limits of the pre-roll
         eng_t = time.perf_counter()
         t0 = time.perf_counter() + 0.1
         cam.sup = {"t0": t0, "profile": expected_arm, "lag": a.cam_lag, "scale": a.cam_scale, "sign": a.cam_sign,
@@ -1383,13 +1580,17 @@ def main():
                 row["window_s"], eng_t = time.perf_counter() - eng_t, time.perf_counter()
                 eng_rows.append((now, row))
             time.sleep(0.02)
-        # Zero poses keep streaming until the filtered IK target and the engine are back on the reference.
-        end = link.wait(lambda r: r.get("pos") == "0" and r.get("target") == "0" and r.get("goal") == "0"
-                        and abs(int(r.get("pad", "999"))) <= PAD_TOLERANCE,
-                        timeout=6.0 + ((a.in_ms + a.out_ms / 2) / 1000.0 if engage else 0.0),   # a rejoin may still be running
-                        what="return to the reference")
-        time.sleep(0.15)
-        end = link.wait(lambda r: True, what="status")
+        if a.cue:
+            # A cued slice ends on the pose of its last frame, which the stream holds: COM:PARK below eases home.
+            end = link.wait(lambda r: True, what="status")
+        else:
+            # Zero poses keep streaming until the filtered IK target and the engine are back on the reference.
+            end = link.wait(lambda r: r.get("pos") == "0" and r.get("target") == "0" and r.get("goal") == "0"
+                            and abs(int(r.get("pad", "999"))) <= PAD_TOLERANCE,
+                            timeout=6.0 + ((a.in_ms + a.out_ms / 2) / 1000.0 if engage else 0.0),   # a rejoin may still be running
+                            what="return to the reference")
+            time.sleep(0.15)
+            end = link.wait(lambda r: True, what="status")
         result["end_of_motion"] = dict(end)
         result["return_after_profile_s"] = end["host_t"] - t0 - duration
         result["pad_residual_counts"] = int(end["pad"]) - int(end["pos"])
@@ -1414,6 +1615,12 @@ def main():
             result["parked"] = dict(done)
             if done.get("reason") not in PARKED_KEPT or done.get("ref") != "1":
                 raise RuntimeError("park did not keep the reference: " + str(done.get("reason")))
+            if a.cue:
+                # The frame counters of the run, and the pad against the engine count at home (the status at the
+                # end of the slice was taken with the arms away from home and the cue still acting).
+                record, cue_dirty = cue_end(link, result["cue"]["setup"], a.cue_skips)
+                result["cue"].update(record, dirty=cue_dirty, clean=not cue_dirty)
+                result["pad_residual_counts"] = int(done["pad"]) - int(done["pos"])
         else:
             link.mode = "keep"
             time.sleep(0.03)
@@ -1431,6 +1638,8 @@ def main():
         result["firmware_reshaped"] = dirty
         if dirty and result["status"] == "PASS_MOTION_COMPLETE":
             result["status"] = "MOTION_COMPLETE_NOT_CLEAN"
+        if a.cue and result["cue"]["dirty"] and result["status"] == "PASS_MOTION_COMPLETE":
+            result["status"] = "MOTION_COMPLETE_NOT_CLEAN"     # primes other than 1, or dups, held, clip, soft, bound, bad, skips
         if engage:
             # A gap, jump or rejoin means the firmware eased out and back in: part of the profile was attenuated.
             result["engagement"] = engagement(link, pc, t0 + 0.05)
@@ -1499,6 +1708,12 @@ def main():
                     # The last word on held or fault is the last status of the run.
                     result["status"] = "INJECTED_STOP_HELD" if result["final"].get("state") == "9" else "INJECTED_STOP_FAULT"
                 result["final_board"] = fields(link.ask("R14:STATUS", "R14:iox="))
+                if limits and limits["source"] == "COM:RATEMAX?":
+                    # rev 11 build 3: the largest |pad - engine count| the firmware saw in this run and when.
+                    try:
+                        result["pad_error_peak"] = fields(link.ask("COM:PERR?", "PERR:"))
+                    except Exception:  # noqa: BLE001 - a record only
+                        pass
                 result["recover_counts"] = int(result["final"]["pos"])
                 if "pose_counters" not in result:
                     result["pose_counters"] = fields(link.ask("COM:POSE?", "POSE:"))

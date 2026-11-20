@@ -765,7 +765,23 @@ void setupMotorPins() {
                     }
                     return op==1?e.histRead(a,b):e.histLen(a);},
                 [](int i){return SharedMcpwmStepEngine::instance().getTotalSteps(i);},
-                [](float scale[6]){for(int i=0;i<6;++i)scale[i]=axisScales.scale[i];}
+                [](float scale[6]){for(int i=0;i<6;++i)scale[i]=axisScales.scale[i];},
+                // Settings of the commissioning profile, where input_src and tick_us are kept.
+                [](const char* key,int32_t* value){
+                    nvs_handle_t nvs;
+                    if(nvs_open("stewart",NVS_READONLY,&nvs)!=ESP_OK)return false;
+                    const bool ok=nvs_get_i32(nvs,key,value)==ESP_OK;
+                    nvs_close(nvs);return ok;
+                },
+                [](const char* key,int32_t value){
+                    // A flash write: never with the engine running (in poll mode the flash
+                    // guard would stop it and abort the run).
+                    if(SharedMcpwmStepEngine::instance().isRunning())return false;
+                    nvs_handle_t nvs;
+                    if(nvs_open("stewart",NVS_READWRITE,&nvs)!=ESP_OK)return false;
+                    const bool ok=nvs_set_i32(nvs,key,value)==ESP_OK && nvs_commit(nvs)==ESP_OK;
+                    nvs_close(nvs);return ok;
+                }
             };
             r14_commission_init(&commissionOps);
         }

@@ -25,7 +25,10 @@ template<class Reply> inline void fixture_config_reply(Reply reply) {
     // reads, gave its place to the rev 10 engagement keys; hall_required=0 and normal_motion_locked=1
     // (no reader either: the FIXTURE line below carries hall_mask and motion_locked) gave theirs
     // to the rev 11 cue keys.
-    reply("COM_CONFIG:rev=11,axis_mask=1,required_drive_mask=63,move_cap=350,window=500,heartbeat_ms=250,track_mask_max=63,track_window=10500,track_rate_max=20000,pose_rate_max=200000,engage=1,in_ms=3000,out_ms=3000,gap_ms=100,cue=1,cue_hz=100,cue_skip_max=10\r\n");
+    // pose_rate_max is the compile-time hard limit (r14::PoseTune::kRateCeiling); the working
+    // maximum is read with COM:RATEMAX?. No room is left for a build key (it would make 256):
+    // COM:BUILD? carries it.
+    reply("COM_CONFIG:rev=11,axis_mask=1,required_drive_mask=63,move_cap=350,window=500,heartbeat_ms=250,track_mask_max=63,track_window=10500,track_rate_max=20000,pose_rate_max=250000,engage=1,in_ms=3000,out_ms=3000,gap_ms=100,cue=1,cue_hz=100,cue_skip_max=10\r\n");
 #endif
     reply("FIXTURE:rev=1,hall_mask=%d,estop_present=%d,hw_estop=%d,hw_all_torque=%d,motion_locked=%d\r\n",
           FIXTURE_HALL_MASK, FIXTURE_ESTOP_PRESENT, hardware_estop, all_torque, motion_locked);

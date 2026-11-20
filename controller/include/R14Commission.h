@@ -43,7 +43,14 @@ struct R14CommissionOps {
     // Axis scales at 100 % input: mm (x y z) and degrees (roll pitch yaw), device order. The
     // cue stage (rev 11) maps its percent output to a pose with them. Null: COM:RAW is refused.
     void (*axis_scales)(float scale[6]);
+    // Settings store of the firmware (NVS namespace "stewart"), 32-bit values by key; false
+    // when the key is not there or the store failed. A write is a flash operation: the caller
+    // asks for one only between runs. Null: nothing is kept (COM:RATEMAX SAVE is refused).
+    bool (*setting_get)(const char* key,int32_t* value);
+    bool (*setting_set)(const char* key,int32_t value);
 };
+// Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
+constexpr int kR14CommissionBuild=3;
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 bool r14_commission_command(const char*,int);

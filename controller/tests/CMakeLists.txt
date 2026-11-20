@@ -145,8 +145,11 @@ target_link_libraries(r14-plant-commission PRIVATE stewart_math)
 if(MSVC)
     target_compile_options(r14-plant-commission PRIVATE /FI${CMAKE_CURRENT_SOURCE_DIR}/integration/sdk/compat.h)
 endif()
+# Rev 11 build 3: rate_max_* (COM:RATEMAX and its store), status_snapshot (COM:STATUS is the
+# sample of one critical section), pad_peak (COM:PERR?, fault threshold unchanged).
 foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_pose
-        held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop)
+        held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop
+        rate_max_setting rate_max_default status_snapshot pad_peak)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -230,6 +233,12 @@ target_include_directories(r14-pose-stage PRIVATE ../include)
 target_link_libraries(r14-pose-stage PRIVATE stewart_math)
 add_test(NAME commission_pose_stage COMMAND r14-pose-stage)
 
+# Working maximum of the pose rate (COM:RATEMAX): bounds, store keys, boot load, presets.
+add_executable(r14-rate-limit test_r14_rate_limit.cpp)
+target_include_directories(r14-rate-limit PRIVATE ../include)
+target_link_libraries(r14-rate-limit PRIVATE stewart_math)
+add_test(NAME commission_rate_limit COMMAND r14-rate-limit)
+
 # Cue stage of the commissioning profile (rev 11): telemetry frames through the cue engine of
 # stewart-core to pose packets. Unit tests, and the PC replay the host tool calls before motion.
 add_executable(r14-cue-stage test_r14_cue_stage.cpp)
@@ -270,4 +279,19 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_host_stop_contract
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(engage_scenarios_host_contract PROPERTIES TIMEOUT 300)
+    # Rev 11 build 3, host layer: the --cue flow of r14_pose_run.py (gate, MCA:preset, COM:CUE,
+    # COM:CUE?, COM:CUEDRY, COM:RAW every 10 ms, COM:PARK) and the pulse-rate limits read from
+    # the board, on the same byte-buffer wire. Needs numpy (the tool does); the replay program
+    # built here is the board's cue code. Another interpreter: -DPython3_EXECUTABLE=<python>.
+    execute_process(COMMAND ${Python3_EXECUTABLE} -c "import numpy"
+        RESULT_VARIABLE R14_PYTHON_NO_NUMPY OUTPUT_QUIET ERROR_QUIET)
+    if(R14_PYTHON_NO_NUMPY EQUAL 0)
+        add_test(NAME cue_flow_host
+            COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_cue_flow
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+        set_tests_properties(cue_flow_host PROPERTIES TIMEOUT 300
+            ENVIRONMENT "R14_CUE_REPLAY_EXE=$<TARGET_FILE:r14-cue-replay>")
+    else()
+        message(STATUS "cue_flow_host not added: ${Python3_EXECUTABLE} has no numpy")
+    endif()
 endif()

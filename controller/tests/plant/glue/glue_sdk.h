@@ -32,8 +32,11 @@ int xQueueReset(QueueHandle_t);
 
 struct portMUX_TYPE {int owner=0;};
 #define portMUX_INITIALIZER_UNLOCKED {}
-#define portENTER_CRITICAL(lock) ((void)(lock))
-#define portEXIT_CRITICAL(lock) ((void)(lock))
+// Depth of the critical sections the source under test is in (the harness defines it): a read
+// the harness serves can tell whether it was asked for inside one.
+extern int glue_critical_depth;
+#define portENTER_CRITICAL(lock) ((void)(lock),(void)++glue_critical_depth)
+#define portEXIT_CRITICAL(lock) ((void)(lock),(void)--glue_critical_depth)
 
 using esp_timer_handle_t=void*;
 struct esp_timer_create_args_t {void (*callback)(void*)=nullptr;void* arg=nullptr;const char* name=nullptr;bool skip_unhandled_events=false;};

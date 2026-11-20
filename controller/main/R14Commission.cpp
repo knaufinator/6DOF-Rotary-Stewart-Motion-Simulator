@@ -8,10 +8,14 @@
 // Rev 11: COM:RAW streams telemetry frames (percent, before motion cueing) through the cue
 // engine of stewart-core (R14CueStage.h) in the poll task; each frame becomes one pose packet
 // that takes exactly the path of a COM:POSE packet. The cue stage adds no path to the engine.
+// Rev 11 build 3: the working maximum of the pose rate is a setting (COM:RATEMAX, R14RateLimit.h),
+// COM:STATUS is one sample (pos, target and pad of one instant, published as a whole), and the
+// pad error of a run is peak-held (COM:PERR?).
 #include "R14Commission.h"
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
+#include "R14RateLimit.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "debug_uart.h"
@@ -34,19 +38,43 @@
 namespace {
 using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
-    uint32_t n=0; r14::CueTune cue; int cue_what=0; };
+    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; };
 std::atomic<const R14CommissionOps*> ops{nullptr};
 std::atomic<bool> abort_requested{false}, ready{false};
 QueueHandle_t requests=nullptr;
 pcnt_unit_handle_t counter=nullptr;
 Model model;
 portMUX_TYPE permission_lock=portMUX_INITIALIZER_UNLOCKED;
-std::atomic<int> phase{Model::OFF},position{0},target{0},pad{0};
-std::atomic<uint32_t> token{0},arm_id{0};
+std::atomic<int> phase{Model::OFF};
 std::atomic<bool> referenced{false};
-std::atomic<const char*> reason{"BOOT_LOCKED"};
-std::atomic<int> span{0},pad_error{0},track_goal{0},axis_mask{1};
-std::atomic<int64_t> sample_us{0};
+// Peak hold of the axis-0 pad error while a run tracks or parks, cleared when an arm is accepted
+// (COM:ARM, COM:REARM). perr is the figure the model judges against kTrackPadTolerance (engine
+// count outside the two bracketing pad reads); diff is pad - pos of the sample with the largest
+// |pad - pos|. Each with the sample time of its first maximum; n counts the samples.
+struct PadPeak {
+    int32_t perr=0,diff=0; int64_t perr_us=0,diff_us=0; uint32_t n=0;
+    void hold(int32_t error,int32_t pad_minus_pos,int64_t at) {
+        if(!n || error>perr){perr=error;perr_us=at;}
+        const int32_t a=pad_minus_pos<0?-pad_minus_pos:pad_minus_pos,b=diff<0?-diff:diff;
+        if(!n || a>b){diff=pad_minus_pos;diff_us=at;}
+        ++n;
+    }
+} pad_peak;
+// What COM:STATUS reports of the poll task: one sample, written and read as a whole under
+// status_lock. (Rev 11 build 2 kept these in separate atomics; a status read that met a publish
+// took pos and target of one sample and pad, goal and span of the next.)
+struct StatusPub {
+    uint32_t token=0,arm_id=0; int32_t pos=0,target=0,pad=0,goal=0,span=0,perr=0; int mask=1;
+    const char* reason="BOOT_LOCKED"; int64_t us=0; PadPeak peak;
+} status_pub;
+portMUX_TYPE status_lock=portMUX_INITIALIZER_UNLOCKED;
+// inputs() reads the engine count and the pad counter of axis 0 under sample_lock, so nothing
+// of this core (task switch, interrupt) comes between the reads; sample_at is the time of it.
+portMUX_TYPE sample_lock=portMUX_INITIALIZER_UNLOCKED;
+int64_t sample_at=0;
+// Working maximum of the pose rate. Owned by the poll task; rate_pub is its copy for the
+// command task, under status_lock.
+r14::RateLimit rate_limit,rate_pub;
 // Streamed-target interpolator: esp_timer task, 2 kHz. Each accepted host target is
 // approached linearly over its interval; one tick never adds more than kTrackTickMax.
 struct Segment { bool on=false; uint8_t mask=0; int32_t start=0,goal=0,last=0; int64_t t0=0,dur=1; } seg;
@@ -262,8 +290,13 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
     for(int i=0;i<6;++i)if(unc[i])in.exact=false;
     if(p) {
         // Bracket the engine count with two pad reads; a moving axis is not sampled atomically.
+        // The reads are one sample: nothing of this core runs between them (the engine, on
+        // its own core, moves on by what it steps in those few reads, which the bracket bounds).
+        portENTER_CRITICAL(&sample_lock);
         const int32_t before=count();
         in.position=p->position(0);in.target=p->target(0);in.pad_count=count();
+        sample_at=esp_timer_get_time();
+        portEXIT_CRITICAL(&sample_lock);
         const int32_t lo=before<in.pad_count?before:in.pad_count,hi=before<in.pad_count?in.pad_count:before;
         in.pad_error=in.position<lo?lo-in.position:in.position>hi?in.position-hi:0;
         if(before==INT32_MAX)in.pad_count=INT32_MAX;
@@ -286,12 +319,14 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
     return in;
 }
 void publish(const Model::Inputs& in) {
-    phase.store(model.phase);referenced.store(model.referenced);token.store(model.token);
-    arm_id.store(model.arm_id);position.store(in.position);target.store(in.target);pad.store(in.pad_count);reason.store(model.reason);
-    span.store(in.span);pad_error.store(in.pad_error);track_goal.store(model.track_goal);axis_mask.store(model.mask);
+    phase.store(model.phase);referenced.store(model.referenced);
+    StatusPub s;
+    s.token=model.token;s.arm_id=model.arm_id;s.pos=in.position;s.target=in.target;s.pad=in.pad_count;
+    s.goal=model.track_goal;s.span=in.span;s.perr=in.pad_error;s.mask=model.mask;s.reason=model.reason;
+    s.us=sample_at;s.peak=pad_peak;
+    portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;portEXIT_CRITICAL(&status_lock);
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
-    sample_us.store(esp_timer_get_time());
 }
 // hard: how a STOP action is carried out (see stopped()).
 void apply(Model::Action action,bool hard=false) {
@@ -384,6 +419,8 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     if(!requests || !setup_counter())return;
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
+    // The saved working maximum of the pose rate, read once; the tune stands under it.
+    rate_limit.load(callbacks->setting_get);tune.rate=rate_limit.bound(tune.rate);rate_pub=rate_limit;
     ops.store(callbacks);ready.store(true);
 }
 void r14_commission_abort() {
@@ -462,7 +499,7 @@ void r14_commission_tick() {
             in=inputs(board,esp_timer_get_time(),model.mask);
         } else if(r.kind==2) {
             accepted=model.arm(r.token,now,in);
-            if(accepted)apply(Model::TORQUE);
+            if(accepted){pad_peak=PadPeak{};apply(Model::TORQUE);}
         } else if(r.kind==3)accepted=model.keep(r.token,r.id,now);
         else if(r.kind==4)accepted=model.move(r.token,r.id,r.count,now,in);
         else if(r.kind==5) {
@@ -481,7 +518,8 @@ void r14_commission_tick() {
         } else if(r.kind==7) {
             // Filter, rate and ramp settings change only between runs. At a held stop the new
             // window must still contain every held count: the stage clamps its targets to it.
-            accepted=!model.active() && r.tune.valid();
+            // The rate is taken against the working maximum (COM:RATEMAX), not the hard limit.
+            accepted=!model.active() && r.tune.valid() && r.tune.rate<=rate_limit.cur;
             for(int i=0;i<6 && model.away;++i)
                 if(((model.mask>>i)&1) && (stop_pos[i]>r.tune.window || stop_pos[i] < -r.tune.window))accepted=false;
             if(accepted){tune=r.tune;model.in_ms=uint32_t(tune.in_ms);model.out_ms=uint32_t(tune.out_ms);}
@@ -557,7 +595,22 @@ void r14_commission_tick() {
         } else if(r.kind==10) {
             // COM:REARM: arm again at the held counts; then only a pose or a park may follow.
             accepted=model.rearm(r.token,now,in);
-            if(accepted){snaps=0;apply(Model::TORQUE);}
+            if(accepted){pad_peak=PadPeak{};snaps=0;apply(Model::TORQUE);}
+        } else if(r.kind==13) {
+            // COM:RATEMAX: the working maximum of the pose rate changes only between runs, as
+            // the tune does (kind 7). op 0 sets it, 1 saves it (boot value or preset; a flash
+            // write, the engine is stopped whenever no run is active), 2 takes a saved one.
+            // A tune rate above the new maximum comes down to it.
+            accepted=!model.active();
+            if(accepted) {
+                if(r.op==0)accepted=rate_limit.set(r.count);
+                else if(r.op==1)accepted=rate_limit.save(r.count,p->setting_set);
+                else accepted=rate_limit.recall(r.count);
+            }
+            if(accepted) {
+                tune.rate=rate_limit.bound(tune.rate);
+                serial_printf("RATEMAX:cur=%ld hard=%ld tune_rate=%ld\r\n",(long)rate_limit.cur,(long)r14::PoseTune::kRateCeiling,(long)tune.rate);
+            }
         }
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
         if((r.kind!=5 && r.kind!=8 && r.kind!=11) || !accepted)
@@ -566,6 +619,11 @@ void r14_commission_tick() {
     }
     // A stop the firmware decides with the hardware sound and the gate open is taken engine
     // first. Not a fault: whatever went wrong there, the gate closes before anything else.
+    // Peak hold of the pad error, on the sample the model judges in this tick.
+    if(model.phase==Model::TRACKING || model.phase==Model::PARKING) {
+        const int64_t d=int64_t(in.pad_count)-in.position;
+        pad_peak.hold(in.pad_error,d>INT32_MAX?INT32_MAX:d<-INT32_MAX?-INT32_MAX:int32_t(d),sample_at);
+    }
     const Model::Action action=model.tick(now,in);
     apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
     // An abort that arrived while this tick ran is taken now, not a tick later.
@@ -593,12 +651,14 @@ bool r14_commission_command(const char* command,int source) {
     if(source!=COBS_SRC_SERIAL){serial_printf("COM:ERR USB console only\r\n");return true;}
     if(!std::strcmp(command,"COM:STATUS")) {
         portENTER_CRITICAL(&track_lock);const PosePub s=pose_pub;portEXIT_CRITICAL(&track_lock);
+        // pos, target, pad, goal, span and perr are one sample of the poll task, taken at sample_us.
+        portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         wide_printf("COM:state=%d ready=%d ref=%d token=%lu arm_id=%lu pos=%ld target=%ld pad=%ld mask=%d goal=%ld span=%ld perr=%ld raw_estop=%d reason=%s sample_us=%lld time_us=%lld"
             " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d\r\n",
-            phase.load(),ready.load(),referenced.load(),(unsigned long)token.load(),(unsigned long)arm_id.load(),
-            (long)position.load(),(long)target.load(),(long)pad.load(),axis_mask.load(),(long)track_goal.load(),
-            (long)span.load(),(long)pad_error.load(),gpio_get_level(GPIO_NUM_21),reason.load(),
-            (long long)sample_us.load(),(long long)esp_timer_get_time(),
+            phase.load(),ready.load(),referenced.load(),(unsigned long)c.token,(unsigned long)c.arm_id,
+            (long)c.pos,(long)c.target,(long)c.pad,c.mask,(long)c.goal,
+            (long)c.span,(long)c.perr,gpio_get_level(GPIO_NUM_21),c.reason,
+            (long long)c.us,(long long)esp_timer_get_time(),
             s.eng,(long)s.g,(long)s.b,s.parked?1:0,(unsigned long)s.gaps,(unsigned long)s.jumps,(unsigned long)s.rejoins,
             away.load()?1:0,exact.load()?1:0);
         return true;
@@ -614,7 +674,52 @@ bool r14_commission_command(const char* command,int source) {
             v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23]);
         return true;
     }
+    if(!std::strcmp(command,"COM:BUILD?")) {
+        // COM_CONFIG has no room left for a build key (FixtureConfig.h).
+        serial_printf("BUILD:rev=11 build=%d\r\n",kR14CommissionBuild);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:PERR?")) {
+        // Read-only, any phase: peak hold of the axis-0 pad error over the tracking and parking
+        // of the present arm (cleared when an arm is accepted), as the poll task last published
+        // it. peak: largest perr, the figure judged against tol; diff: pad - pos of the sample
+        // with the largest |pad - pos|; each with the sample time (sample_us) of its first maximum.
+        portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
+        serial_printf("PERR:peak=%ld at_us=%lld diff=%ld diff_at_us=%lld n=%lu tol=%d arm_id=%lu\r\n",
+            (long)c.peak.perr,(long long)c.peak.perr_us,(long)c.peak.diff,(long long)c.peak.diff_us,(unsigned long)c.peak.n,
+            Model::kTrackPadTolerance,(unsigned long)c.arm_id);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:RATEMAX?")) {
+        // Read-only, any phase: the working maximum of the pose rate (cur), the compile-time
+        // hard limit and floor, the tune rate in force, and what the settings store held at
+        // boot or was given since (boot value and presets 1..4; -1 = none). nvs=0: this build
+        // of the profile has no store.
+        portENTER_CRITICAL(&status_lock);const r14::RateLimit l=rate_pub;portEXIT_CRITICAL(&status_lock);
+        auto p=ops.load();
+        serial_printf("RATEMAX:cur=%ld hard=%ld min=%ld tune_rate=%ld boot=%ld p1=%ld p2=%ld p3=%ld p4=%ld nvs=%d\r\n",
+            (long)l.cur,(long)r14::PoseTune::kRateCeiling,(long)r14::PoseTune::kRateMin,(long)tune.rate,
+            (long)l.saved[0],(long)l.saved[1],(long)l.saved[2],(long)l.saved[3],(long)l.saved[4],p && p->setting_set?1:0);
+        return true;
+    }
     if(!ready.load()){serial_printf("COM:ERR commissioning engine not ready\r\n");return true;}
+    if(!std::strncmp(command,"COM:RATEMAX ",12)) {
+        // COM:RATEMAX <pps>        working maximum of the pose rate, kRateMin .. kRateCeiling
+        // COM:RATEMAX SAVE [slot]  the working maximum to the settings store: no slot or 0 is
+        //                          the boot value, 1..4 a preset
+        // COM:RATEMAX LOAD <slot>  a saved value becomes the working maximum (0 = boot value)
+        // A request (kind 13), taken only between runs; answered COM:ACCEPT / COM:REJECT.
+        const char* q=command+12;Request c;c.kind=13;int32_t v=0;bool ok=false;
+        if(!std::strncmp(q,"SAVE",4) && (q[4]==' ' || !q[4])) {
+            q+=4;c.op=1;ok=ending(q) || signed_value(q,v,0,r14::RateLimit::kSlots);
+        } else if(!std::strncmp(q,"LOAD ",5)) {
+            q+=5;c.op=2;ok=signed_value(q,v,0,r14::RateLimit::kSlots);
+        } else ok=signed_value(q,v,r14::PoseTune::kRateMin,r14::PoseTune::kRateCeiling);
+        c.count=v;
+        if(!ok || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
     if(mca) {
         // The cue engine of this profile: the preset names and reply text of the normal profile.
         // MCA:preset:<name> is a request (kind 12), taken only between runs.

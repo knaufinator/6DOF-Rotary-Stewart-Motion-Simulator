@@ -532,6 +532,11 @@ static void build14() {
         v.eof=true;require(stops_ok(v),"STOPS: a clean run with the address");
         v.narrows=99;require(!stops_ok(v),"STOPS: a chain the address never cut");
         v.narrows=100;v.addr_ok=false;require(!stops_ok(v),"STOPS: mode 1 and the address disagreed");
+        // Build 15: the first fill of a stop has kStopFillUs; one that took longer fails the
+        // run whatever the counts say, and so does a first fill revoke() did not name.
+        v=g;v.late_clear=1;require(!stops_ok(v),"STOPS: a first fill later than its time");
+        v=g;v.first_bad=1;require(!stops_ok(v),"STOPS: a first fill that is not the first of revoke()");
+        require(kRenderLimitUs==150,"RENDER limit");
     }
     // Grammar.
     require(parse(" STREAM OPEN 5 2000 500",c) && c.verb==V_OPEN && c.a[0]==5 && c.a[2]==500 && parse(" STREAM OPEN 7 100 2000",c) && c.a[2]==2000 &&
@@ -541,13 +546,15 @@ static void build14() {
     require(parse(" STREAM STOPS 10000 1 7",c) && c.verb==V_STOPS && c.a[0]==10000 && c.a[1]==1 && c.a[2]==7,"stops");
     require(parse(" STREAM LIVE 28800 9",c) && c.verb==V_LIVE && c.a[0]==28800 && c.a[1]==9,"live");
     require(parse(" STREAM UNDER 10000 0 3",c) && c.verb==V_UNDER && c.a[0]==10000 && c.a[1]==0 && c.a[2]==3,"under");
-    require(parse(" STREAM RENDER 60000 150",c) && c.verb==V_RENDER && c.a[0]==60000 && c.a[1]==150,"render");
+    require(parse(" STREAM RENDER 60000 150",c) && c.verb==V_RENDER && c.a[0]==60000 && c.a[1]==150 && c.a[2]==0,"render");
+    require(parse(" STREAM RENDER 2000 0 5",c) && c.verb==V_RENDER && c.a[2]==5 && parse(" STREAM RENDER 2000 150 1",c) && c.a[1]==150 && c.a[2]==1,"render variants");
+    require(parse(" STREAM STOPS 2000 3 7",c) && c.verb==V_STOPS && c.a[1]==3 && parse(" STREAM STOPS 2000 2 7",c) && c.a[1]==2,"stops as build 14 made them (control)");
     require(parse(" STREAM SKEW 1 7 1000",c) && c.verb==V_SKEW && c.a[0]==1 && c.a[1]==7 && c.a[2]==1000,"skew");
     const char* refused[]={" STREAM OPEN 0 2000 1001"," STREAM OPEN 0 2000 250"," STREAM OPEN 0 2000 1000 1"," STREAM WALK"," STREAM WALK 0"," STREAM WALK 1001",
         " STREAM WALK 1 1"," STREAM ADDR"," STREAM ADDR 0 10"," STREAM ADDR 100"," STREAM ADDR 100 0"," STREAM ADDR 4000000000001 10"," STREAM STOPS 0 0 1",
-        " STREAM STOPS 10 2 1"," STREAM STOPS 10 0 0"," STREAM STOPS 10 0"," STREAM STOPS 1000001 0 1"," STREAM LIVE 0 1"," STREAM LIVE 86401 1"," STREAM LIVE 10 0",
+        " STREAM STOPS 10 4 1"," STREAM STOPS 10 0 0"," STREAM STOPS 10 0"," STREAM STOPS 1000001 0 1"," STREAM LIVE 0 1"," STREAM LIVE 86401 1"," STREAM LIVE 10 0",
         " STREAM LIVE 10"," STREAM UNDER 0 0 1"," STREAM UNDER 10 2 1"," STREAM UNDER 10 0 0"," STREAM UNDER 10 0"," STREAM RENDER 9 0"," STREAM RENDER 100 301",
-        " STREAM RENDER 100"," STREAM SKEW 16 0 10"," STREAM SKEW 0 16 10"," STREAM SKEW 0 1 0"," STREAM SKEW 0 1"," STREAM SKEW 0 1 10 1"};
+        " STREAM RENDER 100"," STREAM RENDER 100 0 6"," STREAM RENDER 100 0 1 1"," STREAM SKEW 16 0 10"," STREAM SKEW 0 16 10"," STREAM SKEW 0 1 0"," STREAM SKEW 0 1"," STREAM SKEW 0 1 10 1"};
     for(const char* r:refused)require(verb(r)==V_NONE,std::string("taken: '")+r+"'");
     // Refusals: the new tests are stream tests; with blocks that are not 1000 words only LEAD runs.
     const Verb tests[]={V_WALK,V_ADDR,V_STOPS,V_LIVE,V_UNDER,V_RENDER,V_SKEW};

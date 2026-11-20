@@ -72,7 +72,7 @@ constexpr uint16_t kGateBit=1u<<12;    // a line the engine leaves low: the gate
 constexpr int kGateWords=8,kGateSlack=4;
 typedef r14stream::Chain<kLanes> EChain;
 typedef r14stream::Renderer<kLanes> ERender;
-enum Gen {G_DENSE=0,G_ONE,G_FLIP,G_SIX};
+enum Gen {G_DENSE=0,G_ONE,G_FLIP,G_SIX,G_FLAT};
 
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 std::atomic<bool> busy{false},stop{false};
@@ -230,6 +230,9 @@ struct Stream {
     bool engine=false,narrow=false,keep_idle=false;Gen gen=G_DENSE;uint16_t fill_or=0;int32_t sign=1,gate_low=r14stream::kLongLow;
     EChain e;ERender r;
     uint64_t dir_rises=0,r_sum=0;uint32_t r_max=0,r_n=0,svc_max=0;
+    // The render time by the kind of block (build 15): blocks in which a DIR bit changed
+    // (turn) apart from the rest, and the blocks at or above the limit of RENDER.
+    bool ref=false;uint64_t turn_sum=0;uint32_t turn_max=0,turn_n=0,plain_max=0,r_over=0,r_limit=0;
     TaskHandle_t svc_task=nullptr;
 };
 Stream s;
@@ -238,9 +241,10 @@ WidthHist hist;
 inline lcd_cam_dev_t* lcd(){return LCD_LL_GET_HW(0);}
 inline uint16_t* block(int d){return r14lcd::block(d);}
 inline void apply(const Chain::Patch* p,int n){for(int i=0;i<n;++i)r14lcd::link(p[i].desc,p[i].next);}
-// What an engine call asks for, in its order: the fills, then the links.
-inline void apply(const r14stream::Ops& o) {
-    for(int i=0;i<o.fills;++i) {
+// What an engine call asks for, in its order: the fills, then the links. from: the fills
+// before that one are stored already (the first fill of a hard stop, stop_first).
+inline void apply(const r14stream::Ops& o,int from=0) {
+    for(int i=from;i<o.fills;++i) {
         if(s.keep_idle && o.fill[i].desc>=r14lcd::kRing)continue;
         r14lcd::fill(o.fill[i].desc,uint16_t(o.fill[i].word|s.fill_or));
     }
@@ -301,7 +305,7 @@ template<class C> inline int free_for(const C& c){return s.watch?free_other(c,s.
 //   G_FLIP   lane 1: 64..250, the direction turns with one chance in four (not in the first
 //            block). 64 or more: the last fall of a block is then under 8 us before its end,
 //            so a turn in the next block lies 8 us or more behind the block start.
-//   G_SIX    every lane 250, all turning every 64 blocks.
+//   G_SIX    every lane 250, all turning every 64 blocks.   G_FLAT  every lane 250 up.
 void generate(uint64_t index,int32_t n[kLanes]) {
     for(int a=0;a<kLanes;++a)n[a]=0;
     if(s.gen==G_DENSE)n[kLane]=r14stream::kCap;
@@ -310,7 +314,7 @@ void generate(uint64_t index,int32_t n[kLanes]) {
         if(index && !(s.rng.next()&3u))s.sign=-s.sign;
         n[kLane]=s.sign*(64+int32_t(s.rng.next()%187u));
     } else {
-        const int32_t sign=((index>>6)&1)?-1:1;
+        const int32_t sign=(s.gen==G_SIX && ((index>>6)&1))?-1:1;
         for(int a=0;a<kLanes;++a)n[a]=sign*r14stream::kCap;
     }
 }
@@ -362,8 +366,9 @@ void service_engine(int64_t t1,int64_t t2) {
         if(d<0)break;
         int32_t n[kLanes];uint16_t pos[kLanes],neg[kLanes];
         generate(index,n);
+        const uint16_t dir_was=s.r.dir_word();
         const uint32_t c0=cycles();
-        const uint16_t dir=s.r.render(block(d),n,pos,neg);      // the block is free: nothing reads it
+        const uint16_t dir=s.ref?s.r.render_ref(block(d),n,pos,neg):s.r.render(block(d),n,pos,neg);      // the block is free: nothing reads it
         const uint32_t took=cycles()-c0;
         if(s.fill_or)gate_write(block(d));
         portENTER_CRITICAL(&lock);
@@ -376,6 +381,9 @@ void service_engine(int64_t t1,int64_t t2) {
         }
         if(took>s.r_max)s.r_max=took;
         s.r_sum+=took;++s.r_n;
+        if(dir!=dir_was){if(took>s.turn_max)s.turn_max=took;s.turn_sum+=took;++s.turn_n;}
+        else if(took>s.plain_max)s.plain_max=took;
+        if(s.r_limit && took>=s.r_limit)++s.r_over;
         if(s.index>=s.stop_index)s.feed=false;
         portEXIT_CRITICAL(&lock);
         rendered=true;
@@ -480,6 +488,7 @@ void stream_start() {
     for(int i=0;i<3;++i)if(s.cnt[i].hw>=0){s.cnt[i].last=raw(s.cnt[i].hw);s.cnt[i].total=0;}
     s.flags=0;s.lcd=0;s.live_bad=0;s.manual=false;s.frozen=false;s.opened=t;
     s.dir_rises=0;s.r_sum=0;s.r_max=0;s.r_n=0;s.svc_max=0;
+    s.turn_sum=0;s.turn_max=0;s.turn_n=0;s.plain_max=0;s.r_over=0;
     portEXIT_CRITICAL(&lock);
 }
 void stream_close() {
@@ -523,7 +532,7 @@ void engine_on(Gen gen,uint32_t seed,bool narrow,bool gate,bool keep_idle) {
 }
 void engine_off() {
     portENTER_CRITICAL(&lock);
-    s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;
+    s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.ref=false;s.r_limit=0;
     portEXIT_CRITICAL(&lock);
     stream_start();
     for(int pad=0;pad<kPads;++pad)r14lcd::route(kPadGpio[pad],pad);
@@ -1015,8 +1024,35 @@ void test_live(const Command& c) {
 // the stream has the end-of-frame flag, no disagreement of address and time bound.
 // mode 1: the service narrows the bound by the descriptor address (needs option 1): then
 // also blocks seen by address and one cut of the bound or more for every stop.
+// The stop's own time (build 15). The nearest block a stop clears may start kRevokeLeadUs
+// (100 us) after the time the stop read, and a buffer is played as written only when it was
+// written kEditLeadUs (75 us) before its block: the first fill has kStopFillUs (25 us) from
+// that reading to its last word. Build 14 ran the whole stop from flash (stop_width, revoke
+// and its sort, then the fills): cold, it took longer, and the DMA had read the first words
+// of the block before they were cleared - pulses on the pin that had left the books (mode 1
+// only: with the time bound alone the nearest cleared block is a guard further away).
+// stop_first() is that stop's first step, from RAM: the time, the nearest block, its fill.
+//   first_us   min,max us from the reading of the time to the last word of the first fill
+//   late_clear stops whose first fill was complete later than kStopFillUs: fails the test
+//   first_bad  stops at which revoke() named another first fill than nearest(): fails
+//   lead_min   the least time from the reading to the start of the nearest cleared block
+//   leaks      stops at which the pad count moved against the link count (bad counts every
+//              stop from the first such one on), mg=<a>,<b>,<c>: the time left from the end
+//              of the first fill to the start of its block, least and most among the stops
+//              that leaked (0,0: none) and least among those that did not.
+// modes 2 and 3: modes 0 and 1 with the stop as build 14 made it (the control: mode 3 is
+// expected to fail by bad, late_clear and leaks, each leak with less time left than any
+// stop without).
+struct First {int64_t t=0;int d=-1;uint32_t k0=0,k2=0;};
+IRAM_ATTR __attribute__((noinline,flatten)) void stop_first(First& f) {
+    f.t=now_us();f.k0=cycles();
+    uint16_t word=0;
+    f.d=s.e.nearest(f.t,&word);
+    if(f.d>=0)r14lcd::fill(f.d,uint16_t(word|s.fill_or));
+    f.k2=cycles();
+}
 void test_stops(const Command& c) {
-    const bool narrow=c.a[1]!=0,eof=(s.options&r14lcd::kEof)!=0;
+    const bool narrow=(c.a[1]&1u)!=0,old=(c.a[1]&2u)!=0,eof=(s.options&r14lcd::kEof)!=0;
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
     const uint32_t limit=stops_limit(narrow,s.guard,kSettleUs),design=uint32_t(r14stream::kRevokeLeadUs+r14stream::kBlockUs);
     const int64_t wait_us=int64_t(limit)+kSettleUs+r14stream::kBlockUs;
@@ -1024,6 +1060,9 @@ void test_stops(const Command& c) {
     if(narrow || eof)watch_on();
     Rng rng(c.a[2]);
     uint32_t n=0,bad=0,over=0,late=0,above=0,none=0,stuck=0,wide=0,after_max=0,doubt_max=0,crit_max=0,hold_max=0;int cl_min=INT32_MAX,cl_max=0;
+    uint32_t late_clear=0,first_bad=0,leaks=0,first_min=UINT32_MAX,first_max=0;
+    int32_t lead_min=INT32_MAX,mg_leak_min=INT32_MAX,mg_leak_max=INT32_MIN,mg_ok_min=INT32_MAX;
+    long long err_was=0;
     of=c.a[0];
     for(uint32_t rep=0;rep<c.a[0] && !stop.load();++rep) {
         portENTER_CRITICAL(&lock);s.feed=true;portEXIT_CRITICAL(&lock);
@@ -1035,13 +1074,29 @@ void test_stops(const Command& c) {
         const bool live=s.e.live;
         counters_poll();
         const uint64_t c0=s.cnt[0].total;
-        const int64_t t=now_us();const uint32_t k0=cycles();
-        const int slots=stop_width(s.e,t,r14stream::kRevokeLeadUs);
-        const int cleared=s.e.revoke(t,ops,doubt);
-        s.feed=false;
-        apply(ops);
+        First f;int slots=0,cleared=0,lead=-1;bool first_ok=true;
+        if(old) {
+            // As build 14: the first fill comes behind stop_width() and revoke().
+            f.t=now_us();f.k0=cycles();
+            slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
+            cleared=s.e.revoke(f.t,ops,doubt);
+            s.feed=false;
+            if(ops.fills){f.d=ops.fill[0].desc;r14lcd::fill(f.d,uint16_t(ops.fill[0].word|s.fill_or));}
+            f.k2=cycles();
+            if(f.d>=0)lead=int(s.e.start(s.e.block[f.d].lo)-f.t);
+            apply(ops,ops.fills?1:0);
+        } else {
+            stop_first(f);
+            if(f.d>=0)lead=int(s.e.start(s.e.block[f.d].lo)-f.t);
+            slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
+            cleared=s.e.revoke(f.t,ops,doubt);
+            s.feed=false;
+            first_ok=cleared?(f.d>=0 && ops.fills>0 && ops.fill[0].desc==f.d):f.d<0;
+            apply(ops,first_ok && ops.fills?1:0);
+        }
+        const int64_t t=f.t;const uint32_t k0=f.k0;
         s.r.restore(s.e.dir_linked);
-        const uint32_t crit=(cycles()-k0)/cpu;
+        const uint32_t crit=(cycles()-k0)/cpu,first=(f.k2-k0+cpu-1)/cpu;
         int64_t last=t;int v0=raw(s.cnt[0].hw);bool rest=false;
         for(int64_t u=now_us();u-t<wait_us;u=now_us()) {
             const int v=raw(s.cnt[0].hw);
@@ -1051,6 +1106,7 @@ void test_stops(const Command& c) {
         counters_poll();
         const uint64_t after=s.cnt[0].total-c0;
         const bool exact=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
+        const long long err=(long long)s.cnt[0].total-(long long)s.e.linked[kLane];
         const uint32_t held=(cycles()-h0)/cpu;
         portEXIT_CRITICAL(&lock);
         const uint32_t us=after?uint32_t(last-t):0;
@@ -1067,6 +1123,17 @@ void test_stops(const Command& c) {
         if(held>hold_max)hold_max=held;
         if(cleared<cl_min)cl_min=cleared;
         if(cleared>cl_max)cl_max=cleared;
+        if(!first_ok)++first_bad;
+        if(f.d>=0) {
+            const int32_t left=lead-int32_t(first);
+            if(first<first_min)first_min=first;
+            if(first>first_max)first_max=first;
+            if(first>uint32_t(r14stream::kStopFillUs))++late_clear;
+            if(lead<lead_min)lead_min=lead;
+            if(err!=err_was){if(left<mg_leak_min)mg_leak_min=left;if(left>mg_leak_max)mg_leak_max=left;}
+            else if(left<mg_ok_min)mg_ok_min=left;
+        }
+        if(err!=err_was){++leaks;err_was=err;}
         if(!drain(100))++stuck;
         ++n;done=rep;
     }
@@ -1078,16 +1145,23 @@ void test_stops(const Command& c) {
     char addr[200];const AddrSum sum=addr_text(addr,sizeof(addr),blocks);
     engine_off();
     if(!n)cl_min=0;
+    if(first_min==UINT32_MAX)first_min=0;
+    if(lead_min==INT32_MAX)lead_min=0;
+    if(mg_leak_min==INT32_MAX)mg_leak_min=mg_leak_max=0;
+    if(mg_ok_min==INT32_MAX)mg_ok_min=0;
     StopsSum v;
+    v.late_clear=late_clear;v.first_bad=first_bad;
     v.asked=c.a[0];v.n=n;v.bad=bad;v.over=over;v.late=late;v.none=none;v.stuck=stuck;v.live_bad=live_bad;v.cleared_min=uint32_t(cl_min);v.narrows=narrows;
     v.narrow=narrow;v.eof=eof;v.exact=(long long)cnt0==lnk;v.linked=lnk>0;v.addr_ok=sum.ok;v.udf=udf_bits(flags)!=0;
     const bool ok=stops_ok(v) && !stop.load();
     finish("PRB:STOPS ok=%d n=%lu mode=%lu seed=%lu bad=%lu over=%lu late=%lu none=%lu stuck=%lu after_max=%lu limit=%lu doubt_max=%lu cleared=%d,%d crit_us=%lu"
-        " lnk=%lld cnt0=%llu filt=%llu narrows=%lu entries=%lu missed=%lu live_bad=%lu%s dma=0x%lx udf=0x%lx design=%lu,%lu wide=%lu hold_us=%lu wait_us=%lu blocks=%llu aborted=%d",
+        " lnk=%lld cnt0=%llu filt=%llu narrows=%lu entries=%lu missed=%lu live_bad=%lu%s dma=0x%lx udf=0x%lx design=%lu,%lu wide=%lu hold_us=%lu wait_us=%lu blocks=%llu"
+        " first_us=%lu,%lu late_clear=%lu first_bad=%lu lead_min=%ld leaks=%lu mg=%ld,%ld,%ld aborted=%d",
         ok?1:0,(unsigned long)n,(unsigned long)c.a[1],(unsigned long)c.a[2],(unsigned long)bad,(unsigned long)over,(unsigned long)late,(unsigned long)none,(unsigned long)stuck,
         (unsigned long)after_max,(unsigned long)limit,(unsigned long)doubt_max,cl_min,cl_max,(unsigned long)crit_max,
         lnk,(unsigned long long)cnt0,(unsigned long long)filt,(unsigned long)narrows,(unsigned long)entries,(unsigned long)missed,(unsigned long)live_bad,addr,
-        (unsigned long)flags,(unsigned long)udf_bits(flags),(unsigned long)design,(unsigned long)above,(unsigned long)wide,(unsigned long)hold_max,(unsigned long)wait_us,(unsigned long long)blocks,stop.load()?1:0);
+        (unsigned long)flags,(unsigned long)udf_bits(flags),(unsigned long)design,(unsigned long)above,(unsigned long)wide,(unsigned long)hold_max,(unsigned long)wait_us,(unsigned long long)blocks,
+        (unsigned long)first_min,(unsigned long)first_max,(unsigned long)late_clear,(unsigned long)first_bad,(long)lead_min,(unsigned long)leaks,(long)mg_leak_min,(long)mg_leak_max,(long)mg_ok_min,stop.load()?1:0);
 }
 
 // S1.7, the two idle buffers at an underrun. Lane 1 with a direction that turns at random
@@ -1162,10 +1236,16 @@ void test_under(const Command& c) {
 //   stack   the least the esp_timer task ever had free of its stack, in bytes
 // Passes below 150 us a block with more than 1024 bytes free, one entry, no chain end, the
 // counts of lane 1 exact.
+//   turn=<max>,<avg>,<n>  the blocks in which a DIR bit changed; plain=<max>: the others
+//   r_over  blocks at or above the limit; quiet: the chain drained at the end
+// [variant] (build 15, for the attribution of the time; the verdict is the same):
+//   +1  the renderer as build 14 had it (Renderer::render_ref)
+//   +2  no lane ever turns (G_FLAT)        +4  lane 1 alone, 250 a block (G_DENSE)
 void burn(void* arg){esp_rom_delay_us(uint32_t(uintptr_t(arg)));}
 void test_render(const Command& c) {
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
-    engine_on(G_SIX,1,false,false,false);
+    engine_on((c.a[2]&4u)?G_DENSE:(c.a[2]&2u)?G_FLAT:G_SIX,1,false,false,false);
+    portENTER_CRITICAL(&lock);s.ref=(c.a[2]&1u)!=0;s.r_limit=kRenderLimitUs*cpu;portEXIT_CRITICAL(&lock);
     esp_timer_handle_t tick=nullptr;int step=0;
     if(c.a[1]) {
         esp_timer_create_args_t args={};args.callback=burn;args.arg=reinterpret_cast<void*>(uintptr_t(c.a[1]));args.name="r14tick";args.skip_unhandled_events=true;
@@ -1178,6 +1258,7 @@ void test_render(const Command& c) {
     while(!step && now_us()<end && !stop.load()){done=uint32_t((now_us()-t0)/1000);vTaskDelay(pdMS_TO_TICKS(10));}
     portENTER_CRITICAL(&lock);
     const uint32_t missed=s.e.missed,entries=s.e.entries,r_max=s.r_max,r_n=s.r_n,svc_max=s.svc_max;const uint64_t r_sum=s.r_sum;
+    const uint32_t turn_max=s.turn_max,turn_n=s.turn_n,plain_max=s.plain_max,r_over=s.r_over;const uint64_t turn_sum=s.turn_sum;
     portEXIT_CRITICAL(&lock);
     const bool quiet=drain(200);
     if(tick){esp_timer_stop(tick);esp_timer_delete(tick);}
@@ -1188,12 +1269,14 @@ void test_render(const Command& c) {
     const unsigned stack=s.svc_task?unsigned(uxTaskGetStackHighWaterMark(s.svc_task)):0u;
     engine_off();
     const uint32_t max_us=(r_max+cpu-1)/cpu,avg_us=r_n?uint32_t(r_sum/r_n/cpu):0;
-    const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<150 && stack>1024 && !udf_bits(flags) && !stop.load();
+    const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && !udf_bits(flags) && !stop.load();
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
-        " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx aborted=%d",
+        " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,
         (unsigned long)((svc_max+cpu-1)/cpu),stack,(unsigned long)missed,(unsigned long)entries,(unsigned long long)steps,(unsigned long long)made,
-        (unsigned long long)rises,(unsigned long long)exp,(unsigned long)cpu,(unsigned long)flags,(unsigned long)udf_bits(flags),(unsigned long)lcd_flags,stop.load()?1:0);
+        (unsigned long long)rises,(unsigned long long)exp,(unsigned long)cpu,(unsigned long)flags,(unsigned long)udf_bits(flags),(unsigned long)lcd_flags,
+        (unsigned long)c.a[2],quiet?1:0,(unsigned long)r_over,(unsigned long)((turn_max+cpu-1)/cpu),(unsigned long)(turn_n?uint32_t(turn_sum/turn_n/cpu):0u),(unsigned long)turn_n,
+        (unsigned long)((plain_max+cpu-1)/cpu),stop.load()?1:0);
 }
 
 // S1.9, the skew between two LCD lines. Line <a> on pad 0, line <b> on pad 1; a block with

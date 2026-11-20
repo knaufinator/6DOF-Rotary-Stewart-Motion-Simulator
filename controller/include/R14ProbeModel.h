@@ -342,6 +342,7 @@ inline bool addr_covered(uint64_t seen,uint64_t blocks) {
 // 100 + 500 + 100 = 700. With the time bound alone a block may play up to the guard
 // (rounded up to blocks) after the first slot of its bound: 2700 at a guard of 2000.
 constexpr int32_t kStopLeadUs=100;      // r14stream::kRevokeLeadUs (checked in R14Probe.cpp)
+constexpr uint32_t kRenderLimitUs=150;  // RENDER: one block, with what interrupted it (design S1.8)
 inline uint32_t stops_limit(bool narrow,int32_t guard,int32_t settle) {
     const int32_t wide=narrow?0:(guard+kBlockUs-1)/kBlockUs*kBlockUs;
     return uint32_t(kStopLeadUs+kBlockUs+settle+wide);
@@ -368,12 +369,14 @@ template<class C> inline int stop_width(const C& c,int64_t now,int32_t lead) {
 // also cut once or more per stop (every stop is on a chain of its own).
 struct StopsSum {
     uint32_t asked=0,n=0,bad=0,over=0,late=0,none=0,stuck=0,live_bad=0,cleared_min=0,narrows=0;
+    uint32_t late_clear=0,first_bad=0;     // build 15: the first fill of a stop later than its time, or not the one revoke() names
     bool narrow=false,eof=false,exact=false,linked=false,addr_ok=false,udf=false;
 };
 inline bool stops_ok(const StopsSum& v) {
     if(!v.asked || v.n!=v.asked)return false;
     if(v.bad || v.over || v.late || v.none || v.stuck || v.live_bad || !v.cleared_min)return false;
     if(!v.exact || !v.linked || v.udf)return false;
+    if(v.late_clear || v.first_bad)return false;
     if(v.narrow && (!v.eof || v.narrows<v.n))return false;
     if((v.narrow || v.eof) && !v.addr_ok)return false;
     return true;
@@ -476,8 +479,8 @@ inline bool parse(const char* text,Command& c) {
             // ADDR <pulses on pad 0> <blocks between pauses>
             v=V_ADDR;if(!number(p,c.pulses,1,4000000000000ull) || !arg(p,c.a[1],1,10000000))return false;
         } else if(word(p,"STOPS")) {
-            // STOPS <n> <mode 0 time bound|1 bound narrowed by the descriptor address> <seed>
-            v=V_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,1) || !arg(p,c.a[2],1,UINT32_MAX))return false;
+            // STOPS <n> <mode 0 time bound|1 bound narrowed by the descriptor address; +2: the stop as build 14 made it (control)> <seed>
+            v=V_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,3) || !arg(p,c.a[2],1,UINT32_MAX))return false;
         } else if(word(p,"LIVE")) {
             // LIVE <seconds> <seed>
             v=V_LIVE;if(!arg(p,c.a[0],1,86400) || !arg(p,c.a[1],1,UINT32_MAX))return false;
@@ -485,8 +488,9 @@ inline bool parse(const char* text,Command& c) {
             // UNDER <n> <mode 0 as designed|1 control: the idle buffers keep their first DIR word> <seed>
             v=V_UNDER;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,1) || !arg(p,c.a[2],1,UINT32_MAX))return false;
         } else if(word(p,"RENDER")) {
-            // RENDER <ms> <us a stand-in for the track tick burns every 500 us>
+            // RENDER <ms> <us a stand-in for the track tick burns every 500 us> [variant: +1 the renderer of build 14, +2 no lane turns, +4 one lane]
             v=V_RENDER;if(!arg(p,c.a[0],10,3600000) || !arg(p,c.a[1],0,300))return false;
+            if(*p && !arg(p,c.a[2],0,5))return false;
         } else if(word(p,"SKEW")) {
             // SKEW <LCD line on pad 0> <LCD line on pad 1> <readings>
             v=V_SKEW;if(!arg(p,c.a[0],0,kWalkLines-1) || !arg(p,c.a[1],0,kWalkLines-1) || !arg(p,c.a[2],1,1000000))return false;

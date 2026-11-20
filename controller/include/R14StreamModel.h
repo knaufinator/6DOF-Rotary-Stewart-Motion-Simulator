@@ -25,6 +25,11 @@ constexpr int kIdleX=kRing,kIdleY=kRing+1,kDescs=kRing+2;      // two idle descr
 constexpr int kGuardUs=2000;           // a link is written at least this long before its block starts
 constexpr int kSettleUs=100;           // a block counts as played this long after its end
 constexpr int kRevokeLeadUs=100;       // a block is edited only if it starts this far from now (edits take at 75 us, measured)
+constexpr int kEditLeadUs=75;          // a buffer written this long before its block starts is played as written (STREAM LEAD: 50 us always, 40 us in part)
+// The hard stop's own time: from the reading of `now` to the last word of the first fill. The
+// nearest cleared block may start kRevokeLeadUs after `now`, so this is all the time there is.
+// Whoever stores the fills has to keep it and to measure it (STREAM STOPS: first_us).
+constexpr int kStopFillUs=kRevokeLeadUs-kEditLeadUs;
 constexpr int kCap=250;                // pulses per axis per block: 500 kpps
 constexpr int kDirHoldWords=32;        // last STEP fall -> DIR change: 16 us (owner decision 4)
 constexpr int kDirSetupWords=32;       // DIR change -> first STEP rise: 16 us
@@ -273,6 +278,19 @@ template<int N> struct Chain {
         for(int a=0;a<N;++a)planned[a]=linked[a];
         return n;
     }
+    // The block revoke(now) clears first and the word it fills it with, without a change to
+    // the chain: -1 when it clears none. For a caller that stores that fill before anything
+    // else (kStopFillUs); revoke(now) with the same `now` then gives it as ops.fill[0].
+    int nearest(int64_t now,uint16_t* word) const {
+        int d=-1;
+        for(int i=0;i<kRing;++i) {
+            const Block& b=block[i];
+            if(!b.used || b.staged || start(b.lo)<now+kRevokeLeadUs)continue;
+            if(d<0 || b.lo<block[d].lo)d=i;
+        }
+        if(d>=0)*word=block[d].dir_in;
+        return d;
+    }
     // Nothing staged, and nothing linked can still play: the hardware is in an idle.
     bool quiet(int64_t now) const {return !staged && (tail<0 || start(tail_hi+1)+settle<=now);}
     // No pulse in flight: every linked block that holds a pulse is surely over. True in a
@@ -381,7 +399,76 @@ template<int N> struct Renderer {
     // Renders one block: n[a] pulses, the sign is the direction of the count. A count beyond
     // room() is cut to it. pos/neg: what the words hold, to be booked. Returns the DIR bits
     // after the block (Chain::link dir_out).
+    // Three passes, each over what it needs only (build 14 took 222 us for six lanes of 250 and
+    // 395 us when all six turned; measured, STREAM RENDER):
+    //   plan    per lane: count, first word, shape, the word DIR changes at. A lane depends on
+    //           its own state alone, so all lanes are planned before a word is written.
+    //   fill    every word once, with the DIR word that holds there: the changes in the order
+    //           of their words. No pass over the block per reversal.
+    //   pulses  pulse k rises at start + floor(k*W/c). The position is kept in 16.16 fixed
+    //           point with the step rounded up: k*step is above k*W/c by less than
+    //           k*c/65536 of 1/c, and that is under 1/c for k, c <= 250 (250*250 < 65536), so
+    //           the whole part is the same floor. render_ref() is the definition; the two
+    //           are compared word by word on the PC for every count and start.
     uint16_t render(uint16_t* block,const int32_t n[N],uint16_t pos[N],uint16_t neg[N]) {
+        static_assert(kCap*kCap<65536 && kBlockWords<32768,"16.16 pulse positions");
+        struct Plan {int32_t c,start,high;};
+        Plan plan[N];
+        int32_t change_at[N];uint16_t change_bit[N];int changes=0;
+        uint16_t word=dir_word();
+        for(int a=0;a<N;++a) {
+            Lane& l=lane[a];
+            pos[a]=neg[a]=0;
+            const int sign=n[a]<0?-1:1;
+            int c=n[a]<0?(n[a]<-kCap?kCap:-n[a]):(n[a]>kCap?kCap:n[a]);
+            const int most=room(a,sign);
+            if(c>most)c=most;
+            plan[a].c=c;plan[a].start=0;plan[a].high=0;
+            if(!c){l.since_fall=l.since_fall<kLongLow-kBlockWords?l.since_fall+kBlockWords:kLongLow;continue;}
+            const int start=first_word(a,sign);
+            int high=kHighWords[kShapes-1];
+            for(int k=0;k<kShapes;++k) {
+                high=kHighWords[k];
+                if((kBlockWords-start)/c>=2*high)break;
+            }
+            plan[a].start=start;plan[a].high=high;
+            const int change=dir_change(a,sign);
+            if(change>=0) {
+                int k=changes++;
+                for(;k>0 && change_at[k-1]>change;--k){change_at[k]=change_at[k-1];change_bit[k]=change_bit[k-1];}
+                change_at[k]=change;change_bit[k]=dir_bit(a);
+                l.sign=int8_t(sign);
+            }
+            if(sign>0)pos[a]=uint16_t(c);else neg[a]=uint16_t(c);
+        }
+        {
+            uint16_t* p=block;
+            for(int k=0;k<changes;++k) {
+                for(uint16_t* const e=block+change_at[k];p<e;++p)*p=word;
+                word=uint16_t(word^change_bit[k]);
+            }
+            for(uint16_t* const e=block+kBlockWords;p<e;++p)*p=word;
+        }
+        for(int a=0;a<N;++a) {
+            const int32_t c=plan[a].c;
+            if(!c)continue;
+            const uint16_t bit=step_bit(a);
+            uint16_t* const base=block+plan[a].start;
+            const uint32_t w=uint32_t(kBlockWords-plan[a].start),step=((w<<16)+uint32_t(c)-1u)/uint32_t(c);
+            uint32_t at=0;
+            if(plan[a].high==2) for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;q[0]=uint16_t(q[0]|bit);q[1]=uint16_t(q[1]|bit);}
+            else if(plan[a].high==3) for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;q[0]=uint16_t(q[0]|bit);q[1]=uint16_t(q[1]|bit);q[2]=uint16_t(q[2]|bit);}
+            else if(plan[a].high==4) for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;q[0]=uint16_t(q[0]|bit);q[1]=uint16_t(q[1]|bit);q[2]=uint16_t(q[2]|bit);q[3]=uint16_t(q[3]|bit);}
+            else for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;for(int i=0;i<plan[a].high;++i)q[i]=uint16_t(q[i]|bit);}
+            const int32_t last=plan[a].start+int32_t((uint32_t(c-1)*step)>>16);
+            lane[a].since_fall=kBlockWords-(last+plan[a].high);
+        }
+        return dir_word();
+    }
+    // The definition of render(), as build 14 ran it: one lane after the other, a pass over
+    // the rest of the block for a reversal, the pulse positions by an error term. Kept for the
+    // comparison on the PC and for the measurement on the board (STREAM RENDER, ref).
+    uint16_t render_ref(uint16_t* block,const int32_t n[N],uint16_t pos[N],uint16_t neg[N]) {
         const uint16_t before=dir_word();
         for(int i=0;i<kBlockWords;++i)block[i]=before;
         for(int a=0;a<N;++a) {

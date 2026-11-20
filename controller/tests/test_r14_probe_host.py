@@ -931,6 +931,34 @@ class StageS1Source(unittest.TestCase):
         for field in (" design=%lu,%lu", " wide=%lu", " hold_us=%lu", " wait_us=%lu", " none=%lu", " cleared=%d,%d"):
             self.assertIn(field, body)
 
+    def test_the_first_fill_of_a_stop_runs_from_ram_and_is_timed(self):
+        """Build 15. Build 14 lost pulses at the address-narrowed stop: the stop ran from flash and its first
+        fill came after the DMA had read the first words of the block."""
+        s, body = self.text("R14Probe.cpp"), self.body("stops")
+        model = (TOOL.parent.parent / "include" / "R14ProbeModel.h").read_text(encoding="utf-8")
+        stream = (TOOL.parent.parent / "include" / "R14StreamModel.h").read_text(encoding="utf-8")
+        self.assertIn("IRAM_ATTR __attribute__((noinline,flatten)) void stop_first(First& f) {", s)
+        first = s[s.index("void stop_first(First& f) {"):]
+        first = first[:first.index("\n}\n")]
+        self.assertLess(first.index("f.t=now_us();"), first.index("f.d=s.e.nearest(f.t,&word);"))
+        self.assertLess(first.index("f.d=s.e.nearest(f.t,&word);"), first.index("r14lcd::fill(f.d,"))
+        self.assertLess(first.index("r14lcd::fill(f.d,"), first.index("f.k2=cycles();"))
+        self.assertLess(body.index("stop_first(f);"), body.index("cleared=s.e.revoke(f.t,ops,doubt);\n            s.feed=false;\n            first_ok="))
+        self.assertIn("if(first>uint32_t(r14stream::kStopFillUs))++late_clear;", body)
+        self.assertIn("v.late_clear=late_clear;v.first_bad=first_bad;", body)
+        self.assertIn("if(v.late_clear || v.first_bad)return false;", model)
+        self.assertIn("constexpr int kStopFillUs=kRevokeLeadUs-kEditLeadUs;", stream)
+        for field in (" first_us=%lu,%lu", " late_clear=%lu", " first_bad=%lu", " lead_min=%ld", " leaks=%lu", " mg=%ld,%ld,%ld"):
+            self.assertIn(field, body)
+
+    def test_render_limit_is_the_design_figure(self):
+        body = self.body("render")
+        model = (TOOL.parent.parent / "include" / "R14ProbeModel.h").read_text(encoding="utf-8")
+        self.assertIn("constexpr uint32_t kRenderLimitUs=150;", model)
+        self.assertIn("max_us<kRenderLimitUs", body)
+        for field in (" var=%lu", " quiet=%d", " r_over=%lu", " turn=%lu,%lu,%lu", " plain=%lu"):
+            self.assertIn(field, body)
+
     def test_address_disagreement_ends_and_fails_the_address_tests(self):
         s = self.text("R14Probe.cpp")
         for name in ("addr", "live"):

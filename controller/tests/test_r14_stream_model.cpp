@@ -300,6 +300,53 @@ static void renderer_random(uint32_t seed,int hold,int setup,int blocks) {
     require(pins.min_hold==(hold>2?hold:2) && pins.min_setup==setup,"the shortest hold and setup were never rendered");
     require(cut>0 && pins.dir_changes[0]>uint64_t(blocks/100) && pins.highs[0][2] && pins.highs[0][3] && pins.highs[0][4],"random run did not cover reversals, cuts and all shapes");
 }
+// render() against its definition render_ref(), word by word, with the counts booked, the DIR
+// word returned and the state carried to the next block.
+//   One lane, every case: each state a block can start from (the pin's direction, 0..hold+4
+//   words since the last fall and the long low) with every count -250..250.
+//   Six lanes: random counts as in renderer_random, both renderers fed the same blocks.
+static uint64_t renderer_same(int hold,int setup,uint32_t seed,int blocks) {
+    std::vector<uint16_t> x(kBlockWords),y(kBlockWords);
+    uint16_t px[N],nx[N],py[N],ny[N];
+    uint64_t compared=0,turns=0;
+    const auto same=[&](Renderer<N>& a,Renderer<N>& b,const int32_t n[N]) {
+        std::fill(x.begin(),x.end(),uint16_t(0xA5A5));std::fill(y.begin(),y.end(),uint16_t(0x5A5A));     // every word is written
+        const uint16_t before=a.dir_word();
+        const uint16_t da=a.render(x.data(),n,px,nx),db=b.render_ref(y.data(),n,py,ny);
+        require(da==db && x==y,"render() differs from render_ref() in a word or in the DIR word");
+        for(int i=0;i<N;++i)require(px[i]==py[i] && nx[i]==ny[i] && a.lane[i].sign==b.lane[i].sign && a.lane[i].since_fall==b.lane[i].since_fall,"render() differs from render_ref() in a count or in the state");
+        if(da!=before)++turns;
+        ++compared;
+    };
+    for(int sign=-1;sign<=1;sign+=2) for(int since=0;since<=hold+5;++since) for(int c=-kCap-1;c<=kCap+1;++c) {
+        Renderer<N> a,b;a.hold=b.hold=hold;a.setup=b.setup=setup;
+        const int32_t fall=since==hold+5?kLongLow:since;
+        for(int i=0;i<N;++i){a.lane[i].sign=b.lane[i].sign=int8_t(sign);a.lane[i].since_fall=b.lane[i].since_fall=fall;}
+        int32_t n[N]={};n[0]=c;n[N-1]=-c;
+        same(a,b,n);
+    }
+    Rng rng(seed);
+    Renderer<N> a,b;a.hold=b.hold=hold;a.setup=b.setup=setup;
+    a.reset(dir_word_of(kAllUp));b.reset(dir_word_of(kAllUp));
+    int32_t v[N]={};
+    for(int k=0;k<blocks;++k) {
+        int32_t n[N];
+        for(int i=0;i<N;++i) {
+            const uint32_t r=rng.next()%24;
+            if(r==0)v[i]=0;
+            else if(r==1)v[i]=int32_t(rng.next()%501)-250;
+            else if(r==2)v[i]=-v[i];
+            else if(r==3)v[i]=(rng.next()&1)?250:-250;
+            else if(r==4)v[i]=(rng.next()&1)?1:-1;
+            n[i]=v[i];
+        }
+        if(rng.next()%16==0){const int s=(rng.next()&1)?1:-1;for(int i=0;i<N;++i)n[i]=v[i]=s*250;}       // all six at the top, all turning at once
+        same(a,b,n);
+        if(rng.next()%50==0){const uint16_t d=a.dir_word();a.restore(d);b.restore(d);}
+    }
+    require(turns>uint64_t(blocks/50),"the comparison had too few reversals");
+    return compared;
+}
 
 // ── Planner ───────────────────────────────────────────────────────────────────────────
 static void planner() {
@@ -501,7 +548,7 @@ struct Cfg {
     int revoke_per=0;          // one service call in so many is a hard stop (0: never)
     int stop_entry_per=0;      // one entry in so many is followed by a hard stop in the same service call (0: never)
     bool early_entry=false;    // after an underrun the staged blocks are entered at a random count, 1..want(), not only at want()
-    int fill_us=kRevokeLeadUs-75;      // time to store one fill: all the margin the nearest block has at a hard stop
+    int fill_us=kStopFillUs;           // time to store one fill: all the margin the nearest block has at a hard stop
     int hold=kDirHoldWords,setup=kDirSetupWords;
     bool watch=false;          // the service reads the descriptor address and holds it against the time bound
     bool narrow=false;         // and cuts the bound of the chain by it (with watch)
@@ -694,7 +741,10 @@ struct Rig {
         // The slots the bound of a block that may still give a pulse is wide: what the stop
         // cannot know. The last pulse comes within lead + one block + settle + that.
         stop_at=now;stop_width=r14probe::stop_width(chain,now,kRevokeLeadUs);
+        uint16_t near_word=0;const int near=chain.nearest(now,&near_word);
         const int n=chain.revoke(now,ops,doubt);
+        // The fill a caller may store ahead of the call is the first one the call gives.
+        require(n?(near>=0 && ops.fills>0 && ops.fill[0].desc==near && ops.fill[0].word==near_word):near<0,"nearest() is not the first fill of the hard stop");
         require(n==clear && ops.fills>=n && ops.fills<=n+2 && ops.patches==0,"blocks cleared by the hard stop");
         // The idle between two chains: filled when the tail of the older chain is cleared.
         int mid=0;
@@ -904,6 +954,9 @@ static void controls() {
     // blocks play in the first slot they can, links read at the last moment); the idle
     // between two chains left as it was moves DIR pins behind the cleared blocks.
     Cfg order;order.revoke_per=200;order.lead_lo=order.lead_hi=0;order.fills_reversed=true;fails(order,"a buffer written");
+    // The first fill complete 75 us after `now` in place of kStopFillUs, with the bound cut to one slot (build 14 on
+    // the board: the stop ran from flash, cold, and its first fill came up to 60 us late).
+    Cfg slow;slow.revoke_per=200;slow.lead_lo=slow.lead_hi=0;slow.watch=slow.narrow=true;slow.fill_us=3*kStopFillUs;fails(slow,"a buffer written");
     // The address watch: an address taken for the wrong time cuts the bound to a slot the
     // block does not play in (seen as a block outside its bound or as a pin count outside
     // the bracket, whichever comes first); a block rendered into the descriptor the address stands at
@@ -940,6 +993,11 @@ int main(int argc,char** argv){try{
     renderer_shapes();renderer_bands();renderer_phase();renderer_dir();
     for(uint32_t seed:{1u,2u,77u})renderer_random(seed,kDirHoldWords,kDirSetupWords,20000);
     renderer_random(5,8,26,20000);renderer_random(6,100,60,20000);renderer_random(7,0,2,20000);
+    {
+        uint64_t same=renderer_same(kDirHoldWords,kDirSetupWords,21,60000);
+        same+=renderer_same(8,26,22,20000)+renderer_same(100,60,23,20000)+renderer_same(0,2,24,20000)+renderer_same(600,500,25,5000);
+        std::printf("r14 stream model: render() word for word as render_ref() in %llu blocks\n",(unsigned long long)same);
+    }
     planner();chain_rules();
     Stats all;
     for(uint32_t seed=1;seed<=4;++seed) for(int stalls=0;stalls<2;++stalls) for(int stops=0;stops<2;++stops) {

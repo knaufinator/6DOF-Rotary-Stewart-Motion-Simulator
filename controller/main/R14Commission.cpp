@@ -912,7 +912,7 @@ bool r14_commission_command(const char* command,int source) {
         bool ok=signed_value(q,g,0,2000) && signed_value(q,lim,10000,100000) && signed_value(q,lp,0,80000);
         if(ok && !ending(q))ok=signed_value(q,hz,50,200);
         Request c;c.kind=12;c.cue_what=2;
-        c.cue.gain=float(g)/1000.0f;c.cue.lim_pct=float(lim)/1000.0f;c.cue.in_lp_hz=float(lp)/1000.0f;c.cue.hz=hz;   // divided: 100000 gives exactly 100
+        c.cue.gain=float(g)/1000.0f;c.cue.lim_pct=lim>=100000?100.0f:float(lim)/1000.0f;c.cue.in_lp_hz=float(lp)/1000.0f;c.cue.hz=hz;   // divided: 100000 gives exactly 100
         if(!ok || !ending(q) || lp>400*hz || !c.cue.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;

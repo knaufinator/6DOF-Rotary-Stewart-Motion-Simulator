@@ -164,7 +164,7 @@ bool capture_open(Capture& c,int gpio) {
 struct Stream {
     bool open=false,bus=false,connected=false;
     uint32_t options=0;int32_t guard=1000;
-    uint16_t* data=nullptr;           // kRing blocks, then the all-low block
+    uint16_t* blk[kRing+1]={};        // kRing blocks, then the all-low block; one allocation each (2 kB: fits a fragmented heap)
     dma_descriptor_t* desc=nullptr;   // kDescs
     gdma_channel_handle_t dma=nullptr;int ch=0;
     esp_timer_handle_t timer=nullptr;
@@ -180,7 +180,7 @@ Stream s;
 WidthHist hist;
 
 inline lcd_cam_dev_t* lcd(){return LCD_LL_GET_HW(0);}
-inline uint16_t* block(int d){return s.data+d*kBlockSamples;}
+inline uint16_t* block(int d){return s.blk[d];}
 inline void apply(const Chain::Patch* p,int n){for(int i=0;i<n;++i)s.desc[p[i].desc].next=&s.desc[p[i].next];}
 inline void describe(int d,const uint16_t* buffer,int next) {
     dma_descriptor_t& x=s.desc[d];
@@ -305,15 +305,18 @@ void stream_close() {
     }
     for(int i=0;i<3;++i)counter_close(s.cnt[i]);
     for(int pad=0;pad<kPads;++pad)pad_release(kPadGpio[pad]);
-    if(s.data){heap_caps_free(s.data);s.data=nullptr;}
+    for(int d=0;d<=kRing;++d)if(s.blk[d]){heap_caps_free(s.blk[d]);s.blk[d]=nullptr;}
     if(s.desc){heap_caps_free(s.desc);s.desc=nullptr;}
 }
 // 0: open. Else the step that failed; everything is taken down again.
 int stream_open(uint32_t options,int32_t guard) {
     s.options=options;s.guard=guard;
-    s.data=static_cast<uint16_t*>(heap_caps_calloc((kRing+1)*kBlockSamples,sizeof(uint16_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
     s.desc=static_cast<dma_descriptor_t*>(heap_caps_calloc(kDescs,sizeof(dma_descriptor_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
-    if(!s.data || !s.desc)return 1;
+    if(!s.desc)return 1;
+    for(int d=0;d<=kRing;++d) {
+        s.blk[d]=static_cast<uint16_t*>(heap_caps_calloc(kBlockSamples,sizeof(uint16_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
+        if(!s.blk[d])return 1;
+    }
     for(int pad=0;pad<kPads;++pad)pad_drive(kPadGpio[pad]);
     if(!counter_open(s.cnt[0],kPadGpio[0],0,0))return 2;
     if(!counter_open(s.cnt[1],kPadGpio[1],0,1u<<s.cnt[0].hw))return 3;
@@ -355,7 +358,12 @@ int pad_levels(){int v=0;for(int pad=0;pad<kPads;++pad)v|=gpio_get_level(gpio_nu
 
 void test_open(const Command& c) {
     const int step=stream_open(c.a[0],int32_t(c.a[1]));
-    if(step){stream_close();finish("PRB:OPEN ok=0 step=%d",step);return;}
+    if(step) {
+        stream_close();
+        finish("PRB:OPEN ok=0 step=%d free=%u largest=%u",step,unsigned(heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL)),
+               unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL)));
+        return;
+    }
     vTaskDelay(pdMS_TO_TICKS(20));
     const Snap x=snap();
     const bool ok=!x.cnt[0] && !x.cnt[1] && !x.cnt[2] && !pad_levels();

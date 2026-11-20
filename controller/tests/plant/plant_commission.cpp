@@ -1040,7 +1040,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==11,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==12,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
     require(l.size()==9,"link query");
@@ -1322,9 +1322,9 @@ uint64_t edges0(){return plant::axes[0].rising_edges;}
 void burst_run() {
     burst_up();
     const Fields b=burst_status();
-    require(num(b,"n_max")==200 && num(b,"reps_max")==10000 && num(b,"avg_max")==50000 && num(b,"book")==0,"burst bounds");
+    require(num(b,"n_max")==2000 && num(b,"hold")==2 && num(b,"reps_max")==10000 && num(b,"avg_max")==50000 && num(b,"book")==0,"burst bounds");
     // Grammar and bounds: refused before anything is queued.
-    for(const char* bad:{" 201 1 20 3"," 0 1 20 1"," 100 0 20 10"," 100 10001 20 10 1"," 100 3 20 7"," 100 3 20 100"," 100 3 20 41",
+    for(const char* bad:{" 2001 1 100 3"," 0 1 20 1"," 100 0 20 10"," 100 10001 20 10 1"," 100 3 20 7"," 100 3 20 100"," 100 3 20 41",
                          " 200 3 8 40"," 100 3 4 10"," 100 101 20 10"," 100 3 20 10 2"," 100 3 20"," 100 3 20 10 1 1"," 100 3 10001 10"," -5 3 20 1"})
         expect_err("COM:BURST "+ids()+bad);
     expect_err("COM:BURST 0 1 100 3 20 10");expect_err("COM:BURST");expect_err("COM:BURST OPENX");
@@ -1403,6 +1403,130 @@ void burst_fault() {
         arm();
     }
     require(request("COM:DISARM "+ids(),6),"disarm");
+}
+// Rev 11 build 12: bursts of up to 2000 pulses and the rest at the booked count before the way
+// back (COM:BURST ... [alt [hold_ms]]). Nothing is stepped in the hold; a run that loses its
+// host or is stopped in it ends as any burst fault does, with the booked count standing.
+void burst_long() {
+    burst_up();
+    for(const char* bad:{" 2001 1 100 3"," 2000 1 80 40"," 2000 1 100 1"," 2000 6 100 40"," 2040 1 100 40"," 2000 1 100 40 0 1"," 2000 1 100 40 0 2001",
+                         " 2000 1 100 40 0 0"," 2000 1 100 40 0 500 1"," 2000 1 100 40 2 500"," 2000 1 100 40 0 -5"," 100 3 20 10 1 1"})
+        expect_err("COM:BURST "+ids()+bad);
+    require(burst_fires==0 && edges0()==0 && phase()==Model::ARMED,"a refused burst did something");
+    // No hold given and a hold of 2 ms: the same run, in pulses and in time.
+    uint64_t took[2]={};
+    for(int k=0;k<2;++k) {
+        // Start on a tick of the poll task, so both runs meet the same phase of it.
+        while(now_us()%5000)run_us(1);
+        const uint64_t e=edges0(),narrow=plant::axes[0].narrow_pulses,t=now_us();
+        require(request("COM:BURST "+ids()+(k?" 100 3 20 10 0 2":" 100 3 20 10"),18),"burst refused");
+        require(burst_wait(Model::OFF,2000)==101,"booked count of the default-hold run");
+        took[k]=now_us()-t;
+        const Fields b=burst_status();
+        require(num(b,"done")==3 && num(b,"bad")==0 && num(b,"hold")==2 && num(b,"book")==0,"default-hold run result");
+        require(edges0()-e==3*202 && plant::axes[0].narrow_pulses-narrow==300,"pulses of the default-hold run");
+        at_home(true);arm();
+    }
+    require(took[0]==took[1],"hold 2 took "+std::to_string(took[1])+" us, no hold "+std::to_string(took[0])+" us");
+    // 2000 pulses, alternating, 500 ms at the booked count: counts, edges, timing.
+    {
+        const uint64_t e=edges0(),narrow=plant::axes[0].narrow_pulses,t=now_us();
+        const int fires=burst_fires;
+        require(request("COM:BURST "+ids()+" 2000 2 100 40 1 500",18) && phase()==Model::BURST,"burst of 2000 with a hold refused");
+        uint64_t held[2]={},hold_edges=0,left=0,back[2]={};int rep=0;bool in_hold=false;
+        for(int ms=0;ms<4000 && phase()==Model::BURST;++ms) {
+            const Fields b=burst_status(),s=status();
+            const bool hold=num(b,"stage")==Model::B_HOLD;
+            if(hold) {
+                rep=int(num(b,"done"));
+                require(rep<2,"hold after the last repeat");
+                const long want=rep?-2001:2001;
+                // book is the sum over the run: +2000 in the first hold, +2000-2000 in the second.
+                require(num(s,"pos")==want && num(s,"target")==want && num(s,"pad")==want && num(b,"book")==(rep?0:2000),"count in the hold");
+                if(!in_hold)hold_edges=edges0();
+                require(edges0()==hold_edges,"a pulse left in the hold");
+                ++held[rep];
+            } else if(in_hold)left=now_us();
+            if(!hold && left && num(b,"stage")!=Model::B_RETURN){back[rep]=now_us()-left;left=0;}
+            in_hold=hold;
+            if(ms%50==0)keep();
+            run_ms(1);
+        }
+        if(left)back[rep]=now_us()-left;
+        const Fields b=burst_status();
+        require(phase()==Model::OFF && reason()=="BURST_DONE_DISARMED","long run: "+reason());
+        require(num(b,"done")==2 && num(b,"bad")==0 && num(b,"last")==-2000 && num(b,"dir")==-1 && num(b,"book")==0 && num(b,"hold")==500 && num(b,"n")==2000,"long run result");
+        require(burst_fires-fires==2 && burst_fire_n==2000 && burst_fire_sym==40 && burst_fire_phase,"burst source calls of the long run");
+        require(edges0()-e==2*4002 && plant::axes[0].narrow_pulses-narrow==4000,"pulses of the long run: 2 x (1 lead + 2000 burst + 2001 back), 4000 of them 1 us");
+        for(int r=0;r<2;++r) {
+            require(held[r]>=500 && held[r]<=506,"hold of 500 ms lasted "+std::to_string(held[r])+" ms");
+            require(back[r]>=8000 && back[r]<=16000,"way back of 2001 pulses seen after "+std::to_string(back[r])+" us");
+        }
+        require(now_us()-t>=1000000 && now_us()-t<1200000,"long run took "+std::to_string(now_us()-t)+" us");
+        std::printf("burst_long: n=2000 hold=500: hold seen %llu and %llu ms, way back seen after %llu and %llu us, run of 2 repeats %llu us\n",
+            (unsigned long long)held[0],(unsigned long long)held[1],(unsigned long long)back[0],(unsigned long long)back[1],(unsigned long long)(now_us()-t));
+        at_home(true);
+    }
+    // One way, five times 2000: the engine's own count walks to -10000 and the run still ends at the reference.
+    arm();
+    {
+        const uint64_t e=edges0(),t=now_us();
+        require(request("COM:BURST "+ids()+" 2000 5 100 40",18),"five bursts of 2000 one way refused");
+        require(burst_wait(Model::OFF,3000)==2001,"booked count of a burst of 2000");
+        const Fields b=burst_status();
+        require(num(b,"done")==5 && num(b,"bad")==0 && num(b,"last")==2000 && num(b,"book")==0 && num(b,"hold")==2,"one-way run result");
+        require(edges0()-e==5*4002,"pulses of the one-way run");
+        std::printf("burst_long: n=2000 no hold, 5 repeats at period 100 ms: %llu us\n",(unsigned long long)(now_us()-t));
+        at_home(true);
+    }
+    // The longest hold: the repeat outlasts period + kBurstRepTimeoutUs and is not timed out.
+    arm();
+    {
+        const uint64_t t=now_us();
+        require(request("COM:BURST "+ids()+" 2000 1 81 40 0 2000",18),"burst with the longest hold refused");
+        require(burst_wait(Model::OFF,4000)==2001,"booked count in the longest hold");
+        require(num(burst_status(),"done")==1 && now_us()-t>=2000000 && now_us()-t<2100000,"run with the longest hold took "+std::to_string(now_us()-t)+" us");
+        std::printf("burst_long: n=2000 hold=2000, 1 repeat: %llu us\n",(unsigned long long)(now_us()-t));
+        at_home(true);
+    }
+    // A long hold that loses its host (0), meets COM:STOP (1), the E-stop (2) or the loss of the
+    // field supply (3): a fault with the gate closed, the engine stopped, the booked count
+    // standing and no pulse after it.
+    for(int kind=0;kind<4;++kind) {
+        arm();watch.burst=true;
+        const uint64_t e=edges0();
+        require(request("COM:BURST "+ids()+" 2000 1 100 40 0 2000",18),"burst refused");
+        int ms=0;
+        for(;ms<1000 && num(burst_status(),"stage")!=Model::B_HOLD;++ms){if(ms%50==0)keep();run_ms(1);}
+        for(int i=0;i<300;++i,++ms){if(ms%50==0)keep();run_ms(1);}
+        require(phase()==Model::BURST && num(burst_status(),"stage")==Model::B_HOLD && edges0()-e==2001,"not in the hold");
+        if(kind==0) {
+            const uint64_t t=now_us();
+            burst_wait(Model::FAULT,400,false);
+            require(reason()=="HOST_HEARTBEAT_LOST" && now_us()-t<=Model::kHeartbeatUs+10000,"hold without a heartbeat: "+reason());
+        } else if(kind==1) {
+            command("COM:STOP");run_ms(20);
+            require(phase()==Model::FAULT && reason()=="STOP_OR_EXTERNAL_FAULT","COM:STOP in a hold: "+reason());
+        } else {
+            if(kind==2){board.estop=true;board.pulse=false;gate();} else board.field=false;
+            run_ms(20);
+            require(phase()==Model::FAULT && reason()=="INPUT_OR_OTHER_AXIS_FAULT",std::string(kind==2?"E-stop":"field loss")+" in a hold: "+reason());
+        }
+        run_ms(50);
+        const Fields s=status(),b=burst_status();
+        require(num(s,"ref")==0 && num(s,"pos")==2001 && num(s,"target")==2001 && num(s,"pad")==2001,"counts after a fault in the hold");
+        require(num(b,"book")==2000 && num(b,"done")==0 && num(b,"bad")==0 && num(b,"last")==2000,"burst figures after a fault in the hold");
+        require(edges0()-e==2001 && plant::axes[0].pin_steps==plant::axes[0].physical,"a pulse left after the fault in the hold");
+        require(!board.pulse && board.pin47==1 && !engine.isRunning() && plant::all_step_low(),"gate or engine on after a fault in the hold");
+        if(kind==2)board.estop=false;
+        if(kind==3)board.field=true;
+        run_ms(20);
+        require(phase()==Model::FAULT && num(status(),"pos")==2001 && edges0()-e==2001,"the fault in the hold did not stand");
+        require(rejected("COM:ARM "+std::to_string(kToken),2),"arm after a fault in the hold without a reference");
+        require(request("COM:REF "+std::to_string(kToken)+" 1",1) && num(burst_status(),"book")==0 &&
+                num(status(),"pos")==0 && engine.getPosition(0)==0,"reference after a fault in the hold");
+        watch.burst=false;
+    }
 }
 // DIR0 the other way at a burst with the counts exact (on the board: the engine put out one
 // lead pulse too many and stepped it back). The lead is done again and nothing leaves the
@@ -4738,6 +4862,7 @@ int main(int argc,char** argv) {
         else if(name=="burst_run")burst_run();
         else if(name=="burst_fault")burst_fault();
         else if(name=="burst_relead")burst_relead();
+        else if(name=="burst_long")burst_long();
         else {std::fprintf(stderr,"unknown scenario\n");return 2;}
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
         uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];

@@ -329,7 +329,7 @@ int main(){try{
  // ---- 500 kHz burst on axis 0 (stage 1d): bounds, refusals, booking only of an exact count
  require(M::burst_bounds(100,3,20,10,false) && M::burst_bounds(200,4,9,40,true) && M::burst_bounds(2,1,1,1,false) &&
          M::burst_bounds(200,50,9,40,false) && M::burst_bounds(200,10000,9,40,true),"burst bounds refused a legal run");
- require(!M::burst_bounds(201,1,20,3,false) && !M::burst_bounds(0,1,20,1,false) && !M::burst_bounds(-5,1,20,1,false) &&
+ require(!M::burst_bounds(2001,1,100,3,false) && !M::burst_bounds(0,1,20,1,false) && !M::burst_bounds(-5,1,20,1,false) &&
          !M::burst_bounds(100,0,20,10,false) && !M::burst_bounds(100,10001,20,10,true),"burst count or repeat bound");
  require(!M::burst_bounds(100,3,20,7,false) && !M::burst_bounds(100,3,20,100,false) && !M::burst_bounds(100,3,20,41,false) &&
          !M::burst_bounds(100,3,20,0,false) && !M::burst_bounds(1,1,20,1,false),"burst loop pass bound");
@@ -338,6 +338,13 @@ int main(){try{
          M::burst_bounds(100,3,5,10,false) && !M::burst_bounds(100,3,0,10,false) && !M::burst_bounds(100,3,10001,10,false),"burst average rate bound");
  // One way only, the lead steps add up: reps * n stays inside the window.
  require(!M::burst_bounds(100,101,20,10,false) && M::burst_bounds(100,100,20,10,false) && M::burst_bounds(100,101,20,10,true),"burst walk bound");
+ // Build 12: n to 2000 under the same rules (loop passes, average rate, walk), hold 2..2000 ms.
+ require(M::burst_bounds(2000,1,81,40,false) && M::burst_bounds(2000,5,100,2,false) && M::burst_bounds(2000,10000,100,40,true) &&
+         M::burst_bounds(400,1,100,40,false) && M::burst_bounds(1200,1,100,10,false) && M::burst_bounds(201,1,20,3,false),"burst to 2000 refused");
+ require(!M::burst_bounds(2000,1,80,40,false) && !M::burst_bounds(2000,1,100,1,false) && !M::burst_bounds(2000,6,100,40,false) &&
+         !M::burst_bounds(2040,1,100,40,false) && !M::burst_bounds(2000,1,100,3,false),"burst to 2000: a bound did not hold");
+ require(M::burst_bounds(100,3,20,10,false,2) && M::burst_bounds(2000,1,100,40,true,2000) && !M::burst_bounds(100,3,20,10,false,1) &&
+         !M::burst_bounds(100,3,20,10,false,0) && !M::burst_bounds(100,3,20,10,false,2001),"burst hold bound");
  {struct Burst:Fixture {
    // Engine and pad follow the count of the model, as the glue and the hardware do.
    // DIR0 is left the way of the last step; stuck: DIR0 stays the other way of every lead.
@@ -361,7 +368,7 @@ int main(){try{
    f.ref();require(!f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in),"burst disarmed");
    f.arm();const uint32_t id=f.m.arm_id;
    require(!f.m.burst(124,id,100,3,20,10,false,f.now,f.in) && !f.m.burst(123,id+1,100,3,20,10,false,f.now,f.in),"burst wrong token or arm");
-   require(!f.m.burst(123,id,201,3,20,40,false,f.now,f.in) && !f.m.burst(123,id,100,3,4,10,false,f.now,f.in),"burst out of bounds");
+   require(!f.m.burst(123,id,2001,1,100,3,false,f.now,f.in) && !f.m.burst(123,id,100,3,4,10,false,f.now,f.in),"burst out of bounds");
    for(int k=0;k<8;++k){M::Inputs in=f.in;
     if(k==0)in.healthy=false;if(k==1)in.torque=false;if(k==2)in.pulse=false;if(k==3)in.other_axes_zero=false;
     if(k==4)in.position=1;if(k==5)in.target=1;if(k==6)in.pad_count=1;if(k==7)in.span=1;
@@ -453,6 +460,53 @@ int main(){try{
    f.estop();require(f.step()==M::STOP && f.m.phase==M::FAULT,"E-stop in a burst run held the counts");}
   {Burst f;f.up();require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in) && f.step()==M::STEP,"setup");f.follow();
    require(f.m.abort(f.in)==M::STOP && f.m.phase==M::FAULT && !std::strcmp(f.m.reason,"STOP_OR_EXTERNAL_FAULT"),"COM:STOP in a burst run held the counts");}
+  // Build 12. No hold given and a hold of 2 ms are one and the same run, tick for tick.
+  {Burst f,g;f.up();g.up();
+   require(f.m.burst(123,f.m.arm_id,200,3,9,40,true,f.now,f.in) && g.m.burst(123,g.m.arm_id,200,3,9,40,true,g.now,g.in,2) &&
+           f.m.burst_hold_ms==2 && g.m.burst_hold_ms==2,"default hold");
+   for(int i=0;i<400000 && (f.m.phase==M::BURST || g.m.phase==M::BURST);++i) {
+    const M::Action a=f.step(),b=g.step();
+    require(a==b && f.m.phase==g.m.phase && f.m.burst_stage==g.m.burst_stage && f.m.issued==g.m.issued && f.m.burst_done==g.m.burst_done,"hold 2 differs from no hold");
+    if(a==M::STEP){f.follow();g.follow();}
+    if(a==M::FIRE){require(f.m.burst_result(200*f.m.burst_dir,true,f.now)==M::NONE && g.m.burst_result(200*g.m.burst_dir,true,g.now)==M::NONE,"booking");f.follow();g.follow();}
+   }
+   require(f.m.phase==M::OFF && g.m.phase==M::OFF && f.m.burst_done==3 && g.m.burst_done==3 && f.now==g.now,"runs with and without hold 2 did not end alike");}
+  // 2000 pulses with the longest hold: nothing is ordered during the hold, the way back comes
+  // after it, and the repeat is not timed out although it outlasts period + kBurstRepTimeoutUs.
+  {Burst f;f.up();
+   require(!f.m.burst(123,f.m.arm_id,2000,1,100,40,false,f.now,f.in,2001) && !f.m.burst(123,f.m.arm_id,2000,1,100,40,false,f.now,f.in,1) &&
+           !f.m.burst(123,f.m.arm_id,2001,1,100,3,false,f.now,f.in,2) && f.m.phase==M::ARMED,"burst out of the build 12 bounds admitted");
+   require(f.m.burst(123,f.m.arm_id,2000,2,100,40,true,f.now,f.in,2000) && f.m.burst_hold_ms==2000,"burst of 2000 with a hold refused");
+   for(int rep=0;rep<2;++rep){const int dir=rep?-1:1;
+    require(f.to_fire() && f.m.issued==dir,"lead of a long burst");
+    require(f.m.burst_result(2000*dir,true,f.now)==M::NONE && f.m.issued==2001*dir,"long burst not booked");f.follow();
+    const uint64_t t1=f.now;M::Action a=M::NONE;
+    while((a=f.step())==M::NONE)require(f.m.burst_stage==M::B_HOLD && f.m.issued==2001*dir,"something changed during the hold");
+    require(a==M::STEP && f.m.issued==0 && f.now-t1>=2000000 && f.now-t1<2000000+1000,"way back not ordered at the end of the hold");
+    f.follow();a=f.step();
+    require(f.m.burst_done==uint32_t(rep+1) && a==(rep==1?M::STOP:M::NONE),"long repeat not counted");}
+   require(f.m.phase==M::OFF && f.m.referenced && !std::strcmp(f.m.reason,"BURST_DONE_DISARMED"),"long run did not end disarmed");}
+  // The repeat timeout is the old one plus the hold beyond 2 ms: a way back that never ends is still caught.
+  {Burst f;f.up();require(f.m.burst(123,f.m.arm_id,2000,1,100,40,false,f.now,f.in,2000),"setup");
+   require(f.to_fire() && f.m.burst_result(2000,true,f.now)==M::NONE,"booking");f.follow();
+   const uint64_t t0=f.now;M::Action a=M::NONE;while((a=f.step())==M::NONE);require(a==M::STEP,"way back");
+   f.in.target=0;a=M::NONE;for(int i=0;i<4000 && a==M::NONE;++i)a=f.step();
+   require(a==M::STOP && !std::strcmp(f.m.reason,"BURST_TIMEOUT") && f.now-t0<100000+M::kBurstRepTimeoutUs+2000000,"stuck way back after a long hold not timed out");}
+  // The hold adds itself only once the burst is booked: a lead that never comes to rest is caught as before it.
+  {Burst f;f.up();require(f.m.burst(123,f.m.arm_id,2000,1,100,40,false,f.now,f.in,2000) && f.step()==M::STEP && f.m.burst_stage==M::B_LEAD,"setup");
+   const uint64_t t0=f.now;f.in.target=f.m.issued;M::Action a=M::NONE;for(int i=0;i<8000 && a==M::NONE;++i)a=f.step();
+   require(a==M::STOP && !std::strcmp(f.m.reason,"BURST_TIMEOUT") && f.now-t0>100000+M::kBurstRepTimeoutUs &&
+           f.now-t0<=100000+M::kBurstRepTimeoutUs+500,"stuck lead of a run with a long hold not timed out in the old time");}
+  // In a long hold every check of the run is live: 0 host silent, 1 torque, 2 gate, 3 the count moved, 4 health, 5 COM:STOP.
+  for(int k=0;k<6;++k){Burst f;f.up();require(f.m.burst(123,f.m.arm_id,2000,1,100,40,false,f.now,f.in,2000),"setup");
+   require(f.to_fire() && f.m.burst_result(2000,true,f.now)==M::NONE,"booking");f.follow();
+   for(int i=0;i<2000;++i)require(f.step()==M::NONE && f.m.burst_stage==M::B_HOLD,"hold");   // one second into it
+   M::Action a=M::NONE;
+   if(k==0){f.now+=M::kHeartbeatUs+1;a=f.m.tick(f.now,f.in);}
+   else if(k==5)a=f.m.abort(f.in);
+   else {if(k==1)f.in.torque=false;if(k==2)f.in.pulse=false;if(k==3)f.in.pad_count=2000;if(k==4)f.in.healthy=false;a=f.step();}
+   const char* why=k==0?"HOST_HEARTBEAT_LOST":k==1 || k==2?"HARDWARE_PERMISSION_LOST":k==3?"BURST_BOOK_MISMATCH":k==4?"INPUT_OR_OTHER_AXIS_FAULT":"STOP_OR_EXTERNAL_FAULT";
+   require(a==M::STOP && f.m.phase==M::FAULT && !f.m.referenced && f.m.issued==2001 && !std::strcmp(f.m.reason,why),why);}
  }
  std::printf("PASS axis-0 commissioning model: %d checks; finite counts, direction, caps, stale commands, health faults, timeouts, streamed-target tracking, IK pose mode, parking, held stops, re-arm and the 500 kHz burst booking\n",checks);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

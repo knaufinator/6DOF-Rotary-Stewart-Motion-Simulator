@@ -46,8 +46,13 @@ public:
     // hardware loop pass: n is sym times a loop count of 2..kBurstLoopsMax. Without alt every
     // repeat goes the same way and the count of the engine runs away from the booked one by n
     // per repeat: reps*n stays inside the track window. Integers only.
-    static constexpr int kBurstMax=200, kBurstRepsMax=10000, kBurstSymMax=40, kBurstLoopsMax=1023, kBurstAvgMax=50000;
-    static constexpr uint32_t kBurstPeriodMaxMs=10000;
+    // Build 12: n up to 2000 (2.88 degrees of the arm), and the rest at the booked count may be
+    // asked longer (hold_ms, kBurstHoldMinMs..kBurstHoldMaxMs; kBurstHoldUs when not given), so
+    // the displaced arm can be read from outside. Nothing is stepped in it and every check of
+    // the run stays live: the heartbeat, the permissions, the exact counts at rest. A repeat
+    // that takes longer than period_ms is followed by the next at once (the average only falls).
+    static constexpr int kBurstMax=2000, kBurstRepsMax=10000, kBurstSymMax=40, kBurstLoopsMax=1023, kBurstAvgMax=50000;
+    static constexpr uint32_t kBurstPeriodMaxMs=10000, kBurstHoldMinMs=2, kBurstHoldMaxMs=2000;
     static constexpr uint64_t kBurstLeadUs=2000, kBurstHoldUs=2000, kBurstRepTimeoutUs=500000;
     // A lead step at rest with exact counts does not prove DIR: the engine may have put out
     // one pulse more than asked, booked it and stepped it back, which leaves DIR the other way
@@ -56,7 +61,8 @@ public:
     // reference, then the lead step), at most kBurstLeadTries times a repeat.
     static constexpr uint32_t kBurstLeadTries=8;
     enum BurstStage { B_LEAD, B_SETTLE, B_FIRE, B_HOLD, B_RETURN, B_GAP, B_BACK };
-    static bool burst_bounds(int32_t n,uint32_t reps,uint32_t period_ms,uint32_t sym,bool alt) {
+    static bool burst_bounds(int32_t n,uint32_t reps,uint32_t period_ms,uint32_t sym,bool alt,uint32_t hold_ms=kBurstHoldMinMs) {
+        if(hold_ms<kBurstHoldMinMs || hold_ms>kBurstHoldMaxMs) return false;
         if(n<1 || n>kBurstMax || reps<1 || reps>uint32_t(kBurstRepsMax) || period_ms<1 || period_ms>kBurstPeriodMaxMs) return false;
         if(sym<1 || sym>uint32_t(kBurstSymMax) || uint32_t(n)%sym || uint32_t(n)/sym<2 || uint32_t(n)/sym>uint32_t(kBurstLoopsMax)) return false;
         if(uint64_t(period_ms)*1000*kBurstAvgMax < uint64_t(2*n+2)*1000000) return false;
@@ -82,6 +88,7 @@ public:
     int32_t burst_n=0, burst_dir=1, burst_last=0;
     uint32_t burst_reps=0, burst_done=0, burst_bad=0, burst_sym=0;
     uint32_t burst_relead=0; // leads done again in this run because DIR0 stood the other way
+    uint32_t burst_hold_ms=kBurstHoldMinMs; // rest at the booked count before the way back
     bool burst_alt=false;
     BurstStage burst_stage=B_LEAD;
 
@@ -184,10 +191,12 @@ public:
     // A run of 500 kHz bursts on axis 0. Only from ARMED on axis 0 alone, at the untouched
     // reference, at rest, with torque and pulse permission. The first lead step is the STEP
     // of the next tick. The host heartbeat (keep) must run for the whole of it.
-    bool burst(uint32_t value,uint32_t id,int32_t n,uint32_t reps,uint32_t period_ms,uint32_t sym,bool alt,uint64_t now,const Inputs& in) {
+    bool burst(uint32_t value,uint32_t id,int32_t n,uint32_t reps,uint32_t period_ms,uint32_t sym,bool alt,uint64_t now,const Inputs& in,
+               uint32_t hold_ms=kBurstHoldMinMs) {
         if(phase!=ARMED || away || mask!=1 || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
            !in.other_axes_zero || issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
-        if(!burst_bounds(n,reps,period_ms,sym,alt)) return false;
+        if(!burst_bounds(n,reps,period_ms,sym,alt,hold_ms)) return false;
+        burst_hold_ms=hold_ms;
         burst_n=n;burst_reps=reps;burst_sym=sym;burst_alt=alt;burst_done=burst_bad=burst_relead=burst_try=0;burst_last=0;burst_dir=1;
         burst_period=uint64_t(period_ms)*1000;
         phase=BURST;last_keep=now;reason="BURST_500K_AXIS0";
@@ -201,6 +210,8 @@ public:
         burst_last=counted;
         if(!sent) return fault("BURST_SEND_FAILED");
         if(counted!=burst_dir*burst_n) {++burst_bad;return fault("BURST_COUNT_MISMATCH");}
+        // A hold longer than kBurstHoldUs adds itself to the time of this repeat, from here on only.
+        burst_deadline+=uint64_t(burst_hold_ms)*1000-kBurstHoldUs;
         issued+=counted;burst_stage=B_HOLD;burst_t=now;return NONE;
     }
     bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING || phase==BURST;}
@@ -299,7 +310,7 @@ public:
                 return fault("BURST_STATE"); // the caller owes burst_result() in the tick of FIRE
             } else if(burst_stage==B_HOLD) {
                 if(!rest) return fault("BURST_BOOK_MISMATCH");
-                if(now-burst_t>=kBurstHoldUs) {issued=0;burst_stage=B_RETURN;burst_home=0;return STEP;}
+                if(now-burst_t>=uint64_t(burst_hold_ms)*1000) {issued=0;burst_stage=B_RETURN;burst_home=0;return STEP;}
             } else if(burst_stage==B_RETURN) {
                 // The engine is on its way back; the pad is judged once its count stands at 0.
                 // The last edge may still be on its way when the count already reads 0: the pad gets

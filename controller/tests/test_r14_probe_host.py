@@ -823,7 +823,8 @@ class MotionBoard:
                     self.state, self.reason, self.burst = 0, "BURST_DONE_DISARMED", None
             b = self.b
             return self.say(f"BURST:open={self.open} state={self.state} stage=0 n={b['n']} sym={b['sym']} reps={b['reps']} done={b['done']} "
-                            f"last={b['last']} bad={b['bad']} alt={b['alt']} dir={b['dir']} book={b['book']} n_max=200 reps_max=10000 "
+                            f"last={b['last']} bad={b['bad']} alt={b['alt']} dir={b['dir']} book={b['book']} "
+                            + (f"hold={b.get('hold', 2)} n_max=2000 " if self.build >= 12 else "n_max=200 ") + "reps_max=10000 "
                             f"sym_max=40 avg_max=50000 reason={self.reason}")
         if c == "COM:BURST OPEN":
             ok = self.state == 0 and not self.hold
@@ -832,14 +833,19 @@ class MotionBoard:
         if w[0] == "COM:BURST":
             token, arm_id, n, reps, period, sym = (int(v) for v in w[1:7])
             alt = len(w) > 7 and w[7] == "1"
-            if not probe.burst_bounds(n, reps, period, sym, alt) or len(w) > 8:
+            # Build 12: n to 2000 and a ninth word, hold_ms. Before it: n to 200, eight words.
+            long = self.build >= 12
+            hold = int(w[8]) if long and len(w) == 9 else None
+            if (not probe.burst_bounds(n, reps, period, sym, alt, hold) or len(w) > (9 if long else 8) or
+                    (len(w) > 7 and w[7] not in ("0", "1")) or (not long and n > 200)):
                 return self.say("COM:ERR invalid command or bounds")
             ok = (self.state == 4 and self.open and token == self.token and arm_id == self.arm_id and self.mask == 1 and
                   not any(self.pos))
             if ok:
                 self.runs += 1
                 self.state, self.reason = 10, "BURST_500K_AXIS0"
-                self.b.update(n=n, sym=sym, reps=reps, done=0, last=0, bad=0, alt=int(alt), dir=-1 if alt and reps % 2 == 0 else 1)
+                self.b.update(n=n, sym=sym, reps=reps, done=0, last=0, bad=0, alt=int(alt), dir=-1 if alt and reps % 2 == 0 else 1,
+                              hold=2 if hold is None else hold)
                 self.burst = [n, reps, 3]
                 self.burst_t0 = self.clock.t if self.clock else 0
             return self.answer(ok, 18)
@@ -1081,6 +1087,106 @@ class Burst(unittest.TestCase):
         self.assertNotIn("COM:BURST OPEN", board.seen)
         self.assertIn("COM:BURST 77 1 200 1000 9 40 1", board.seen)
 
+    def test_long_burst_with_a_hold(self):
+        board = MotionBoard(build=12)
+        board.rep_s = 0.535
+        result = move(board, ["burst"], burst=(2000, 2, 100, 40, True), burst_hold=500)
+        self.assertTrue(result["pass"], result["error"])
+        self.assertIn("COM:BURST 77 1 2000 2 100 40 1 500", board.seen)
+        self.assertEqual((result["burst"]["hold_ms"], result["burst"]["n"], result["burst"]["bursts"]), (500, 2000, 2))
+        step = result["steps"][-1]
+        self.assertEqual((step["result"]["done"], step["result"]["hold"], step["result"]["n_max"]), ("2", "500", "2000"))
+        self.assertGreater(step["run_s"], 1.06)
+        # Not alternating: the alt word is sent as 0, the hold comes after it.
+        board = MotionBoard(build=12)
+        result = move(board, ["burst"], burst=(2000, 1, 100, 40, False), burst_hold=2000)
+        self.assertTrue(result["pass"], result["error"])
+        self.assertIn("COM:BURST 77 1 2000 1 100 40 0 2000", board.seen)
+
+    def test_no_hold_sends_the_old_command(self):
+        # Without --burst-hold the line is the one of build 10 and 11, on build 12 as well, and no hold is reported as asked.
+        for build in (10, 11, 12):
+            board = MotionBoard(build=build)
+            result = move(board, ["burst"], burst=(200, 4, 9, 40, True))
+            self.assertTrue(result["pass"], result["error"])
+            self.assertIn("COM:BURST 77 1 200 4 9 40 1", board.seen)
+            self.assertNotIn("hold_ms", result["burst"])
+        board = MotionBoard(build=12)
+        result = move(board, ["burst"], burst=(2000, 5, 100, 40, False))
+        self.assertTrue(result["pass"], result["error"])
+        self.assertIn("COM:BURST 77 1 2000 5 100 40", board.seen)
+
+    def test_long_burst_needs_build_12(self):
+        for kw in ({"burst": (2000, 1, 100, 40, False)}, {"burst": (201, 1, 20, 3, False)},
+                   {"burst": (100, 3, 20, 10, False), "burst_hold": 2}, {"burst": (2000, 1, 100, 40, True), "burst_hold": 500}):
+            for build in (10, 11):
+                board = MotionBoard(build=build)
+                result = move(board, ["burst"], **kw)
+                self.assertFalse(result["pass"])
+                self.assertIn("needs rev 11 build 12", result["error"])
+                self.assertEqual(board.seen, ["COM:BUILD?"], "nothing but the build query was sent")
+
+    def test_hold_outside_the_bounds_sends_nothing(self):
+        for hold in (0, 1, 2001, -5):
+            board = MotionBoard(build=12)
+            result = move(board, ["burst"], burst=(2000, 1, 100, 40, False), burst_hold=hold)
+            self.assertIn("outside the firmware bounds", result["error"])
+            self.assertEqual(words(board, "COM:REF") + words(board, "COM:ARM") + words(board, "COM:BURST"), [])
+
+    def test_hold_is_part_of_the_wait(self):
+        # Each repeat takes 2.035 s here; a run that stalls is given period + hold + 5 s.
+        board = MotionBoard(build=12)
+        board.rep_s, board.stall_at = 2.035, 1
+        result = move(board, ["burst"], burst=(2000, 3, 100, 40, True), burst_hold=2000)
+        self.assertFalse(result["pass"])
+        self.assertIn("did not end: no burst for 7.1 s at done=1 of 3", result["error"])
+        self.assertIn("COM:STOP", board.seen)
+        board = MotionBoard(build=12)
+        board.rep_s = 2.035
+        result = move(board, ["burst"], burst=(2000, 3, 100, 40, True), burst_hold=2000)
+        self.assertTrue(result["pass"], result["error"])
+        self.assertGreater(result["steps"][-1]["run_s"], 6.1)
+
+    def test_stop_in_the_hold_reports_the_arm_away(self):
+        # The run is stopped while the arm rests at the booked count (a hold of 2 s): the board faults there,
+        # the way back is not made. The result says where arm 0 stands, before anyone references again.
+        for how in ("silent", "ctrl-c"):
+            board = MotionBoard(build=12)
+            board.stuck = True
+            inner, polls = board.command, [0]
+
+            def command(c, board=board, inner=inner, polls=polls, how=how):
+                if c == "COM:STOP" and board.state == 10:
+                    board.pos[0] = 2001           # lead step and burst booked, no way back
+                if c == "COM:BURST?" and board.state == 10:
+                    polls[0] += 1
+                    if how == "ctrl-c" and polls[0] == 5:
+                        raise KeyboardInterrupt
+                return inner(c)
+            board.command = command
+            result = move(board, ["burst"], burst=(2000, 1, 100, 40, False), burst_hold=2000)
+            self.assertFalse(result["pass"])
+            self.assertIn("interrupted" if how == "ctrl-c" else "did not end", result["error"])
+            self.assertIn("COM:STOP", board.seen)
+            self.assertEqual(words(board, "COM:REF"), ["COM:REF 77 1"], "no reference after the stop")
+            end = result["end"]
+            self.assertEqual((end["state"], end["ref"], end["pos"], end["pad"], end["away"], end["away_counts"]), ("6", "0", "2001", "2001", True, 2001))
+            self.assertEqual(len(result["release"]), 1)
+            self.assertIn("arm 0 is 2001 pulses (2.88 degrees) from home", result["release"][0])
+            self.assertIn("before COM:REF", result["release"][0])
+
+    def test_run_that_ends_well_reports_nothing_away(self):
+        board = MotionBoard(build=12)
+        result = move(board, ["burst"], burst=(2000, 1, 100, 40, False), burst_hold=2000)
+        self.assertTrue(result["pass"], result["error"])
+        self.assertEqual(result["release"], [])
+        self.assertEqual(set(result["end"]), {"state", "reason", "ref", "width_us"})
+        # A fault with nothing left out (the counts at 0): the figures are in the end block, no release note.
+        board = MotionBoard()
+        board.bad_run = 1
+        result = move(board, ["burst"])
+        self.assertEqual((result["end"]["away"], result["end"]["away_counts"], result["release"]), (False, 0, []))
+
     def test_miscount_ends_the_run(self):
         board = MotionBoard()
         board.bad_run = 2
@@ -1105,7 +1211,12 @@ class Burst(unittest.TestCase):
     def test_bounds_are_the_firmware_bounds(self):
         ok = [(100, 3, 20, 10, False), (200, 4, 9, 40, True), (2, 1, 1, 1, False), (200, 50, 9, 40, False), (200, 10000, 9, 40, True),
               (100, 3, 5, 10, False), (100, 100, 20, 10, False), (100, 101, 20, 10, True)]
-        bad = [(201, 1, 20, 3, False), (0, 1, 20, 1, False), (-5, 1, 20, 1, False), (100, 0, 20, 10, False), (100, 10001, 20, 10, True),
+        ok += [(2000, 1, 100, 40, False), (2000, 1, 81, 40, False), (2000, 5, 100, 40, False), (2000, 10000, 100, 40, True),
+               (1000, 2, 100, 1, False), (2000, 1, 100, 2, False), (2000, 1, 100, 40, False, 2), (2000, 1, 100, 40, True, 2000),
+               (100, 3, 20, 10, False, 500)]
+        bad = [(2001, 1, 100, 3, False), (2000, 1, 80, 40, False), (2000, 1, 100, 1, False), (2000, 6, 100, 40, False),
+               (2000, 1, 100, 40, False, 1), (2000, 1, 100, 40, False, 2001), (2000, 1, 100, 40, False, 0), (100, 3, 20, 10, True, -5),
+               (0, 1, 20, 1, False), (-5, 1, 20, 1, False), (100, 0, 20, 10, False), (100, 10001, 20, 10, True),
                (100, 3, 20, 7, False), (100, 3, 20, 100, False), (100, 3, 20, 41, False), (100, 3, 20, 0, False), (1, 1, 20, 1, False),
                (200, 3, 8, 40, False), (100, 3, 4, 10, False), (100, 3, 0, 10, False), (100, 3, 10001, 10, False), (100, 101, 20, 10, False)]
         # The same rows as tests/test_r14_commission_model.cpp (Model::burst_bounds).
@@ -1156,7 +1267,42 @@ class MotionConsent(unittest.TestCase):
         code, _, out = self.quiet(["--seq", "width", "--seq", "burst", "--list"])
         self.assertEqual(code, 0)
         self.assertIn("COM:TUNE 200000 1389", out)
-        self.assertIn("COM:BURST <token> <arm> 100 100 20 10", out)
+        self.assertIn("COM:BURST <token> <arm> 100 100 20 10 x 1", out)
+        code, _, out = self.quiet(["--seq", "burst", "--list", "--burst", "2000", "1", "100", "40", "--burst-hold", "500"])
+        self.assertEqual(code, 0)
+        self.assertIn("COM:BURST <token> <arm> 2000 1 100 40 0 500 x 1", out)
+
+    def test_burst_hold_outside_the_bounds_is_refused(self):
+        for argv in (["--burst", "2000", "1", "100", "40", "--burst-hold", "1"], ["--burst", "2000", "1", "100", "40", "--burst-hold", "2001"],
+                     ["--burst", "2001", "1", "100", "3"], ["--burst", "2000", "1", "80", "40"]):
+            saved = probe.open_port
+            opened = []
+            probe.open_port = lambda name: opened.append(name)
+            try:
+                code, _, _ = self.quiet(["--port", "FAKE", "--out", "x.json", "--seq", "burst", "--motion-ok"] + argv)
+            finally:
+                probe.open_port = saved
+            self.assertEqual((code, opened), (("exit", 2), []), argv)
+
+    def test_main_runs_a_long_burst_with_a_hold(self):
+        board = MotionBoard(build=12)
+        clock = Clock()
+        saved = probe.open_port, probe.Link
+        try:
+            probe.open_port = lambda name: board
+            probe.Link = lambda port: saved[1](port, clock.now, clock.sleep)
+            with tempfile.TemporaryDirectory() as folder:
+                out = os.path.join(folder, "burst.json")
+                code, _, text = self.quiet(["--port", "FAKE", "--out", out, "--seq", "burst", "--motion-ok", "--burst", "2000", "2", "100", "40",
+                                            "--burst-alt", "--burst-hold", "500"])
+                with open(out, encoding="utf-8") as f:
+                    doc = json.load(f)
+        finally:
+            probe.open_port, probe.Link = saved
+        self.assertEqual(code, 0)
+        self.assertTrue(doc["pass"])
+        self.assertEqual((doc["burst"]["bursts"], doc["burst"]["hold_ms"], doc["board"]["build"]), (2, 500, 12))
+        self.assertIn(f"COM:BURST {doc['token']} 1 2000 2 100 40 1 500", board.seen)
 
     def test_pad_probe_runner_refuses_motion(self):
         board = Board()

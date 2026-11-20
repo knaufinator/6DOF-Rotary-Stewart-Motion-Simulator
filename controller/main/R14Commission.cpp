@@ -96,7 +96,7 @@ struct StatusPub {
     int phase=Model::OFF; bool ref=false,away=false,exact=false;
     const char* reason="BOOT_LOCKED"; int64_t us=0; PadPeak peak;
     // Burst diagnostic (COM:BURST?): the run in hand or the last one.
-    struct Burst { int32_t n=0,last=0,dir=1,book=0; uint32_t reps=0,done=0,bad=0,sym=0,relead=0; int stage=0; bool alt=false; } burst;
+    struct Burst { int32_t n=0,last=0,dir=1,book=0; uint32_t reps=0,done=0,bad=0,sym=0,relead=0,hold=0; int stage=0; bool alt=false; } burst;
 } status_pub;
 portMUX_TYPE status_lock=portMUX_INITIALIZER_UNLOCKED;
 // inputs() reads the engine count and the pad counter of axis 0 under sample_lock, so nothing
@@ -360,7 +360,7 @@ void publish(const Model::Inputs& in) {
     s.us=sample_at;s.peak=pad_peak;
     s.burst.n=model.burst_n;s.burst.last=model.burst_last;s.burst.dir=model.burst_dir;s.burst.book=book0.load();
     s.burst.reps=model.burst_reps;s.burst.done=model.burst_done;s.burst.bad=model.burst_bad;s.burst.sym=model.burst_sym;
-    s.burst.stage=model.burst_stage;s.burst.alt=model.burst_alt;s.burst.relead=model.burst_relead;
+    s.burst.stage=model.burst_stage;s.burst.alt=model.burst_alt;s.burst.relead=model.burst_relead;s.burst.hold=model.burst_hold_ms;
     portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;portEXIT_CRITICAL(&status_lock);
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
@@ -707,7 +707,7 @@ void r14_commission_tick() {
         } else if(r.kind==18) {
             // COM:BURST: a run of 500 kHz bursts on axis 0 (Model::burst). Its first lead step is this tick's action.
             accepted=r14_burst_ready() && book0.load()==0 &&
-                model.burst(r.token,r.id,r.count,r.n,r.interval,uint32_t(r.op),r.cue_what!=0,now,in);
+                model.burst(r.token,r.id,r.count,r.n,r.interval,uint32_t(r.op),r.cue_what!=0,now,in,r.mask);
         }
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
         if((r.kind!=5 && r.kind!=8 && r.kind!=11) || !accepted)
@@ -847,10 +847,10 @@ bool r14_commission_command(const char* command,int source) {
         // Read-only, any phase: the burst source, the bounds, and the run in hand or the last
         // one (one sample of the poll task). last: pad count of the last burst, signed.
         portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
-        serial_printf("BURST:open=%d state=%d stage=%d n=%ld sym=%lu reps=%lu done=%lu last=%ld bad=%lu alt=%d dir=%ld book=%ld relead=%lu"
+        serial_printf("BURST:open=%d state=%d stage=%d n=%ld sym=%lu reps=%lu done=%lu last=%ld bad=%lu alt=%d dir=%ld book=%ld relead=%lu hold=%lu"
             " n_max=%d reps_max=%d sym_max=%d avg_max=%d reason=%s\r\n",
             r14_burst_ready()?1:0,c.phase,c.burst.stage,(long)c.burst.n,(unsigned long)c.burst.sym,(unsigned long)c.burst.reps,
-            (unsigned long)c.burst.done,(long)c.burst.last,(unsigned long)c.burst.bad,c.burst.alt?1:0,(long)c.burst.dir,(long)c.burst.book,(unsigned long)c.burst.relead,
+            (unsigned long)c.burst.done,(long)c.burst.last,(unsigned long)c.burst.bad,c.burst.alt?1:0,(long)c.burst.dir,(long)c.burst.book,(unsigned long)c.burst.relead,(unsigned long)c.burst.hold,
             Model::kBurstMax,Model::kBurstRepsMax,Model::kBurstSymMax,Model::kBurstAvgMax,c.reason);
         return true;
     }
@@ -860,19 +860,21 @@ bool r14_commission_command(const char* command,int source) {
         return true;
     }
     if(!std::strncmp(command,"COM:BURST ",10)) {
-        // COM:BURST token arm_id n reps period_ms sym [alt]: reps bursts of n pulses at 500 kHz
-        // (1 us high, 1 us low) on STEP0, one every period_ms, each followed by the way back
-        // on the engine. sym: pulses of one hardware loop pass (n = sym x loop count, 2..1023
-        // passes). alt 1: the direction alternates from repeat to repeat. Bounds:
-        // Model::burst_bounds. A request (kind 18), answered COM:ACCEPT / COM:REJECT.
+        // COM:BURST token arm_id n reps period_ms sym [alt [hold_ms]]: reps bursts of n pulses at
+        // 500 kHz (1 us high, 1 us low) on STEP0, one every period_ms, each followed by the way
+        // back on the engine. sym: pulses of one hardware loop pass (n = sym x loop count, 2..1023
+        // passes). alt 1: the direction alternates from repeat to repeat. hold_ms (build 12):
+        // the rest at the booked count before the way back, 2..2000; not given, 2. Bounds:
+        // Model::burst_bounds. A request (kind 18; hold_ms rides in mask), answered COM:ACCEPT / COM:REJECT.
         const char* q=command+10;Request c;c.kind=18;c.rx=esp_timer_get_time();
-        uint32_t n=0,sym=0,alt=0;
+        uint32_t n=0,sym=0,alt=0,hold=Model::kBurstHoldMinMs;
         bool ok=unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && unsigned_value(q,n) &&
             unsigned_value(q,c.n) && unsigned_value(q,c.interval) && unsigned_value(q,sym);
         if(ok && !ending(q))ok=unsigned_value(q,alt) && alt<=1;
-        ok=ok && ending(q) && n<=uint32_t(Model::kBurstMax) && Model::burst_bounds(int32_t(n),c.n,c.interval,sym,alt!=0);
+        if(ok && !ending(q))ok=unsigned_value(q,hold);
+        ok=ok && ending(q) && n<=uint32_t(Model::kBurstMax) && Model::burst_bounds(int32_t(n),c.n,c.interval,sym,alt!=0,hold);
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
-        c.count=int(n);c.op=int(sym);c.cue_what=int(alt);
+        c.count=int(n);c.op=int(sym);c.cue_what=int(alt);c.mask=hold;
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

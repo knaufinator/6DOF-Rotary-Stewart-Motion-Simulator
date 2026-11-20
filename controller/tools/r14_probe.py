@@ -39,13 +39,15 @@ reference) and are never mixed with the sequences above in one run:
            between the two strokes leaves the arms 2 deg from home (result: away=true).
            The pose rate limit (COM:RATEMAX?) must already allow the rate; this tool does not raise it.
   burst    1d: COM:BURST OPEN, axis-0 reference, arm, then --burst-runs runs of
-           COM:BURST n reps period_ms sym [alt]: n pulses at 500 kHz on STEP0, counted on the pad,
-           booked only if exactly n, each followed by the way back on the engine. The run ends
+           COM:BURST n reps period_ms sym [alt [hold_ms]]: n pulses at 500 kHz on STEP0, counted on
+           the pad, booked only if exactly n, each followed by the way back on the engine. Build 12:
+           n up to 2000 (2.88 deg of the arm) and --burst-hold MS, the rest at the booked count
+           before the way back (2..2000 ms; the board's 2 ms when not given). The run ends
            disarmed with done == reps, or in a fault with the count (BURST:FAULT). The board reads
            DIR0 before every burst and does the lead step again if it stands the other way
            (relead counts these; BURST_DIR_NOT_SET after 8 in one repeat). The board takes
            several of its 5 ms ticks per burst, so a short period_ms is not the period it runs at:
-           the tool waits as long as bursts keep being counted (no burst for period_ms + 5 s ends
+           the tool waits as long as bursts keep being counted (no burst for period_ms + hold + 5 s ends
            the run) and reports the period it saw (period_ms_measured, host clock, 50 ms polls).
 
 --quick shortens every test (a smoke run of the tool chain, not the acceptance run).
@@ -61,12 +63,15 @@ TOOL_VERSION = 1
 MIN_BUILD = (11, 6)                  # WIDTH mode 2, dma=/udf=, the verdict of LAST?
 MIN_BUILD_MOTION = (11, 5)           # COM:WIDTH, COM:BURST
 MIN_BUILD_BURST = (11, 10)           # DIR0 read before every burst (builds 5 to 9 can send one the wrong way)
+MIN_BUILD_BURST_LONG = (11, 12)      # n above 200, hold_ms
 MOTION = ("width", "burst")
 STROKE = 1389                        # 2 deg at 694.4445 pulses/deg
 RATES = (50000, 100000, 200000)
 OFF, ARMED, FAULT, TRACKING, HELD, BURST_RUN = "0", "4", "6", "7", "9", "10"
 # The firmware bounds of a burst run (R14CommissionModel.h burst_bounds).
-BURST_MAX, BURST_REPS_MAX, BURST_SYM_MAX, BURST_LOOPS_MAX, BURST_AVG_MAX, BURST_PERIOD_MAX_MS = 200, 10000, 40, 1023, 50000, 10000
+BURST_MAX, BURST_REPS_MAX, BURST_SYM_MAX, BURST_LOOPS_MAX, BURST_AVG_MAX, BURST_PERIOD_MAX_MS = 2000, 10000, 40, 1023, 50000, 10000
+BURST_MAX_OLD = 200                  # builds before 12
+BURST_HOLD_MIN_MS, BURST_HOLD_MAX_MS = 2, 2000
 BURST_WALK_MAX = 10000               # one way only: the lead steps and bursts stay inside the window
 EVENTS = ("BURST:FAULT", "COM:HELD", "COM:REJECT kind=8 ", "COM:REJECT kind=3 ")
 LATCHES = (0, 1, 2, 4, 8)            # immediate, TEZ, TEP, TEA, TEB
@@ -473,8 +478,10 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
     result["log"] = link.log
     return result
 
-def burst_bounds(n, reps, period_ms, sym, alt):
-    """The firmware's own bounds of a burst run; the same arithmetic, integers only."""
+def burst_bounds(n, reps, period_ms, sym, alt, hold_ms=None):
+    """The firmware's own bounds of a burst run; the same arithmetic, integers only. hold_ms None: not sent."""
+    if hold_ms is not None and not BURST_HOLD_MIN_MS <= hold_ms <= BURST_HOLD_MAX_MS:
+        return False
     if not (1 <= n <= BURST_MAX and 1 <= reps <= BURST_REPS_MAX and 1 <= period_ms <= BURST_PERIOD_MAX_MS):
         return False
     if not (1 <= sym <= BURST_SYM_MAX) or n % sym or not 2 <= n // sym <= BURST_LOOPS_MAX:
@@ -487,7 +494,7 @@ def burst_bounds(n, reps, period_ms, sym, alt):
 def motion_commands(token=7, arm_id=3, mask=63):
     """One of every command line the drive-facing sequences send (for the tests)."""
     return ["COM:WIDTH?", "COM:WIDTH 1", "COM:WIDTH 2", "COM:BURST?", "COM:BURST OPEN", f"COM:BURST {token} {arm_id} 100 100 20 10",
-            f"COM:BURST {token} {arm_id} 200 1000 9 40 1", f"COM:REF {token} {mask}", f"COM:ARM {token}", f"COM:KEEP {token} {arm_id}",
+            f"COM:BURST {token} {arm_id} 200 1000 9 40 1", f"COM:BURST {token} {arm_id} 2000 1 100 40 0 2000", f"COM:REF {token} {mask}", f"COM:ARM {token}", f"COM:KEEP {token} {arm_id}",
             f"COM:DISARM {token} {arm_id}", tune_line(200000), f"COM:POSE {token} {arm_id} 20 0 0 -9000 0 0 0", "COM:IK? 0 0 9000 0 0 0",
             "COM:STOP", "COM:STATUS", "COM:AXES?", "COM:RATEMAX?", "COM:BUILD?", "COM:PRB?"]
 
@@ -513,6 +520,7 @@ class Mover:
         self.primed = False           # the engine has run once: its gates have latched low since
         self.summary = None
         self.away = None              # counts of the arms from home that only this run knows (after the far-end reference)
+        self.bursting = False         # a burst run was sent and has not ended well: arm 0 may stand at the booked count
         self.sent = False
 
     # ---- single commands
@@ -672,10 +680,13 @@ class Mover:
     def burst_status(self):
         return fields(self.link.ask("COM:BURST?", ("BURST:open=",)))
 
-    def run_burst(self, n, reps, period_ms, sym, alt, runs):
-        if not burst_bounds(n, reps, period_ms, sym, alt):
-            raise ProbeError(f"burst n={n} reps={reps} period_ms={period_ms} sym={sym} alt={int(bool(alt))}: outside the firmware bounds")
+    def run_burst(self, n, reps, period_ms, sym, alt, runs, hold_ms=None):
+        if not burst_bounds(n, reps, period_ms, sym, alt, hold_ms):
+            raise ProbeError(f"burst n={n} reps={reps} period_ms={period_ms} sym={sym} alt={int(bool(alt))}"
+                             + ("" if hold_ms is None else f" hold_ms={hold_ms}") + ": outside the firmware bounds")
         summary = {"n": n, "reps": reps, "period_ms": period_ms, "sym": sym, "alt": int(bool(alt)), "runs": 0, "bursts": 0, "pulses": 0, "relead": 0}
+        if hold_ms is not None:
+            summary["hold_ms"] = hold_ms
         if self.burst_status()["open"] != "1":
             self.request("COM:BURST OPEN", 17)
         self.request(f"COM:REF {self.token} 1", 1)
@@ -685,11 +696,14 @@ class Mover:
             mark = len(self.link.events)
             try:
                 self.arm()
-                step["command"] = f"COM:BURST {self.token} {self.arm_id} {n} {reps} {period_ms} {sym}" + (" 1" if alt else "")
+                step["command"] = (f"COM:BURST {self.token} {self.arm_id} {n} {reps} {period_ms} {sym}"
+                                   + (f" {int(bool(alt))} {hold_ms}" if hold_ms is not None else " 1" if alt else ""))
+                self.bursting = True
                 self.request(step["command"], 18)
                 # The board paces the bursts by its commissioning tick (several ticks of 5 ms each),
-                # not by period_ms alone: the wait follows the count, it is not a budget.
-                quiet = period_ms / 1000.0 + 5.0
+                # not by period_ms alone: the wait follows the count, it is not a budget. A hold
+                # is time in which no burst is counted. The lease is kept all the while (keep()).
+                quiet = period_ms / 1000.0 + (hold_ms or 0) / 1000.0 + 5.0
                 t0 = moved = self.link.clock()
                 seen = 0
                 while True:
@@ -721,6 +735,7 @@ class Mover:
                     raise ProbeError(f"burst run ended state={b['state']} reason={b['reason']} done={b['done']} last={b['last']} bad={b['bad']} "
                                      f"relead={b.get('relead', '-')}")
                 summary["runs"] += 1
+                self.bursting = False
             except ProbeError as error:
                 step["error"] = str(error)
                 raise
@@ -730,7 +745,7 @@ class Mover:
 
 
 def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell=0.5, burst=(100, 100, 20, 10, False), burst_runs=1,
-                   poll=0.02):
+                   poll=0.02, burst_hold=None):
     """Runs width and/or burst; returns the result document. The caller has the owner's word (--motion-ok)."""
     steps = []
     mover = Mover(link, steps, token, poll)
@@ -746,6 +761,9 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
             if "burst" in sequences and got < MIN_BUILD_BURST:
                 raise ProbeError(f"firmware rev {got[0]} build {got[1]}: burst needs rev {MIN_BUILD_BURST[0]} build {MIN_BUILD_BURST[1]} "
                                  f"(DIR0 checked before every burst)")
+            if "burst" in sequences and (burst[0] > BURST_MAX_OLD or burst_hold is not None) and got < MIN_BUILD_BURST_LONG:
+                raise ProbeError(f"firmware rev {got[0]} build {got[1]}: a burst above {BURST_MAX_OLD} pulses or with a hold needs "
+                                 f"rev {MIN_BUILD_BURST_LONG[0]} build {MIN_BUILD_BURST_LONG[1]}")
             state = fields(link.ask("COM:STATUS", ("COM:state=",)))
             if state.get("state") != OFF:
                 raise ProbeError(f"board not in phase OFF (state={state.get('state')}): disarm first; nothing was sent")
@@ -756,7 +774,7 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
                 if name == "width":
                     result["width"] = mover.run_width(tuple(rates), cycles, mask, dwell)
                 else:
-                    result["burst"] = mover.run_burst(*burst, burst_runs)
+                    result["burst"] = mover.run_burst(*burst, burst_runs, burst_hold)
         except ProbeError as error:
             result["error"] = str(error)
         except KeyboardInterrupt:
@@ -770,6 +788,16 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
                     mover.stop()
                     s = mover.status()
                 result["end"] = {"state": s.get("state"), "reason": s.get("reason"), "ref": s.get("ref")}
+                if mover.bursting:
+                    # A burst run that did not end well (a fault, a stop in the hold): the way back was not
+                    # made. The board's counts show where arm 0 stands; a new reference would hide it.
+                    result["end"]["pos"], result["end"]["pad"] = s.get("pos"), s.get("pad")
+                    off = int(s.get("pad") or 0) or int(s.get("pos") or 0)
+                    result["end"]["away"], result["end"]["away_counts"] = off != 0, off
+                    if off:
+                        result["release"].append(f"arm 0 is {off} pulses ({off / 694.4445:.2f} degrees) from home (board counts "
+                                                 f"pos={s.get('pos')} pad={s.get('pad')}): bring it home before COM:REF, which "
+                                                 "would take that place as the new home")
                 result["end"]["width_us"] = fields(link.ask("COM:WIDTH?", ("WIDTH:us=",)))["us"]
                 if result["end"]["width_us"] != "2":
                     result["release"].append("the STEP high time is 1 us: COM:WIDTH 2 (phase OFF, counts 0) before any other motion")
@@ -818,6 +846,9 @@ def main(argv=None):
                     help="burst: pulses per burst, bursts per run, period, pulses per hardware loop pass (default 100 100 20 10)")
     ap.add_argument("--burst-alt", action="store_true", help="burst: the direction alternates from burst to burst")
     ap.add_argument("--burst-runs", type=int, default=1, help="burst: runs, each armed anew")
+    ap.add_argument("--burst-hold", type=int, metavar="MS",
+                    help="burst: rest at the booked count before the way back, 2..2000 ms (rev 11 build 12; default: not sent, "
+                         "the board's 2 ms)")
     ap.add_argument("--link-rule", type=int, choices=(0, 1),
                     help="COM:LINK N after connecting (rev 11 build 11): when the board keeps a frame off the USB console, "
                          "0 the host flag reads false, 1 it has read false for 50 ms (the board's default)")
@@ -833,9 +864,9 @@ def main(argv=None):
         if (not 1 <= args.mask <= 63 or args.cycles < 1 or args.burst_runs < 1 or not 0 <= args.dwell <= 10 or
                 any(not 2000 <= r <= 250000 for r in args.rates)):
             ap.error("--mask 1..63, --cycles and --burst-runs from 1, --dwell 0..10, --rates 2000..250000")
-        if "burst" in moving and not burst_bounds(*args.burst, args.burst_alt):
-            ap.error("--burst: outside the firmware bounds (n 1..200, sym divides n with 2..1023 passes, average under 50000 pulses/s, "
-                     "reps x n within 10000 unless --burst-alt)")
+        if "burst" in moving and not burst_bounds(*args.burst, args.burst_alt, args.burst_hold):
+            ap.error("--burst: outside the firmware bounds (n 1..2000, sym divides n with 2..1023 passes, average under 50000 pulses/s, "
+                     "reps x n within 10000 unless --burst-alt, --burst-hold 2..2000)")
     if args.list:
         for name in moving:
             if name == "width":
@@ -843,7 +874,8 @@ def main(argv=None):
                     print(f"width   COM:WIDTH 1; {tune_line(rate)}; stroke out; COM:STOP; COM:REF; COM:WIDTH 2; stroke back; COM:STOP; COM:REF")
             else:
                 n, reps, period, sym = args.burst
-                print(f"burst   COM:BURST OPEN; COM:BURST <token> <arm> {n} {reps} {period} {sym}" + (" 1" if args.burst_alt else "")
+                print(f"burst   COM:BURST OPEN; COM:BURST <token> <arm> {n} {reps} {period} {sym}"
+                      + (f" {int(args.burst_alt)} {args.burst_hold}" if args.burst_hold is not None else " 1" if args.burst_alt else "")
                       + f" x {args.burst_runs}")
         for name in [] if moving else sequences:
             steps = (sequence_stream(args.quick, args.load) if name == "stream" else sequence_eof(args.quick) if name == "eof"
@@ -868,7 +900,7 @@ def main(argv=None):
         if moving:
             import secrets
             result = execute_motion(link, sequences, secrets.randbelow(2**31 - 1) + 1, args.rates, args.cycles, args.mask, args.dwell,
-                                    (*args.burst, args.burst_alt), args.burst_runs)
+                                    (*args.burst, args.burst_alt), args.burst_runs, burst_hold=args.burst_hold)
         else:
             result = execute(link, sequences, args.quick, args.load, args.reboot_ok, lambda: open_port(args.port))
         link.board_end = link.board_link()

@@ -134,6 +134,8 @@ class Link:
         self.raw = bytearray()
         self.log = []                 # every line in both directions: [seconds, "tx"|"rx", text]
         self.events = []              # lines nobody asked for that a run must not miss (EVENTS)
+        self.bad_frames = 0           # frames that did not decode
+        self.repeats = 0              # queries sent again after a silence (ask(tries > 1))
         self.t0 = clock()
 
     def send(self, command):
@@ -154,6 +156,7 @@ class Link:
             try:
                 data = decode(frame)
             except ValueError:
+                self.bad_frames += 1
                 continue
             if len(data) < 2 or data[0] not in (4, 5):
                 continue
@@ -165,20 +168,26 @@ class Link:
                     out.append(text)
         return out
 
-    def ask(self, command, prefixes, timeout=2.0):
-        """Send; the first line that starts with one of the prefixes. A COM:ERR line or silence raises."""
+    def ask(self, command, prefixes, timeout=2.0, tries=1):
+        """Send; the first line that starts with one of the prefixes. A COM:ERR line or silence raises.
+        tries > 1 only for a query that changes nothing: after a silence it is sent again (measured on
+        build 10: about one COM:PRB? in 7000 stays unanswered while the next one is answered at once)."""
         self.lines()
-        self.send(command)
-        end = self.clock() + timeout
-        while True:
-            for line in self.lines():
-                if line.startswith(tuple(prefixes)):
-                    return line
-                if line.startswith("COM:ERR"):
-                    raise ProbeError(f"{command}: {line}")
-            if self.clock() >= end:
-                raise ProbeError(f"{command}: no answer in {timeout} s")
-            self.sleep(0.005)
+        for left in range(tries - 1, -1, -1):
+            self.send(command)
+            end = self.clock() + timeout
+            while True:
+                for line in self.lines():
+                    if line.startswith(tuple(prefixes)):
+                        return line
+                    if line.startswith("COM:ERR"):
+                        raise ProbeError(f"{command}: {line}")
+                if self.clock() >= end:
+                    break
+                self.sleep(0.005)
+            if left:
+                self.repeats += 1
+        raise ProbeError(f"{command}: no answer in {timeout} s" + (f", {tries} times" if tries > 1 else ""))
 
 
 def sequence_stream(quick, load):
@@ -252,7 +261,7 @@ class Runner:
         self.entered_foreign = False
 
     def status(self):
-        return fields(self.link.ask("COM:PRB?", ("PRB:hold=",)))
+        return fields(self.link.ask("COM:PRB?", ("PRB:hold=",), tries=3))
 
     def preflight(self):
         build = fields(self.link.ask("COM:BUILD?", ("BUILD:",)))
@@ -429,6 +438,7 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
         result["release"] = runner.release()
     result["pass"] = (result["error"] is None and not result["release"] and bool(runner.steps)
                       and all(step["ok"] for step in runner.steps))
+    result["link"] = {"bad_frames": link.bad_frames, "repeats": link.repeats}
     result["log"] = link.log
     return result
 
@@ -741,6 +751,7 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
             result["release"].append(f"the arms are {mover.away} pulses from home and the board's counts do not show it: "
                                      "bring them home and reference again")
     result["pass"] = result["error"] is None and not result["release"] and bool(steps) and all(step["ok"] for step in steps)
+    result["link"] = {"bad_frames": link.bad_frames, "repeats": link.repeats}
     result["log"] = link.log
     return result
 

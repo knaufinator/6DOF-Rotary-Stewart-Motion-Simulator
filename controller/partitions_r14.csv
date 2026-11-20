@@ -1,0 +1,6 @@
+# R14 (ESP32-S3, 8 MB flash). nvs and phy_init stay where partitions_singleapp_large put them, so stored data is kept;
+# only the app partition grows (1500K was full at commission build 14).
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, 0x10000, 3M,

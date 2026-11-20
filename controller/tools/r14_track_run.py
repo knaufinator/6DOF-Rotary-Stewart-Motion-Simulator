@@ -24,6 +24,7 @@ import serial
 from serial.tools.list_ports import comports
 
 import r14_armcam
+import r14_pads
 from r14_commission_run import fields
 from r14_preflight import decode, encode
 
@@ -539,6 +540,10 @@ def main():
     ap.add_argument("--cam-scale", type=float, default=1.0, help="image degrees per commanded degree")
     ap.add_argument("--cam-lag", type=float, default=0.08)
     ap.add_argument("--cam-tol", type=float, default=1.5)
+    ap.add_argument("--pads-set", type=int, choices=(0, 1, 2),
+                    help="rev 11 build 13: which STEP pins beside axis 0 the firmware counts in this run, sent as "
+                         "COM:PADSEL after the reference: 1 = axes 1 2 3, 2 = axes 4 5, 0 = none. The chip counts four "
+                         "pins at a time. Not given: the selection of the board is left as it is")
     a = ap.parse_args()
     if not a.manual_reference:
         ap.error("explicit --manual-reference required")
@@ -672,6 +677,9 @@ def main():
         link.post(f"COM:REF {link.token} {a.axis_mask}")
         link.wait(lambda r: r.get("ref") == "1" and int(r.get("token", "0")) == link.token and r.get("mask") == str(a.axis_mask)
                   and r.get("pos") == "0" and r.get("pad") == "0", what="reference")
+        if a.pads_set is not None:
+            # Disarmed at the reference, every count 0: the only place the firmware takes a selection.
+            result["pads_selected"] = r14_pads.select(link.ask, a.pads_set)
         link.mode = "keep"
         link.post(f"COM:ARM {link.token}")
         armed = link.wait(lambda r: r.get("state") == "4", timeout=2.5, what="armed")
@@ -748,6 +756,13 @@ def main():
             result["home_check"] = home
             if not found:
                 raise RuntimeError("camera does not find the arms at the reference after the recovery: " + str(home))
+            # rev 11 build 13: the pin counts are read before the reference zeroes them and clears the record.
+            # A stop on a pin count, or a count of axes 1-5 off its booked count, is not declared away.
+            r14_pads.record_end(link.ask, result)
+            pads = result.get("pads")
+            if pads and (pads["record"] or [i for i in pads["mismatch_axes"] if i]):
+                raise RuntimeError("pin counts differ from the booked counts: no reference at the recovered home, "
+                                   f"axes {pads['mismatch_axes']} diff {pads['diff']} record {pads['record']}")
             token = secrets.randbelow(0x7FFFFFFE) + 1
             link.post(f"COM:REF {token} {a.axis_mask}")
             result["reference_redeclared"] = dict(link.wait(
@@ -776,6 +791,9 @@ def main():
                 time.sleep(0.5)
                 result["final"] = dict(link.wait(lambda r: True, what="status", even_if_stopped=True))
                 result["final_board"] = fields(link.ask("R14:STATUS", "R14:iox="))
+                # rev 11 build 13: the pin count of every counted axis beside its booked count, and the record
+                # of a stop on a pin count (nothing is asked of an older board).
+                r14_pads.record_end(link.ask, result)
                 result["recover_counts"] = int(result["final"]["pos"])
             except Exception as e:  # noqa: BLE001
                 result["final_error"] = str(e)

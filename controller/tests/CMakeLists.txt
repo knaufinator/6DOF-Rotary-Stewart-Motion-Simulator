@@ -166,6 +166,30 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
+# Rev 11 build 13: pad counters on the STEP pins of axes 1-5 (COM:PADSEL; the chip has four
+# counters, so axis 0 plus set 1 = axes 1 2 3 or set 2 = axes 4 5). pads_select: selection,
+# the units, the probes. A name with pads1_ or pads2_ in front runs that scenario with the set
+# selected before its reference: pads_clean (every sample of a six-axis run agrees),
+# pads_inject (a pulse too many or missing on each counted axis stops the run, names the
+# axis, latches the record until the next reference), pads_unmasked, pads_rest (count
+# tracking back at the reference, held stops), pads_burst, pads_ref (a reference or a new
+# selection over a pin count nobody booked is refused), and the scenarios above unchanged
+# (no stop where there was none), with the matrix rows of count tracking and of the stops
+# (start-41, start-42, stop-and-loss-47). Not probe_hold and width_cmd: they take the probe
+# hold, which is refused while a set is selected.
+add_test(NAME plant_pads_select COMMAND r14-plant-commission pads_select)
+set_tests_properties(plant_pads_select PROPERTIES TIMEOUT 120)
+foreach(set pads1 pads2)
+    foreach(scenario pads_clean pads_inject pads_unmasked pads_rest pads_burst pads_ref
+            start-41 start-42 stop-and-loss-47
+            start_ramp gap_rejoin host_lost_park held_rearm_park park_from_pose
+            held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop
+            rate_max_held status_snapshot pad_peak peak_edges status_whole
+            width_profile burst_run burst_fault burst_relead burst_long)
+        add_test(NAME plant_${set}_${scenario} COMMAND r14-plant-commission ${set}_${scenario})
+        set_tests_properties(plant_${set}_${scenario} PROPERTIES TIMEOUT 240)
+    endforeach()
+endforeach()
 
 # Timing hunt: the same engine and model with board-like interrupt timing (long handler
 # bodies, back-to-back re-entry, entry latency, masked bursts). Built with the commission

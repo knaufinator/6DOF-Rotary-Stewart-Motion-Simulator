@@ -64,6 +64,8 @@ MIN_BUILD = (11, 6)                  # WIDTH mode 2, dma=/udf=, the verdict of L
 MIN_BUILD_MOTION = (11, 5)           # COM:WIDTH, COM:BURST
 MIN_BUILD_BURST = (11, 10)           # DIR0 read before every burst (builds 5 to 9 can send one the wrong way)
 MIN_BUILD_BURST_LONG = (11, 12)      # n above 200, hold_ms
+MIN_BUILD_PADS = (11, 13)            # COM:PADSEL / COM:PADS? / COM:PADREC?: STEP pin counters of axes 1-5
+PIN_UNREAD = 2147483647              # a pin count the firmware could not read
 MOTION = ("width", "burst")
 STROKE = 1389                        # 2 deg at 694.4445 pulses/deg
 RATES = (50000, 100000, 200000)
@@ -496,7 +498,7 @@ def motion_commands(token=7, arm_id=3, mask=63):
     return ["COM:WIDTH?", "COM:WIDTH 1", "COM:WIDTH 2", "COM:BURST?", "COM:BURST OPEN", f"COM:BURST {token} {arm_id} 100 100 20 10",
             f"COM:BURST {token} {arm_id} 200 1000 9 40 1", f"COM:BURST {token} {arm_id} 2000 1 100 40 0 2000", f"COM:REF {token} {mask}", f"COM:ARM {token}", f"COM:KEEP {token} {arm_id}",
             f"COM:DISARM {token} {arm_id}", tune_line(200000), f"COM:POSE {token} {arm_id} 20 0 0 -9000 0 0 0", "COM:IK? 0 0 9000 0 0 0",
-            "COM:STOP", "COM:STATUS", "COM:AXES?", "COM:RATEMAX?", "COM:BUILD?", "COM:PRB?"]
+            "COM:STOP", "COM:STATUS", "COM:AXES?", "COM:RATEMAX?", "COM:BUILD?", "COM:PRB?", "COM:PADSEL 1", "COM:PADS?", "COM:PADREC?"]
 
 
 def tune_line(rate):
@@ -507,6 +509,24 @@ def tune_line(rate):
 
 def six(text):
     return [int(v) for v in text.split(",")]
+
+
+def pads_end(link):
+    """rev 11 build 13: the pin count of every counted axis beside its booked count (None = not counted), and
+    the record the firmware latched when it stopped on a pin count (None when it did not)."""
+    row = fields(link.ask("COM:PADS?", ("PADS:",)))
+    axes = [i for i in range(6) if int(row["axes"]) >> i & 1]
+    out = {"set": int(row["set"]), "axes": axes, "sample_us": int(row["sample_us"]), "tol": int(row["tol"])}
+    for key in ("pos", "pin", "diff", "perr", "peak"):
+        values = six(row[key])
+        out[key] = [values[i] if i in axes else None for i in range(6)]
+    if "peak_us" in row:
+        out["peak_us"] = [v if i in axes else None for i, v in enumerate(six(row["peak_us"]))]
+    out["unread"] = [i for i in axes if out["pin"][i] == PIN_UNREAD]
+    out["mismatch_axes"] = [i for i in axes if i not in out["unread"] and out["diff"][i] != 0]
+    record = fields(link.ask("COM:PADREC?", ("PADREC:",)))
+    out["record"] = None if record.get("axis", "-1") == "-1" else record
+    return out
 
 
 class Mover:
@@ -745,12 +765,13 @@ class Mover:
 
 
 def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell=0.5, burst=(100, 100, 20, 10, False), burst_runs=1,
-                   poll=0.02, burst_hold=None):
+                   poll=0.02, burst_hold=None, pads_set=None):
     """Runs width and/or burst; returns the result document. The caller has the owner's word (--motion-ok)."""
     steps = []
     mover = Mover(link, steps, token, poll)
     result = {"tool": "r14_probe", "version": TOOL_VERSION, "sequences": list(sequences), "error": None, "release": [],
               "steps": steps, "pass": False, "token": token}
+    got = (0, 0)
     try:
         try:
             build = fields(link.ask("COM:BUILD?", ("BUILD:",)))
@@ -770,6 +791,15 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
             if fields(link.ask("COM:PRB?", ("PRB:hold=",))).get("hold") != "0":
                 raise ProbeError("the probe hold is taken (COM:PRB EXIT first); nothing was sent")
             result["board"] = {"rev": got[0], "build": got[1], "status": state}
+            if pads_set is not None:
+                # Which STEP pins beside axis 0 are counted: taken only here, in phase OFF with every count 0.
+                if got < MIN_BUILD_PADS:
+                    raise ProbeError(f"firmware rev {got[0]} build {got[1]}: the pin counters of axes 1-5 need rev "
+                                     f"{MIN_BUILD_PADS[0]} build {MIN_BUILD_PADS[1]}; nothing was sent")
+                chosen = fields(link.ask(f"COM:PADSEL {pads_set}", ("PADSEL:",)))
+                if chosen.get("set") != str(pads_set):
+                    raise ProbeError(f"COM:PADSEL {pads_set} refused (counts not 0, or no counter free): {chosen}; no motion was sent")
+                result["board"]["pads_selected"] = chosen
             for name in sequences:
                 if name == "width":
                     result["width"] = mover.run_width(tuple(rates), cycles, mask, dwell)
@@ -801,6 +831,17 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
                 result["end"]["width_us"] = fields(link.ask("COM:WIDTH?", ("WIDTH:us=",)))["us"]
                 if result["end"]["width_us"] != "2":
                     result["release"].append("the STEP high time is 1 us: COM:WIDTH 2 (phase OFF, counts 0) before any other motion")
+                if got >= MIN_BUILD_PADS:
+                    result["end"]["pads"] = pads_end(link)
+                    record = result["end"]["pads"]["record"]
+                    if record:
+                        result["release"].append(f"the firmware stopped on a pin count: axis {record.get('axis')} booked "
+                                                 f"{record.get('pos')} pin {record.get('pin')} diff {record.get('diff')} "
+                                                 f"({record.get('reason')}); the record stands until COM:REF: investigate first")
+                    elif result["end"]["pads"]["mismatch_axes"]:
+                        result["release"].append(f"pin counts off the booked counts with no stop on record: axes "
+                                                 f"{result['end']['pads']['mismatch_axes']} diff {result['end']['pads']['diff']}: "
+                                                 "investigate before COM:REF or COM:PADSEL")
             except ProbeError as error:
                 mover.stop()
                 result["release"].append(str(error))
@@ -846,6 +887,9 @@ def main(argv=None):
                     help="burst: pulses per burst, bursts per run, period, pulses per hardware loop pass (default 100 100 20 10)")
     ap.add_argument("--burst-alt", action="store_true", help="burst: the direction alternates from burst to burst")
     ap.add_argument("--burst-runs", type=int, default=1, help="burst: runs, each armed anew")
+    ap.add_argument("--pads-set", type=int, choices=(0, 1, 2),
+                    help="rev 11 build 13, with width or burst: the STEP pins counted beside axis 0, sent as COM:PADSEL "
+                         "before the sequence: 1 = axes 1 2 3, 2 = axes 4 5, 0 = none (four counters in the chip)")
     ap.add_argument("--burst-hold", type=int, metavar="MS",
                     help="burst: rest at the booked count before the way back, 2..2000 ms (rev 11 build 12; default: not sent, "
                          "the board's 2 ms)")
@@ -900,7 +944,8 @@ def main(argv=None):
         if moving:
             import secrets
             result = execute_motion(link, sequences, secrets.randbelow(2**31 - 1) + 1, args.rates, args.cycles, args.mask, args.dwell,
-                                    (*args.burst, args.burst_alt), args.burst_runs, burst_hold=args.burst_hold)
+                                    (*args.burst, args.burst_alt), args.burst_runs, burst_hold=args.burst_hold,
+                                    pads_set=args.pads_set)
         else:
             result = execute(link, sequences, args.quick, args.load, args.reboot_ok, lambda: open_port(args.port))
         link.board_end = link.board_link()

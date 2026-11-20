@@ -30,6 +30,11 @@ public:
         bool parked=false;         // pose stage is PARKED: gains 0, every driven target 0
         bool moved=false;          // any of six positions or targets differs from the latched stop counts
         bool exact=false;          // all six stop-count uncertainties are 0
+        // Pad counters of axes 1-5 (rev 11 build 13). pad_axes: bit i set, the STEP pin of axis i
+        // is counted. pad_diff: its pin count minus its booked count, one sample. pad_err: its
+        // booked count outside two bracketing pad reads, as pad_error is of axis 0.
+        uint8_t pad_axes=0;
+        int32_t pad_diff[6]={}, pad_err[6]={};
     };
     static constexpr int kMoveCap=350, kWindow=500;
     // Streamed targets: 15 degrees at 694.4445 pulses/degree is 10417 pulses.
@@ -91,19 +96,46 @@ public:
     uint32_t burst_hold_ms=kBurstHoldMinMs; // rest at the booked count before the way back
     bool burst_alt=false;
     BurstStage burst_stage=B_LEAD;
+    // Build 13: the axis (1-5) whose pin count ended the run, until the next reference; -1 none.
+    // The rules are those of axis 0, per counted axis: in a run the bracket error against
+    // kTrackPadTolerance, exact at the end of a park (judged when the rest at home has lasted
+    // kParkSettleUs) and on an axis outside the mask. At rest nothing of axes 1-5 is in flight:
+    // armed at the reference and in a burst run (axis 0 alone moves) they are exact; at held
+    // counts (HELD, armed again there) at most 1 apart, the pulse a hard stop may have cut.
+    // Count tracking has no park: at rest at the reference for kParkSettleUs it is judged as
+    // the end of a park is.
+    int pad_axis=-1;
+    // The lowest counted axis among which (1-5) that is further off than limit; 0 if none.
+    static int pad_off(const Inputs& in,int32_t limit,bool bracket,uint8_t which=0x3e) {
+        for(int i=1;i<6;++i) if((in.pad_axes>>i)&(which>>i)&1) {
+            const int32_t v=bracket?in.pad_err[i]:in.pad_diff[i]<0?-in.pad_diff[i]:in.pad_diff[i];
+            if(v>limit) return i;
+        }
+        return 0;
+    }
+    enum PadRule { PAD_TRACK, PAD_PARK, PAD_REST, PAD_UNMASKED };
+    Action pad_fault(int axis,PadRule rule) {
+        static const char* const why[4][5]={
+            {"TRACK_PAD_MISMATCH_AXIS1","TRACK_PAD_MISMATCH_AXIS2","TRACK_PAD_MISMATCH_AXIS3","TRACK_PAD_MISMATCH_AXIS4","TRACK_PAD_MISMATCH_AXIS5"},
+            {"PARK_PAD_RESIDUAL_AXIS1","PARK_PAD_RESIDUAL_AXIS2","PARK_PAD_RESIDUAL_AXIS3","PARK_PAD_RESIDUAL_AXIS4","PARK_PAD_RESIDUAL_AXIS5"},
+            {"REST_PAD_MISMATCH_AXIS1","REST_PAD_MISMATCH_AXIS2","REST_PAD_MISMATCH_AXIS3","REST_PAD_MISMATCH_AXIS4","REST_PAD_MISMATCH_AXIS5"},
+            {"UNMASKED_PAD_COUNT_AXIS1","UNMASKED_PAD_COUNT_AXIS2","UNMASKED_PAD_COUNT_AXIS3","UNMASKED_PAD_COUNT_AXIS4","UNMASKED_PAD_COUNT_AXIS5"}};
+        pad_axis=axis;return fault(why[rule][axis-1]);
+    }
 
     // The caller evaluates in.other_axes_zero against the requested mask, then zeroes
     // axis 0, the pad counter and every masked axis. Also the way out of HELD by hand.
     bool reference(uint32_t value, uint64_t now, const Inputs& in, uint32_t axes=1) {
         if(active() || !value || !axes || axes>63 || !in.healthy || !in.other_axes_zero || in.pulse) return false;
         token=value; referenced=true; phase=OFF; goal=issued=track_goal=0; mask=uint8_t(axes); pose_mode=false;
-        away=inexact=torque_seen=false; park_kind=0;
+        away=inexact=torque_seen=false; park_kind=0; pad_axis=-1;
         reason="MANUAL_RELATIVE_REFERENCE"; last_keep=now; return true;
     }
     bool arm(uint32_t value, uint64_t now, const Inputs& in) {
         if(phase!=OFF || away || !referenced || value!=token || !in.healthy ||
            !in.other_axes_zero || in.pulse || in.position!=issued || in.target!=issued ||
            in.pad_count!=issued || in.position < -kWindow || in.position>kWindow) return false;
+        if(pad_off(in,0,false)) return false;
         if(mask!=1 && (issued!=0 || in.span!=0)) return false;
         ++arm_id; if(!arm_id) ++arm_id;
         track_goal=0; pose_mode=false; inexact=false; park_kind=0;
@@ -115,6 +147,7 @@ public:
         if(phase!=HELD || !referenced || value!=token || !in.healthy || !in.io_ok || !in.power_ok ||
            in.alarm || in.estop || !in.torque || in.pulse || in.moved || !in.other_axes_zero) return false;
         if((mask&1) && (int64_t(in.pad_count)-in.position>1 || int64_t(in.position)-in.pad_count>1)) return false;
+        if(pad_off(in,1,false)) return false;
         ++arm_id; if(!arm_id) ++arm_id;
         track_goal=0; pose_mode=false; park_kind=0; if(!in.exact) inexact=true;
         phase=TORQUE_WAIT; entered=last_keep=now; reason="REARMING_AT_HELD_COUNTS"; return true;
@@ -141,10 +174,11 @@ public:
         if(interval_ms<kTrackIntervalMinMs || interval_ms>kTrackIntervalMaxMs ||
            count < -kTrackWindow || count>kTrackWindow) return false;
         // Tracking starts only from the untouched reference.
-        if(phase==ARMED && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        if(phase==ARMED && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || pad_off(in,0,false))) return false;
         if(pose_mode) return false;
         const int64_t step=int64_t(count)-track_goal, cap=int64_t(kTrackRateMax)*interval_ms/1000;
         if(step>cap || step < -cap) return false;
+        if(phase==ARMED) parked_since=0;
         track_goal=count; phase=TRACKING; last_keep=now; reason="TRACKING_HOST_TARGETS"; return true;
     }
     // One host-streamed platform pose for the IK test mode. The caller bounds the IK
@@ -164,7 +198,7 @@ public:
         if(phase==ARMED && away) {
             // From held counts the stage cross-fades; that needs the counts known exactly.
             if(inexact || !in.exact || in.moved) return false;
-        } else if(phase==ARMED && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        } else if(phase==ARMED && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || pad_off(in,0,false))) return false;
         pose_mode=true; phase=TRACKING; last_keep=now; reason="TRACKING_POSE_IK"; return true;
     }
     void pose_goal(int32_t count) {if((phase==TRACKING || phase==PARKING) && pose_mode) track_goal=count;}
@@ -176,7 +210,7 @@ public:
         if((phase!=ARMED && !(phase==TRACKING && pose_mode)) ||
            !in.healthy || !in.torque || !in.pulse || !in.other_axes_zero) return false;
         if(phase==ARMED && away && in.moved) return false;
-        if(phase==ARMED && !away && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        if(phase==ARMED && !away && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || pad_off(in,0,false))) return false;
         pose_mode=true; phase=PARKING; park_kind=2; park_deadline=now+park_budget(); parked_since=0;
         last_keep=now; reason="PARKING_ON_COMMAND"; return true;
     }
@@ -185,7 +219,7 @@ public:
     bool disarm(uint32_t value,uint32_t id,const Inputs& in) {
         if((phase!=ARMED && phase!=TRACKING) || value!=token || id!=arm_id) return false;
         if(phase==ARMED && away) {phase=HELD;reason="DISARMED_HELD";return true;}
-        if(phase==TRACKING && (track_goal!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        if(phase==TRACKING && (track_goal!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || pad_off(in,0,false))) return false;
         phase=OFF; track_goal=0; away=false; reason="DISARMED_REFERENCE_KEPT"; return true;
     }
     // A run of 500 kHz bursts on axis 0. Only from ARMED on axis 0 alone, at the untouched
@@ -243,6 +277,9 @@ public:
             // No heartbeat here. The held counts stand only while nothing could have moved.
             if(!in.io_ok || !in.torque || !in.power_ok || in.alarm || in.moved || !in.other_axes_zero)
                 return fault("HELD_REFERENCE_LOST");
+            // A counted axis more than the one cut pulse off its held count: no re-arm could
+            // follow (rearm()), so it is a stop of its own, named and recorded.
+            if(const int a=pad_off(in,1,false)) return pad_fault(a,PAD_REST);
             return NONE;
         }
         if(phase==OFF && referenced) {
@@ -264,18 +301,27 @@ public:
             if(in.span>kTrackWindow) return fault("TRACK_WINDOW_EXCEEDED");
             if(in.pad_error>kTrackPadTolerance) return fault("TRACK_PAD_MISMATCH");
             if(!(mask&1) && (in.position!=0 || in.target!=0 || in.pad_count!=0)) return fault("INPUT_OR_OTHER_AXIS_FAULT");
+            if(const int a=pad_off(in,kTrackPadTolerance,true)) return pad_fault(a,PAD_TRACK);
+            if(const int a=pad_off(in,0,false,uint8_t(~mask))) return pad_fault(a,PAD_UNMASKED);
             if(phase==TRACKING) {
                 if(lost) {
                     // The stage eases home with every check above still live.
                     phase=PARKING;park_kind=1;park_deadline=now+park_budget();parked_since=0;
                     reason="HOST_LOST_PARKING";
                 }
+                // Count tracking ends by a disarm at the reference, not by a park: at rest
+                // there for the settle time the counted axes are judged exactly, as a park's end.
+                if(!pose_mode && track_goal==0 && in.span==0 && in.position==0 && in.target==0) {
+                    if(!parked_since) parked_since=now+1;
+                    if(now+1-parked_since>=kParkSettleUs) if(const int a=pad_off(in,0,false)) return pad_fault(a,PAD_PARK);
+                } else if(!pose_mode) parked_since=0;
                 return NONE;
             }
             if(in.parked && in.span==0 && in.position==0 && in.target==0) {
                 if(in.pad_count!=0) return fault("PARK_PAD_RESIDUAL");
                 if(!parked_since) parked_since=now+1; // 0 means not yet at rest
                 if(now+1-parked_since>=kParkSettleUs) {
+                    if(const int a=pad_off(in,0,false)) return pad_fault(a,PAD_PARK);
                     // A park from inexact held counts ends near home, not at it.
                     referenced=!inexact;
                     reason=inexact?"RETURNED_UNVERIFIED_HOME":park_kind==1?"HOST_LOST_PARKED_REFERENCE_KEPT":"PARKED_REFERENCE_KEPT";
@@ -292,6 +338,7 @@ public:
             if(!in.torque || !in.pulse) return fault("HARDWARE_PERMISSION_LOST");
             if(in.target!=issued) return fault("COUNT_OR_TARGET_MISMATCH");
             if(now>burst_deadline) return fault("BURST_TIMEOUT");
+            if(const int a=pad_off(in,0,false)) return pad_fault(a,PAD_REST);
             const bool rest=in.position==issued && in.pad_count==issued;
             if(burst_stage==B_LEAD) {
                 if(rest) {burst_stage=B_SETTLE;burst_t=now;}
@@ -343,6 +390,7 @@ public:
                 return fault("COUNT_OR_TARGET_MISMATCH");
             if(mask!=1 && in.span!=0) return fault("COUNT_OR_TARGET_MISMATCH");
         }
+        if(const int a=pad_off(in,away?1:0,false)) return pad_fault(a,PAD_REST);
         if((phase==TORQUE_WAIT || phase==SUPERVISOR_WAIT) && in.pulse) return fault("UNEXPECTED_PULSE_PERMISSION");
         if(phase==TORQUE_WAIT) {
             if(in.torque) {phase=SUPERVISOR_WAIT;entered=now;return INHIBIT_RELEASE;}

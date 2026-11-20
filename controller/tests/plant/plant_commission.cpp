@@ -97,6 +97,16 @@ struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,targe
 bool time_creep=false;uint64_t time_last=0;
 int32_t pad_spoof_late=0;int tick_reads=0;
 bool pcnt_fail=false;
+// Build 13: the four counters of the chip (one count each). The firmware names board pads:
+// STEP 4..9, DIR 10,11,12,13,14,17. pin_spoof: an offset on the pin count of an axis of 1-5 as
+// its counter reads it (+1 a pulse too many on the pin, -1 one missing). pcnt_fail_axis: the
+// counter of that axis cannot be read. pcnt_units: how many units the chip has to give.
+// pads_boot: the set every bring_up() and begin() selects before its reference (a scenario
+// named pads1_... or pads2_... runs unchanged with those counters live).
+struct PadUnit { bool used=false,channel=false,enabled=false,running=false; int axis=-1,high=-1,low=-1,loop=0; int64_t zero=0; } pad_unit[4];
+int32_t pin_spoof[6]={};
+int pcnt_fail_axis=-1,pcnt_units=4,pads_boot=0;
+struct PadIo { int inside=0,outside=0,pullups_off=0,made=0,deleted=0,unrestored=0; } pad_io;
 void (*after_init)()=nullptr;
 bool whole_on=false,in_tick=false,in_hook=false;
 struct Whole { std::string pre,post; std::vector<std::string> mid; };
@@ -136,12 +146,13 @@ const R14CommissionOps ops_table={
     [](int i,int32_t p){return !refuse_target && engine.setTarget(i,p);},
     [](int i,int32_t lo,int32_t hi){return engine.setSoftLimits(i,lo,hi);},
     ik,
-    [](uint32_t s[32],bool){std::memset(s,0,32*sizeof(uint32_t));},
+    // [15]: the DIR inversion mask of the engine as set up here (invertDir on the odd motors).
+    [](uint32_t s[32],bool){std::memset(s,0,32*sizeof(uint32_t));s[15]=0x2a;s[2]=77;s[11]=3;s[12]=2;s[13]=5;s[20]=41;s[21]=1;s[29]=4;},
     [](uint32_t,uint32_t,uint32_t){},
     [](uint32_t,uint32_t,uint32_t,uint32_t){return false;},
     [](uint32_t,uint32_t,uint32_t,uint32_t,uint32_t){return false;},
     [](uint32_t c[11]){std::memset(c,0,11*sizeof(uint32_t));},
-    [](uint32_t,uint32_t,uint32_t){return uint32_t(0);},
+    [](uint32_t op,uint32_t a,uint32_t){return uint32_t(op==3 && a>=1 && a<8?a:0);},
     [](int i){return engine.getTotalSteps(i);},
     [](float scale[6]){if(no_scales){for(int i=0;i<6;++i)scale[i]=NAN;return;}AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geometry,0.90f);for(int i=0;i<6;++i)scale[i]=sc.scale[i];},
     [](const char* key,int32_t* value){auto it=store.find(key);if(it==store.end())return false;*value=it->second;return true;},
@@ -368,6 +379,7 @@ void bring_up(int rate=kRate) {
     const Fields t=query("COM:TUNE?","TUNE:");
     require(num(t,"in_ms")==kEaseMs && num(t,"out_ms")==kEaseMs && num(t,"gap_ms")==100 &&
             num(t,"jump_um")==2000 && num(t,"jump_urad")==20000 && num(t,"rate")==rate,"tune readback");
+    if(pads_boot)require(request("COM:PADSEL "+std::to_string(pads_boot),19),"pad set rejected at boot");
     require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference rejected: "+reason());
     arm();
 }
@@ -914,6 +926,7 @@ void begin(const Setup& s=Setup{}) {
             require(request(raw_cue,12),"cue settings rejected");
         }
     }
+    if(pads_boot)require(request("COM:PADSEL "+std::to_string(pads_boot),19),"pad set rejected at boot");
     require(request("COM:REF "+std::to_string(kToken)+" "+std::to_string(s.mask),1),"reference rejected: "+reason());
     rec_on=true;run_ms(5);
     if(s.armed)arm();
@@ -1040,7 +1053,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==12,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==13,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
     require(l.size()==9,"link query");
@@ -1392,6 +1405,11 @@ void burst_fault() {
                 told=num(f,"counted")==sent && num(f,"want")==100 && num(f,"booked")==0 && num(f,"rep")==(kind==1?1:2);
             }
             require(told,"no BURST:FAULT line with the count");
+            // The count that was not booked is on record (build 13): the pin as it stood after the burst.
+            const Fields r=query("COM:PADREC?","PADREC:");
+            if(kind==2)require(num(r,"axis")==-1,"a pad record of a failed send");
+            else require(num(r,"axis")==0 && r.at("reason")=="BURST_COUNT_MISMATCH" && num(r,"pos")==1 && num(r,"pin")==1+sent && num(r,"diff")==sent &&
+                         num(r,"state")==Model::BURST,"record of a miscounted burst: pos="+r.at("pos")+" pin="+r.at("pin")+" diff="+r.at("diff"));
             require(burst_fires==(kind==1?1:2),"bursts after the fault");
         }
         require(!board.pulse && board.pin47==1 && !engine.isRunning() && plant::all_step_low(),"gate or engine on after a burst fault");
@@ -1399,6 +1417,7 @@ void burst_fault() {
         // A new reference clears the booking with the counts.
         require(request("COM:REF "+std::to_string(kToken)+" 1",1) && num(burst_status(),"book")==0 &&
                 num(status(),"pos")==0 && engine.getPosition(0)==0,"reference after a burst fault");
+        require(num(query("COM:PADREC?","PADREC:"),"axis")==-1,"pad record left after the reference");
         watch.burst=false;
         arm();
     }
@@ -3340,6 +3359,312 @@ void sal47_window(){track_fault(63,2,11000,"TRACK_WINDOW_EXCEEDED");}
 void sal47_pad(){track_fault(63,0,100,"TRACK_PAD_MISMATCH");}
 void sal47_other(){track_fault(1,3,1,"INPUT_OR_OTHER_AXIS_FAULT");}
 
+// ── Build 13: pad counters on the STEP pins of axes 1-5 (COM:PADSEL, COM:PADS?, COM:PADREC?) ──
+Fields pads(){return query("COM:PADS?","PADS:");}
+Fields padrec(){return query("COM:PADREC?","PADREC:");}
+std::vector<long long> wide_list(const Fields& f,const char* key) {
+    std::vector<long long> v;const std::string s=f.at(key);
+    for(size_t i=0;;){v.push_back(std::strtoll(s.c_str()+i,nullptr,10));const size_t c=s.find(',',i);if(c==std::string::npos)break;i=c+1;}
+    return v;
+}
+int pad_units_live(){int n=0;for(const PadUnit& u:pad_unit)n+=u.used;return n;}
+long pads_mask(){return pads_boot==1?15:pads_boot==2?49:1;}
+void no_record(const std::string& what) {
+    const Fields r=padrec();
+    require(num(r,"axis")==-1 && r.at("reason")=="NONE" && num(r,"diff")==0 && num(r,"pos")==0 && num(r,"pin")==0 && wide(r,"at_us")==0,what+": a pad record with no stop");
+}
+// Every counted axis agrees with its booked count; an axis that is not counted reads 0.
+void pads_agree(const std::string& what,bool peak_zero=true,bool rest=true) {
+    const Fields p=pads();
+    require(num(p,"set")==pads_boot && num(p,"axes")==pads_mask() && num(p,"tol")==Model::kTrackPadTolerance,what+": COM:PADS? set");
+    require(wide(p,"sample_us")==wide(status(),"sample_us"),what+": COM:PADS? is not the sample of COM:STATUS");
+    const std::vector<long> pos=list(p,"pos"),pin=list(p,"pin"),diff=list(p,"diff"),perr=list(p,"perr"),pk=list(p,"peak");
+    const std::vector<long long> at=wide_list(p,"peak_us");
+    require(pos.size()==6 && pin.size()==6 && diff.size()==6 && perr.size()==6 && pk.size()==6 && at.size()==6,what+": COM:PADS? lists");
+    for(int i=0;i<6;++i) {
+        const std::string a=what+": axis "+std::to_string(i);
+        // The time of a peak: none while the peak is 0, else a sample no later than this one.
+        require((at[i]>0)==(pk[i]>0) && at[i]<=wide(p,"sample_us"),a+" peak time "+std::to_string(at[i]));
+        if((pads_mask()>>i)&1) {
+            require((!rest || pos[i]==engine.getPosition(i)) && pin[i]==pos[i] && diff[i]==0 && perr[i]==0,a+" pin count "+std::to_string(pin[i])+" booked "+std::to_string(pos[i]));
+            if(rest)require(pin[i]==plant::axes[i].pin_steps,a+" counter differs from the STEP pin");
+            if(peak_zero)require(pk[i]==0,a+" peak");
+        } else require(pos[i]==0 && pin[i]==0 && diff[i]==0 && perr[i]==0 && pk[i]==0,a+" reported without a counter");
+    }
+}
+// The stop of a pad mismatch: gate first, engine stopped, nothing corrected, the record latched
+// until the next reference. diff = pin - booked as injected; state = the state the run was in.
+void pad_stopped(int axis,long diff,int state,const std::string& why,bool pose=true) {
+    require(phase()==Model::FAULT,why+": no fault, "+reason());
+    require(stop_pin47==1,why+": the engine was stopped before the gate closed");
+    require(!engine.isRunning() && !board.pulse && board.pin47==1 && board.pin48==0,why+": engine or gate left on");
+    Row at;for(int i=0;i<6;++i)at[i]=engine.getPosition(i);
+    faulted(why.c_str(),axis!=0);
+    const Fields r=padrec(),p=pads();
+    require(num(r,"axis")==axis && r.at("reason")==why,why+": record names axis "+r.at("axis")+" "+r.at("reason"));
+    require(num(r,"diff")==diff && num(r,"pin")-num(r,"pos")==diff && num(r,"pos")==at[axis] && num(r,"perr")==std::labs(diff),
+        why+": record counts pos="+r.at("pos")+" pin="+r.at("pin")+" diff="+r.at("diff")+" perr="+r.at("perr"));
+    require(num(r,"state")==state && num(r,"set")==pads_boot && num(r,"arm_id")==long(arm_id) && wide(r,"at_us")>0 &&
+            wide(r,"at_us")<=wide(status(),"sample_us"),why+": record state or time");
+    // The late-tick figures of the engine as the stub gives them.
+    require(num(r,"late_max")==41 && num(r,"late_min")==1 && num(r,"skip_max")==2 && num(r,"late_ticks")==28 && num(r,"resync")==3 &&
+            num(r,"band_skip")==5 && num(r,"write_unsure")==4 && num(r,"isr_max")==77,why+": record engine figures");
+    if(state==Model::TRACKING && pose)require(num(r,"eng")==kRun && num(r,"g")==1000 && num(r,"b")==0,why+": record engagement");
+    // Nothing corrected: the counts stand, and COM:PADS? still shows the difference.
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==at[i],why+": a count changed after the stop");
+    require(list(p,"pos")[axis]==at[axis] && list(p,"pin")[axis]==at[axis]+diff && list(p,"diff")[axis]==diff,why+": COM:PADS? after the stop");
+    // The record stands whatever the counters read afterwards, until a reference.
+    if(axis)pin_spoof[axis]=0; else pad_spoof=0;
+    run_ms(200);
+    require(padrec()==r,why+": the record changed while faulted");
+    recover_by_reference();
+    no_record(why+", after the reference");
+    pads_agree(why+", after the reference",false);
+}
+std::string axis_reason(const char* rule,int axis){return std::string(rule)+"_AXIS"+std::to_string(axis);}
+void run_up(){engage(kUp,peak(ik_of(kUp)),"run");}
+void hit(){for(int i=0;i<3 && phase()!=Model::FAULT;++i){command(pose_text(kUp.data()));run_ms(20);}}
+// Selection: what is counted, when it may change, the four units of the chip, the probes.
+void pads_select() {
+    require(!pads_boot,"pads_select selects its own sets");
+    Setup s;begin(s);
+    // Boot: axis 0 alone, as build 12. No other counter is made, read or touched.
+    require(pad_io.made==1 && pad_units_live()==1 && pad_io.inside==0 && pad_io.outside==0 && pad_io.pullups_off==0,"a pad counter beside axis 0 at boot");
+    pads_agree("boot");no_record("boot");
+    expect_err("COM:PADSEL 3");expect_err("COM:PADSEL x");expect_err("COM:PADSEL 1 2");expect_err("COM:PADSEL -1");expect_err("COM:PADSEL ");
+    // Armed: refused, nothing changes.
+    require(phase()==Model::ARMED && rejected("COM:PADSEL 1",19),"pad set taken while armed");
+    require(last_line("PADSEL:")=="PADSEL:set=0 axes=1" && pad_io.made==1,"refused selection changed the counters");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm rejected");
+    // Phase OFF at the reference: taken. Set 1 = axes 1 2 3, with axis 0 all four units.
+    require(request("COM:PADSEL 1",19) && last_line("PADSEL:")=="PADSEL:set=1 axes=15","set 1 refused");
+    require(pad_io.made==4 && pad_units_live()==4 && pad_io.pullups_off==6,"set 1 units");
+    pads_boot=1;run_ms(10);pads_agree("set 1");
+    require(pad_io.inside>0,"the counters of set 1 are not read");
+    // The probes need those units: no hold while a set is selected.
+    require(rejected("COM:PRB ENTER",14),"probe hold granted with a pad set selected");
+    // Set 2 = axes 4 5: the units of set 1 are given back first.
+    require(request("COM:PADSEL 2",19) && last_line("PADSEL:")=="PADSEL:set=2 axes=49","set 2 refused");
+    require(pad_io.made==6 && pad_io.deleted==3 && pad_units_live()==3 && pad_io.pullups_off==10,"set 2 units");
+    pads_boot=2;run_ms(10);pads_agree("set 2");
+    // A unit short (taken by something else): all of the set or none of it.
+    pcnt_units=3;
+    require(rejected("COM:PADSEL 1",19) && last_line("PADSEL:")=="PADSEL:set=0 axes=1","set 1 taken with a unit short");
+    require(pad_units_live()==1,"units left behind by a refused set");
+    pads_boot=0;run_ms(10);pads_agree("after a refused set");
+    pcnt_units=4;
+    // Set 0: the probes are free again; under their hold no set is taken.
+    require(request("COM:PADSEL 1",19) && request("COM:PADSEL 0",19) && last_line("PADSEL:")=="PADSEL:set=0 axes=1" && pad_units_live()==1,"set 0");
+    require(request("COM:PRB ENTER",14),"probe hold refused with no pad set");
+    require(rejected("COM:PADSEL 1",19) && pad_units_live()==1,"pad set taken under the probe hold");
+    require(request("COM:PRB EXIT",15),"probe exit refused");
+    // A run with set 2, selected after the reference, and its park.
+    require(request("COM:PADSEL 2",19),"set 2 refused");pads_boot=2;
+    arm();run_up();pads_agree("run");
+    for(int i=0;i<6;++i)require(engine.getPosition(i)!=0,"an axis did not move");
+    park_home(peak(ik_of(kUp)),"park");
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
+    at_home(true);pads_agree("parked");no_record("parked");
+    // Away from the reference no set is taken: a counter would start at 0 beside a count that is not.
+    arm();run_up();command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD && rejected("COM:PADSEL 1",19) && last_line("PADSEL:")=="PADSEL:set=2 axes=49","pad set changed at a held stop");
+    require(pad_io.outside==0,"a pad counter read outside the sample's critical section");
+}
+// A six-axis run with the counters of the set live: every sample agrees, nothing trips.
+void pads_clean() {
+    require(pads_boot!=0,"pads_clean runs as pads1_ or pads2_");
+    Setup s;wave_run(s);
+    for(int k=0;k<40;++k) {
+        wave(5);
+        const Fields p=pads();
+        for(int i=1;i<6;++i)if((pads_mask()>>i)&1)require(list(p,"diff")[i]==0 && list(p,"perr")[i]==0,"pin count off the booked count in a clean run");
+    }
+    expect(Model::TRACKING,"TRACKING_POSE_IK");
+    pads_agree("under way",true,false);
+    park_cmd();park_wait();
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
+    at_home(true);pads_agree("parked");no_record("clean run");
+    // Again from the same reference, to another pose.
+    arm();run_up();walk(kUp,kTilt);stream(kTilt.data(),20);
+    pads_agree("second run");
+    park_cmd();park_wait();
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
+    at_home(true);pads_agree("parked again");no_record("second run");
+    require(pad_io.outside==0 && pad_io.inside>0,"pad counters read outside the sample's critical section");
+}
+// One pulse too many or one missing on the pin of each counted axis, and larger differences:
+// each stops the run and names the axis.
+void pads_inject() {
+    require(pads_boot!=0,"pads_inject runs as pads1_ or pads2_");
+    begin();
+    for(int axis=1;axis<6;++axis) {
+        if(!((pads_mask()>>axis)&1))continue;
+        // One pulse off: inside the tolerance of a run in motion, so the run goes on (as on
+        // axis 0), and the park that must end with equal counts stops on it.
+        for(int by:{1,-1}) {
+            if(phase()==Model::OFF)arm();
+            run_up();
+            pin_spoof[axis]=by;stream(kUp.data(),10);
+            expect(Model::TRACKING,"TRACKING_POSE_IK");
+            Fields p=pads();
+            require(list(p,"diff")[axis]==by && list(p,"perr")[axis]==1 && list(p,"peak")[axis]==1,"one pulse not seen on axis "+std::to_string(axis));
+            require(wide_list(p,"peak_us")[axis]>0 && wide_list(p,"peak_us")[axis]<=wide(p,"sample_us"),"no time of the peak on axis "+std::to_string(axis));
+            for(int i=0;i<6;++i)if(i!=axis)require(list(p,"diff")[i]==0,"difference on another axis");
+            no_record("one pulse, under way");
+            stop_pin47=-1;
+            park_cmd();park_wait();
+            pad_stopped(axis,by,Model::PARKING,axis_reason("PARK_PAD_RESIDUAL",axis));
+        }
+        // More than the tolerance: stopped under way.
+        for(int by:{65,-65}) {
+            arm();run_up();
+            stop_pin47=-1;pin_spoof[axis]=by;hit();
+            pad_stopped(axis,by,Model::TRACKING,axis_reason("TRACK_PAD_MISMATCH",axis));
+        }
+        // At the tolerance itself: no stop (the rule of axis 0).
+        arm();run_up();
+        pin_spoof[axis]=64;stream(kUp.data(),5);pin_spoof[axis]=-64;stream(kUp.data(),5);pin_spoof[axis]=0;stream(kUp.data(),3);
+        expect(Model::TRACKING,"TRACKING_POSE_IK");
+        require(list(pads(),"peak")[axis]==64,"peak of the pad error");
+        park_cmd();park_wait();
+        expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
+        no_record("at the tolerance");
+        // Armed at the reference nothing is in flight: one count off stops.
+        for(int by:{-1,1}) {
+            arm();run_ms(20);
+            expect(Model::ARMED,"ARMED_AXIS_MASK");
+            stop_pin47=-1;pin_spoof[axis]=by;run_ms(10);
+            pad_stopped(axis,by,Model::ARMED,axis_reason("REST_PAD_MISMATCH",axis));
+        }
+        // Disarmed with a count off: no arm.
+        pin_spoof[axis]=1;run_ms(10);
+        require(phase()==Model::OFF && rejected("COM:ARM "+tok(),2),"arm taken with a pin count off by one");
+        pin_spoof[axis]=0;run_ms(10);
+    }
+    // A counter that cannot be read is an input fault (no axis is blamed for a count).
+    const int a=pads_boot==1?2:5;
+    arm();run_up();
+    stop_pin47=-1;pcnt_fail_axis=a;hit();
+    require(phase()==Model::FAULT && stop_pin47==1,"unreadable counter did not stop the run");
+    faulted("INPUT_OR_OTHER_AXIS_FAULT");
+    require(list(pads(),"pin")[a]==2147483647L,"unreadable counter not reported");
+    no_record("unreadable counter");
+    pcnt_fail_axis=-1;
+    recover_by_reference();
+    // Axis 0 as it always was, and now with a record.
+    arm();run_up();
+    stop_pin47=-1;pad_spoof=65;hit();
+    pad_stopped(0,65,Model::TRACKING,"TRACK_PAD_MISMATCH");
+    require(pad_io.outside==0,"a pad counter read outside the sample's critical section");
+}
+// A counted axis outside the mask of the run must not count at all.
+void pads_unmasked() {
+    require(pads_boot!=0,"pads_unmasked runs as pads1_ or pads2_");
+    Setup s;s.mask=1;begin(s);
+    const int a=pads_boot==1?2:4;
+    for(int by:{1,-1}) {
+        if(phase()==Model::OFF)arm();
+        run_up();
+        stop_pin47=-1;pin_spoof[a]=by;hit();
+        pad_stopped(a,by,Model::TRACKING,axis_reason("UNMASKED_PAD_COUNT",a));
+    }
+}
+// At rest: count tracking back at the reference, a held stop, armed again at held counts.
+void pads_rest() {
+    require(pads_boot!=0,"pads_rest runs as pads1_ or pads2_");
+    begin();
+    for(int axis=1;axis<6;++axis) {
+        if(!((pads_mask()>>axis)&1))continue;
+        // Count tracking (COM:TRACK) has no park. One pulse off is inside the tolerance under
+        // way and at a target away from the reference; back at the reference it stops the run.
+        for(int by:{1,-1}) {
+            if(phase()==Model::OFF)arm();
+            track_to(100,"track out");
+            pin_spoof[axis]=by;
+            for(int i=0;i<5;++i)track_to(100,"held target");
+            expect(Model::TRACKING,"TRACKING_HOST_TARGETS",1);
+            require(list(pads(),"diff")[axis]==by,"one pulse not seen in count tracking");
+            no_record("one pulse, count tracking away from the reference");
+            stop_pin47=-1;
+            track_to(0,"way back");
+            for(int i=0;i<5 && phase()==Model::TRACKING;++i){command(track_text(20,0));run_ms(20);}
+            pad_stopped(axis,by,Model::TRACKING,axis_reason("PARK_PAD_RESIDUAL",axis),false);
+        }
+        // The same run with the counts equal ends by its disarm.
+        arm();track_to(100,"track out");track_to(0,"way back");
+        for(int i=0;i<5;++i)track_to(0,"at the reference");
+        expect(Model::TRACKING,"TRACKING_HOST_TARGETS",1);
+        require(request("COM:DISARM "+ids(),6),"disarm rejected: "+reason());
+        no_record("clean count tracking");
+        // A held stop: one count off stands (the pulse a hard stop may cut) and re-arms; armed
+        // there it still stands, two off stops.
+        arm();run_up();command("COM:STOP");run_ms(20);
+        require(phase()==Model::HELD,"no held stop: "+reason());
+        pin_spoof[axis]=1;run_ms(50);
+        require(phase()==Model::HELD,"held stop faulted one count off: "+reason());
+        no_record("one count off at a held stop");
+        rearm_held();run_ms(50);
+        require(phase()==Model::ARMED,"armed at held counts stopped one count off: "+reason());
+        stop_pin47=-1;pin_spoof[axis]=2;run_ms(10);
+        pad_stopped(axis,2,Model::ARMED,axis_reason("REST_PAD_MISMATCH",axis));
+        // Two off at the held stop itself: a stop of its own, not a silent refusal to re-arm.
+        arm();run_up();command("COM:STOP");run_ms(20);
+        require(phase()==Model::HELD,"no held stop: "+reason());
+        stop_pin47=-1;pin_spoof[axis]=-2;run_ms(10);
+        pad_stopped(axis,-2,Model::HELD,axis_reason("REST_PAD_MISMATCH",axis));
+    }
+    require(pad_io.outside==0,"a pad counter read outside the sample's critical section");
+}
+// A burst run moves axis 0 alone: a pulse on a counted axis beside it stops the run.
+void pads_burst() {
+    require(pads_boot!=0,"pads_burst runs as pads1_ or pads2_");
+    burst_up();
+    const int a=pads_boot==1?3:5;
+    require(request("COM:BURST "+ids()+" 100 100 20 10",18) && phase()==Model::BURST,"burst refused");
+    run_ms(30);
+    require(phase()==Model::BURST,"left the burst run: "+reason());
+    stop_pin47=-1;pin_spoof[a]=-1;run_ms(10);
+    const std::string why=axis_reason("REST_PAD_MISMATCH",a);
+    require(phase()==Model::FAULT && reason()==why,"burst run with a pulse on axis "+std::to_string(a)+": "+reason());
+    require(stop_pin47==1 && !engine.isRunning() && !board.pulse && board.pin47==1,"engine or gate left on");
+    const Fields r=padrec();
+    require(num(r,"axis")==a && r.at("reason")==why && num(r,"diff")==-1 && num(r,"pin")-num(r,"pos")==-1 && num(r,"state")==Model::BURST,
+        "record of the burst stop: "+r.at("axis")+" "+r.at("reason"));
+    pin_spoof[a]=0;run_ms(50);
+    require(padrec()==r,"the record changed while faulted");
+    require(request("COM:REF "+std::to_string(kToken)+" 1",1),"reference after the stop");
+    no_record("after the reference");
+}
+// A reference and a new selection do not throw away a pin count nobody booked.
+void pads_ref() {
+    require(pads_boot!=0,"pads_ref runs as pads1_ or pads2_");
+    Setup s;s.mask=1;begin(s);
+    const int a=pads_boot==1?2:4;
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm rejected");
+    // One real edge on the STEP pin of a counted axis outside the mask, disarmed.
+    plant::axes[a].pin_steps+=1;run_ms(10);
+    require(list(pads(),"pin")[a]==1 && list(pads(),"diff")[a]==1,"the edge was not counted");
+    require(rejected("COM:ARM "+tok(),2),"arm taken with a pin count off");
+    // No other set, and none: the count would be lost with its counter.
+    for(const char* sel:{"COM:PADSEL 0","COM:PADSEL 1","COM:PADSEL 2"})
+        require(rejected(sel,19) && last_line("PADSEL:")=="PADSEL:set="+std::to_string(pads_boot)+" axes="+std::to_string(pads_mask()),"pad set changed over a pin count");
+    require(list(pads(),"pin")[a]==1,"the pin count did not stand");
+    // A reference that does not declare that axis home is refused and says why.
+    const size_t before=lines.size();
+    require(rejected("COM:REF "+tok()+" 1",1),"reference taken over a pin count of an axis outside its mask");
+    require(line_since(before,"PADREF:") && last_line("PADREF:")=="PADREF:refused axis="+std::to_string(a)+" pin=1","no PADREF line");
+    require(list(pads(),"pin")[a]==1 && phase()==Model::OFF,"the refused reference changed something");
+    // One that includes it zeroes its counter with its count.
+    require(request("COM:REF "+tok()+" "+std::to_string(1|(1<<a)),1),"reference including the axis rejected: "+reason());
+    run_ms(10);
+    require(list(pads(),"pin")[a]==0 && list(pads(),"diff")[a]==0,"the reference did not zero the counter");
+    // A reference of axis 0 alone leaves the counters of the other axes as they are (at 0).
+    require(request("COM:REF "+tok()+" 1",1),"reference of axis 0 rejected: "+reason());
+    run_ms(10);
+    require(list(pads(),"pin")[a]==0 && request("COM:ARM "+tok(),2),"arm after the references");
+    no_record("references");
+}
+
 void after_return(size_t m,int bound) {
     require(m>=1 && m+50<=traj.size(),"no 50 ms of trajectory after the return");
     int most=0;
@@ -4562,9 +4887,28 @@ bool r14_hardware_snapshot(r14::BoardInputs& in) {
     return true;
 }
 bool r14_hardware_torque_clock(){++torque_clocks;if(!no_clock)board.torque=true;return true;}
-int pcnt_new_unit(const pcnt_unit_config_t*,pcnt_unit_handle_t* out){*out=&pad_zero;return ESP_OK;}
-int pcnt_new_channel(pcnt_unit_handle_t,const pcnt_chan_config_t* c,pcnt_channel_handle_t* out) {
-    plant::require(c->edge_gpio_num==4 && c->level_gpio_num==10,"pad counter pins");*out=&pad_zero;return ESP_OK;
+// As the driver: the lowest free unit, none when all are taken.
+int pcnt_new_unit(const pcnt_unit_config_t* c,pcnt_unit_handle_t* out) {
+    plant::require(c->high_limit==30000 && c->low_limit==-30000,"pad counter limits");
+    for(int k=0;k<pcnt_units;++k) if(!pad_unit[k].used){pad_unit[k]=PadUnit{};pad_unit[k].used=true;++pad_io.made;*out=&pad_unit[k];return ESP_OK;}
+    return ESP_FAIL;
+}
+namespace {
+PadUnit& pad_of(void* handle,const char* what) {
+    auto u=static_cast<PadUnit*>(handle);
+    plant::require(u>=pad_unit && u<pad_unit+4 && u->used,std::string("pad counter handle: ")+what);return *u;
+}
+}
+int pcnt_new_channel(pcnt_unit_handle_t unit,const pcnt_chan_config_t* c,pcnt_channel_handle_t* out) {
+    static const int dir[6]={10,11,12,13,14,17};
+    PadUnit& u=pad_of(unit,"new channel");
+    const int axis=c->edge_gpio_num-4;
+    plant::require(axis>=0 && axis<6 && c->level_gpio_num==dir[axis] && !u.channel,"pad counter pins");
+    // Every pad stays a driven output (loop-back flag); axis 0 on unit 0 as it always was.
+    plant::require(c->flags.io_loop_back==1 && (axis!=0)==(&u!=pad_unit),"pad counter loop-back flag");
+    plant::require(!pad_io.unrestored,"STEP output of a counted pad not put back");pad_io.unrestored=axis;
+    for(const PadUnit& o:pad_unit)plant::require(!o.used || o.axis!=axis,"two counters on one axis");
+    u.channel=true;u.axis=axis;u.loop=c->flags.io_loop_back;*out=unit;return ESP_OK;
 }
 // The pad error of the sample COM:STATUS reports (the end of a poll tick) is in the peak hold;
 // a held stop keeps the hold and its rearm clears it; a pad counter that cannot be read is no
@@ -4658,13 +5002,44 @@ void status_whole() {
         require(states[p]>0,"no poll tick watched into state "+std::to_string(p));
     std::printf("status_whole: %d poll ticks, %d queries inside them, %d ticks that changed the state\n",ticks,mids,changes);
 }
-int pcnt_channel_set_edge_action(pcnt_channel_handle_t,int,int){return ESP_OK;}
-int pcnt_channel_set_level_action(pcnt_channel_handle_t,int,int){return ESP_OK;}
-int pcnt_unit_enable(pcnt_unit_handle_t){return ESP_OK;}
-int pcnt_unit_start(pcnt_unit_handle_t){return ESP_OK;}
-int pcnt_unit_clear_count(pcnt_unit_handle_t){pad_zero=plant::axes[0].pin_steps;return ESP_OK;}
+int pcnt_channel_set_edge_action(pcnt_channel_handle_t channel,int rise,int fall) {
+    pad_of(channel,"edge action");
+    plant::require(rise==PCNT_CHANNEL_EDGE_ACTION_INCREASE && fall==PCNT_CHANNEL_EDGE_ACTION_HOLD,"pad counter edge action");return ESP_OK;
+}
+// The plant counts a step up with the DIR pad high, and low on the odd (inverted) motors.
+int pcnt_channel_set_level_action(pcnt_channel_handle_t channel,int high,int low) {
+    PadUnit& u=pad_of(channel,"level action");
+    const bool inverted=(u.axis%2)==1;
+    plant::require(high==(inverted?PCNT_CHANNEL_LEVEL_ACTION_INVERSE:PCNT_CHANNEL_LEVEL_ACTION_KEEP) &&
+                   low==(inverted?PCNT_CHANNEL_LEVEL_ACTION_KEEP:PCNT_CHANNEL_LEVEL_ACTION_INVERSE),"pad counter sign of axis "+std::to_string(u.axis));
+    u.high=high;u.low=low;return ESP_OK;
+}
+int pcnt_unit_enable(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"enable");plant::require(u.channel && u.high>=0 && !u.enabled,"pad counter enabled out of order");u.enabled=true;return ESP_OK;}
+int pcnt_unit_start(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"start");plant::require(u.enabled && !u.running,"pad counter started out of order");u.running=true;return ESP_OK;}
+int pcnt_unit_stop(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"stop");plant::require(u.running && u.axis>0,"pad counter stopped out of order");u.running=false;return ESP_OK;}
+int pcnt_unit_disable(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"disable");plant::require(u.enabled && !u.running && u.axis>0,"pad counter disabled out of order");u.enabled=false;return ESP_OK;}
+int pcnt_del_channel(pcnt_channel_handle_t channel){PadUnit& u=pad_of(channel,"delete channel");plant::require(u.channel && !u.enabled && u.axis>0,"pad channel deleted out of order");u.channel=false;return ESP_OK;}
+int pcnt_del_unit(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"delete unit");plant::require(!u.channel && !u.enabled && &u!=pad_unit,"pad unit deleted out of order");u=PadUnit{};++pad_io.deleted;return ESP_OK;}
+int gpio_pullup_dis(gpio_num_t pin) {
+    plant::require((pin>=5 && pin<=9) || (pin>=11 && pin<=14) || pin==17,"pull-up changed on a pad that is not a STEP or DIR pad of axes 1-5");
+    ++pad_io.pullups_off;return ESP_OK;
+}
+int pcnt_unit_clear_count(pcnt_unit_handle_t unit) {
+    PadUnit& u=pad_of(unit,"clear");
+    if(u.axis)u.zero=plant::axes[u.axis].pin_steps; else pad_zero=plant::axes[0].pin_steps;
+    return ESP_OK;
+}
 // The pad counter sees the MCU pin: every STEP0 edge, whether or not the gate let it through.
-int pcnt_unit_get_count(pcnt_unit_handle_t,int* out) {
+int pcnt_unit_get_count(pcnt_unit_handle_t unit,int* out) {
+    PadUnit& u=pad_of(unit,"read");
+    if(u.axis) {
+        // A counter of axes 1-5: read only inside the critical section of the sample.
+        plant::require(u.running,"pad counter read while not running");
+        if(glue_critical_depth>0)++pad_io.inside; else ++pad_io.outside;
+        if(pcnt_fail || pcnt_fail_axis==u.axis)return -1;
+        *out=int(plant::axes[u.axis].pin_steps-u.zero)+pin_spoof[u.axis];
+        return ESP_OK;
+    }
     if(pcnt_fail)return -1;
     *out=int(plant::axes[0].pin_steps-pad_zero)+pad_spoof+(tick_reads>=2?pad_spoof_late:0);
     ++tick_reads;
@@ -4680,7 +5055,13 @@ void glue_critical_enter() {
     whole.back().mid.push_back(lines.back());lines.pop_back();
     in_hook=false;
 }
-void esp_rom_gpio_connect_out_signal(int,int,bool,bool){}
+// A STEP pad of axes 1-5 put back on its own generator after its counter channel was made.
+void esp_rom_gpio_connect_out_signal(int pin,int signal,bool,bool) {
+    if(!pad_io.unrestored)return;
+    const int axis=pin-4;
+    plant::require(axis==pad_io.unrestored && signal==glue_mcpwm_signals.groups[0].operators[axis/2].generators[axis%2].pwm_sig,"STEP output restored on the wrong pad or signal");
+    pad_io.unrestored=0;
+}
 namespace {
 struct Queue {unsigned length,size;std::deque<std::vector<uint8_t>> items;};
 }
@@ -4787,7 +5168,7 @@ int run_row(const char* exe,const RowName& row) {
     for(const Case& c:all_cases()) {
         if(std::strcmp(c.row,row.id))continue;
         ++cases;
-        const std::string label=std::string(row.id)+"/"+c.name;
+        const std::string label=(pads_boot?"pads"+std::to_string(pads_boot)+"_":std::string())+row.id+"/"+c.name;
 #ifdef _WIN32
         const std::string cmd="\"\""+std::string(exe)+"\" "+label+"\"";
         FILE* pipe=_popen(cmd.c_str(),"r");
@@ -4823,7 +5204,9 @@ int run_row(const char* exe,const RowName& row) {
 }
 
 int main(int argc,char** argv) {
-    const std::string name=argc>1?argv[1]:"";
+    std::string name=argc>1?argv[1]:"";
+    // pads1_<scenario or row/case>, pads2_...: the same run with that pad set counted.
+    if(name.rfind("pads1_",0)==0 || name.rfind("pads2_",0)==0){pads_boot=name[4]-'0';name=name.substr(6);}
     show_lines=argc>2 && !std::strcmp(argv[2],"log");
     if(name=="rows"){for(const RowName& r:kRows)std::printf("%s %s\n",r.id,r.name);return 0;}
     if(name=="matrix") {
@@ -4863,6 +5246,13 @@ int main(int argc,char** argv) {
         else if(name=="burst_fault")burst_fault();
         else if(name=="burst_relead")burst_relead();
         else if(name=="burst_long")burst_long();
+        else if(name=="pads_select")pads_select();
+        else if(name=="pads_clean")pads_clean();
+        else if(name=="pads_inject")pads_inject();
+        else if(name=="pads_unmasked")pads_unmasked();
+        else if(name=="pads_rest")pads_rest();
+        else if(name=="pads_burst")pads_burst();
+        else if(name=="pads_ref")pads_ref();
         else {std::fprintf(stderr,"unknown scenario\n");return 2;}
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
         uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];

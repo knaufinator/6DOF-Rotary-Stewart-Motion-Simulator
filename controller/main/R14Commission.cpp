@@ -15,6 +15,10 @@
 // for. COM:WIDTH sets the STEP high time of the engine (2 us, or 1 us; RAM only). COM:BURST
 // sends 500 kHz bursts on STEP0 from an RMT channel (R14Burst.h), counted by the pad counter
 // and booked only when the count is exact; the way back is the engine's.
+// Rev 11 build 13: pad counters on the STEP pins of axes 1-5 as well (COM:PADSEL: the chip has
+// four counters, so axis 0 and one set of the others at a time). A counted axis is judged as
+// axis 0 is and a mismatch stops the run the same way; the first one is latched as a record
+// (COM:PADREC?) until the next reference. COM:PADS? reports all counted axes of one sample.
 #include "R14Commission.h"
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
@@ -32,6 +36,7 @@
 #include "esp_rom_gpio.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#include "esp_idf_version.h"
 #include "soc/mcpwm_periph.h"
 #include <atomic>
 #include <cstring>
@@ -103,6 +108,32 @@ portMUX_TYPE status_lock=portMUX_INITIALIZER_UNLOCKED;
 // of this core (task switch, interrupt) comes between the reads; sample_at is the time of it.
 portMUX_TYPE sample_lock=portMUX_INITIALIZER_UNLOCKED;
 int64_t sample_at=0;
+// Build 13: pad counters of axes 1-5. The chip has four PCNT units and one counter per unit;
+// unit 0 is axis 0's for good, so the other three are lent to one set of axes at a time
+// (COM:PADSEL): set 1 = axes 1 2 3, set 2 = axes 4 5, set 0 = none (boot; then all of this is
+// idle and the firmware behaves as build 12). A set changes only disarmed at rest with every
+// count 0, and never under COM:PRB ENTER, whose probes need the same three units.
+// Each is made as axis 0's: counts the rising STEP edge, signed by the DIR pad, limits +-30000
+// (the reference bounds every count to +-kTrackWindow, so it never wraps), the output loop-back
+// flag set and the STEP output put back on its generator. All of it belongs to the poll task.
+struct PadSlot { int axis=0; pcnt_unit_handle_t unit=nullptr; pcnt_channel_handle_t channel=nullptr; } pad_slot[3];
+int pad_set=0;
+constexpr int kStepPad[6]={4,5,6,7,8,9},kDirPad[6]={10,11,12,13,14,17};
+// Of the last inputs(): pin count and the booked count read between its two reads (axes 1-5),
+// and the peak of the bracket error per axis while a run tracks or parks, with the sample time
+// of its first maximum (as pad_peak.perr and perr_us; 0 while the peak is 0).
+int32_t pad_pin[6]={},pad_pos[6]={},pads_peak[6]={};
+int64_t pads_peak_us[6]={};
+// What COM:PADS? reports: the counted axes of the sample COM:STATUS reports (index 0 is axis 0).
+struct PadsPub { int set=0,axes=1; int32_t pos[6]={},pin[6]={},diff[6]={},perr[6]={},peak[6]={}; int64_t peak_us[6]={},us=0; } pads_pub;
+// The first stop by a pad mismatch since the reference (COM:PADREC?), cleared by a reference
+// only: the axis, its booked and pin count and the bracket error of the sample that was
+// judged, the time of that sample, the state and the pose stage at it, and the late-tick
+// figures of the step engine read right after the stop. axis -1: none.
+struct PadRec {
+    int axis=-1,phase=0,eng=0,set=0; int32_t pos=0,pin=0,diff=0,perr=0,g=0,b=0; int64_t us=0; uint32_t arm_id=0;
+    const char* reason="NONE"; uint32_t late_max=0,late_min=0,skip_max=0,late_ticks=0,resync=0,band_skip=0,unsure=0,isr_max=0;
+} pad_rec,pad_rec_pub;
 // Working maximum of the pose rate. Owned by the poll task; rate_pub is its copy for the
 // command task, under status_lock.
 r14::RateLimit rate_limit,rate_pub;
@@ -166,6 +197,7 @@ void inhibit() {
     portEXIT_CRITICAL(&permission_lock);
 }
 int32_t count() {int n=0;if(!counter || pcnt_unit_get_count(counter,&n)!=ESP_OK)return INT32_MAX;return n;}
+int32_t count(pcnt_unit_handle_t unit) {int n=0;if(pcnt_unit_get_count(unit,&n)!=ESP_OK)return INT32_MAX;return n;}
 // The sign the pad counter gives a STEP0 edge now: its level input, the DIR0 pad (high counts up).
 int32_t dir0() {return gpio_get_level(GPIO_NUM_10)?1:-1;}
 // Replies longer than the 255 characters serial_printf carries.
@@ -309,6 +341,47 @@ bool setup_counter() {
            pcnt_channel_set_level_action(channel,PCNT_CHANNEL_LEVEL_ACTION_KEEP,PCNT_CHANNEL_LEVEL_ACTION_INVERSE)==ESP_OK &&
            pcnt_unit_enable(counter)==ESP_OK && pcnt_unit_clear_count(counter)==ESP_OK && pcnt_unit_start(counter)==ESP_OK;
 }
+// pads_close() counts on pcnt_del_channel leaving the output of a pad alone: it does from
+// ESP-IDF 5.4 on (read there and in 5.5); an older one may reset the pad, which would take STEP
+// and DIR of a counted axis off their drivers.
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5,4,0)
+#error "COM:PADSEL needs ESP-IDF 5.4 or later (pcnt_del_channel must not reset the STEP and DIR pads)"
+#endif
+void pads_close() {
+    for(auto& s:pad_slot) {
+        if(s.unit){pcnt_unit_stop(s.unit);pcnt_unit_disable(s.unit);}
+        if(s.channel)pcnt_del_channel(s.channel);
+        if(s.unit)pcnt_del_unit(s.unit);
+        s=PadSlot{};
+    }
+    pad_set=0;
+}
+// All of a set or none of it. The engine is stopped and every count is 0 (the caller's rule).
+bool pads_open(int set) {
+    static const int8_t kPadSet[3][3]={{0,0,0},{1,2,3},{4,5,0}};
+    pads_close();
+    uint32_t stats[32]={};ops.load()->engine_stats(stats,false);
+    for(int k=0;k<3;++k) {
+        const int axis=kPadSet[set][k];if(!axis)continue;
+        PadSlot& s=pad_slot[k];s.axis=axis;
+        pcnt_unit_config_t unit={};unit.high_limit=30000;unit.low_limit=-30000;
+        pcnt_chan_config_t cfg={};cfg.edge_gpio_num=kStepPad[axis];cfg.level_gpio_num=kDirPad[axis];cfg.flags.io_loop_back=1;
+        // A motor the engine drives inverted has its DIR pad low for a step up (stats[15]).
+        const bool inv=(stats[15]>>axis)&1;
+        bool ok=pcnt_new_unit(&unit,&s.unit)==ESP_OK && pcnt_new_channel(s.unit,&cfg,&s.channel)==ESP_OK;
+        // As setup_counter(): the input setup can disconnect the output matrix (generator axis%2 of
+        // operator axis/2 drives the STEP pad). It also pulls both pads up; they are driven outputs.
+        esp_rom_gpio_connect_out_signal(kStepPad[axis],mcpwm_periph_signals.groups[0].operators[axis/2].generators[axis%2].pwm_sig,false,false);
+        if(ok){gpio_pullup_dis(gpio_num_t(kStepPad[axis]));gpio_pullup_dis(gpio_num_t(kDirPad[axis]));}
+        ok=ok && pcnt_channel_set_edge_action(s.channel,PCNT_CHANNEL_EDGE_ACTION_INCREASE,PCNT_CHANNEL_EDGE_ACTION_HOLD)==ESP_OK &&
+           pcnt_channel_set_level_action(s.channel,inv?PCNT_CHANNEL_LEVEL_ACTION_INVERSE:PCNT_CHANNEL_LEVEL_ACTION_KEEP,
+               inv?PCNT_CHANNEL_LEVEL_ACTION_KEEP:PCNT_CHANNEL_LEVEL_ACTION_INVERSE)==ESP_OK &&
+           pcnt_unit_enable(s.unit)==ESP_OK && pcnt_unit_clear_count(s.unit)==ESP_OK && pcnt_unit_start(s.unit)==ESP_OK;
+        if(!ok){pads_close();return false;}
+    }
+    pad_set=set;return true;
+}
+int pads_axes() {int m=1;for(const auto& s:pad_slot)if(s.unit)m|=1<<s.axis;return m;}
 Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
     Model::Inputs in;auto p=ops.load();
     bool snapshot=r14_hardware_snapshot(board);
@@ -319,7 +392,7 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
         board.driver_5v_mv>=4750 && board.driver_5v_mv<=5250;
     in.estop=gpio_get_level(GPIO_NUM_21)!=0;
     in.torque=board.torque_q_all;in.pulse=board.pulse_enable;
-    in.exact=true;in.moved=!p;
+    in.exact=true;in.moved=!p;bool pads_read=true;
     for(int i=0;i<6;++i)if(unc[i])in.exact=false;
     if(p) {
         // Bracket the engine count with two pad reads; a moving axis is not sampled atomically.
@@ -329,7 +402,18 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
         const int32_t before=count();
         in.position=p->position(0);in.target=p->target(0);in.pad_count=count();in.dir0=dir0();
         sample_at=esp_timer_get_time();
+        // The counted axes of 1-5, each bracketed the same way, in the same sample.
+        int32_t pa[3]={},pb[3]={},pc[3]={};
+        for(int k=0;k<3;++k) if(pad_slot[k].unit) {pa[k]=count(pad_slot[k].unit);pc[k]=p->position(pad_slot[k].axis);pb[k]=count(pad_slot[k].unit);}
         portEXIT_CRITICAL(&sample_lock);
+        for(int k=0;k<3;++k) if(pad_slot[k].unit) {
+            const int i=pad_slot[k].axis;
+            in.pad_axes|=uint8_t(1<<i);pad_pos[i]=pc[k];pad_pin[i]=pb[k];
+            // A counter that could not be read is an input fault, as axis 0's is.
+            if(pa[k]==INT32_MAX || pb[k]==INT32_MAX){pad_pin[i]=INT32_MAX;pads_read=false;continue;}
+            const int32_t l=pa[k]<pb[k]?pa[k]:pb[k],h=pa[k]<pb[k]?pb[k]:pa[k];
+            in.pad_diff[i]=pb[k]-pc[k];in.pad_err[i]=pc[k]<l?l-pc[k]:pc[k]>h?pc[k]-h:0;
+        }
         const int32_t lo=before<in.pad_count?before:in.pad_count,hi=before<in.pad_count?in.pad_count:before;
         in.pad_error=in.position<lo?lo-in.position:in.position>hi?in.position-hi:0;
         if(before==INT32_MAX)in.pad_count=INT32_MAX;
@@ -344,7 +428,7 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
             } else if(i && (a!=0 || b!=0))in.other_axes_zero=false;
         }
     }
-    in.io_ok=in.io_ok && in.pad_count!=INT32_MAX;
+    in.io_ok=in.io_ok && in.pad_count!=INT32_MAX && pads_read;
     in.healthy=in.io_ok && in.power_ok && !in.alarm && !in.estop;
     portENTER_CRITICAL(&track_lock);
     in.parked=pose_on && !pose_reset && pose_pub.parked;
@@ -361,7 +445,11 @@ void publish(const Model::Inputs& in) {
     s.burst.n=model.burst_n;s.burst.last=model.burst_last;s.burst.dir=model.burst_dir;s.burst.book=book0.load();
     s.burst.reps=model.burst_reps;s.burst.done=model.burst_done;s.burst.bad=model.burst_bad;s.burst.sym=model.burst_sym;
     s.burst.stage=model.burst_stage;s.burst.alt=model.burst_alt;s.burst.relead=model.burst_relead;s.burst.hold=model.burst_hold_ms;
-    portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;portEXIT_CRITICAL(&status_lock);
+    PadsPub q;q.set=pad_set;q.axes=in.pad_axes|1;q.us=sample_at;
+    q.pos[0]=in.position;q.pin[0]=in.pad_count;q.perr[0]=in.pad_error;q.peak[0]=pad_peak.perr;q.peak_us[0]=pad_peak.perr?pad_peak.perr_us:0;
+    q.diff[0]=in.pad_count==INT32_MAX?0:int32_t(int64_t(in.pad_count)-in.position);
+    for(int i=1;i<6;++i) if((in.pad_axes>>i)&1) {q.pos[i]=pad_pos[i];q.pin[i]=pad_pin[i];q.diff[i]=in.pad_diff[i];q.perr[i]=in.pad_err[i];q.peak[i]=pads_peak[i];q.peak_us[i]=pads_peak_us[i];}
+    portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;pads_pub=q;pad_rec_pub=pad_rec;portEXIT_CRITICAL(&status_lock);
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
 }
@@ -371,6 +459,31 @@ void hold_peak(const Model::Inputs& in) {
     if(in.pad_count==INT32_MAX){++pad_peak.bad;return;}
     const int64_t d=int64_t(in.pad_count)-in.position;
     pad_peak.hold(in.pad_error,d>INT32_MAX?INT32_MAX:d<-INT32_MAX?-INT32_MAX:int32_t(d),sample_at);
+    for(int i=1;i<6;++i) if(((in.pad_axes>>i)&1) && in.pad_err[i]>pads_peak[i]){pads_peak[i]=in.pad_err[i];pads_peak_us[i]=sample_at;}
+}
+// The record of a stop by a pad mismatch: taken after the stop (the gate closes first), from
+// the sample the model judged. Only the first since the reference is kept.
+// Axis 0: its pad reasons, a count mismatch at rest, and the count mismatches of a burst run
+// (BURST_COUNT_MISMATCH: the sample predates the burst, so the pin count recorded is that
+// sample's plus what the burst counted; nothing of it was booked).
+void pad_record(const Model::Inputs& in,int before,int64_t at) {
+    if(pad_rec.axis>=0)return;
+    const bool fired=!std::strcmp(model.reason,"BURST_COUNT_MISMATCH");
+    const int64_t d0=int64_t(in.pad_count)+(fired?model.burst_last:0)-in.position;
+    const int axis=model.pad_axis>0?model.pad_axis:
+        (std::strstr(model.reason,"PAD") || (!std::strcmp(model.reason,"COUNT_OR_TARGET_MISMATCH") && (d0>1 || d0 < -1)) ||
+         (!std::strncmp(model.reason,"BURST_",6) && std::strstr(model.reason,"MISMATCH")))?0:-1;
+    if(axis<0)return;
+    PadRec r;r.axis=axis;r.phase=before;r.set=pad_set;r.us=at;r.arm_id=model.arm_id;r.reason=model.reason;
+    if(axis){r.pos=pad_pos[axis];r.pin=pad_pin[axis];r.diff=in.pad_diff[axis];r.perr=in.pad_err[axis];}
+    else {r.pos=in.position;r.pin=fired?in.pad_count+model.burst_last:in.pad_count;r.diff=d0>INT32_MAX?INT32_MAX:d0<-INT32_MAX?-INT32_MAX:int32_t(d0);r.perr=in.pad_error;}
+    portENTER_CRITICAL(&track_lock);r.eng=pose_pub.eng;r.g=pose_pub.g;r.b=pose_pub.b;portEXIT_CRITICAL(&track_lock);
+    auto p=ops.load();
+    uint32_t s[32]={};p->engine_stats(s,false);
+    r.isr_max=s[2];r.resync=s[11];r.skip_max=s[12];r.band_skip=s[13];r.late_max=s[20];r.late_min=s[21];r.unsure=s[29];
+    // Ticks that came one or more periods late (COM:ENGL? late1..late7).
+    for(uint32_t i=1;i<8;++i)r.late_ticks+=p->engine_hist(3,i,0);
+    pad_rec=r;
 }
 // hard: how a STOP action is carried out (see stopped()).
 void apply(Model::Action action,bool hard=false) {
@@ -546,7 +659,8 @@ void r14_commission_tick() {
         if(r.kind==14) {
             // COM:PRB ENTER: only disarmed with nothing in flight (phase OFF). Gate closed,
             // engine stopped; it stays so, because no other request is taken under the hold.
-            accepted=!probe_hold.load() && model.phase==Model::OFF && !model.active();
+            // Not with a pad set selected: the probes need the three counters it holds.
+            accepted=!probe_hold.load() && model.phase==Model::OFF && !model.active() && !pad_set;
             if(accepted){halt();probe_hold.store(true);}
         } else if(r.kind==15) {
             // COM:PRB EXIT: only with the stream closed and no test running.
@@ -556,7 +670,12 @@ void r14_commission_tick() {
             // Refused: the probes own the board until COM:PRB EXIT.
         } else if(r.kind==1) {
             in=inputs(board,now,r.mask);
-            if(model.reference(r.token,now,in,r.mask)) {
+            // A counted axis outside the mask is not declared home by this reference: its pin
+            // count must stand at 0 as its booked count does (other_axes_zero), or the reference
+            // is refused and the count stays to be looked at.
+            const int off=Model::pad_off(in,0,false,uint8_t(~r.mask));
+            if(off)serial_printf("PADREF:refused axis=%d pin=%ld\r\n",off,(long)pad_pin[off]);
+            else if(model.reference(r.token,now,in,r.mask)) {
                 // Engine stopped: zero axis 0 and the masked axes, then bound every axis.
                 halt();p->reset_axis0();
                 bool limits=true;
@@ -567,6 +686,10 @@ void r14_commission_tick() {
                     limits=p->set_limits(i,-window,window) && limits;
                 }
                 portENTER_CRITICAL(&track_lock);seg=Segment{};portEXIT_CRITICAL(&track_lock);
+                // The counters of the masked axes are zeroed with their counts; those of the
+                // others read 0 already (checked above) and are left alone.
+                for(const auto& s:pad_slot)if(s.unit && ((r.mask>>s.axis)&1) && pcnt_unit_clear_count(s.unit)!=ESP_OK)limits=false;
+                pad_rec=PadRec{};
                 if(limits && pcnt_unit_clear_count(counter)==ESP_OK)accepted=true;
                 else {model.fault("REFERENCE_SETUP_FAILED");halt();}
                 // A new reference is the only thing that clears the count uncertainty.
@@ -576,7 +699,7 @@ void r14_commission_tick() {
             in=inputs(board,esp_timer_get_time(),model.mask);
         } else if(r.kind==2) {
             accepted=model.arm(r.token,now,in);
-            if(accepted){pad_peak=PadPeak{};apply(Model::TORQUE);}
+            if(accepted){pad_peak=PadPeak{};std::memset(pads_peak,0,sizeof(pads_peak));std::memset(pads_peak_us,0,sizeof(pads_peak_us));apply(Model::TORQUE);}
         } else if(r.kind==3)accepted=model.keep(r.token,r.id,now);
         else if(r.kind==4)accepted=model.move(r.token,r.id,r.count,now,in);
         else if(r.kind==5) {
@@ -672,7 +795,7 @@ void r14_commission_tick() {
         } else if(r.kind==10) {
             // COM:REARM: arm again at the held counts; then only a pose or a park may follow.
             accepted=model.rearm(r.token,now,in);
-            if(accepted){pad_peak=PadPeak{};snaps=0;apply(Model::TORQUE);}
+            if(accepted){pad_peak=PadPeak{};std::memset(pads_peak,0,sizeof(pads_peak));std::memset(pads_peak_us,0,sizeof(pads_peak_us));snaps=0;apply(Model::TORQUE);}
         } else if(r.kind==13) {
             // COM:RATEMAX: the working maximum of the pose rate changes only between runs, as
             // the tune does (kind 7). op 0 sets it, 1 saves it (boot value or preset), 2 takes
@@ -708,6 +831,16 @@ void r14_commission_tick() {
             // COM:BURST: a run of 500 kHz bursts on axis 0 (Model::burst). Its first lead step is this tick's action.
             accepted=r14_burst_ready() && book0.load()==0 &&
                 model.burst(r.token,r.id,r.count,r.n,r.interval,uint32_t(r.op),r.cue_what!=0,now,in,r.mask);
+        } else if(r.kind==19) {
+            // COM:PADSEL: which axes of 1-5 are counted on their STEP pins. Only disarmed (phase
+            // OFF: gate closed, engine stopped) with all six counts and targets 0, so every
+            // counter starts at the count of its axis. All of the set or none: on a failure no
+            // set is selected. The record of a stop stands (a reference clears it). Not while a
+            // counter in hand reads a pulse its axis never booked: that count would be lost.
+            accepted=model.phase==Model::OFF && !Model::pad_off(in,0,false);
+            for(int i=0;i<6 && accepted;++i)accepted=now_pos[i]==0 && now_tgt[i]==0;
+            if(accepted){accepted=pads_open(int(r.n));in=inputs(board,esp_timer_get_time(),model.mask);}
+            serial_printf("PADSEL:set=%d axes=%d\r\n",pad_set,pads_axes());
         }
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
         if((r.kind!=5 && r.kind!=8 && r.kind!=11) || !accepted)
@@ -718,9 +851,11 @@ void r14_commission_tick() {
     // first. Not a fault: whatever went wrong there, the gate closes before anything else.
     // Peak hold of the pad error, on the sample the model judges in this tick.
     hold_peak(in);
+    const int before=model.phase;const int64_t judged_at=sample_at;
     const Model::Action action=model.tick(now,in);
     if(action==Model::FIRE)fire();
     else apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
+    if(before!=Model::FAULT && model.phase==Model::FAULT)pad_record(in,before,judged_at);
     // A burst run that ended at the reference: the engine is stopped with its own count off by
     // what was booked. Both are zeroed together, so the next arm starts as after a reference.
     if(model.phase==Model::OFF && book0.load()!=0 && p->position(0)==0 && p->target(0)==0)p->reset_axis0();
@@ -806,6 +941,39 @@ bool r14_commission_command(const char* command,int source) {
             Model::kTrackPadTolerance,(unsigned long)c.arm_id,(unsigned long)c.peak.bad);
         return true;
     }
+    if(!std::strcmp(command,"COM:PADS?")) {
+        // Read-only, any phase: the pad counters, one sample of the poll task (the sample of
+        // COM:STATUS). set: COM:PADSEL in force; axes: mask of the counted axes (bit 0 always);
+        // per axis 0..5 the booked count, the pin count, pin - pos, the bracket error the model
+        // judges and its peak over the tracking and parking of the present arm, with the sample
+        // time of the first maximum of that peak (0: the peak is 0). An axis that is not counted
+        // reads 0 in all six; a counter that could not be read, pin 2147483647.
+        portENTER_CRITICAL(&status_lock);const PadsPub c=pads_pub;portEXIT_CRITICAL(&status_lock);
+        wide_printf("PADS:set=%d axes=%d sample_us=%lld tol=%d pos=%ld,%ld,%ld,%ld,%ld,%ld pin=%ld,%ld,%ld,%ld,%ld,%ld diff=%ld,%ld,%ld,%ld,%ld,%ld"
+            " perr=%ld,%ld,%ld,%ld,%ld,%ld peak=%ld,%ld,%ld,%ld,%ld,%ld peak_us=%lld,%lld,%lld,%lld,%lld,%lld\r\n",c.set,c.axes,(long long)c.us,Model::kTrackPadTolerance,
+            (long)c.pos[0],(long)c.pos[1],(long)c.pos[2],(long)c.pos[3],(long)c.pos[4],(long)c.pos[5],
+            (long)c.pin[0],(long)c.pin[1],(long)c.pin[2],(long)c.pin[3],(long)c.pin[4],(long)c.pin[5],
+            (long)c.diff[0],(long)c.diff[1],(long)c.diff[2],(long)c.diff[3],(long)c.diff[4],(long)c.diff[5],
+            (long)c.perr[0],(long)c.perr[1],(long)c.perr[2],(long)c.perr[3],(long)c.perr[4],(long)c.perr[5],
+            (long)c.peak[0],(long)c.peak[1],(long)c.peak[2],(long)c.peak[3],(long)c.peak[4],(long)c.peak[5],
+            (long long)c.peak_us[0],(long long)c.peak_us[1],(long long)c.peak_us[2],(long long)c.peak_us[3],(long long)c.peak_us[4],(long long)c.peak_us[5]);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:PADREC?")) {
+        // Read-only, any phase: the first stop by a pad mismatch since the reference (axis=-1:
+        // none), as the poll task last published it. pos, pin, diff (pin - pos) and perr are
+        // of the sample the model judged, taken at at_us; state is the state the run was in;
+        // eng, g, b the pose stage; the rest the step engine's late-tick figures read right
+        // after the stop (COM:ENG?, COM:ENGF?, COM:ENGL?; late_ticks: ticks one or more periods
+        // late). Nothing is corrected: the counts stand as they stopped (COM:AXES?, COM:PADS?).
+        portENTER_CRITICAL(&status_lock);const PadRec c=pad_rec_pub;portEXIT_CRITICAL(&status_lock);
+        wide_printf("PADREC:axis=%d pos=%ld pin=%ld diff=%ld perr=%ld at_us=%lld state=%d arm_id=%lu reason=%s set=%d eng=%d g=%ld b=%ld"
+            " late_max=%lu late_min=%lu skip_max=%lu late_ticks=%lu resync=%lu band_skip=%lu write_unsure=%lu isr_max=%lu\r\n",
+            c.axis,(long)c.pos,(long)c.pin,(long)c.diff,(long)c.perr,(long long)c.us,c.phase,(unsigned long)c.arm_id,c.reason,c.set,
+            c.eng,(long)c.g,(long)c.b,(unsigned long)c.late_max,(unsigned long)c.late_min,(unsigned long)c.skip_max,
+            (unsigned long)c.late_ticks,(unsigned long)c.resync,(unsigned long)c.band_skip,(unsigned long)c.unsure,(unsigned long)c.isr_max);
+        return true;
+    }
     if(!std::strcmp(command,"COM:RATEMAX?")) {
         // Read-only, any phase: the working maximum of the pose rate (cur), the compile-time
         // hard limit and floor, the tune rate in force, and what the settings store held at
@@ -827,6 +995,14 @@ bool r14_commission_command(const char* command,int source) {
         if(!std::strcmp(command+7," ENTER"))c.kind=14;
         else if(!std::strcmp(command+7," EXIT"))c.kind=15;
         else {r14_probe_command(command+7,probe_hold);return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strncmp(command,"COM:PADSEL ",11)) {
+        // COM:PADSEL <0|1|2>: a request (kind 19), answered PADSEL:set=<in force> axes=<mask>
+        // and COM:ACCEPT / COM:REJECT. 0 none, 1 axes 1 2 3, 2 axes 4 5 (axis 0 always).
+        const char* q=command+11;Request c;c.kind=19;
+        if(!unsigned_value(q,c.n) || !ending(q) || c.n>2){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

@@ -51,6 +51,7 @@ from serial.tools.list_ports import comports
 import r14_armcam
 import r14_cue
 import r14_m6p
+import r14_pads
 from r14_commission_run import fields
 from r14_track_run import PULSES_PER_DEG, USB_SERIAL, Camera, Link, fit_sine, sine_profile
 
@@ -1090,6 +1091,10 @@ def main():
                          "else is sent to stop or recover; the status is watched and the run ends INJECTED_STOP_HELD "
                          "(state 9, exit code 3) or INJECTED_STOP_FAULT (exit code 4); INJECTED_STOP_NOT_TAKEN (exit "
                          "code 5) when the firmware did not stop on the command and parked by itself")
+    ap.add_argument("--pads-set", type=int, choices=(0, 1, 2),
+                    help="rev 11 build 13: which STEP pins beside axis 0 the firmware counts in this run, sent as "
+                         "COM:PADSEL after the reference: 1 = axes 1 2 3, 2 = axes 4 5, 0 = none. The chip counts four "
+                         "pins at a time. Not given: the selection of the board is left as it is")
     a = ap.parse_args()
     try:  # a host stall above 250 ms drops the firmware heartbeat; keep this process ahead of background work
         import ctypes
@@ -1445,6 +1450,9 @@ def main():
             link.post(f"COM:REF {link.token} {a.axis_mask}")
             link.wait(lambda r: r.get("ref") == "1" and int(r.get("token", "0")) == link.token and r.get("mask") == str(a.axis_mask)
                       and r.get("pos") == "0" and r.get("pad") == "0", what="reference")
+            if a.pads_set is not None:
+                # Disarmed at the reference, every count 0: the only place the firmware takes a selection.
+                result["pads_selected"] = r14_pads.select(link.ask, a.pads_set)
             link.mode = "keep"
             link.post(f"COM:ARM {link.token}")
             armed = link.wait(lambda r: r.get("state") == "4", timeout=2.5, what="armed")
@@ -1723,6 +1731,9 @@ def main():
                         result["pad_error_peak"] = fields(link.ask("COM:PERR?", "PERR:"))
                     except Exception:  # noqa: BLE001 - a record only
                         pass
+                # rev 11 build 13: the pin count of every counted axis beside its booked count, and the record
+                # of a stop on a pin count (nothing is asked of an older board).
+                r14_pads.record_end(link.ask, result)
                 result["recover_counts"] = int(result["final"]["pos"])
                 if "pose_counters" not in result:
                     result["pose_counters"] = fields(link.ask("COM:POSE?", "POSE:"))

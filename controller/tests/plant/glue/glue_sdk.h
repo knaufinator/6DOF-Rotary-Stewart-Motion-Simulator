@@ -22,6 +22,12 @@ int pcnt_unit_enable(pcnt_unit_handle_t);
 int pcnt_unit_clear_count(pcnt_unit_handle_t);
 int pcnt_unit_start(pcnt_unit_handle_t);
 int pcnt_unit_get_count(pcnt_unit_handle_t,int*);
+// Build 13: the counters of axes 1-5 are made and taken down again (COM:PADSEL).
+int pcnt_unit_stop(pcnt_unit_handle_t);
+int pcnt_unit_disable(pcnt_unit_handle_t);
+int pcnt_del_channel(pcnt_channel_handle_t);
+int pcnt_del_unit(pcnt_unit_handle_t);
+int gpio_pullup_dis(gpio_num_t);
 
 using QueueHandle_t=void*;
 enum {pdFALSE=0,pdTRUE=1};

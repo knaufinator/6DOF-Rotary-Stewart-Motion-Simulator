@@ -22,6 +22,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import r14_cue  # noqa: E402
+import r14_pads  # noqa: E402
 from test_r14_host_stop_contract import MAIN, POSE, PREROLL_CALL, TRACK, Bench, parks, pieces  # noqa: E402
 
 try:
@@ -457,7 +458,7 @@ class MainRuns(unittest.TestCase):
     priority, no timer period), the telemetry file (cue_plan gets a synthetic source) and the two analysis
     functions that plot the run (analyse, analyse_arms)."""
 
-    def run_main(self, *extra):
+    def run_main(self, *extra, replies=None):
         b = bench()
         tool, fw, clock = b.tool, b.fw, b.clock
         nodes = [node for node in ast.parse(POSE).body if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Assign))]
@@ -469,7 +470,7 @@ class MainRuns(unittest.TestCase):
             cams.append(Camera(out, index, on_abort))
             return cams[-1]
         tool.update(argparse=argparse, csv=csv, hashlib=hashlib, json=json, secrets=secrets, Path=Path, Camera=Camera,
-                    r14_m6p=types.SimpleNamespace(CUE_PRESETS=("off",), CUE_LABEL=""), r14_armcam=None,
+                    r14_m6p=types.SimpleNamespace(CUE_PRESETS=("off",), CUE_LABEL=""), r14_armcam=None, r14_pads=r14_pads,
                     comports=lambda: [types.SimpleNamespace(vid=0x303a, pid=0x1001, serial_number=tool["USB_SERIAL"], device=None)],
                     time=types.SimpleNamespace(perf_counter=clock.perf_counter, sleep=clock.sleep, strftime=real_time.strftime,
                                                gmtime=real_time.gmtime))
@@ -512,6 +513,8 @@ class MainRuns(unittest.TestCase):
             "COM:AXES?": lambda text: fw.say(f"AXES:phase={fw.row['state']} ref=1 away=0 exact=1 pos={six} tgt={six} stop={six} unc={six}"),
             "COM:PERR?": lambda text: fw.say("PERR:peak=3 at_us=1 diff=-3 diff_at_us=1 n=1200 tol=64 arm_id=6 bad=0"),
         })
+        fw.reply.update({word: (lambda text, line=line: fw.say(line(text) if callable(line) else line))
+                         for word, line in (replies or {}).items()})
         Board(fw)                                      # COM:RATEMAX? before the gate
         plan, boards = tool["cue_plan"], []
 
@@ -536,6 +539,48 @@ class MainRuns(unittest.TestCase):
         return types.SimpleNamespace(b=b, code=code, result=result, board=board, built=built, cam=cams[-1] if cams else None,
                                      at_park=at_park, analysed=analysed, out=out)
 
+    PADS = ("PADS:set=1 axes=15 sample_us=123456 tol=64 pos=0,0,0,0,0,0 pin=0,0,0,0,0,0 diff=0,0,0,0,0,0 "
+            "perr=0,0,0,0,0,0 peak=3,5,2,1,0,0")
+    PADREC = ("PADREC:axis={axis} pos=200 pin=266 diff=66 perr=66 at_us=5550000 state=7 arm_id=3 reason={reason} set=1 eng=0 g=0 "
+              "b=0 late_max=12 late_min=1 skip_max=0 late_ticks=2 resync=0 band_skip=0 write_unsure=0 isr_max=900")
+
+    def test_build_13_pin_counts_at_the_end_of_the_run(self):
+        r = self.run_main("--pads-set", "1", replies={
+            "COM:BUILD?": "BUILD:rev=11 build=13", "COM:PADS?": self.PADS, "COM:PADREC?": self.PADREC.format(axis=-1, reason="NONE"),
+            "COM:PADSEL": lambda text: "PADSEL:set=" + text.split()[1] + " axes=15"})
+        result, texts = r.result, [text for _, text in r.b.fw.got]
+        self.assertNotIn("final_error", result, result.get("final_error"))
+        self.assertEqual((r.code, result["status"]), (0, "PASS_MOTION_COMPLETE"))
+        self.assertEqual(result["pads_selected"], {"set": 1, "axes": [0, 1, 2, 3]})
+        pads = result["pads"]
+        self.assertEqual((pads["build"], pads["set"], pads["axes"], pads["record"]), ([11, 13], 1, [0, 1, 2, 3], None))
+        self.assertEqual((pads["pin"], pads["diff"], pads["peak"]),
+                         ([0, 0, 0, 0, None, None], [0, 0, 0, 0, None, None], [3, 5, 2, 1, None, None]))
+        self.assertNotIn("pad_mismatch_stop", result)
+        # The selection between the reference and the arm; the counts after the axis-0 peak, at the end.
+        first = lambda word: next(i for i, text in enumerate(texts) if text.split()[0] == word)  # noqa: E731
+        order = [first("COM:REF"), first("COM:PADSEL"), first("COM:ARM"), first("R14:FIELD=0"), first("COM:PERR?"), first("COM:PADS?"),
+                 first("COM:PADREC?")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(texts[first("COM:PADSEL")], "COM:PADSEL 1")
+
+    def test_build_13_mismatch_stop_record_reaches_the_result(self):
+        r = self.run_main(replies={"COM:BUILD?": "BUILD:rev=11 build=13", "COM:PADS?": self.PADS,
+                                   "COM:PADREC?": self.PADREC.format(axis=2, reason="TRACK_PAD_MISMATCH_AXIS2")})
+        result = r.result
+        self.assertNotIn("final_error", result, result.get("final_error"))
+        self.assertFalse([text for _, text in r.b.fw.got if text.split()[0] == "COM:PADSEL"], "no --pads-set: no selection sent")
+        stop = result["pad_mismatch_stop"]
+        self.assertEqual((stop["axis"], stop["pos"], stop["pin"], stop["diff"], stop["reason"], stop["state"], stop["late_max"]),
+                         (2, 200, 266, 66, "TRACK_PAD_MISMATCH_AXIS2", 7, 12))
+        self.assertEqual(result["pads"]["record"], stop)
+
+    def test_pads_set_on_an_older_board_ends_before_the_arm(self):
+        r = self.run_main("--pads-set", "2")
+        texts = [text for _, text in r.b.fw.got]
+        self.assertIn("--pads-set needs rev 11 build 13", str(r.result.get("error")))
+        self.assertFalse([text for text in texts if text.split()[0] in ("COM:PADSEL", "COM:ARM", "COM:RAW")])
+
     def test_cued_run_from_the_arguments_to_the_result_file(self):
         r = self.run_main()
         fw, result = r.b.fw, r.result
@@ -558,6 +603,9 @@ class MainRuns(unittest.TestCase):
                  first("COM:CUEDRY"), last("COM:CUEDRY"), first("R14:FIELD=1"), first("COM:REF"), first("COM:ARM"), first("COM:RAW"),
                  first("COM:PARK"), last("COM:RAW"), last("COM:CUE?"), first("R14:FIELD=0"), first("COM:PERR?")]
         self.assertEqual(order, sorted(order), "main() left the order of the cued flow")
+        # A board older than rev 11 build 13 (this one answers no COM:BUILD?): no pin counter line is sent.
+        self.assertNotIn("pads", result)
+        self.assertFalse([text for text in texts if text.split()[0] in ("COM:PADSEL", "COM:PADS?", "COM:PADREC?")])
         self.assertEqual((len(fw.sent("COM:REF")), len(fw.sent("COM:ARM")), len(fw.sent("COM:PARK"))), (1, 1, 1))
         self.assertEqual(fw.sent("COM:STOP", "COM:POSE", "COM:DISARM"), [], "a clean cued run sends none of these")
         # The slice went out frame by frame as the gate built it, each frame once.

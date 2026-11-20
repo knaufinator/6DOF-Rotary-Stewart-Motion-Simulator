@@ -508,5 +508,109 @@ int main(){try{
    const char* why=k==0?"HOST_HEARTBEAT_LOST":k==1 || k==2?"HARDWARE_PERMISSION_LOST":k==3?"BURST_BOOK_MISMATCH":k==4?"INPUT_OR_OTHER_AXIS_FAULT":"STOP_OR_EXTERNAL_FAULT";
    require(a==M::STOP && f.m.phase==M::FAULT && !f.m.referenced && f.m.issued==2001 && !std::strcmp(f.m.reason,why),why);}
  }
+ // ---- build 13: pad counters of axes 1-5 (Inputs::pad_axes, pad_diff, pad_err)
+ // Not counted (pad_axes 0, build 12): the fields are not looked at.
+ {Fixture f;for(int i=1;i<6;++i){f.in.pad_diff[i]=500;f.in.pad_err[i]=500;}
+  f.pose_run(4000);require(f.m.tick(f.now,f.in)==M::NONE && f.m.pad_axis==-1,"uncounted axes judged");}
+ for(int axis=1;axis<6;++axis)for(int k=0;k<11;++k){Fixture f;f.in.pad_axes=uint8_t(1<<axis);
+  char why[40];const char* rule="";int was=M::OFF;
+  if(k==0){
+   // A run: the bracket error against the tolerance of axis 0; pin - booked alone is not judged.
+   f.pose_run(4000);f.in.pad_err[axis]=M::kTrackPadTolerance;f.in.pad_diff[axis]=-500;
+   require(f.m.tick(f.now,f.in)==M::NONE && f.m.pad_axis==-1,"pad tolerance edge of a counted axis");
+   f.in.pad_err[axis]=M::kTrackPadTolerance+1;rule="TRACK_PAD_MISMATCH";was=M::TRACKING;
+  }
+  if(k==1){
+   // The same while parking.
+   f.pose_run(4000);f.now+=250001;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park setup");
+   f.in.pad_err[axis]=M::kTrackPadTolerance+1;rule="TRACK_PAD_MISMATCH";was=M::PARKING;
+  }
+  if(k==2){
+   // The end of a park: exact, judged when the rest at home has lasted the settle time.
+   f.pose_run(4000);f.now+=250001;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park setup");
+   f.at(0);f.in.parked=true;f.in.pad_diff[axis]=-1;
+   require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park residual judged before the settle time");
+   f.now+=M::kParkSettleUs-1;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park residual judged early");
+   f.now+=1;rule="PARK_PAD_RESIDUAL";was=M::PARKING;
+  }
+  if(k==3){
+   // A counted axis outside the mask: any difference.
+   f.ref();f.arm();require(f.m.pose(123,f.m.arm_id,20,f.now,f.in),"pose setup");
+   f.in.pad_diff[axis]=1;rule="UNMASKED_PAD_COUNT";was=M::TRACKING;
+  }
+  if(k==4){
+   // Armed at the reference nothing is in flight: one count apart starts nothing and stops.
+   require(f.m.reference(123,f.now,f.in,63),"reference");f.arm();
+   require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::ARMED,"armed rest with the counts equal");
+   f.in.pad_diff[axis]=(axis&1)?1:-1;
+   require(!f.m.pose(123,f.m.arm_id,20,f.now,f.in) && !f.m.track(123,f.m.arm_id,50,10,f.now,f.in) &&
+           !f.m.park(123,f.m.arm_id,f.now,f.in),"a start with a pin count off");
+   rule="REST_PAD_MISMATCH";was=M::ARMED;
+  }
+  if(k==5){
+   // No arm with a pin count off, and a pose run inside the mask is not stopped by a
+   // difference its bracket explains (pulses in flight).
+   require(f.m.reference(123,f.now,f.in,63),"reference");f.in.pad_diff[axis]=1;
+   require(!f.m.arm(123,f.now,f.in),"arm with a pin count off");
+   f.in.pad_diff[axis]=0;f.arm();require(f.m.pose(123,f.m.arm_id,20,f.now,f.in),"pose after the count agreed");
+   f.at(4000);f.in.pad_diff[axis]=-40;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::TRACKING,"masked axis stopped inside its bracket");
+   continue;
+  }
+  if(k==6){
+   // Re-arm at held counts: at most one apart, as axis 0.
+   f.pose_run(4000);f.estop();f.m.tick(f.now,f.in);f.in.exact=true;f.release();
+   require(f.m.phase==M::HELD,"held setup");
+   f.in.pad_diff[axis]=2;require(!f.m.rearm(123,f.now,f.in),"rearm with a pin count two off");
+   f.in.pad_diff[axis]=1;f.rearm();require(f.m.phase==M::ARMED && f.m.away,"rearm one count apart");
+   // Armed there the one cut pulse still stands; two apart stops.
+   require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::ARMED,"armed at held counts stopped one count apart");
+   f.in.pad_diff[axis]=-2;rule="REST_PAD_MISMATCH";was=M::ARMED;
+  }
+  if(k==7){
+   // Another axis that is not counted is not judged; the lowest counted axis is named.
+   const int other=axis==5?1:axis+1;
+   f.pose_run(4000);f.in.pad_err[other]=1000;f.in.pad_diff[other]=1000;
+   require(f.m.tick(f.now,f.in)==M::NONE,"uncounted axis judged");
+   f.in.pad_axes=0x3e;for(int i=axis;i<6;++i)f.in.pad_err[i]=M::kTrackPadTolerance+1;
+   f.in.pad_err[other]=other<axis?0:f.in.pad_err[other];rule="TRACK_PAD_MISMATCH";was=M::TRACKING;
+  }
+  if(k==8){
+   // Count tracking has no park: one count apart is inside the tolerance under way and at a
+   // target away from the reference, and stops once the run has stood at the reference for
+   // the settle time.
+   require(f.m.reference(123,f.now,f.in,63),"reference");f.arm();
+   require(f.m.track(123,f.m.arm_id,100,20,f.now,f.in),"track setup");f.in.position=f.in.target=f.in.pad_count=f.in.span=100;
+   f.in.pad_diff[axis]=-1;f.in.pad_err[axis]=1;
+   f.now+=M::kParkSettleUs*2;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::TRACKING,"count tracking stopped one count apart away from the reference");
+   require(f.m.track(123,f.m.arm_id,0,20,f.now,f.in),"track home");f.in.position=f.in.target=f.in.pad_count=f.in.span=0;
+   require(f.m.tick(f.now,f.in)==M::NONE,"count tracking judged before the settle time");
+   require(!f.m.disarm(123,f.m.arm_id,f.in),"disarm with a pin count off");
+   f.now+=M::kParkSettleUs-1;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::TRACKING,"count tracking judged early");
+   f.now+=1;rule="PARK_PAD_RESIDUAL";was=M::TRACKING;
+  }
+  if(k==9){
+   // A held stop: one count apart stands (the pulse a hard stop may cut), two stops.
+   f.pose_run(4000);f.estop();f.m.tick(f.now,f.in);f.in.exact=true;f.release();
+   require(f.m.phase==M::HELD,"held setup");
+   f.in.pad_diff[axis]=(axis&1)?-1:1;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::HELD,"held stop faulted one count apart");
+   f.in.pad_diff[axis]=(axis&1)?2:-2;rule="REST_PAD_MISMATCH";was=M::HELD;
+  }
+  if(k==10){
+   // A burst run moves axis 0 alone: a counted axis beside it is exact.
+   f.ref();f.arm();require(f.m.burst(123,f.m.arm_id,100,3,20,10,false,f.now,f.in),"burst setup");
+   f.in.pad_diff[axis]=(axis&1)?1:-1;rule="REST_PAD_MISMATCH";was=M::BURST;
+  }
+  std::snprintf(why,sizeof(why),"%s_AXIS%d",rule,axis);
+  require(f.m.phase==was,"pad rule setup");
+  require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::FAULT && !f.m.referenced && !f.m.active(),"pad mismatch did not stop and drop the reference");
+  require(f.m.pad_axis==axis && !std::strcmp(f.m.reason,why),why);
+  // Nothing starts from the fault; a reference clears the axis.
+  require(!f.m.arm(123,f.now,f.in) && !f.m.rearm(123,f.now,f.in),"arm after a pad mismatch");
+  f.in=M::Inputs{};f.in.healthy=f.in.io_ok=f.in.power_ok=true;
+  require(f.m.reference(123,f.now,f.in,63) && f.m.pad_axis==-1,"reference did not clear the pad axis");
+ }
+ // Axis 0 comes first: its reason is the one it always was, and no axis of 1-5 is named.
+ {Fixture f;f.in.pad_axes=0x3e;f.pose_run(4000);f.in.pad_error=M::kTrackPadTolerance+1;f.in.pad_err[3]=M::kTrackPadTolerance+1;
+  require(f.m.tick(f.now,f.in)==M::STOP && !std::strcmp(f.m.reason,"TRACK_PAD_MISMATCH") && f.m.pad_axis==-1,"axis 0 pad fault changed");}
  std::printf("PASS axis-0 commissioning model: %d checks; finite counts, direction, caps, stale commands, health faults, timeouts, streamed-target tracking, IK pose mode, parking, held stops, re-arm and the 500 kHz burst booking\n",checks);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

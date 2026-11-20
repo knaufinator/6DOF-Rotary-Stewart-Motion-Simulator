@@ -384,7 +384,7 @@ static void grammar() {
     Command c;
     require(verb("?")==V_STATUS && verb(" ENTER")==V_ENTER && verb(" EXIT")==V_EXIT && verb(" RESULT?")==V_RESULT && verb(" LAST?")==V_LAST,"plain words");
     require(verb(" STREAM CLOSE")==V_CLOSE && verb(" STREAM STOP")==V_STOP,"stream words");
-    require(parse(" STREAM OPEN",c) && c.verb==V_OPEN && c.a[0]==0 && c.a[1]==1000,"open defaults");
+    require(parse(" STREAM OPEN",c) && c.verb==V_OPEN && c.a[0]==0 && c.a[1]==2000,"open defaults");
     require(parse(" STREAM OPEN 3 400",c) && c.a[0]==3 && c.a[1]==400,"open");
     require(parse(" STREAM RUN 77 1000000000 2000 5",c) && c.verb==V_RUN && c.a[0]==77 && c.pulses==1000000000ull && c.a[1]==2000 && c.a[2]==5 && c.a[3]==7,"run");
     require(parse(" STREAM RUN 77 4000000000000 1 0 1",c) && c.pulses==4000000000000ull && c.a[3]==1,"run, long, pad 0 only");

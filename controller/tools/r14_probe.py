@@ -185,7 +185,7 @@ def sequence_stream(quick, load):
     reps = 5 if quick else 200
     cycles = 20 if quick else 1000
     run_s = pulses / 150000 + 120       # random pulses leave at about 380 kpps; pauses on top
-    steps = [("COM:PRB STREAM OPEN 0 1000", 10),
+    steps = [("COM:PRB STREAM OPEN 0 2000", 10),
              (f"COM:PRB STREAM RUN 1 {pulses} 2000 0", run_s)]
     for pad in (0, 1, 2):
         steps.append((f"COM:PRB STREAM WIDTH 0 {pad} {11 + pad} {width_ms}", width_ms / 1000 + 30))
@@ -204,7 +204,7 @@ def sequence_stream(quick, load):
 def sequence_eof(quick):
     reps = 5 if quick else 200
     pulses = 2_000_000 if quick else 50_000_000
-    return [("COM:PRB STREAM OPEN 1 1000", 10),
+    return [("COM:PRB STREAM OPEN 1 2000", 10),
             (f"COM:PRB STREAM LEAD {reps}", reps * 16 * 0.25 + 30),
             (f"COM:PRB STREAM RUN 3 {pulses} 2000 0", pulses / 150000 + 120),
             ("COM:PRB STREAM CLOSE", 10)]
@@ -233,7 +233,7 @@ DOWN = {"panic": "COM:PRB STREAM PANIC REBOOT", "hang": "COM:PRB STREAM HANG REB
 def all_commands(quick=False, load=3):
     """Every command line this tool can send (for the test against the firmware parser)."""
     out = ["COM:PRB?", "COM:PRB ENTER", "COM:PRB EXIT", "COM:PRB RESULT?", "COM:PRB LAST?", "COM:PRB STREAM STOP",
-           "COM:PRB STREAM OPEN 0 1000", "COM:PRB STREAM CLOSE"]
+           "COM:PRB STREAM OPEN 0 2000", "COM:PRB STREAM CLOSE"]
     out += [f"COM:PRB HIST? {t} {first}" for t in (0, 1) for first in (0, 16, 32, 48, 64)]
     out += [c for c, _ in sequence_stream(quick, load) + sequence_eof(quick) + sequence_gate(quick)]
     out += list(DOWN.values())
@@ -326,7 +326,7 @@ class Runner:
         """A deliberate panic, hang or restart with the stream running; LAST? after the board is back."""
         if self.connect is None:
             raise ProbeError("no way to open the port again after the restart")
-        self.test("COM:PRB STREAM OPEN 0 1000", 10)
+        self.test("COM:PRB STREAM OPEN 0 2000", 10)
         step = {"command": DOWN[kind], "t": round(self.link.clock() - self.link.t0, 3), "ok": False}
         self.steps.append(step)
         step["start"] = self.link.ask(DOWN[kind], ("PRB:START",), 3.0)
@@ -794,7 +794,7 @@ def main(argv=None):
                       + f" x {args.burst_runs}")
         for name in [] if moving else sequences:
             steps = (sequence_stream(args.quick, args.load) if name == "stream" else sequence_eof(args.quick) if name == "eof"
-                     else sequence_gate(args.quick) if name == "gate" else [("COM:PRB STREAM OPEN 0 1000", 10), (DOWN[name], 30)])
+                     else sequence_gate(args.quick) if name == "gate" else [("COM:PRB STREAM OPEN 0 2000", 10), (DOWN[name], 30)])
             for command, timeout in steps:
                 print(f"{name:7s} {timeout:8.0f} s  {command}")
         return 0

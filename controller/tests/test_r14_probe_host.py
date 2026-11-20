@@ -201,7 +201,7 @@ class Sequences(unittest.TestCase):
         self.assertFalse(board.hold or board.open)
         ran = [s["command"] for s in result["steps"]]
         self.assertEqual(ran, [c for c, _ in probe.sequence_stream(True, 3)])
-        self.assertEqual(ran[0], "COM:PRB STREAM OPEN 0 1000")
+        self.assertEqual(ran[0], "COM:PRB STREAM OPEN 0 2000")
         self.assertEqual(ran[-1], "COM:PRB STREAM CLOSE")
         # Every bench step of the plan that the firmware can make.
         verbs = [c.split()[2] for c in ran]
@@ -245,7 +245,7 @@ class Sequences(unittest.TestCase):
         self.assertTrue(result["pass"], result["error"])
         self.assertEqual(board.seen.count("COM:PRB ENTER"), 1)
         self.assertEqual(board.seen.count("COM:PRB EXIT"), 1)
-        self.assertIn("COM:PRB STREAM OPEN 1 1000", board.seen)
+        self.assertIn("COM:PRB STREAM OPEN 1 2000", board.seen)
 
     def test_failed_test_does_not_pass(self):
         board = Board()
@@ -397,7 +397,7 @@ class Down(unittest.TestCase):
             self.assertEqual(opened, [1])
             self.assertEqual(board.closed, 1)
             commands = [c for c in board.seen if c != "COM:PRB?"]
-            self.assertEqual(commands[2:], ["COM:PRB ENTER", "COM:PRB STREAM OPEN 0 1000", "COM:PRB RESULT?",
+            self.assertEqual(commands[2:], ["COM:PRB ENTER", "COM:PRB STREAM OPEN 0 2000", "COM:PRB RESULT?",
                                             probe.DOWN[name], "COM:PRB LAST?"])
             self.assertNotIn("COM:PRB EXIT", board.seen, "the restart ended the hold")
             last = result["steps"][-1]

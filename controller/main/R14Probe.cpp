@@ -163,7 +163,7 @@ bool capture_open(Capture& c,int gpio) {
 // ── 1b. The stream ───────────────────────────────────────────────────────────────────────
 struct Stream {
     bool open=false,bus=false,connected=false;
-    uint32_t options=0;int32_t guard=1000;
+    uint32_t options=0;int32_t guard=2000;
     uint16_t* blk[kRing+1]={};        // kRing blocks, then the all-low block; one allocation each (2 kB: fits a fragmented heap)
     dma_descriptor_t* desc=nullptr;   // kDescs
     gdma_channel_handle_t dma=nullptr;int ch=0;
@@ -435,6 +435,9 @@ void test_width(const Command& c) {
     feed(c.a[0]==kWidthSeam?SEAM:c.a[0]==kWidthDense?DENSE:RANDOM,c.a[2],7,UINT64_MAX,UINT64_MAX);
     const int64_t t0=now_us(),end=t0+int64_t(c.a[3])*1000;
     uint32_t last_rise=cap_rise(),last_fall=cap_fall();
+    // A width is taken only once both registers hold an edge of this test: the first rise
+    // against the fall left by the test before is no width.
+    const uint32_t stale_rise=last_rise,stale_fall=last_fall;bool fresh=false;
     of=c.a[3];
     for(int64_t t=t0;t<end && !stop.load();t=now_us()) {
         // 20 ms of reading, then a tick for the tasks below this one.
@@ -444,6 +447,7 @@ void test_width(const Command& c) {
                 if(r1!=r2 || f1!=f2){h.add(0,0,cap.tps,0);continue;}
                 if(r1==last_rise && f1==last_fall)continue;
                 last_rise=r1;last_fall=f1;
+                if(!fresh){if(r1==stale_rise || f1==stale_fall)continue;fresh=true;}
                 uint32_t ticks=0;const int kind=WidthHist::reading(r1,f1,r2,f2,ticks);
                 if(kind)h.add(kind,ticks,cap.tps,3);
             }
@@ -453,6 +457,7 @@ void test_width(const Command& c) {
     }
     const bool quiet=drain(200);
     const Snap x=snap();
+    const uint32_t tps=cap.tps;
     capture_close(cap);
     portENTER_CRITICAL(&lock);hist=h;portEXIT_CRITICAL(&lock);
     const int hmin=WidthHist::lowest(h.high),hmax=WidthHist::highest(h.high),lmin=WidthHist::lowest(h.low),lmax=WidthHist::highest(h.low);
@@ -461,7 +466,7 @@ void test_width(const Command& c) {
         x.cnt[0]==x.linked[0] && x.cnt[1]==x.linked[1] && !stop.load();
     finish("PRB:WIDTH ok=%d mode=%lu pad=%lu seed=%lu n=%lu off=%lu short=%lu torn=%lu hmin=%d hmax=%d lmin=%d lmax=%d tps=%lu lnk0=%llu cnt0=%llu cnt1=%llu lnk1=%llu live_bad=%lu dma=0x%lx udf=0x%lx ms=%lld aborted=%d",
         ok?1:0,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long)c.a[2],(unsigned long)h.n,(unsigned long)h.off,(unsigned long)h.shorts,(unsigned long)h.torn,
-        hmin,hmax,lmin,lmax,(unsigned long)cap.tps,(unsigned long long)x.linked[0],(unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.linked[1],
+        hmin,hmax,lmin,lmax,(unsigned long)tps,(unsigned long long)x.linked[0],(unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.linked[1],
         (unsigned long)x.live_bad,(unsigned long)x.flags,(unsigned long)udf_bits(x.flags),(long long)((now_us()-t0)/1000),stop.load()?1:0);
 }
 
@@ -569,7 +574,7 @@ void test_lead(const Command& c) {
     }
     finish("PRB:LEAD ok=%d reps=%lu lost=%lu n=%d guard=%ld ent_min=%ld ent_max=%ld eof_n=%lu eof_other=%lu eof_min=%ld eof_max=%ld act_min=%ld act_max=%ld"
         "%s dma=0x%lx udf=0x%lx aborted=%d",
-        reps && !lost && !stop.load()?1:0,(unsigned long)reps,(unsigned long)lost,n,(long)s.guard,(long)(reps?ent_min:0),(long)(reps?ent_max:0),
+        reps && !lost && ent_max<=s.guard+kBlockUs && !stop.load()?1:0,(unsigned long)reps,(unsigned long)lost,n,(long)s.guard,(long)(reps?ent_min:0),(long)(reps?ent_max:0),
         (unsigned long)eof_n,(unsigned long)eof_other,(long)(eof_n?eof_min:0),(long)(eof_n?eof_max:0),(long)(reps?act_min:0),(long)(reps?act_max:0),
         table,(unsigned long)x.flags,(unsigned long)udf_bits(x.flags),stop.load()?1:0);
 }

@@ -148,7 +148,10 @@ inline uint32_t udf_bits(uint32_t dma_events){return dma_events&kDmaUdf;}
 // so a renderer that stops leaves the pins low and nothing is replayed.
 // The one assumption: the link of the descriptor playing in slot s is read by the hardware
 // no earlier than guard_us before slot s+1 starts and no later than that start. (With the
-// default guard of two slots this allows a link read as soon as the block before it starts.)
+// guard of two slots this allows a link read as soon as the block before it starts.)
+// Measured on the board (STREAM LEAD): the entry link is read up to 1575 us before the first
+// pulse, so a guard of 1000 is too short and blocks are rendered again while they play;
+// OPEN defaults to 2000 and LEAD fails a guard its own entry measurement exceeds.
 //   stage   while the hardware idles, blocks are chained to each other out of its reach.
 //   enter   one write links the idle the hardware loops in to the staged chain; the first
 //           data slot is known to an interval. That idle links to itself again once the
@@ -329,7 +332,7 @@ inline bool parse(const char* text,Command& c) {
     } else if(word(p,"STREAM")) {
         if(word(p,"OPEN")) {
             // OPEN [options: 1 = end-of-frame flag on every data block, 2 = descriptor write-back] [guard_us]
-            v=V_OPEN;c.a[1]=1000;
+            v=V_OPEN;c.a[1]=2000;
             if(*p && !arg(p,c.a[0],0,3))return false;
             if(*p && !arg(p,c.a[1],100,4000))return false;
         } else if(word(p,"CLOSE"))v=V_CLOSE;

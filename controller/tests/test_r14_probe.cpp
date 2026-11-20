@@ -2,9 +2,13 @@
 // chain against a model of the DMA that reads links anywhere inside the guard, the width
 // histogram, the command grammar and its refusals.
 #include "R14ProbeModel.h"
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 using namespace r14probe;
 static long checks=0;
@@ -223,6 +227,150 @@ static void widths() {
     require(WidthHist::lowest(h.high)==1 && WidthHist::highest(h.low)==65 && WidthHist::lowest(WidthHist().low)==-1,"range");
 }
 
+// The verdict of COM:PRB STREAM WIDTH (width_ok) on what the pin of pad 0 shows for a pattern:
+// as rendered, with idle blocks between (a late renderer), and with one all-low sample
+// repeated or dropped at a seam, the fault the test exists to find.
+static WidthHist pin_hist(Pattern pattern,int blocks,int idle_every,int fault_block,int fault) {
+    Rng rng(5);
+    std::vector<uint16_t> all,block(kBlockSamples),idle(kBlockSamples,0);
+    for(int b=0;b<blocks;++b) {
+        uint32_t counts[kPads];
+        render(block.data(),pattern,uint32_t(b),7,rng,counts);
+        all.insert(all.end(),block.begin(),block.end());
+        if(b==fault_block && fault>0)all.push_back(0);     // the last sample of a block is low: once more
+        if(b==fault_block && fault<0)all.pop_back();       // or not at all
+        if(idle_every && b%idle_every==idle_every-1)all.insert(all.end(),idle.begin(),idle.end());
+    }
+    // Runs between two edges, as the capture reads them: 40 ticks a sample.
+    WidthHist h;
+    size_t start=0;bool first=true;
+    for(size_t i=1;i<=all.size();++i) {
+        if(i<all.size() && (all[i]&1)==(all[start]&1))continue;
+        if(!first && i<all.size())h.add((all[start]&1)?1:2,uint32_t(i-start)*40u,40,3);
+        first=false;start=i;
+    }
+    return h;
+}
+static void width_verdict() {
+    // As rendered, and with the stream falling into its idle block now and then.
+    for(int idle_every:{0,3,7}) {
+        require(width_ok(kWidthRandom,pin_hist(RANDOM,400,idle_every,-1,0)),"random pattern refused");
+        require(width_ok(kWidthSeam,pin_hist(SEAM,400,idle_every==3?0:idle_every,-1,0)),"seam pattern refused");
+        require(width_ok(kWidthDense,pin_hist(DENSE,400,idle_every,-1,0)),"dense pattern refused");
+    }
+    // Block 8 of the seam pattern ends with a pulse; block 9 starts high: the low between is the seam.
+    const WidthHist seam=pin_hist(SEAM,400,0,-1,0);
+    require(seam.low[2]>0 && seam.high[65]>0 && !WidthHist::between(seam.low,3,64),"seam pattern: the low across the seam is not 2 samples");
+    const WidthHist dense=pin_hist(DENSE,400,0,-1,0);
+    require(dense.high[2]==dense.n-dense.low[2] && !WidthHist::between(dense.low,3,65) && !WidthHist::between(dense.high,3,65),"dense pattern: a width that is not 2 samples");
+    // One low sample repeated at a seam: a 1.5 us low. Caught where every low is 1.0 us.
+    require(pin_hist(SEAM,400,0,8,1).low[3]==1 && !width_ok(kWidthSeam,pin_hist(SEAM,400,0,8,1)),"seam: a repeated low sample passed");
+    require(pin_hist(DENSE,400,0,8,1).low[3]==1 && !width_ok(kWidthDense,pin_hist(DENSE,400,0,8,1)),"dense: a repeated low sample passed");
+    require(!width_ok(kWidthDense,pin_hist(DENSE,400,5,13,1)),"dense with idle blocks: a repeated low sample passed");
+    // One dropped: a 0.5 us low.
+    require(pin_hist(DENSE,400,0,8,-1).shorts==1 && !width_ok(kWidthDense,pin_hist(DENSE,400,0,8,-1)),"dense: a dropped low sample passed");
+    require(!width_ok(kWidthSeam,pin_hist(SEAM,400,0,8,-1)),"seam: a dropped low sample passed");
+    // The random pattern has lows of 2..6 samples and more across a seam: a repeated low does
+    // not show there (why the dense mode exists). Stated, so that nobody reads more into mode 0.
+    require(width_ok(kWidthRandom,pin_hist(RANDOM,400,0,8,1)),"random: the repeated low sample is seen after all (update the notes)");
+    // Single faults by hand.
+    WidthHist h;
+    require(!width_ok(kWidthRandom,h) && !width_ok(kWidthSeam,h) && !width_ok(kWidthDense,h),"no reading passed");
+    h.add(1,80,40,3);h.add(2,80,40,3);
+    require(width_ok(kWidthRandom,h) && width_ok(kWidthSeam,h) && width_ok(kWidthDense,h),"2 and 2");
+    WidthHist a=h;a.add(1,120,40,3);
+    require(!width_ok(kWidthRandom,a) && !width_ok(kWidthSeam,a) && !width_ok(kWidthDense,a),"a 1.5 us high passed");
+    a=h;a.add(1,40*100,40,3);
+    require(!width_ok(kWidthRandom,a) && width_ok(kWidthSeam,a) && !width_ok(kWidthDense,a),"the long high belongs to the seam pattern only");
+    a=h;a.add(2,40*5,40,3);
+    require(width_ok(kWidthRandom,a) && !width_ok(kWidthSeam,a) && !width_ok(kWidthDense,a),"a 2.5 us low");
+    a=h;a.add(2,40*1002,40,3);
+    require(width_ok(kWidthRandom,a) && width_ok(kWidthSeam,a) && width_ok(kWidthDense,a),"the idle block refused");
+    a=h;a.add(2,84,40,3);
+    require(!width_ok(kWidthRandom,a) && !width_ok(kWidthSeam,a) && !width_ok(kWidthDense,a),"off the grid passed");
+    a=WidthHist();a.add(1,80,40,3);a.add(2,40*1002,40,3);
+    require(!width_ok(kWidthSeam,a) && !width_ok(kWidthDense,a),"no 1.0 us low read, and passed");
+    // The event word of the DMA: only the two FIFO-underflow bits are an underflow.
+    require(kDmaUdf==0xa0u && udf_bits(0x0bu)==0 && udf_bits(0x0fu)==0 && udf_bits(0x2bu)==0x20u && udf_bits(0x8bu)==0x80u && udf_bits(0xffffffffu)==0xa0u,"underflow bits");
+}
+
+// ── The hold against the start of a test ──────────────────────────────────────────────
+static void claims() {
+    std::atomic<bool> busy{false},hold{false};
+    const auto closed=[]{return false;};const auto open=[]{return true;};
+    require(claim_start(busy,hold)==R_NO_HOLD && !busy.load(),"a test claimed without the hold");
+    require(!claim_release(busy,hold,closed) && !busy.load(),"released with no hold");
+    hold=true;
+    require(claim_start(busy,hold)==R_OK && busy.load(),"claim refused");
+    require(claim_start(busy,hold)==R_BUSY && busy.load(),"claimed twice");
+    require(!claim_release(busy,hold,closed) && hold.load() && busy.load(),"released under a test");
+    busy=false;
+    require(!claim_release(busy,hold,open) && hold.load() && !busy.load(),"released with the stream open");
+    require(claim_release(busy,hold,closed) && !hold.load() && !busy.load(),"release refused");
+    require(claim_start(busy,hold)==R_NO_HOLD && !busy.load(),"a test claimed after the release");
+    // Two tasks, as on the board: one starts tests, the other gives the hold back and takes
+    // it again (only with nothing claimed, as COM:PRB ENTER comes from the same task as EXIT).
+    // With a claim taken the hold stands until the claim is given up.
+    hold=true;
+    std::atomic<bool> go{true};std::atomic<long> started{0},released{0},broken{0};
+    std::thread starter([&]{
+        while(go.load()) {
+            if(claim_start(busy,hold)!=R_OK)continue;
+            for(int i=0;i<50;++i)if(!hold.load())++broken;
+            ++started;busy.store(false);
+        }
+    });
+    std::thread releaser([&]{
+        while(go.load()) {
+            if(claim_release(busy,hold,closed)){++released;hold.store(true);}      // EXIT, then ENTER
+        }
+    });
+    for(int waited=0;waited<10000 && (started.load()<20000 || released.load()<20000);++waited)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    go=false;starter.join();releaser.join();
+    require(started.load()>=1000 && released.load()>=1000,"the two tasks did not both run: started "+std::to_string(started.load())+" released "+std::to_string(released.load()));
+    require(broken.load()==0,"the hold was given back under a claimed test, "+std::to_string(broken.load())+" times");
+    std::printf("r14 probe model: hold race: %ld starts against %ld releases, 0 broken\n",started.load(),released.load());
+}
+
+// ── What a restart leaves behind ──────────────────────────────────────────────────────
+static void down() {
+    Last l{};
+    l.hw[0]=1;l.hw[1]=2;l.hw[2]=3;
+    l.linked[0]=1000;l.linked[1]=900;l.fire[0]=990;l.fire[1]=895;l.fire[2]=990;      // 10, 5, 10 linked and not yet out
+    l.at_fire[1]=32760;l.at_fire[2]=100;l.at_fire[3]=200;
+    const auto raw=[&](uint32_t* r,long a,long b,long f){r[0]=0;r[1]=uint32_t((32760+a)%kCountLimit);r[2]=uint32_t(100+b);r[3]=uint32_t(200+f);};
+    // Reset: no handler. Not judged without the counters at the boot.
+    DownVerdict v=judge_down(l,true);
+    require(!v.judged && !v.ok,"reset judged with no measurement");
+    l.boot_clk=1;raw(l.b1,10,5,10);raw(l.b2,10,5,10);
+    v=judge_down(l,true);
+    require(v.judged && v.ok && v.boot[0]==10 && v.boot[1]==5 && v.boot[2]==10 && v.extra_boot[0]==0 && !v.moving,"reset with all the linked pulses out and no more");
+    raw(l.b1,4,0,4);raw(l.b2,4,0,4);
+    v=judge_down(l,true);require(v.judged && v.ok && v.extra_boot[0]==-6 && v.extra_boot[1]==-5,"reset that cut the stream short");
+    raw(l.b1,11,5,11);raw(l.b2,11,5,11);
+    v=judge_down(l,true);require(v.judged && !v.ok && v.extra_boot[0]==1,"reset: one pulse too many passed");
+    raw(l.b1,10,5,10);raw(l.b2,10,6,10);
+    v=judge_down(l,true);require(v.judged && !v.ok && v.moving && v.extra_boot[1]==1,"reset: pad 1 extra passed");
+    raw(l.b1,3,5,3);raw(l.b2,7,5,7);
+    v=judge_down(l,true);require(v.judged && !v.ok && v.moving,"reset: counters still moving at the boot passed");
+    l.boot_clk=2;raw(l.b1,10,5,10);raw(l.b2,10,5,10);
+    v=judge_down(l,true);require(!v.judged && !v.ok,"reset judged with the counters unclocked");
+    // Panic and hang: the handler readings, and the boot readings when they are valid.
+    l.boot_clk=0;std::memset(l.b1,0,sizeof(l.b1));std::memset(l.b2,0,sizeof(l.b2));
+    v=judge_down(l,false);require(!v.judged && !v.ok,"panic judged without the handler");
+    l.hooked=1;raw(l.p1,6,5,6);raw(l.p2,10,5,10);
+    v=judge_down(l,false);
+    require(v.judged && v.ok && v.out1[0]==6 && v.out2[0]==10 && v.extra[0]==0 && v.extra[1]==0,"panic, handler readings only");
+    raw(l.p2,12,5,12);
+    v=judge_down(l,false);require(v.judged && !v.ok && v.extra[0]==2 && v.extra[2]==2,"panic: two pulses too many passed");
+    raw(l.p2,10,5,10);l.boot_clk=3;raw(l.b1,10,5,10);raw(l.b2,10,5,10);
+    v=judge_down(l,false);require(v.judged && v.ok,"panic, handler and boot readings");
+    raw(l.b1,300,5,300);raw(l.b2,300,5,300);
+    v=judge_down(l,false);require(v.judged && !v.ok && v.extra_boot[0]==290,"panic: pulses after the handler passed");
+    raw(l.b1,10,5,10);raw(l.b2,10,5,11);
+    v=judge_down(l,false);require(v.judged && !v.ok && v.moving,"panic: moving at the boot passed");
+}
+
 // ── Gate ──────────────────────────────────────────────────────────────────────────────
 static void gate() {
     require(gate_force(kGateLow,kLatchNow)==(1u<<6) && gate_force(kGateHigh,kLatchTep)==((2u<<6)|2u) && gate_force(kGateOff,kLatchTez)==1u,"gen_force values");
@@ -241,6 +389,7 @@ static void grammar() {
     require(parse(" STREAM RUN 77 1000000000 2000 5",c) && c.verb==V_RUN && c.a[0]==77 && c.pulses==1000000000ull && c.a[1]==2000 && c.a[2]==5 && c.a[3]==7,"run");
     require(parse(" STREAM RUN 77 4000000000000 1 0 1",c) && c.pulses==4000000000000ull && c.a[3]==1,"run, long, pad 0 only");
     require(parse(" STREAM WIDTH 1 2 9 5000",c) && c.verb==V_WIDTH && c.a[0]==1 && c.a[1]==2 && c.a[2]==9 && c.a[3]==5000,"width");
+    require(parse(" STREAM WIDTH 2 0 1 100",c) && c.verb==V_WIDTH && c.a[0]==2,"width, dense");
     require(parse(" STREAM LEAD 200",c) && c.verb==V_LEAD && c.a[0]==200,"lead");
     require(parse(" STREAM STALL 300 0",c) && c.verb==V_STALL && c.a[0]==300 && parse(" STREAM STALL 10 1",c) && c.a[1]==1,"stall");
     require(parse(" STREAM CYCLE 50 2",c) && c.verb==V_CYCLE && c.a[0]==50 && c.a[1]==2,"cycle");
@@ -250,7 +399,7 @@ static void grammar() {
     const char* refused[]={"",""," ","X"," ENTER 1"," ENTERX"," enter"," STREAM"," STREAM OPEN 4"," STREAM OPEN 0 99"," STREAM OPEN 0 4001",
         " STREAM OPEN 1 1000 2"," STREAM RUN"," STREAM RUN 0 100 10 0"," STREAM RUN 1 0 10 0"," STREAM RUN 1 100 0 0"," STREAM RUN 1 100 10 8",
         " STREAM RUN 1 100 10 0 6"," STREAM RUN 1 100 10 0 8"," STREAM RUN 1 4000000000001 10 0"," STREAM RUN 1 -5 10 0"," STREAM RUN 1 1e9 10 0",
-        " STREAM RUN 1 99999999999999999999 10 0"," STREAM WIDTH 2 0 1 100"," STREAM WIDTH 0 3 1 100"," STREAM WIDTH 0 0 1 9"," STREAM LEAD 0",
+        " STREAM RUN 1 99999999999999999999 10 0"," STREAM WIDTH 3 0 1 100"," STREAM WIDTH 0 3 1 100"," STREAM WIDTH 0 0 1 9"," STREAM LEAD 0",
         " STREAM LEAD 10001"," STREAM STALL 0 0"," STREAM STALL 1001 0"," STREAM STALL 101 1"," STREAM STALL 10 2"," STREAM STALL 10",
         " STREAM CYCLE 0 0"," STREAM CYCLE 5 3"," STREAM PANIC"," STREAM PANIC NOW"," STREAM HANG"," STREAM RESET"," STREAM PANIC REBOOT 1",
         " GATE"," GATE 2 2 1 10 1 0 0 1"," GATE 1 3 1 10 1 0 0 1"," GATE 1 16 1 10 1 0 0 1"," GATE 1 2 0 10 1 0 0 1"," GATE 1 2 4 10 1 0 0 1",
@@ -308,6 +457,6 @@ int main(int argc,char** argv){try{
             chain_run(seed,1000,0,1000,0,20000,stalls,2);
         }
     }
-    widths();gate();grammar();
+    widths();width_verdict();claims();down();gate();grammar();
     std::printf("r14 probe model: ok, %ld checks\n",checks);return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"r14 probe model: FAILED: %s\n",e.what());return 1;}}

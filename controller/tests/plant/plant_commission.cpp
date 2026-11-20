@@ -1036,7 +1036,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==5,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==6,"build query");
     // Armed: a run is active, nothing of it changes.
     require(phase()==Model::ARMED,"not armed");
     require(rejected("COM:RATEMAX 100000",13),"working maximum changed while armed");
@@ -4513,7 +4513,8 @@ void serial_printf(const char* format,...) {
 void serial_println(const char* text){sent(text);}
 }
 // The probe as the commissioning side sees it.
-void r14_probe_command(const char* text,bool hold) {
+void r14_probe_command(const char* text,const std::atomic<bool>& held) {
+    const bool hold=held.load();
     r14probe::Command c;
     if(!r14probe::parse(text,c) || c.verb==r14probe::V_ENTER || c.verb==r14probe::V_EXIT){sent("COM:ERR invalid command or bounds");return;}
     const r14probe::Refusal r=r14probe::admit(c.verb,hold,probe_open,probe_busy);
@@ -4522,7 +4523,10 @@ void r14_probe_command(const char* text,bool hold) {
     probe_hold_seen=hold;++probe_starts;
     sent("PRB:START test="+std::to_string(int(c.verb)));
 }
-bool r14_probe_idle(){return !probe_open && !probe_busy;}
+bool r14_probe_release(std::atomic<bool>& held) {
+    std::atomic<bool> busy{probe_busy};
+    return r14probe::claim_release(busy,held,[]{return probe_open;});
+}
 // The burst source as the commissioning side sees it (R14Burst.h): pulses of 1 us / 1 us on
 // the STEP0 pin of the plant, from outside the engine.
 bool r14_burst_open(){++burst_opens;if(burst_open_fails)return false;burst_is_open=true;return true;}

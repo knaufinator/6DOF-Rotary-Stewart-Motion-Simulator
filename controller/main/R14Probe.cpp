@@ -32,6 +32,7 @@
 #include "esp_private/gdma.h"
 #include "esp_private/periph_ctrl.h"
 #include "hal/lcd_ll.h"
+#include "hal/gpio_ll.h"
 #include "hal/gdma_ll.h"
 #include "hal/dma_types.h"
 #include "soc/gpio_sig_map.h"
@@ -39,6 +40,7 @@
 #include "soc/pcnt_struct.h"
 #include "soc/mcpwm_struct.h"
 #include "soc/lcd_cam_struct.h"
+#include "soc/system_struct.h"
 #include "nvs.h"
 #include <atomic>
 #include <cstring>
@@ -47,9 +49,11 @@
 
 namespace {
 using namespace r14probe;
-constexpr int kLimit=32767;            // the pad counters wrap here; polled far more often
+constexpr int kLimit=kCountLimit;      // the pad counters wrap here; polled far more often
+// udf= in the result lines is these two bits only; dma= is every raw transmit event bit.
+static_assert(kDmaUdf==(GDMA_LL_EVENT_TX_L1_FIFO_UDF|GDMA_LL_EVENT_TX_L3_FIFO_UDF),"underflow bits");
 constexpr int32_t kSettleUs=100;       // the pins lag the slot times by less than this
-constexpr uint32_t kMagic=0x5072b0e1u;
+constexpr uint32_t kMagic=0x5072b0e2u;
 constexpr uint32_t kTep=1u<<6;         // MCPWM int_raw: timer 0 at its peak
 constexpr int kLeads=16;
 const int16_t kLead[kLeads]={450,400,350,300,250,200,150,100,75,50,40,30,20,15,10,5};
@@ -62,7 +66,7 @@ const char* volatile test="none";
 volatile uint32_t done=0,of=0;         // progress of the running test
 
 void say(const char* format,...) {
-    char line[448];va_list args;va_start(args,format);
+    char line[504];va_list args;va_start(args,format);
     int n=vsnprintf(line,sizeof(line),format,args);va_end(args);
     if(n>=int(sizeof(line)))n=int(sizeof(line))-1;
     if(n>0)cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),n);
@@ -355,9 +359,9 @@ void test_open(const Command& c) {
     vTaskDelay(pdMS_TO_TICKS(20));
     const Snap x=snap();
     const bool ok=!x.cnt[0] && !x.cnt[1] && !x.cnt[2] && !pad_levels();
-    finish("PRB:OPEN ok=%d step=0 options=%lu guard=%ld want=%d ch=%d units=%d,%d,%d cnt0=%llu cnt1=%llu filt=%llu lvl=%d udf=0x%lx lcd=0x%lx",
+    finish("PRB:OPEN ok=%d step=0 options=%lu guard=%ld want=%d ch=%d units=%d,%d,%d cnt0=%llu cnt1=%llu filt=%llu lvl=%d dma=0x%lx udf=0x%lx lcd=0x%lx",
         ok?1:0,(unsigned long)s.options,(long)s.guard,s.chain.want(),s.ch,s.cnt[0].hw,s.cnt[1].hw,s.cnt[2].hw,
-        (unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.cnt[2],pad_levels(),(unsigned long)x.flags,(unsigned long)x.lcd);
+        (unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.cnt[2],pad_levels(),(unsigned long)x.flags,(unsigned long)udf_bits(x.flags),(unsigned long)x.lcd);
 }
 void test_close() {
     stream_close();
@@ -404,22 +408,23 @@ void test_run(const Command& c) {
     if(nvs)nvs_close(store);
     const bool ok=!bad && !late && !x.live_bad && !stop.load() && x.linked[0]>=c.pulses;
     finish("PRB:RUN ok=%d seed=%lu pulses=%llu blocks=%llu lnk0=%llu lnk1=%llu cnt0=%llu cnt1=%llu filt=%llu pauses=%lu bad=%lu bad_at=%lu d0=%lld d1=%lld df=%lld"
-        " entries=%lu missed=%lu live_bad=%lu late=%d udf=0x%lx lcd=0x%lx load=%lu nvs=%lu lines=%lu us=%lld aborted=%d",
+        " entries=%lu missed=%lu live_bad=%lu late=%d dma=0x%lx udf=0x%lx lcd=0x%lx load=%lu nvs=%lu lines=%lu us=%lld aborted=%d",
         ok?1:0,(unsigned long)c.a[0],(unsigned long long)c.pulses,(unsigned long long)x.blocks,(unsigned long long)x.linked[0],(unsigned long long)x.linked[1],
         (unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.cnt[2],(unsigned long)pauses,(unsigned long)bad,(unsigned long)bad_at,
         (long long)d0,(long long)d1,(long long)df,(unsigned long)x.entries,(unsigned long)x.missed,(unsigned long)x.live_bad,late?1:0,
-        (unsigned long)x.flags,(unsigned long)x.lcd,(unsigned long)c.a[2],(unsigned long)writes,(unsigned long)lines,(long long)(now_us()-t0),stop.load()?1:0);
+        (unsigned long)x.flags,(unsigned long)udf_bits(x.flags),(unsigned long)x.lcd,(unsigned long)c.a[2],(unsigned long)writes,(unsigned long)lines,(long long)(now_us()-t0),stop.load()?1:0);
 }
 
 // Step 2: widths of the highs and lows of one pad, read from the capture registers as fast
-// as this task can. mode 1 plays the seam pattern (few pulses, one at each side of a seam).
+// as this task can. mode 1 plays the seam pattern (few pulses, one at each side of a seam),
+// mode 2 the dense one (500 kpps: every low is 1.0 us, so a repeated low sample shows).
 void test_width(const Command& c) {
     Capture cap;
     if(!capture_open(cap,kPadGpio[c.a[1]])){capture_close(cap);finish("PRB:WIDTH ok=0 capture=0");return;}
     stream_start();
     portENTER_CRITICAL(&lock);hist=WidthHist();portEXIT_CRITICAL(&lock);
     WidthHist h;
-    feed(c.a[0]?SEAM:RANDOM,c.a[2],7,UINT64_MAX,UINT64_MAX);
+    feed(c.a[0]==kWidthSeam?SEAM:c.a[0]==kWidthDense?DENSE:RANDOM,c.a[2],7,UINT64_MAX,UINT64_MAX);
     const int64_t t0=now_us(),end=t0+int64_t(c.a[3])*1000;
     uint32_t last_rise=cap_rise(),last_fall=cap_fall();
     of=c.a[3];
@@ -443,13 +448,13 @@ void test_width(const Command& c) {
     capture_close(cap);
     portENTER_CRITICAL(&lock);hist=h;portEXIT_CRITICAL(&lock);
     const int hmin=WidthHist::lowest(h.high),hmax=WidthHist::highest(h.high),lmin=WidthHist::lowest(h.low),lmax=WidthHist::highest(h.low);
-    // Highs: 1.0 us only (the seam pattern adds its 50 us high). Lows: 1.0 us or more.
-    const bool ok=h.n>0 && !h.off && !h.shorts && hmin==2 && (c.a[0]?(hmax==2 || hmax==kBins-1):hmax==2) && lmin>=2 && quiet &&
+    // The widths the pattern may show: width_ok (R14ProbeModel.h).
+    const bool ok=width_ok(int(c.a[0]),h) && quiet && !x.live_bad &&
         x.cnt[0]==x.linked[0] && x.cnt[1]==x.linked[1] && !stop.load();
-    finish("PRB:WIDTH ok=%d mode=%lu pad=%lu seed=%lu n=%lu off=%lu short=%lu torn=%lu hmin=%d hmax=%d lmin=%d lmax=%d tps=%lu lnk0=%llu cnt0=%llu cnt1=%llu lnk1=%llu live_bad=%lu udf=0x%lx ms=%lld aborted=%d",
+    finish("PRB:WIDTH ok=%d mode=%lu pad=%lu seed=%lu n=%lu off=%lu short=%lu torn=%lu hmin=%d hmax=%d lmin=%d lmax=%d tps=%lu lnk0=%llu cnt0=%llu cnt1=%llu lnk1=%llu live_bad=%lu dma=0x%lx udf=0x%lx ms=%lld aborted=%d",
         ok?1:0,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long)c.a[2],(unsigned long)h.n,(unsigned long)h.off,(unsigned long)h.shorts,(unsigned long)h.torn,
         hmin,hmax,lmin,lmax,(unsigned long)cap.tps,(unsigned long long)x.linked[0],(unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.linked[1],
-        (unsigned long)x.live_bad,(unsigned long)x.flags,(long long)((now_us()-t0)/1000),stop.load()?1:0);
+        (unsigned long)x.live_bad,(unsigned long)x.flags,(unsigned long)udf_bits(x.flags),(long long)((now_us()-t0)/1000),stop.load()?1:0);
 }
 
 // A chain of n blocks made by this task (the service does not feed): staged and entered in
@@ -555,10 +560,10 @@ void test_lead(const Command& c) {
         for(int i=0;i<kLeads;++i)at+=snprintf(table+at,sizeof(table)-size_t(at),i?",%lu":"%lu",(unsigned long)v[i]);
     }
     finish("PRB:LEAD ok=%d reps=%lu lost=%lu n=%d guard=%ld ent_min=%ld ent_max=%ld eof_n=%lu eof_other=%lu eof_min=%ld eof_max=%ld act_min=%ld act_max=%ld"
-        "%s udf=0x%lx aborted=%d",
+        "%s dma=0x%lx udf=0x%lx aborted=%d",
         reps && !lost && !stop.load()?1:0,(unsigned long)reps,(unsigned long)lost,n,(long)s.guard,(long)(reps?ent_min:0),(long)(reps?ent_max:0),
         (unsigned long)eof_n,(unsigned long)eof_other,(long)(eof_n?eof_min:0),(long)(eof_n?eof_max:0),(long)(reps?act_min:0),(long)(reps?act_max:0),
-        table,(unsigned long)x.flags,stop.load()?1:0);
+        table,(unsigned long)x.flags,(unsigned long)udf_bits(x.flags),stop.load()?1:0);
 }
 
 // Step 4, first half: the renderer is held up while random pulses stream. mode 0: the
@@ -584,11 +589,11 @@ void test_stall(const Command& c) {
     const Snap x=snap();
     // during: pulses that came out while the renderer stood; at most what was linked ahead.
     const bool ok=quiet && x.cnt[0]==x.linked[0] && x.cnt[1]==x.linked[1] && x.cnt[2]==x.linked[0] && b.cnt[0]<=b.linked[0] && b.cnt[1]<=b.linked[1] && !stop.load();
-    finish("PRB:STALL ok=%d ms=%lu mode=%lu lnk0=%llu lnk1=%llu cnt0=%llu cnt1=%llu filt=%llu during0=%llu during1=%llu ahead0=%llu entries=%lu missed=%lu live_bad=%lu udf=0x%lx lcd=0x%lx us=%lld aborted=%d",
+    finish("PRB:STALL ok=%d ms=%lu mode=%lu lnk0=%llu lnk1=%llu cnt0=%llu cnt1=%llu filt=%llu during0=%llu during1=%llu ahead0=%llu entries=%lu missed=%lu live_bad=%lu dma=0x%lx udf=0x%lx lcd=0x%lx us=%lld aborted=%d",
         ok?1:0,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)x.linked[0],(unsigned long long)x.linked[1],
         (unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.cnt[2],
         (unsigned long long)(b.cnt[0]-a.cnt[0]),(unsigned long long)(b.cnt[1]-a.cnt[1]),(unsigned long long)(a.linked[0]-a.cnt[0]),
-        (unsigned long)x.entries,(unsigned long)x.missed,(unsigned long)x.live_bad,(unsigned long)x.flags,(unsigned long)x.lcd,(long long)(now_us()-t0),stop.load()?1:0);
+        (unsigned long)x.entries,(unsigned long)x.missed,(unsigned long)x.live_bad,(unsigned long)x.flags,(unsigned long)udf_bits(x.flags),(unsigned long)x.lcd,(long long)(now_us()-t0),stop.load()?1:0);
 }
 
 // Step 5: stop and start again. mode 0: stopped while the idle block plays; 1: LCD stopped
@@ -639,36 +644,61 @@ void test_cycle(const Command& c) {
     }
     const Snap x=snap();
     const bool ok=n==c.a[0] && !stale && !lvl_after && !nodata && (c.a[1] || (!over && !lvl_high));
-    finish("PRB:CYCLE ok=%d n=%lu mode=%lu lvl_high=%lu over=%lu over_max=%lu stale=%lu stale_max=%lu lvl_after=%lu nodata=%lu udf=0x%lx lcd=0x%lx aborted=%d",
+    finish("PRB:CYCLE ok=%d n=%lu mode=%lu lvl_high=%lu over=%lu over_max=%lu stale=%lu stale_max=%lu lvl_after=%lu nodata=%lu dma=0x%lx udf=0x%lx lcd=0x%lx aborted=%d",
         ok?1:0,(unsigned long)n,(unsigned long)c.a[1],(unsigned long)lvl_high,(unsigned long)over,(unsigned long)over_max,(unsigned long)stale,(unsigned long)stale_max,
-        (unsigned long)lvl_after,(unsigned long)nodata,(unsigned long)x.flags,(unsigned long)x.lcd,stop.load()?1:0);
+        (unsigned long)lvl_after,(unsigned long)nodata,(unsigned long)x.flags,(unsigned long)udf_bits(x.flags),(unsigned long)x.lcd,stop.load()?1:0);
 }
 
 // ── Step 4, second half: the board goes down while the stream runs ───────────────────────
 // What is known at that moment is kept where a restart leaves it; the panic handler adds the
 // pad counters (twice, 12 ms apart: the whole ring plays in 8 ms), the next boot the state
-// of LCD_CAM and of the pads before anything else touched them.
-struct Last {
-    uint32_t magic,stage,kind,hooked;       // stage 1 armed, 2 read at the boot after, 3 older
-    uint32_t hw[3];uint32_t linked[2],fire[3],at_fire[4],p1[4],p2[4];
-    uint32_t boot_lcd,boot_sel[3],boot_enable,boot_levels;
-};
+// of LCD_CAM and of the pads before anything else touched them, and the pad counters again
+// (a restart of the CPUs resets neither LCD_CAM nor the counters nor the pads: IDF
+// esp_system/port/soc/esp32s3/system_internal.c). Record and verdict: R14ProbeModel.h.
 RTC_NOINIT_ATTR Last last;
 volatile bool armed=false;
+inline uint32_t pads_enabled() {
+    uint32_t v=0;
+    for(int pad=0;pad<kPads;++pad){const int g=kPadGpio[pad];v|=(g<32?(GPIO.enable>>g)&1u:(GPIO.enable1.val>>(g-32))&1u)<<pad;}
+    return v;
+}
+// What stream_close does for the pads and LCD_CAM, by registers only (this runs before the
+// drivers): the restart left the three pads driven by LCD_CAM and LCD_CAM clocked, and
+// nothing in a boot would take them back. Pads first.
+void boot_release() {
+    for(int pad=0;pad<kPads;++pad) {
+        const uint32_t g=uint32_t(kPadGpio[pad]);
+        gpio_ll_output_disable(&GPIO,g);
+        GPIO.func_out_sel_cfg[g].val=SIG_GPIO_OUT_IDX;
+        gpio_ll_input_disable(&GPIO,g);
+        gpio_ll_pullup_dis(&GPIO,g);
+        if(g==3)gpio_ll_pulldown_dis(&GPIO,g);else gpio_ll_pulldown_en(&GPIO,g);      // the strap defaults, as pad_release
+    }
+    if(SYSTEM.perip_clk_en1.lcd_cam_clk_en) {
+        lcd_ll_stop(lcd());lcd_ll_reset(lcd());lcd_ll_fifo_reset(lcd());
+        lcd_ll_enable_clock(lcd(),false);
+        SYSTEM.perip_clk_en1.lcd_cam_clk_en=0;      // no driver holds it at this point
+    }
+}
 struct Boot {
     Boot() {
         if(last.magic!=kMagic)return;
         if(last.stage!=1){if(last.stage==2)last.stage=3;return;}
         last.stage=2;
-        last.boot_lcd=LCD_CAM.lcd_user.val;
-        last.boot_enable=0;last.boot_levels=0;
+        last.boot_clk=(SYSTEM.perip_clk_en0.pcnt_clk_en?1u:0u)|(SYSTEM.perip_clk_en1.lcd_cam_clk_en?2u:0u);
+        for(int i=0;i<4;++i)last.b1[i]=(last.boot_clk&1u)?uint32_t(PCNT.cnt_unit[i].pulse_cnt_un):0u;
+        last.boot_lcd=(last.boot_clk&2u)?LCD_CAM.lcd_user.val:0u;
+        last.boot_enable=pads_enabled();last.boot_levels=0;
         for(int pad=0;pad<kPads;++pad) {
             const int g=kPadGpio[pad];
             last.boot_sel[pad]=GPIO.func_out_sel_cfg[g].val;
-            const uint32_t en=g<32?(GPIO.enable>>g)&1u:(GPIO.enable1.val>>(g-32))&1u;
             const uint32_t in=g<32?(GPIO.in>>g)&1u:(GPIO.in1.val>>(g-32))&1u;
-            last.boot_enable|=en<<pad;last.boot_levels|=in<<pad;
+            last.boot_levels|=in<<pad;
         }
+        esp_rom_delay_us(12000);
+        for(int i=0;i<4;++i)last.b2[i]=(last.boot_clk&1u)?uint32_t(PCNT.cnt_unit[i].pulse_cnt_un):0u;
+        boot_release();
+        last.released=1;
     }
 };
 Boot boot;
@@ -695,22 +725,18 @@ void test_down(const Command& c) {
 }
 void print_last() {
     if(last.magic!=kMagic || !last.stage){say("PRB:LAST kind=none");return;}
-    // What came out after the moment of the test, against what was linked and not yet out.
-    long extra[3]={0,0,0},d1[3],d2[3];
-    for(int i=0;i<3;++i) {
-        const uint32_t hw=last.hw[i]&3u;
-        d1[i]=long((last.p1[hw]+kLimit-last.at_fire[hw])%kLimit);d2[i]=long((last.p2[hw]+kLimit-last.at_fire[hw])%kLimit);
-        extra[i]=d2[i]-long(last.linked[i==1?1:0]-last.fire[i]);
-    }
-    // Judged for panic and hang only (a plain restart does not pass the panic handler).
-    const bool ok=last.hooked && extra[0]<=0 && extra[1]<=0 && extra[2]<=0;
-    say("PRB:LAST kind=%s ok=%d fresh=%d reason=%d hooked=%lu lnk0=%lu lnk1=%lu fire0=%lu fire1=%lu firef=%lu out0=%ld,%ld out1=%ld,%ld outf=%ld,%ld extra0=%ld extra1=%ld extraf=%ld"
-        " boot_lcd_start=%lu boot_sel=%lu,%lu,%lu boot_en=%lu boot_lvl=%lu",
-        last.kind==uint32_t(V_PANIC)?"panic":last.kind==uint32_t(V_HANG)?"hang":"reset",ok?1:0,last.stage==2?1:0,int(esp_reset_reason()),(unsigned long)last.hooked,
+    // What came out after the moment of the test, against what was linked and not yet out:
+    // in the panic handler (out, extra) and at the next boot (b, xb). judge_down has the rules;
+    // a plain restart passes no handler and is judged by the boot readings alone.
+    const DownVerdict v=judge_down(last,last.kind==uint32_t(V_RESET));
+    say("PRB:LAST kind=%s ok=%d judged=%d fresh=%d reason=%d hooked=%lu lnk0=%lu lnk1=%lu fire0=%lu fire1=%lu firef=%lu out0=%ld,%ld out1=%ld,%ld outf=%ld,%ld extra0=%ld extra1=%ld extraf=%ld"
+        " b0=%ld b1=%ld bf=%ld xb0=%ld xb1=%ld xbf=%ld mov=%d clk=%lu boot_lcd_start=%lu boot_sel=%lu,%lu,%lu boot_en=%lu boot_lvl=%lu rel=%lu en_now=%lu",
+        last.kind==uint32_t(V_PANIC)?"panic":last.kind==uint32_t(V_HANG)?"hang":"reset",v.ok?1:0,v.judged?1:0,last.stage==2?1:0,int(esp_reset_reason()),(unsigned long)last.hooked,
         (unsigned long)last.linked[0],(unsigned long)last.linked[1],(unsigned long)last.fire[0],(unsigned long)last.fire[1],(unsigned long)last.fire[2],
-        d1[0],d2[0],d1[1],d2[1],d1[2],d2[2],extra[0],extra[1],extra[2],
+        v.out1[0],v.out2[0],v.out1[1],v.out2[1],v.out1[2],v.out2[2],v.extra[0],v.extra[1],v.extra[2],
+        v.boot[0],v.boot[1],v.boot[2],v.extra_boot[0],v.extra_boot[1],v.extra_boot[2],v.moving?1:0,(unsigned long)last.boot_clk,
         (unsigned long)((last.boot_lcd>>27)&1u),(unsigned long)(last.boot_sel[0]&0x1ffu),(unsigned long)(last.boot_sel[1]&0x1ffu),(unsigned long)(last.boot_sel[2]&0x1ffu),
-        (unsigned long)last.boot_enable,(unsigned long)last.boot_levels);
+        (unsigned long)last.boot_enable,(unsigned long)last.boot_levels,(unsigned long)last.released,(unsigned long)pads_enabled());
 }
 
 // ── 1c. The three-state gate ─────────────────────────────────────────────────────────────
@@ -879,9 +905,10 @@ void task(void*) {
 }
 }
 
-void r14_probe_command(const char* text,bool hold) {
+void r14_probe_command(const char* text,const std::atomic<bool>& held) {
     Command c;
     if(!parse(text,c) || c.verb==V_ENTER || c.verb==V_EXIT){say("COM:ERR invalid command or bounds");return;}
+    const bool hold=held.load();
     const Refusal r=admit(c.verb,hold,s.open,busy.load());
     if(r!=R_OK){say("COM:ERR probe: %s",refusal_text(r));return;}
     if(c.verb==V_STATUS) {
@@ -890,10 +917,10 @@ void r14_probe_command(const char* text,bool hold) {
         n[0]=s.chain.linked[0];n[1]=s.cnt[0].total;n[2]=s.cnt[1].total;n[3]=s.cnt[2].total;n[4]=s.chain.blocks;
         v[0]=s.chain.entries;v[1]=s.chain.missed;v[2]=s.live_bad;v[3]=s.flags;v[4]=s.lcd;
         portEXIT_CRITICAL(&lock);
-        say("PRB:hold=%d open=%d busy=%d test=%s done=%lu of=%lu stop=%d lnk0=%llu cnt0=%llu cnt1=%llu filt=%llu blocks=%llu entries=%lu missed=%lu live_bad=%lu udf=0x%lx lcd=0x%lx time_us=%lld",
+        say("PRB:hold=%d open=%d busy=%d test=%s done=%lu of=%lu stop=%d lnk0=%llu cnt0=%llu cnt1=%llu filt=%llu blocks=%llu entries=%lu missed=%lu live_bad=%lu dma=0x%lx udf=0x%lx lcd=0x%lx time_us=%lld",
             hold?1:0,s.open?1:0,busy.load()?1:0,test,(unsigned long)done,(unsigned long)of,stop.load()?1:0,
             (unsigned long long)n[0],(unsigned long long)n[1],(unsigned long long)n[2],(unsigned long long)n[3],(unsigned long long)n[4],
-            (unsigned long)v[0],(unsigned long)v[1],(unsigned long)v[2],(unsigned long)v[3],(unsigned long)v[4],(long long)now_us());
+            (unsigned long)v[0],(unsigned long)v[1],(unsigned long)v[2],(unsigned long)v[3],(unsigned long)udf_bits(v[3]),(unsigned long)v[4],(long long)now_us());
         return;
     }
     if(c.verb==V_RESULT) {
@@ -918,9 +945,10 @@ void r14_probe_command(const char* text,bool hold) {
         return;
     }
     if(c.verb==V_STOP){stop.store(true);say("PRB:STOP requested");return;}
-    // A test: run by the probe task (created at the first one), one at a time.
-    bool idle=false;
-    if(!busy.compare_exchange_strong(idle,true)){say("COM:ERR probe: %s",refusal_text(R_BUSY));return;}
+    // A test: run by the probe task (created at the first one), one at a time. The hold is
+    // looked at again with the claim taken: COM:PRB EXIT may have given it back since.
+    const Refusal claim=claim_start(busy,held);
+    if(claim!=R_OK){say("COM:ERR probe: %s",refusal_text(claim));return;}
     if(!jobs) {
         jobs=xQueueCreate(1,sizeof(Command));
         if(!jobs || xTaskCreatePinnedToCore(task,"r14probe",8192,nullptr,2,nullptr,0)!=pdPASS){busy.store(false);say("COM:ERR probe: no task");return;}
@@ -929,7 +957,7 @@ void r14_probe_command(const char* text,bool hold) {
     if(xQueueSend(jobs,&c,0)!=pdTRUE){test="none";busy.store(false);say("COM:ERR probe: no task");return;}
     say("PRB:START test=%s",name(c.verb));
 }
-bool r14_probe_idle(){return !busy.load() && !s.open;}
+bool r14_probe_release(std::atomic<bool>& held){return claim_release(busy,held,[]{return s.open;});}
 void r14_probe_abort(){stop.store(true);}
 // The pad counters as the panic finds them and 12 ms later. ROM and registers only.
 extern "C" void IRAM_ATTR r14_probe_panic_hook(void) {

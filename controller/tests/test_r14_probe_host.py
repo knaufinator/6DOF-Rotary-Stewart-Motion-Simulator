@@ -1,4 +1,4 @@
-"""tools/r14_probe.py on a fake port (rev 11 build 4 and 5): no serial module, no port, no board.
+"""tools/r14_probe.py on a fake port (rev 11 build 5 and 6): no serial module, no port, no board.
 
 The fake board answers with the firmware's line shapes (main/R14Probe.cpp, main/R14Commission.cpp) and
 keeps the states the tool depends on: hold, stream open, test running. With R14_PROBE_PARSER set (ctest
@@ -34,10 +34,13 @@ class Clock:
 
 
 class Board:
-    """The console of a rev 11 build 4 board as the tool sees it."""
+    """The console of a rev 11 build 6 board as the tool sees it."""
 
-    def __init__(self, build=4, state=0):
+    def __init__(self, build=6, state=0):
         self.build, self.state = build, state
+        # What COM:PRB LAST? says after the restart of a down test (after kind=).
+        self.last = ("ok=1 judged=1 fresh=1 reason=4 hooked=1 extra0=-12 extra1=-3 extraf=-12 b0=40 b1=9 bf=40 xb0=-12 xb1=-3 xbf=-12 "
+                     "mov=0 clk=3 boot_lcd_start=1 boot_en=7 rel=1 en_now=0")
         self.hold = self.open = False
         self.busy = 0                 # status polls a test still takes
         self.out = bytearray()
@@ -106,7 +109,7 @@ class Board:
             return self.say(self.result)
         if c == "COM:PRB LAST?":
             if self.rebooted:
-                return self.say(f"PRB:LAST kind={self.rebooted} ok=1 fresh=1 reason=4 hooked=1 extra0=-12 extra1=-3 extraf=-12 boot_lcd_start=0")
+                return self.say(f"PRB:LAST kind={self.rebooted} {self.last}")
             return self.say("PRB:LAST kind=none")
         if c.startswith("COM:PRB HIST? "):
             t, first = c.split()[2:]
@@ -203,14 +206,15 @@ class Sequences(unittest.TestCase):
         # Every bench step of the plan that the firmware can make.
         verbs = [c.split()[2] for c in ran]
         self.assertEqual(verbs.count("RUN"), 2)
-        self.assertEqual(verbs.count("WIDTH"), 4)
+        self.assertEqual(verbs.count("WIDTH"), 5)
+        self.assertEqual([c.split()[3] for c in ran if " WIDTH " in c], ["0", "0", "0", "1", "2"], "random on three pads, seam, dense")
         self.assertEqual([c for c in ran if " STALL " in c][:4], [f"COM:PRB STREAM STALL {ms} 0" for ms in (1, 3, 10, 300)])
         self.assertEqual(sorted(c.split()[-1] for c in ran if " CYCLE " in c), ["0", "1", "2"])
         self.assertEqual(verbs.count("LEAD"), 1)
         self.assertTrue(ran[-2].endswith(" 3"), "the last run is the one under load")
         self.assertFalse(any(v in ("PANIC", "HANG", "RESET") for v in verbs))
         width = [s for s in result["steps"] if s.get("test") == "WIDTH"]
-        self.assertEqual(len(width), 4)
+        self.assertEqual(len(width), 5)
         self.assertEqual((len(width[0]["hist"]["high"]), width[0]["hist"]["high"][2], len(width[0]["hist"]["low"])), (66, 1000, 66))
         json.dumps(result)
 
@@ -256,6 +260,11 @@ class Sequences(unittest.TestCase):
 
 class Refusals(unittest.TestCase):
     def test_old_firmware(self):
+        for build in (4, 5):
+            board = Board(build=build)
+            result = run(board, ["gate"])
+            self.assertIn(f"build {build}", result["error"])
+            self.assertNotIn("COM:PRB ENTER", board.seen, "nothing asked of a build without the verdicts this tool reads")
         board = Board(build=3)
         result = run(board, ["stream"])
         self.assertFalse(result["pass"])
@@ -394,6 +403,43 @@ class Down(unittest.TestCase):
             last = result["steps"][-1]
             self.assertEqual((last["test"], last["result"]["kind"], last["after"]["hold"]), ("LAST", name, "0"))
 
+    def down_with(self, name, last):
+        board = Board()
+        board.last = last
+        result = run(board, [name], reboot_ok=True, connect=lambda: board)
+        return result, result["steps"][-1]
+
+    def test_reset_without_a_measurement_does_not_pass(self):
+        # The record is of this restart (fresh=1), but the counters were not readable at the boot.
+        result, last = self.down_with("reset", "ok=0 judged=0 fresh=1 reason=3 hooked=0 clk=0 rel=1 en_now=0")
+        self.assertFalse(result["pass"])
+        self.assertEqual((last["test"], last["ok"], last["judged"]), ("LAST", False, False))
+        self.assertIn("recorded, not judged", last["note"])
+        # What build 5 answered for a reset (no verdict at all): not a pass either.
+        result, last = self.down_with("reset", "ok=0 fresh=1 reason=3 hooked=0 boot_lcd_start=1")
+        self.assertFalse(result["pass"])
+        self.assertIn("recorded, not judged", last["note"])
+        # ok=1 without judged=1 is not taken either.
+        result, last = self.down_with("reset", "ok=1 judged=0 fresh=1 reason=3 hooked=0 rel=1 en_now=0")
+        self.assertFalse(result["pass"])
+
+    def test_reset_judged_by_the_boot_readings(self):
+        result, last = self.down_with("reset", "ok=1 judged=1 fresh=1 reason=3 hooked=0 xb0=-4 xb1=0 xbf=-4 mov=0 clk=3 rel=1 en_now=0")
+        self.assertTrue(result["pass"], result["error"])
+        self.assertTrue(last["judged"] and last["pads_released"])
+        result, last = self.down_with("reset", "ok=0 judged=1 fresh=1 reason=3 hooked=0 xb0=2 xb1=0 xbf=2 mov=0 clk=3 rel=1 en_now=0")
+        self.assertFalse(result["pass"], "pulses past the linked ones")
+        self.assertNotIn("note", last)
+
+    def test_pads_left_driven_fail(self):
+        for name in ("panic", "hang", "reset"):
+            result, last = self.down_with(name, "ok=1 judged=1 fresh=1 reason=4 hooked=1 mov=0 clk=3 rel=1 en_now=5")
+            self.assertFalse(result["pass"], name)
+            self.assertFalse(last["pads_released"])
+            self.assertIn("not released", last["note"])
+            result, last = self.down_with(name, "ok=1 judged=1 fresh=1 reason=4 hooked=1 mov=0 clk=3 rel=0 en_now=0")
+            self.assertFalse(result["pass"], name)
+
     def test_stale_record_fails(self):
         board = Board()
         original = board.command
@@ -407,6 +453,49 @@ class Down(unittest.TestCase):
         board.command = command
         result = run(board, ["panic"], reboot_ok=True, connect=lambda: board)
         self.assertFalse(result["pass"], "a record of an earlier restart is not this one")
+
+
+class Source(unittest.TestCase):
+    """Hardware-only code no PC test can run: the order of a few statements, read from the source."""
+
+    def text(self, name):
+        return (TOOL.parent.parent / "main" / name).read_text(encoding="utf-8")
+
+    def test_rmt_log_level_is_put_back(self):
+        s = self.text("R14Burst.cpp")
+        get = s.index('esp_log_level_get("rmt")')
+        low = s.index('esp_log_level_set("rmt",ESP_LOG_ERROR)')
+        made = s.index("rmt_new_tx_channel(&cfg,&channel)")
+        back = s.index('esp_log_level_set("rmt",rmt_level)')
+        self.assertTrue(get < low < made < back, "level read, lowered, channel made, level put back")
+        self.assertEqual(s.count('esp_log_level_set("rmt"'), 2)
+        self.assertLess(back, s.index("if(made!=ESP_OK)"), "put back on the failure path too")
+
+    def test_boot_after_a_down_test_reads_then_releases(self):
+        s = self.text("R14Probe.cpp")
+        boot = s[s.index("struct Boot {"):s.index("Boot boot;")]
+        order = [boot.index(w) for w in ("last.boot_clk=", "last.b1[i]=", "last.boot_enable=", "esp_rom_delay_us(12000)", "last.b2[i]=",
+                                         "boot_release();", "last.released=1;")]
+        self.assertEqual(order, sorted(order))
+        release = s[s.index("void boot_release() {"):s.index("struct Boot {")]
+        pads = [release.index(w) for w in ("gpio_ll_output_disable", "func_out_sel_cfg[g].val=SIG_GPIO_OUT_IDX", "lcd_ll_stop",
+                                           "lcd_cam_clk_en=0")]
+        self.assertEqual(pads, sorted(pads), "pads off the bus before LCD_CAM is stopped")
+        self.assertNotIn("gpio_config", boot + release)
+        self.assertNotIn("gpio_reset_pin", boot + release)
+
+    def test_hold_and_start_exclude_each_other(self):
+        probe_cpp, commission = self.text("R14Probe.cpp"), self.text("R14Commission.cpp")
+        self.assertIn("claim_start(busy,held)", probe_cpp)
+        self.assertNotIn("busy.compare_exchange_strong", probe_cpp, "the claim is the model's (tested), not a second copy")
+        self.assertIn("accepted=r14_probe_release(probe_hold);", commission)
+        self.assertNotIn("r14_probe_idle", probe_cpp + commission)
+        self.assertEqual(commission.count("probe_hold.store(false)"), 0, "only claim_release gives the hold back")
+
+    def test_result_lines_name_the_underflow_bits(self):
+        s = self.text("R14Probe.cpp")
+        self.assertGreaterEqual(s.count("dma=0x%lx udf=0x%lx"), 6)
+        self.assertNotIn(" udf=%lu", s)
 
 
 class Tool(unittest.TestCase):
@@ -429,7 +518,7 @@ class Tool(unittest.TestCase):
             probe.open_port, probe.Link = saved
         self.assertEqual(code, 0)
         self.assertTrue(doc["pass"])
-        self.assertEqual((doc["port"], doc["sequences"], doc["board"]["build"], len(doc["steps"])), ("FAKE", ["gate"], 4, 45))
+        self.assertEqual((doc["port"], doc["sequences"], doc["board"]["build"], len(doc["steps"])), ("FAKE", ["gate"], 6, 45))
         self.assertTrue(all(line.startswith("ok   PRB:GATE ok=1") for line in text.getvalue().splitlines()))
         self.assertTrue(any(entry[1] == "tx" and entry[2] == "COM:PRB EXIT" for entry in doc["log"]))
         self.assertEqual(board.closed, 1)
@@ -468,6 +557,9 @@ class MotionBoard:
         self.out = bytearray()
         self.seen = []
         self.reason = "BOOT"
+        self.clock = None             # set by move(): the time the tool sees
+        self.rep_s = 0                # seconds the board takes per burst (0: three polls a run)
+        self.stall_at = -1            # with rep_s: the count the run stops advancing at
         self.token = self.arm_id = 0
         self.ref = 0
         self.mask = 1
@@ -552,7 +644,15 @@ class MotionBoard:
                 self.state, self.reason, self.ref, self.burst = 6, "STOP_OR_EXTERNAL_FAULT", 0, None
             return self.say("COM:STOP requested; pulse inhibit asserted")
         if c == "COM:BURST?":
-            if self.burst and not self.stuck:
+            if self.burst and not self.stuck and self.rep_s:
+                done = min(self.b["reps"], int((self.clock.t - self.burst_t0) / self.rep_s))
+                if self.stall_at >= 0:
+                    done = min(done, self.stall_at)
+                self.b["done"] = done
+                if done >= self.b["reps"]:
+                    self.b.update(last=self.b["n"] * self.b["dir"])
+                    self.state, self.reason, self.burst = 0, "BURST_DONE_DISARMED", None
+            elif self.burst and not self.stuck:
                 self.burst[2] -= 1
                 self.b["done"] = min(self.b["reps"], self.b["done"] + 1 + self.b["reps"] // 3)
                 if self.bad_run == self.runs and self.b["done"] >= 2:
@@ -582,6 +682,7 @@ class MotionBoard:
                 self.state, self.reason = 10, "BURST_500K_AXIS0"
                 self.b.update(n=n, sym=sym, reps=reps, done=0, last=0, bad=0, alt=int(alt), dir=-1 if alt and reps % 2 == 0 else 1)
                 self.burst = [n, reps, 3]
+                self.burst_t0 = self.clock.t if self.clock else 0
             return self.answer(ok, 18)
         if w[0] == "COM:TUNE":
             ok = self.state in (0, 9) and len(w) == 16 and int(w[1]) <= self.rate_max
@@ -632,6 +733,7 @@ class MotionBoard:
 
 def move(board, sequences, **kw):
     clock = Clock()
+    board.clock = clock
     link = probe.Link(board, clock.now, clock.sleep)
     kw.setdefault("dwell", 0.05)
     return probe.execute_motion(link, sequences, 77, poll=0.01, **kw)
@@ -783,6 +885,29 @@ class Burst(unittest.TestCase):
         self.assertEqual((board.state, board.ref), (0, 1))
         self.assertNotIn("COM:STOP", board.seen)
         self.assertEqual([c for c in board.seen if c.startswith("COM:WIDTH")], ["COM:WIDTH?"], "the burst sequence leaves the engine width alone")
+
+    def test_slow_board_short_period(self):
+        # 1000 bursts asked at 5 ms; the board takes 35 ms each (its tick, six stages a burst).
+        # A budget from period_ms (1000 x 5 ms x 1.5 + 5 s = 12.5 s) would have ended this run.
+        board = MotionBoard()
+        board.rep_s = 0.035
+        result = move(board, ["burst"], burst=(10, 1000, 5, 5, False))
+        self.assertTrue(result["pass"], result["error"])
+        step = result["steps"][-1]
+        self.assertEqual(step["result"]["done"], "1000")
+        self.assertGreater(step["run_s"], 34.9)
+        self.assertTrue(34.9 <= step["period_ms_measured"] <= 35.3, step["period_ms_measured"])
+        self.assertNotIn("COM:STOP", board.seen)
+
+    def test_run_that_stops_advancing_is_stopped(self):
+        board = MotionBoard()
+        board.rep_s, board.stall_at = 0.035, 40
+        result = move(board, ["burst"], burst=(10, 1000, 5, 5, False))
+        self.assertFalse(result["pass"])
+        self.assertIn("did not end: no burst for 5.0 s at done=40 of 1000", result["error"])
+        self.assertIn("COM:STOP", board.seen)
+        step = result["steps"][-1]
+        self.assertTrue(6.3 <= step["seconds"] <= 7.5, step["seconds"])
 
     def test_open_once(self):
         board = MotionBoard()

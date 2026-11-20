@@ -1,4 +1,4 @@
-"""Stage-1 probes of the 500 kpps plan (PLAN-500K.md 1a to 1d) on an R14 board with rev 11 build 4 or later.
+"""Stage-1 probes of the 500 kpps plan (PLAN-500K.md 1a to 1d) on an R14 board with rev 11 build 6 or later.
 
 The sequences stream, eof, gate, panic, hang and reset make no motion: the firmware grants them only in
 phase OFF with the engine stopped and drives only the module pads IO3, IO45 and IO46, which connect to
@@ -9,16 +9,23 @@ This tool takes the hold
 answers with one line "PRB:<TEST> key=value ..."; all of them go into the result file (--out, JSON).
 
 Sequences:
-  stream   1b: open, 10^9 random pulses counted at every pause, width histograms (three pads, random
-           and seam pattern), lead measurement, renderer stalls 1/3/10/300 ms and interrupts-off stalls,
-           stop/start/reset cycles, the counted run again under load, close.
+  stream   1b: open, 10^9 random pulses counted at every pause, width histograms (three pads random,
+           then the seam pattern and the dense one at 500 kpps, where every low is 1.0 us and one
+           repeated or dropped sample shows), lead measurement, renderer stalls 1/3/10/300 ms and
+           interrupts-off stalls, stop/start/reset cycles, the counted run again under load, close.
+           In every result line dma= is the raw event word of the DMA and udf= its two FIFO-underflow
+           bits; only udf counts against a test.
   eof      1b with the end-of-frame flag on every data block (firmware option 1): lead and a short run.
            Whether the stream runs at all with that flag is one of the things this measures.
   gate     1c: every latch option (immediate, TEZ, TEP, TEA, TEB) x transition type (release, forced
            high, high then release), slow and at full speed.
   panic, hang, reset
            1b step 4: the board is brought down on purpose while the stream runs and restarts.
-           Never part of another sequence; each needs --reboot-ok.
+           Never part of another sequence; each needs --reboot-ok. Passes only on a measurement:
+           the pad counters read in the panic handler (panic, hang) and again at the next boot
+           (all three; a plain restart has no other reading), nothing counted past what was linked,
+           nothing still counting, and the three pads released by that boot (rel=1 en_now=0).
+           A record with judged=0 is reported as recorded, not judged, and does not pass.
 
 
 Drive-facing sequences. They move arms, need --motion-ok (the owner at the bench, the arms at the
@@ -34,7 +41,10 @@ reference) and are never mixed with the sequences above in one run:
   burst    1d: COM:BURST OPEN, axis-0 reference, arm, then --burst-runs runs of
            COM:BURST n reps period_ms sym [alt]: n pulses at 500 kHz on STEP0, counted on the pad,
            booked only if exactly n, each followed by the way back on the engine. The run ends
-           disarmed with done == reps, or in a fault with the count (BURST:FAULT).
+           disarmed with done == reps, or in a fault with the count (BURST:FAULT). The board takes
+           several of its 5 ms ticks per burst, so a short period_ms is not the period it runs at:
+           the tool waits as long as bursts keep being counted (no burst for period_ms + 5 s ends
+           the run) and reports the period it saw (period_ms_measured, host clock, 50 ms polls).
 
 --quick shortens every test (a smoke run of the tool chain, not the acceptance run).
 Exit status: 0 every test ok, 1 a test not ok, 2 the run could not be made.
@@ -46,7 +56,7 @@ import sys
 import time
 
 TOOL_VERSION = 1
-MIN_BUILD = (11, 4)
+MIN_BUILD = (11, 6)                  # WIDTH mode 2, dma=/udf=, the verdict of LAST?
 MIN_BUILD_MOTION = (11, 5)           # COM:WIDTH, COM:BURST
 MOTION = ("width", "burst")
 STROKE = 1389                        # 2 deg at 694.4445 pulses/deg
@@ -180,6 +190,7 @@ def sequence_stream(quick, load):
     for pad in (0, 1, 2):
         steps.append((f"COM:PRB STREAM WIDTH 0 {pad} {11 + pad} {width_ms}", width_ms / 1000 + 30))
     steps.append((f"COM:PRB STREAM WIDTH 1 0 1 {width_ms}", width_ms / 1000 + 30))
+    steps.append((f"COM:PRB STREAM WIDTH 2 0 1 {width_ms}", width_ms / 1000 + 30))
     steps.append((f"COM:PRB STREAM LEAD {reps}", reps * 16 * 0.25 + 30))
     steps += [(f"COM:PRB STREAM STALL {ms} 0", ms / 1000 + 30) for ms in STALLS_MS]
     steps += [(f"COM:PRB STREAM STALL {ms} 1", 30) for ms in (1, 3, 10, 100)]
@@ -333,8 +344,17 @@ class Runner:
                 line = self.link.ask("COM:PRB LAST?", ("PRB:LAST",), 2.0)
                 step["line"], step["result"] = line, fields(line)
                 step["test"] = "LAST"
-                # A plain restart does not pass the panic handler: only what the boot found is recorded.
-                step["ok"] = step["result"].get("fresh") == "1" and (kind == "reset" or step["result"].get("ok") == "1")
+                # The verdict is the firmware's (judge_down, R14ProbeModel.h), for all three kinds.
+                # A record of this restart is not a measurement by itself: judged=1 says the pad
+                # counters were read (in the panic handler, or at the boot for a plain restart).
+                r = step["result"]
+                step["judged"] = r.get("judged") == "1"
+                step["pads_released"] = r.get("rel") == "1" and r.get("en_now") == "0"
+                step["ok"] = r.get("fresh") == "1" and r.get("ok") == "1" and step["judged"] and step["pads_released"]
+                if r.get("fresh") == "1" and not step["judged"]:
+                    step["note"] = "recorded, not judged: the pad counters were not readable for this restart"
+                elif r.get("fresh") == "1" and not step["pads_released"]:
+                    step["note"] = f"the probe pads were not released at the boot (rel={r.get('rel')} en_now={r.get('en_now')})"
                 step["after"] = self.status()
                 return step
             except (ProbeError, OSError) as error:
@@ -623,15 +643,25 @@ class Mover:
                 self.arm()
                 step["command"] = f"COM:BURST {self.token} {self.arm_id} {n} {reps} {period_ms} {sym}" + (" 1" if alt else "")
                 self.request(step["command"], 18)
-                end = self.link.clock() + reps * period_ms / 1000.0 * 1.5 + 5.0
+                # The board paces the bursts by its commissioning tick (several ticks of 5 ms each),
+                # not by period_ms alone: the wait follows the count, it is not a budget.
+                quiet = period_ms / 1000.0 + 5.0
+                t0 = moved = self.link.clock()
+                seen = 0
                 while True:
                     self.keep()
                     b = self.burst_status()
                     if b["state"] != BURST_RUN:
                         break
-                    if self.link.clock() >= end:
-                        raise ProbeError("burst run did not end")
+                    now = self.link.clock()
+                    if int(b["done"]) != seen:
+                        seen, moved = int(b["done"]), now
+                    if now - moved >= quiet:
+                        raise ProbeError(f"burst run did not end: no burst for {quiet:.1f} s at done={seen} of {reps}")
                     self.link.sleep(0.05)
+                step["run_s"] = round(self.link.clock() - t0, 3)
+                if int(b["done"]) > 0:
+                    step["period_ms_measured"] = round(step["run_s"] * 1000.0 / int(b["done"]), 2)
                 step["result"] = b
                 step["line"] = "BURST:" + " ".join(f"{k}={v}" for k, v in b.items())
                 faults = [e for e in self.link.events[mark:] if e.startswith("BURST:FAULT")]

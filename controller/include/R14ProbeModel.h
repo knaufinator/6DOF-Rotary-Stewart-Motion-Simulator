@@ -7,6 +7,7 @@
 //   1c  the three-state gate of an up-down MCPWM waveform: expected pulse counts.
 // Integer only (the firmware is built with -ffast-math).
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
@@ -116,7 +117,30 @@ struct WidthHist {
     }
     static int lowest(const uint32_t* h){for(int i=0;i<kBins;++i)if(h[i])return i;return -1;}
     static int highest(const uint32_t* h){for(int i=kBins;i--;)if(h[i])return i;return -1;}
+    // Readings in the bins first..last.
+    static uint32_t between(const uint32_t* h,int first,int last){uint32_t n=0;for(int i=first;i<=last && i<kBins;++i)n+=h[i];return n;}
 };
+// The widths a pattern may show (COM:PRB STREAM WIDTH <mode>), in samples; bin 65 is every
+// width past 64 samples (the idle block, the long lows and the 50 us high of the seam pattern).
+//   0 RANDOM  highs 2 only; lows 2 or more. A low is 2..6 inside a block and longer across a
+//             seam, so one repeated all-low sample is not seen here.
+//   1 SEAM    highs 2 or long; lows 2 (the one across the seam, which must have been read)
+//             or long. A sample repeated in that low reads 3.
+//   2 DENSE   highs 2 only; lows 2 (also across every seam) or long (the stream was in its
+//             idle block). Any sample repeated or dropped reads 1 or 3.
+constexpr int kWidthRandom=0,kWidthSeam=1,kWidthDense=2;
+inline bool width_ok(int mode,const WidthHist& h) {
+    if(!h.n || h.off || h.shorts)return false;
+    if(WidthHist::lowest(h.high)!=2 || WidthHist::lowest(h.low)!=2)return false;
+    if(WidthHist::between(h.high,3,kBins-2))return false;
+    if(mode!=kWidthSeam && h.high[kBins-1])return false;
+    if(mode==kWidthRandom)return true;
+    return !WidthHist::between(h.low,3,kBins-2);
+}
+// The GDMA transmit event bits that mean the FIFO ran empty (gdma_ll.h: L1 and L3 FIFO
+// underflow). The other bits (done, end of frame, total end of frame) are set in normal use.
+constexpr uint32_t kDmaUdf=(1u<<5)|(1u<<7);
+inline uint32_t udf_bits(uint32_t dma_events){return dma_events&kDmaUdf;}
 
 // The descriptor chain. Slot s is the 500 us from origin+500*s; whatever plays, a data block
 // or the idle block, takes one slot. Two idle descriptors (both on the one all-low block)
@@ -318,9 +342,9 @@ inline bool parse(const char* text,Command& c) {
             if(*p && !arg(p,c.a[3],1,7))return false;
             if(!(c.a[3]&1))return false;      // pad 0 carries the pulse target
         } else if(word(p,"WIDTH")) {
-            // WIDTH <mode 0 random|1 seam> <pad 0..2> <seed> <ms>
+            // WIDTH <mode 0 random|1 seam|2 dense> <pad 0..2> <seed> <ms>
             v=V_WIDTH;
-            if(!arg(p,c.a[0],0,1) || !arg(p,c.a[1],0,kPads-1) || !arg(p,c.a[2],1,UINT32_MAX) || !arg(p,c.a[3],10,3600000))return false;
+            if(!arg(p,c.a[0],0,kWidthDense) || !arg(p,c.a[1],0,kPads-1) || !arg(p,c.a[2],1,UINT32_MAX) || !arg(p,c.a[3],10,3600000))return false;
         } else if(word(p,"LEAD")) {
             // LEAD <reps>
             v=V_LEAD;if(!arg(p,c.a[0],1,10000))return false;
@@ -357,5 +381,65 @@ inline Refusal admit(Verb v,bool hold,bool open,bool busy) {
 }
 inline const char* refusal_text(Refusal r) {
     return r==R_NO_HOLD?"no hold (COM:PRB ENTER)":r==R_BUSY?"test running":r==R_NOT_OPEN?"stream not open":r==R_OPEN?"stream open":"";
+}
+// The start of a test (console task) and COM:PRB EXIT (poll task) exclude each other: both
+// claim `busy` first, and the start looks at the hold again once it has the claim. A test
+// therefore never starts on a hold that is being given back, and the hold is never given
+// back under a test that has the claim.
+inline Refusal claim_start(std::atomic<bool>& busy,const std::atomic<bool>& hold) {
+    bool idle=false;
+    if(!busy.compare_exchange_strong(idle,true))return R_BUSY;
+    if(!hold.load()){busy.store(false);return R_NO_HOLD;}
+    return R_OK;
+}
+// open is read by the caller's function only with the claim taken (it changes only inside a
+// test). True: the hold is given back.
+template<class Open> inline bool claim_release(std::atomic<bool>& busy,std::atomic<bool>& hold,Open open) {
+    bool idle=false;
+    if(!hold.load() || !busy.compare_exchange_strong(idle,true))return false;
+    const bool ok=hold.load() && !open();
+    if(ok)hold.store(false);
+    busy.store(false);
+    return ok;
+}
+
+// What a PANIC / HANG / RESET test leaves behind (kept where a restart leaves it) and how it
+// is judged. Counter values are raw readings of the four hardware counters (they return to
+// zero at kCountLimit); hw[i] is the hardware counter of pad 0, pad 1 and filtered pad 0.
+//   at_fire  at the moment of the test, with fire[i] counted and linked[] rendered and linked
+//   p1, p2   in the panic handler and 12 ms later (panic and hang only: hooked)
+//   b1, b2   at the next boot before anything else, and 12 ms later
+// boot_clk bit 0: the counters were still clocked at that boot (a restart of the CPUs keeps
+// the peripheral clocks; any other reset stops them and the boot readings mean nothing).
+constexpr int kCountLimit=32767;
+struct Last {
+    uint32_t magic,stage,kind,hooked;       // stage 1 armed, 2 read at the boot after, 3 older
+    uint32_t hw[3];uint32_t linked[2],fire[3],at_fire[4],p1[4],p2[4],b1[4],b2[4];
+    uint32_t boot_lcd,boot_sel[3],boot_enable,boot_levels,boot_clk,released;
+};
+struct DownVerdict {
+    long out1[3],out2[3],boot[3];   // counted since the test: handler, handler + 12 ms, next boot
+    long extra[3],extra_boot[3];    // against what was linked and not yet out: above 0 is a pulse too many
+    bool counted_boot,moving,judged,ok;
+};
+// Panic and hang: the handler readings must show nothing extra, and so must the boot
+// readings when they are valid. Reset passes no handler: judged by the boot readings alone,
+// and not judged (ok=0) without them. Counters still moving at the boot fail either way.
+inline DownVerdict judge_down(const Last& l,bool reset) {
+    DownVerdict v{};
+    v.counted_boot=(l.boot_clk&1u)!=0;
+    for(int i=0;i<3;++i) {
+        const uint32_t hw=l.hw[i]&3u;
+        const auto since=[&](uint32_t raw){return long((raw%uint32_t(kCountLimit)+uint32_t(kCountLimit)-l.at_fire[hw]%uint32_t(kCountLimit))%uint32_t(kCountLimit));};
+        const long pending=long(l.linked[i==1?1:0]-l.fire[i]);
+        v.out1[i]=since(l.p1[hw]);v.out2[i]=since(l.p2[hw]);v.boot[i]=since(l.b2[hw]);
+        v.extra[i]=v.out2[i]-pending;v.extra_boot[i]=v.boot[i]-pending;
+        if(l.b1[hw]!=l.b2[hw])v.moving=true;
+    }
+    const bool handler=l.hooked && v.extra[0]<=0 && v.extra[1]<=0 && v.extra[2]<=0;
+    const bool boot=v.counted_boot && !v.moving && v.extra_boot[0]<=0 && v.extra_boot[1]<=0 && v.extra_boot[2]<=0;
+    v.judged=reset?v.counted_boot:(l.hooked!=0);
+    v.ok=reset?boot:(handler && (!v.counted_boot || boot));
+    return v;
 }
 }

@@ -6,11 +6,15 @@
 // closed and no test running, so the pads and peripherals are back as they were.
 // Grammar, parsing and refusals: R14ProbeModel.h (the PC tests run the same code).
 #pragma once
+#include <atomic>
 // text: what follows "COM:PRB" (not ENTER or EXIT: those are requests of the poll task).
 // Always answers with one line.
-void r14_probe_command(const char* text,bool hold);
-// No test running and the stream closed: the hold may be given back.
-bool r14_probe_idle();
+// held: the hold (COM:PRB ENTER granted). A test starts only with the hold standing at the
+// moment it claims the probe (r14probe::claim_start).
+void r14_probe_command(const char* text,const std::atomic<bool>& held);
+// COM:PRB EXIT: gives the hold back if it stands, no test is running or starting and the
+// stream is closed (r14probe::claim_release). True: given back.
+bool r14_probe_release(std::atomic<bool>& held);
 // A running test ends at its next check; an open stream stays in its idle block (pads low).
 void r14_probe_abort();
 // From the panic handler, before anything is printed: the pad counters of a deliberate

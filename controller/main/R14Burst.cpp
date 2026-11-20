@@ -38,8 +38,11 @@ bool r14_burst_open() {
     cfg.mem_block_symbols=48;cfg.trans_queue_depth=1;
     cfg.flags.io_loop_back=1;   // the pad counter reads this pad: its input stays on
     // The driver warns that the pad is in use (it is: the engine's); that is the point here.
+    // Only for this one call: the level of the tag is put back right after it.
+    const esp_log_level_t rmt_level=esp_log_level_get("rmt");
     esp_log_level_set("rmt",ESP_LOG_ERROR);
     const esp_err_t made=rmt_new_tx_channel(&cfg,&channel);
+    esp_log_level_set("rmt",rmt_level);
     // Making the channel connects the pad to it. Back to the engine before anything else.
     to_engine();
     if(made!=ESP_OK){channel=nullptr;return false;}

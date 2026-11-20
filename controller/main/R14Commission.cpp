@@ -545,8 +545,8 @@ void r14_commission_tick() {
             if(accepted){halt();probe_hold.store(true);}
         } else if(r.kind==15) {
             // COM:PRB EXIT: only with the stream closed and no test running.
-            accepted=probe_hold.load() && r14_probe_idle();
-            if(accepted)probe_hold.store(false);
+            // The release and the start of a test exclude each other (r14probe::claim_release).
+            accepted=r14_probe_release(probe_hold);
         } else if(probe_hold.load()) {
             // Refused: the probes own the board until COM:PRB EXIT.
         } else if(r.kind==1) {
@@ -807,7 +807,7 @@ bool r14_commission_command(const char* command,int source) {
         Request c;
         if(!std::strcmp(command+7," ENTER"))c.kind=14;
         else if(!std::strcmp(command+7," EXIT"))c.kind=15;
-        else {r14_probe_command(command+7,probe_hold.load());return true;}
+        else {r14_probe_command(command+7,probe_hold);return true;}
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

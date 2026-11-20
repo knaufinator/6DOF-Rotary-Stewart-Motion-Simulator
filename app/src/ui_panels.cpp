@@ -4,6 +4,8 @@
 #include "udp_transport.h"
 #include "platform_viz.h"
 #include "test_harness_panel.h"
+#include "test_sequence_panel.h"
+#include "test_sequence_driver.h"
 #include "cJSON.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -312,11 +314,44 @@ static std::map<int, DynStaging> s_dyn_staging;
 // state: selecting a tab or camera must never imply starting motion.
 static const char* UI_LAYOUTS[] = {"overview", "entity", "geometry", "dynamics", "data", "console", "comparison"};
 static const char* UI_ENTITY_TABS[] = {"Overview", "Dynamics", "Settings", "Platform", "Test Harness", "I/O"};
-static const char* UI_PLATFORM_TABS[] = {"Geometry", "Drive Train", "Actuator Layout", "Measure"};
+static const char* UI_PLATFORM_TABS[] = {"Geometry", "Drive Train", "Actuator Layout", "Measure", "Commissioning"};
 static const char* UI_DATA_TABS[] = {"Recording", "Snapshot", "Time-Series", "Spectrogram"};
-static const char* UI_PANEL_NAMES[] = {"input", "console", "data", "dynamics", "harness", "entities"};
+static const char* UI_PANEL_NAMES[] = {"input", "console", "data", "dynamics", "harness", "entities", "testseq"};
 static const char* UI_MEASURE_STEPS[] = {"Base Radius (RD)", "Platform Radius (PD)", "Servo Arm Length (L1)", "Connecting Rod Length (L2)", "Home Height", "Base Pair Angle (Theta R)", "Platform Pair Angle (Theta P)"};
 static std::map<int, int> s_ui_measure_steps;
+
+// Test Sequences panel (test_sequence_panel.h)
+static std::map<int, int> s_ui_commissioning_steps;
+
+static bool TestSeqPortHeldByEntity(const std::string& port) {
+    for (const Entity& e : g_app.entities)
+        if (e.serial && e.serial->isOpen() && !_stricmp(e.hil_port, port.c_str())) return true;
+    return false;
+}
+
+// The machine the panel checks against: this entity's geometry and 100 % ranges.
+static tseq::PanelHost TestSeqHost(const Entity* e) {
+    tseq::PanelHost host;
+    host.driver = g_app.testseq_driver.get();
+    host.machine = tseq::defaultMachine();
+    if (e) {
+        host.machine.geometry = e->config.geometry;
+        host.machine.axis_scales = e->config.axis_scales;
+        host.entity_name = e->name;
+        host.entity_id = e->id;
+    }
+    host.port_in_use = TestSeqPortHeldByEntity;
+    host.real_ports_allowed = !IsDocumentationMode();
+    const int id = e ? e->id : -1;
+    host.log = [id](const std::string& text) { g_app.log(id, "testseq", "%s", text.c_str()); };
+    return host;
+}
+
+// The window uses the first HIL entity, else the first entity, else the default machine.
+static const Entity* TestSeqWindowEntity() {
+    for (const Entity& e : g_app.entities) if (e.type == EntityType::HIL) return &e;
+    return g_app.entities.empty() ? nullptr : &g_app.entities.front();
+}
 static std::map<int, std::string> s_ui_entity_tabs, s_ui_platform_tabs;
 static std::map<int, std::string> s_ui_pending_entity_tabs, s_ui_pending_platform_tabs;
 static std::string s_ui_data_tab = "Recording", s_ui_pending_data_tab;
@@ -379,6 +414,7 @@ cJSON* UIAutomationState() {
     cJSON_AddBoolToObject(panels, "data", s_show_data_streams);
     cJSON_AddBoolToObject(panels, "dynamics", s_show_dynamics);
     cJSON_AddBoolToObject(panels, "harness", GetTestHarnessState().show_panel);
+    cJSON_AddBoolToObject(panels, "testseq", tseq::panelWindowOpen());
     cJSON* ents = cJSON_AddArrayToObject(r, "entities");
     for (const auto& e : g_app.entities) {
         cJSON* ej = cJSON_CreateObject();
@@ -390,6 +426,8 @@ cJSON* UIAutomationState() {
         cJSON_AddStringToObject(ej, "platform_tab", platform == s_ui_platform_tabs.end() ? "Geometry" : platform->second.c_str());
         auto step = s_ui_measure_steps.find(e.id);
         cJSON_AddNumberToObject(ej, "measure_step", step == s_ui_measure_steps.end() ? 0 : step->second);
+        auto cstep = s_ui_commissioning_steps.find(e.id);
+        cJSON_AddNumberToObject(ej, "commissioning_step", cstep == s_ui_commissioning_steps.end() ? 0 : cstep->second);
         cJSON* cam = cJSON_AddObjectToObject(ej, "camera");
         cJSON_AddNumberToObject(cam, "azimuth", e.viz_cam.azimuth);
         cJSON_AddNumberToObject(cam, "elevation", e.viz_cam.elevation);
@@ -403,8 +441,12 @@ cJSON* UIAutomationState() {
         for (int i = 0; i < n; ++i) cJSON_AddItemToArray(arr, cJSON_CreateString(values[i]));
     };
     names("layouts", UI_LAYOUTS, 7); names("entity_tabs", UI_ENTITY_TABS, 6);
-    names("platform_tabs", UI_PLATFORM_TABS, 4); names("data_tabs", UI_DATA_TABS, 4);
-    names("panels", UI_PANEL_NAMES, 6);
+    names("platform_tabs", UI_PLATFORM_TABS, 5); names("data_tabs", UI_DATA_TABS, 4);
+    names("panels", UI_PANEL_NAMES, 7);
+    {
+        cJSON* arr = cJSON_AddArrayToObject(supported, "commissioning_steps");
+        for (int i = 0; i < tseq::kWizardSteps; ++i) cJSON_AddItemToArray(arr, cJSON_CreateString(tseq::wizardStepName(i)));
+    }
     names("measure_steps", UI_MEASURE_STEPS, 7);
     cJSON* actions = cJSON_AddArrayToObject(supported, "actions");
     cJSON_AddItemToArray(actions, cJSON_CreateString("dynamics_reload"));
@@ -431,6 +473,7 @@ cJSON* UIAutomationState() {
         window("console", "Console"); window("data", "Data Streams");
         window("dynamics", "Dynamics###dynamics_global"); window("harness", "Test Harness");
         window("input", "##InputStrip"); window("input", "##InputStripBar");
+        window("testseq", "Test Sequences###testseq");
         for (const auto& e : g_app.entities) {
             std::string key = "entity:" + std::to_string(e.id);
             window(key.c_str(), UIEntityWindowName(e).c_str());
@@ -447,7 +490,7 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
     error.clear();
     auto fail = [&](const std::string& message) -> cJSON* { error = message; return nullptr; };
     if (!cJSON_IsObject(args)) return fail("ui_set args must be an object");
-    const char* fields[] = {"layout", "entity", "entity_tab", "platform_tab", "measure_step", "dynamics_reload", "data_tab", "panels", "camera", "scroll", "input_expanded", "input_height"};
+    const char* fields[] = {"layout", "entity", "entity_tab", "platform_tab", "measure_step", "commissioning_step", "dynamics_reload", "data_tab", "panels", "camera", "scroll", "input_expanded", "input_height"};
     for (const cJSON* v = args->child; v; v = v->next)
         if (!v->string || !UINameKnown(v->string, fields)) return fail(std::string("unknown ui_set field: ") + (v->string ? v->string : ""));
     auto get = [&](const char* name) { return cJSON_GetObjectItemCaseSensitive(args, name); };
@@ -468,8 +511,8 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
         error = std::string("unknown ") + key + ": " + v->valuestring; return false;
     };
     if (!named("layout", UI_LAYOUTS, 7) || !named("entity_tab", UI_ENTITY_TABS, 6) ||
-        !named("platform_tab", UI_PLATFORM_TABS, 4) || !named("data_tab", UI_DATA_TABS, 4)) return nullptr;
-    if ((get("layout") || get("entity_tab") || get("platform_tab") || get("measure_step") || get("dynamics_reload") || get("camera")) && !selected)
+        !named("platform_tab", UI_PLATFORM_TABS, 5) || !named("data_tab", UI_DATA_TABS, 4)) return nullptr;
+    if ((get("layout") || get("entity_tab") || get("platform_tab") || get("measure_step") || get("commissioning_step") || get("dynamics_reload") || get("camera")) && !selected)
         return fail("this presentation request requires an entity");
     std::string layout = get("layout") ? get("layout")->valuestring : "";
     if (layout == "comparison" && g_app.entities.size() < 2) return fail("comparison layout requires at least two entities");
@@ -483,6 +526,17 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
         if ((get("entity_tab") && strcmp(get("entity_tab")->valuestring, "Platform")) ||
             (get("platform_tab") && strcmp(get("platform_tab")->valuestring, "Measure")))
             return fail("measure_step requires Platform / Measure tabs");
+    }
+    if (get("platform_tab") && !strcmp(get("platform_tab")->valuestring, "Commissioning") && selected->type != EntityType::HIL)
+        return fail("Commissioning platform tab requires a HIL entity");
+    if (const cJSON* v = get("commissioning_step")) {
+        if (!cJSON_IsNumber(v) || !std::isfinite(v->valuedouble) || v->valuedouble != std::floor(v->valuedouble) || v->valuedouble < 0 || v->valuedouble > tseq::kWizardSteps - 1)
+            return fail("commissioning_step must be an integer in 0..5");
+        if (selected->type != EntityType::HIL) return fail("commissioning_step requires a HIL entity");
+        if (get("measure_step")) return fail("commissioning_step and measure_step are different tabs");
+        if ((get("entity_tab") && strcmp(get("entity_tab")->valuestring, "Platform")) ||
+            (get("platform_tab") && strcmp(get("platform_tab")->valuestring, "Commissioning")))
+            return fail("commissioning_step requires Platform / Commissioning tabs");
     }
     if (get("dynamics_reload") && !cJSON_IsTrue(get("dynamics_reload")))
         return fail("dynamics_reload is an explicit true action (discard staged edits and reload live values)");
@@ -512,11 +566,16 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
     }
     if (const cJSON* p = get("scroll")) {
         if (!cJSON_IsObject(p)) return fail("scroll must be an object");
-        const char* keys[] = {"entity", "dynamics", "data", "console"};
+        const char* keys[] = {"entity", "dynamics", "data", "console", "testseq"};
         for (const cJSON* v = p->child; v; v = v->next) {
             if (!v->string || !UINameKnown(v->string, keys)) return fail("unknown scroll panel");
             if (!cJSON_IsNumber(v) || !std::isfinite(v->valuedouble) || v->valuedouble < 0 || v->valuedouble > 100000) return fail("scroll offsets must be finite pixels in 0..100000");
             if (!strcmp(v->string, "entity") && !selected) return fail("entity scroll requires an entity");
+            if (!strcmp(v->string, "testseq")) {
+                const cJSON* pn = get("panels");
+                const cJSON* on = pn ? cJSON_GetObjectItemCaseSensitive(pn, "testseq") : nullptr;
+                if (on ? !cJSON_IsTrue(on) : !tseq::panelWindowOpen()) return fail("testseq scroll requires the testseq panel to be shown");
+            }
             scroll[v->string] = (float)v->valuedouble;
         }
     }
@@ -536,6 +595,7 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
         s_show_data_streams = layout == "data" || layout == "overview" || layout == "comparison";
         s_show_dynamics = layout == "dynamics" || layout == "overview";
         GetTestHarnessState().show_panel = false;
+        tseq::panelWindowOpen() = false;
         for (auto& e : g_app.entities) e.show_card = layout == "comparison" || e.id == entity;
         s_ui_pending_entity_tabs[entity] = layout == "geometry" ? "Platform" : "Overview";
         if (layout == "geometry") s_ui_pending_platform_tabs[entity] = "Geometry";
@@ -546,6 +606,7 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
         if (p.first == "data") s_show_data_streams = p.second;
         if (p.first == "dynamics") s_show_dynamics = p.second;
         if (p.first == "harness") GetTestHarnessState().show_panel = p.second;
+        if (p.first == "testseq") tseq::panelWindowOpen() = p.second;
         if (p.first == "entities") for (auto& e : g_app.entities) e.show_card = p.second;
     }
     if (get("entity_tab")) { selected->show_card = true; s_ui_pending_entity_tabs[entity] = get("entity_tab")->valuestring; }
@@ -557,6 +618,11 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
         selected->show_card = true; s_ui_pending_entity_tabs[entity] = "Platform";
         s_ui_pending_platform_tabs[entity] = "Measure";
         s_ui_measure_steps[entity] = get("measure_step")->valueint;
+    }
+    if (get("commissioning_step")) {
+        selected->show_card = true; s_ui_pending_entity_tabs[entity] = "Platform";
+        s_ui_pending_platform_tabs[entity] = "Commissioning";
+        s_ui_commissioning_steps[entity] = get("commissioning_step")->valueint;
     }
     // Explicit equivalent of Revert: never do this as a side effect of a layout
     // change, because a normal interactive session may contain unsaved staging.
@@ -669,6 +735,7 @@ static void DrawMainMenuBar() {
             ImGui::MenuItem("Data Streams", nullptr, &s_show_data_streams);
             ImGui::MenuItem("Dynamics",     nullptr, &s_show_dynamics);
             ImGui::MenuItem("Test Harness", nullptr, &GetTestHarnessState().show_panel);
+            ImGui::MenuItem("Test Sequences", nullptr, &tseq::panelWindowOpen());
             ImGui::Separator();
             // Per-entity windows
             for (auto& e : g_app.entities) {
@@ -690,6 +757,7 @@ static void DrawMainMenuBar() {
             if (ImGui::MenuItem("Show All Panels")) {
                 s_show_input = s_show_console = s_show_data_streams = s_show_dynamics = true;
                 GetTestHarnessState().show_panel = true;
+                tseq::panelWindowOpen() = true;
                 for (auto& e : g_app.entities) {
                     e.show_card = true;
                 }
@@ -1895,6 +1963,10 @@ static void DrawEntityCard(Entity& e) {
                             snprintf(info1, sizeof(info1), "fw %s  proto %d  %s", dp.fw_version, dp.proto_ver, dp.platform_id);
                         else
                             snprintf(info1, sizeof(info1), "fw %s  proto %d", dp.fw_version, dp.proto_ver);
+                        if(e.hil_fixture_warning) {
+                            size_t used=strlen(info1);
+                            snprintf(info1+used,sizeof(info1)-used,"  WARNING: fixture incomplete");
+                        }
                         ImVec2 ts1 = ImGui::CalcTextSize(info1);
                         ImVec2 tp1(p.x + avail.x - ts1.x - 6.0f, overlay_y);
                         dl->AddRectFilled(ImVec2(tp1.x - 3, tp1.y - 1), ImVec2(tp1.x + ts1.x + 3, tp1.y + ts1.y + 1),
@@ -2966,6 +3038,13 @@ static void DrawPlatformSetupContent(Entity& e) {
                 ImGui::EndTabItem();
             }
 
+            // Commissioning: test sequences on the real board or the simulated one.
+            if (e.type == EntityType::HIL &&
+                UIBeginTab("Commissioning", s_ui_platform_tabs[e.id], s_ui_pending_platform_tabs[e.id])) {
+                tseq::drawCommissioningTab(TestSeqHost(&e), s_ui_commissioning_steps[e.id]);
+                ImGui::EndTabItem();
+            }
+
             ImGui::EndTabBar();
         }
     }
@@ -3225,6 +3304,17 @@ static void DrawEntitySettingsContent(Entity& e) {
                             "Must match the ESP32 firmware's expected bit depth (8-18).");
                     }
 
+                    ImGui::BeginDisabled(e.serial && e.serial->isOpen());
+                    if(ImGui::Checkbox("Block missing Hall sensors", &e.hil_block_missing_hall)) g_app.settings_dirty=true;
+                    if(ImGui::Checkbox("Block missing E-stop", &e.hil_block_missing_estop)) g_app.settings_dirty=true;
+                    ImGui::EndDisabled();
+                    ImGui::TextWrapped("Unchecked means warn only. Reconnect to apply. Hardware interlocks remain active.");
+                    if(e.hil_device_params.fixture_received) {
+                        const auto& f=e.hil_device_params;
+                        ImGui::Text("Declared Hall mask: 0x%02x; E-stop fitted: %s",f.hall_mask,f.estop_present?"yes":"no");
+                        ImGui::Text("Hardware E-stop: %d; all-torque gate: %d; motion lock: %d",f.hw_estop,f.hw_all_torque,f.motion_locked);
+                    }
+                    if(e.hil_fixture_warning) ImGui::TextColored(ImVec4(1,0.65f,0.1f,1),"WARNING: Hall sensors or E-stop declared missing");
                     ImGui::Checkbox("Auto-reconnect##dc", &e.hil_auto_connect);
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip("Automatically connect on startup and\n"
@@ -3235,7 +3325,13 @@ static void DrawEntitySettingsContent(Entity& e) {
                     ImGui::Spacing();
                     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.55f, 0.35f, 1.0f));
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 0.7f, 0.45f, 1.0f));
-                    if (ImGui::Button("Connect", ImVec2(-1, 28))) {
+                    // One owner per port: not while the Test Sequences link holds it or
+                    // keeps it reserved (recovery or home confirmation pending there).
+                    const bool held_by_testseq = g_app.testseq_driver && g_app.testseq_driver->reservesPort(e.hil_port);
+                    ImGui::BeginDisabled(held_by_testseq);
+                    const bool connect_clicked = ImGui::Button("Connect", ImVec2(-1, 28));
+                    ImGui::EndDisabled();
+                    if (connect_clicked && !held_by_testseq) {
                         auto sp = std::make_shared<SerialPort>();
                         if (sp->open(e.hil_port, e.hil_baud)) {
                             sp->setCobsMode(true);
@@ -3319,9 +3415,11 @@ static void DrawEntitySettingsContent(Entity& e) {
                     int step = 0;
                     if (phase == HandshakePhase::WaitFingerprint) step = 0;
                     else if (phase == HandshakePhase::WaitConfig) step = 1;
-                    else if (phase == HandshakePhase::WaitBits) step = 2;
-                    else if (phase == HandshakePhase::Validating) step = 3;
-                    float progress = (float)(step + 1) / 4.0f;
+                    else if (phase == HandshakePhase::WaitFixture) step = 2;
+                    else if (phase == HandshakePhase::WaitBits) step = 3;
+                    else if (phase == HandshakePhase::WaitBitsConfirm) step = 4;
+                    else if (phase == HandshakePhase::Validating) step = 5;
+                    float progress = (float)(step + 1) / 6.0f;
                     ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.95f, 0.75f, 0.2f, 0.9f));
                     ImGui::ProgressBar(progress, ImVec2(-1, 14), e.hil_handshake_msg);
                     ImGui::PopStyleColor();
@@ -7286,6 +7384,8 @@ void PreFrameUI() {
 // ── Main Draw Function ──────────────────────────────────────────────
 
 void DrawUI() {
+    // Test Sequences: poll the link and handle Esc (hard stop) before anything draws.
+    tseq::panelFrame(g_app.testseq_driver.get(), [](const std::string& text) { g_app.log(-1, "testseq", "%s", text.c_str()); });
     DrawMainMenuBar();
     DrawToolbar();
     DrawInputStrip();
@@ -7346,6 +7446,19 @@ void DrawUI() {
     DrawDataStreamsPanel();
     DrawDynamicsPanel();
     DrawTestHarnessPanel();
+    tseq::drawTestSequencesWindow(TestSeqHost(TestSeqWindowEntity()), &tseq::panelWindowOpen());
+    {
+        // Automation scroll of the Test Sequences window (its content is taller than the window).
+        auto it = s_ui_pending_scroll.find("testseq");
+        if (it != s_ui_pending_scroll.end()) {
+            ImGuiWindow* w = ImGui::FindWindowByName("Test Sequences###testseq");
+            if (!tseq::panelWindowOpen()) s_ui_pending_scroll.erase(it);
+            else if (w && w->LastFrameActive == ImGui::GetFrameCount()) {
+                ImGui::SetScrollY(w, it->second);
+                s_ui_pending_scroll.erase(it);
+            }
+        }
+    }
 
     // Per-entity panels — float as undocked windows
     // Copy IDs first since DrawEntityCard can remove entities

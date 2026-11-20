@@ -1,0 +1,274 @@
+#pragma once
+#include <cstdint>
+namespace r14 {
+// Relative commissioning about an operator-declared reference. Never grants normal
+// motion or home. Two motion forms: one finite axis-0 count move per arm (MOVE), and
+// host-streamed targets for the referenced axis mask (TRACK), bounded in window and rate.
+// POSE is the IK test mode: the host streams a platform pose, the caller runs the filter
+// chain and IK, and only the referenced axis mask is driven (R14PoseStage.h).
+// A pose run ends gracefully: on host loss or COM:PARK the stage eases home (PARKING), and
+// a hard stop with torque and power still good keeps the counts and the reference (HELD).
+// FAULT always means the reference is dropped.
+class CommissionModel {
+public:
+    enum Phase { OFF, TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT, ARMED, MOVING, FAULT, TRACKING, PARKING, HELD };
+    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP };
+    struct Inputs {
+        bool healthy=false, torque=false, pulse=false;
+        int32_t position=0, target=0, pad_count=0; // axis 0
+        bool other_axes_zero=true; // every axis 1-5 outside the referenced mask is at 0/0
+        int32_t span=0;            // largest |position| or |target| over the masked axes
+        int32_t pad_error=0;       // axis-0 engine count outside two bracketing pad reads
+        // The parts of healthy, split so a stop can tell an E-stop from a lost supply.
+        bool io_ok=false;          // board I/O fresh, engine ready, pad counter readable
+        bool estop=false;          // E-stop input asserted
+        bool power_ok=false;       // field good, no field fault, 5 V in range
+        bool alarm=false;          // any drive alarm
+        bool parked=false;         // pose stage is PARKED: gains 0, every driven target 0
+        bool moved=false;          // any of six positions or targets differs from the latched stop counts
+        bool exact=false;          // all six stop-count uncertainties are 0
+    };
+    static constexpr int kMoveCap=350, kWindow=500;
+    // Streamed targets: 15 degrees at 694.4445 pulses/degree is 10417 pulses.
+    static constexpr int kTrackWindow=10500, kTrackRateMax=20000, kTrackPadTolerance=64;
+    static constexpr uint32_t kTrackIntervalMinMs=5, kTrackIntervalMaxMs=100;
+    static constexpr uint64_t kHeartbeatUs=250000, kStepIntervalUs=10000;
+    // A park must rest at the reference this long; its deadline is out + in/2 + this extra.
+    static constexpr uint64_t kParkSettleUs=50000, kParkExtraUs=2000000;
+    Phase phase=OFF;
+    bool referenced=false;
+    uint32_t token=0, arm_id=0;
+    int32_t goal=0, issued=0, track_goal=0;
+    uint8_t mask=1;
+    bool pose_mode=false;
+    const char* reason="BOOT_LOCKED";
+    bool away=false;        // the arms rest at latched stop counts, not at the reference
+    bool inexact=false;     // a stop since the reference left a count uncertainty; sticky
+    uint8_t park_kind=0;    // 1 host lost (a pose may rejoin), 2 COM:PARK (it may not)
+    uint64_t park_deadline=0, parked_since=0;
+    bool torque_seen=false; // torque readback was true at some time under this reference
+    uint32_t in_ms=3000, out_ms=3000; // the caller copies the pose-stage ramp times here
+
+    // The caller evaluates in.other_axes_zero against the requested mask, then zeroes
+    // axis 0, the pad counter and every masked axis. Also the way out of HELD by hand.
+    bool reference(uint32_t value, uint64_t now, const Inputs& in, uint32_t axes=1) {
+        if(active() || !value || !axes || axes>63 || !in.healthy || !in.other_axes_zero || in.pulse) return false;
+        token=value; referenced=true; phase=OFF; goal=issued=track_goal=0; mask=uint8_t(axes); pose_mode=false;
+        away=inexact=torque_seen=false; park_kind=0;
+        reason="MANUAL_RELATIVE_REFERENCE"; last_keep=now; return true;
+    }
+    bool arm(uint32_t value, uint64_t now, const Inputs& in) {
+        if(phase!=OFF || away || !referenced || value!=token || !in.healthy ||
+           !in.other_axes_zero || in.pulse || in.position!=issued || in.target!=issued ||
+           in.pad_count!=issued || in.position < -kWindow || in.position>kWindow) return false;
+        if(mask!=1 && (issued!=0 || in.span!=0)) return false;
+        ++arm_id; if(!arm_id) ++arm_id;
+        track_goal=0; pose_mode=false; inexact=false; park_kind=0;
+        phase=TORQUE_WAIT; entered=last_keep=now; reason="ARMING_ALL_SIX_TORQUE"; return true;
+    }
+    // Arm again from HELD at the held counts. The caller then clocks torque as for arm().
+    // The only motion allowed afterwards is a pose (exact counts only) or a park.
+    bool rearm(uint32_t value, uint64_t now, const Inputs& in) {
+        if(phase!=HELD || !referenced || value!=token || !in.healthy || !in.io_ok || !in.power_ok ||
+           in.alarm || in.estop || !in.torque || in.pulse || in.moved || !in.other_axes_zero) return false;
+        if((mask&1) && (int64_t(in.pad_count)-in.position>1 || int64_t(in.position)-in.pad_count>1)) return false;
+        ++arm_id; if(!arm_id) ++arm_id;
+        track_goal=0; pose_mode=false; park_kind=0; if(!in.exact) inexact=true;
+        phase=TORQUE_WAIT; entered=last_keep=now; reason="REARMING_AT_HELD_COUNTS"; return true;
+    }
+    bool keep(uint32_t value,uint32_t id,uint64_t now) {
+        if(!active() || value!=token || id!=arm_id) return false;
+        last_keep=now; return true;
+    }
+    bool move(uint32_t value,uint32_t id,int count,uint64_t now,const Inputs& in) {
+        if(phase!=ARMED || away || mask!=1 || value!=token || id!=arm_id || !count ||
+           count < -kMoveCap || count>kMoveCap || !in.healthy || !in.torque || !in.pulse ||
+           in.position!=issued || in.target!=issued || in.pad_count!=issued) return false;
+        const int64_t candidate=int64_t(issued)+count;
+        if(candidate < -kWindow || candidate>kWindow) return false;
+        goal=int32_t(candidate); direction=count>0?1:-1;
+        next_step=now; deadline=now+uint64_t(count>0?count:-count)*20000+1000000;
+        phase=MOVING; last_keep=now; reason="FINITE_MOVE"; return true;
+    }
+    // One host-streamed common target for the masked axes, relative to the reference.
+    // The caller interpolates to it over interval_ms. Each accepted target renews the lease.
+    bool track(uint32_t value,uint32_t id,int32_t count,uint32_t interval_ms,uint64_t now,const Inputs& in) {
+        if((phase!=ARMED && phase!=TRACKING) || away || value!=token || id!=arm_id ||
+           !in.healthy || !in.torque || !in.pulse || !in.other_axes_zero) return false;
+        if(interval_ms<kTrackIntervalMinMs || interval_ms>kTrackIntervalMaxMs ||
+           count < -kTrackWindow || count>kTrackWindow) return false;
+        // Tracking starts only from the untouched reference.
+        if(phase==ARMED && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        if(pose_mode) return false;
+        const int64_t step=int64_t(count)-track_goal, cap=int64_t(kTrackRateMax)*interval_ms/1000;
+        if(step>cap || step < -cap) return false;
+        track_goal=count; phase=TRACKING; last_keep=now; reason="TRACKING_HOST_TARGETS"; return true;
+    }
+    // One host-streamed platform pose for the IK test mode. The caller bounds the IK
+    // targets in window and rate and reports the largest one through pose_goal().
+    // During a host-lost park an accepted pose rejoins; during a commanded park it only
+    // renews the lease. The caller keeps the stage park flag equal to phase==PARKING.
+    bool pose(uint32_t value,uint32_t id,uint32_t interval_ms,uint64_t now,const Inputs& in) {
+        if((phase!=ARMED && phase!=TRACKING && phase!=PARKING) || value!=token || id!=arm_id ||
+           !in.healthy || !in.torque || !in.pulse || !in.other_axes_zero) return false;
+        if(interval_ms<kTrackIntervalMinMs || interval_ms>kTrackIntervalMaxMs) return false;
+        if(phase==PARKING) {
+            last_keep=now;
+            if(park_kind==1) {phase=TRACKING;park_kind=0;reason="TRACKING_POSE_IK";}
+            return true;
+        }
+        if(phase==TRACKING && !pose_mode) return false;
+        if(phase==ARMED && away) {
+            // From held counts the stage cross-fades; that needs the counts known exactly.
+            if(inexact || !in.exact || in.moved) return false;
+        } else if(phase==ARMED && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        pose_mode=true; phase=TRACKING; last_keep=now; reason="TRACKING_POSE_IK"; return true;
+    }
+    void pose_goal(int32_t count) {if((phase==TRACKING || phase==PARKING) && pose_mode) track_goal=count;}
+    // Clean stop: the stage eases home from any pose and later poses do not re-engage.
+    // From ARMED the caller starts the stage at the present counts with park set.
+    bool park(uint32_t value,uint32_t id,uint64_t now,const Inputs& in) {
+        if(value!=token || id!=arm_id) return false;
+        if(phase==PARKING) {park_kind=2;last_keep=now;reason="PARKING_ON_COMMAND";return true;}
+        if((phase!=ARMED && !(phase==TRACKING && pose_mode)) ||
+           !in.healthy || !in.torque || !in.pulse || !in.other_axes_zero) return false;
+        if(phase==ARMED && away && in.moved) return false;
+        if(phase==ARMED && !away && (issued!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        pose_mode=true; phase=PARKING; park_kind=2; park_deadline=now+park_budget(); parked_since=0;
+        last_keep=now; reason="PARKING_ON_COMMAND"; return true;
+    }
+    // Clean end that keeps the reference. A tracking run must be back at the reference.
+    // Armed at held counts it returns to HELD.
+    bool disarm(uint32_t value,uint32_t id,const Inputs& in) {
+        if((phase!=ARMED && phase!=TRACKING) || value!=token || id!=arm_id) return false;
+        if(phase==ARMED && away) {phase=HELD;reason="DISARMED_HELD";return true;}
+        if(phase==TRACKING && (track_goal!=0 || in.span!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0)) return false;
+        phase=OFF; track_goal=0; away=false; reason="DISARMED_REFERENCE_KEPT"; return true;
+    }
+    bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING;}
+    Action fault(const char* why) {
+        phase=FAULT;referenced=false;away=false;torque_seen=false;park_kind=0;reason=why;return STOP;
+    }
+    // Hard stop that keeps the counts and the reference. Granted only from a pose run, a
+    // park, or ARMED at the reference or at held counts, and only with I/O, torque and power
+    // good and no alarm; anything else is a fault. The caller latches the six stop counts.
+    Action hold(const char* why,const Inputs& in,const char* otherwise=nullptr) {
+        const bool soft=phase==PARKING || phase==HELD || (phase==TRACKING && pose_mode) ||
+            (phase==ARMED && (away || issued==0));
+        if(!soft || !referenced || !in.io_ok || !in.torque || !in.power_ok || in.alarm || !in.other_axes_zero)
+            return fault(otherwise?otherwise:why);
+        phase=HELD;away=true;park_kind=0;reason=why;return STOP;
+    }
+    // COM:STOP or ESTOP:FULL. Idle, held or faulted it changes nothing: the caller only
+    // re-asserts the inhibit.
+    Action abort(const Inputs& in) {
+        if(phase==OFF || phase==HELD || phase==FAULT) return NONE;
+        return hold("STOP_OR_EXTERNAL_HELD",in,"STOP_OR_EXTERNAL_FAULT");
+    }
+    Action stop() {
+        phase=OFF;referenced=false;away=false;torque_seen=false;park_kind=0;reason="OPERATOR_STOP";return STOP;
+    }
+    Action tick(uint64_t now,const Inputs& in) {
+        if(referenced && in.torque) torque_seen=true;
+        if(phase==HELD) {
+            // No heartbeat here. The held counts stand only while nothing could have moved.
+            if(!in.io_ok || !in.torque || !in.power_ok || in.alarm || in.moved || !in.other_axes_zero)
+                return fault("HELD_REFERENCE_LOST");
+            return NONE;
+        }
+        if(phase==OFF && referenced) {
+            // Idle, the reference stands only while the drives were never without their supply,
+            // an alarm or the board's watch: any of those may have let an arm move unseen.
+            const char* lost=!in.power_ok?"REFERENCE_LOST_POWER":in.alarm?"REFERENCE_LOST_ALARM":
+                !in.io_ok?"REFERENCE_LOST_IO":torque_seen && !in.torque?"REFERENCE_LOST_TORQUE_DROPPED":nullptr;
+            if(lost) {referenced=false;torque_seen=false;reason=lost;return NONE;}
+        }
+        if(!active()) return NONE;
+        if(!in.healthy) return in.estop?hold("ESTOP_HELD",in,"INPUT_OR_OTHER_AXIS_FAULT"):fault("INPUT_OR_OTHER_AXIS_FAULT");
+        if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
+        const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
+        const bool graceful=phase==PARKING || phase==ARMED || (phase==TRACKING && pose_mode);
+        if(lost && !graceful) return fault("HOST_HEARTBEAT_LOST");
+        if(phase==TRACKING || phase==PARKING) {
+            if(!in.torque) return fault("HARDWARE_PERMISSION_LOST");
+            if(!in.pulse) return hold("PULSE_LOST_HELD",in,"HARDWARE_PERMISSION_LOST");
+            if(in.span>kTrackWindow) return fault("TRACK_WINDOW_EXCEEDED");
+            if(in.pad_error>kTrackPadTolerance) return fault("TRACK_PAD_MISMATCH");
+            if(!(mask&1) && (in.position!=0 || in.target!=0 || in.pad_count!=0)) return fault("INPUT_OR_OTHER_AXIS_FAULT");
+            if(phase==TRACKING) {
+                if(lost) {
+                    // The stage eases home with every check above still live.
+                    phase=PARKING;park_kind=1;park_deadline=now+park_budget();parked_since=0;
+                    reason="HOST_LOST_PARKING";
+                }
+                return NONE;
+            }
+            if(in.parked && in.span==0 && in.position==0 && in.target==0) {
+                if(in.pad_count!=0) return fault("PARK_PAD_RESIDUAL");
+                if(!parked_since) parked_since=now+1; // 0 means not yet at rest
+                if(now+1-parked_since>=kParkSettleUs) {
+                    // A park from inexact held counts ends near home, not at it.
+                    referenced=!inexact;
+                    reason=inexact?"RETURNED_UNVERIFIED_HOME":park_kind==1?"HOST_LOST_PARKED_REFERENCE_KEPT":"PARKED_REFERENCE_KEPT";
+                    phase=OFF;away=false;inexact=false;park_kind=0;track_goal=0;issued=0;
+                    if(!referenced) torque_seen=false;
+                    return STOP;
+                }
+            } else parked_since=0;
+            if(now>park_deadline) return hold("PARK_TIMEOUT",in);
+            return NONE;
+        }
+        if(away) {
+            // Armed at held counts: nothing may have moved since the stop.
+            if(in.moved || ((mask&1) && (int64_t(in.pad_count)-in.position>1 || int64_t(in.position)-in.pad_count>1)))
+                return fault("COUNT_OR_TARGET_MISMATCH");
+        } else {
+            if(in.position < -kWindow || in.position>kWindow || in.target!=issued ||
+               int64_t(in.pad_count)-in.position>1 || int64_t(in.position)-in.pad_count>1)
+                return fault("COUNT_OR_TARGET_MISMATCH");
+            if(mask!=1 && in.span!=0) return fault("COUNT_OR_TARGET_MISMATCH");
+        }
+        if((phase==TORQUE_WAIT || phase==SUPERVISOR_WAIT) && in.pulse) return fault("UNEXPECTED_PULSE_PERMISSION");
+        if(phase==TORQUE_WAIT) {
+            if(in.torque) {phase=SUPERVISOR_WAIT;entered=now;return INHIBIT_RELEASE;}
+            if(now-entered>200000) return fault("TORQUE_READBACK_TIMEOUT");
+        } else if(phase==SUPERVISOR_WAIT) {
+            if(!in.torque) return fault("TORQUE_LOST");
+            if(now-entered>=300000) {phase=PULSE_WAIT;entered=now;return ARM_EDGE;}
+        } else if(phase==PULSE_WAIT) {
+            if(!in.torque) return fault("TORQUE_LOST");
+            if(in.pulse) {phase=ARMED;reason=away?"ARMED_AT_HELD_COUNTS":mask==1?"ARMED_AXIS0_ONLY":"ARMED_AXIS_MASK";return RESUME;}
+            if(now-entered>50000) return fault("PULSE_GATE_TIMEOUT");
+        } else {
+            if(!in.torque) return fault("HARDWARE_PERMISSION_LOST");
+            if(!in.pulse) return hold("PULSE_LOST_HELD",in,"HARDWARE_PERMISSION_LOST");
+            if(phase==ARMED && lost) {
+                // Nothing is moving. At the reference this is a clean disarm.
+                if(away) return hold("HOST_LOST_HELD",in,"HOST_HEARTBEAT_LOST");
+                if(issued!=0) return fault("HOST_HEARTBEAT_LOST");
+                phase=OFF;reason="HOST_LOST_DISARMED_REFERENCE_KEPT";return STOP;
+            }
+            if(phase==MOVING) {
+                if(now>deadline) return fault("MOVE_TIMEOUT");
+                if(in.position!=issued && in.position!=issued-direction) return fault("POSITION_MISMATCH");
+                if(in.position==goal && issued==goal) {
+                    if(in.pad_count!=goal) return fault("FINAL_PAD_COUNT_MISMATCH");
+                    phase=OFF;reason="MOVE_DONE_DISARMED";return STOP;
+                }
+                // At most one target step per tick; never catch up in a burst.
+                if(in.position==issued && now>=next_step && issued!=goal) {
+                    issued+=direction;next_step=now+kStepIntervalUs;return STEP;
+                }
+            }
+        }
+        return NONE;
+    }
+private:
+    uint64_t park_budget() const {
+        const uint64_t out=out_ms>20000?20000:out_ms, in=in_ms>20000?20000:in_ms;
+        return out*1000+in*500+kParkExtraUs;
+    }
+    uint64_t entered=0,last_keep=0,next_step=0,deadline=0;
+    int direction=1;
+};
+}

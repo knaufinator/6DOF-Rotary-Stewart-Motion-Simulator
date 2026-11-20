@@ -47,6 +47,11 @@ public:
     // RAW motion (0x07): 6x float32 LE, PRE-cueing telemetry, app axis order.
     virtual bool sendCobsDataRaw(const float raw[6]) = 0;
     virtual bool sendCobsCommand(const char* cmd) = 0;
+    // Same command as sendCommand, but handed to the carrier before the call returns
+    // (no hand-off to a writer thread), in order with everything queued before it.
+    // May block the caller for the carrier's write time. Callable from any thread.
+    // Default: sendCommand, for transports whose sendCommand is already direct.
+    virtual bool sendCommandNow(const char* cmd) { return sendCommand(cmd); }
 
     // ── RX ───────────────────────────────────────────────────────────
     virtual std::vector<std::string> drainLines() = 0;

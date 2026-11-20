@@ -126,6 +126,7 @@ enum class HandshakePhase {
     Idle,               // not connected
     WaitFingerprint,    // sent FINGERPRINT?, awaiting response
     WaitConfig,         // sent CONFIG?, awaiting response
+    WaitFixture,        // read declared fixture before motion negotiation
     WaitBits,           // sent BITS?, awaiting response
     WaitBitsConfirm,    // sent BITS:N, awaiting firmware echo confirmation
     Validating,         // all responses in — comparing params
@@ -147,6 +148,9 @@ struct DeviceParams {
     int   servo_center[6];
     float pulse_per_rad;
     bool  config_received;
+
+    bool fixture_received;
+    int hall_mask, estop_present, hw_estop, hw_all_torque, motion_locked;
 
     // Input (from BITS response)
     int   bit_depth;
@@ -198,6 +202,9 @@ struct Entity {
     int             hil_tick_rate_us;    // ISR tick period sent to firmware (4-100 µs)
     char            hil_port[32];        // selected COM port name
     int             hil_baud;            // serial baud rate (saved per-device)
+    bool            hil_block_missing_hall = true;
+    bool            hil_block_missing_estop = true;
+    bool            hil_fixture_warning = false;
     bool            hil_auto_connect;    // try to reconnect if disconnected
     double          hil_last_reconnect;  // last reconnect attempt time
     uint32_t        hil_tx_raw[6];       // latest baked packet for background TX thread (up to 18-bit)
@@ -334,6 +341,8 @@ enum class InputSource { CapturePlayback = 1, Plugin = 2 };
 
 // ── Application State ───────────────────────────────────────────────
 
+namespace tseq { class Driver; }
+
 struct App {
     std::vector<Entity>   entities;
     int                   next_entity_id;
@@ -438,6 +447,10 @@ struct App {
     // Console input logging rate (user-controlled)
     double                last_input_log_time;
     int                   console_log_rate;    // 0=off, 1=1Hz, 2=10Hz, 3=30Hz, 4=60Hz, 5=every frame
+
+    // Test Sequences link (panel and control server share this one instance).
+    // Never holds a port an entity's HIL link has open, and the other way round.
+    std::shared_ptr<tseq::Driver> testseq_driver;
 
     App();
     ~App();

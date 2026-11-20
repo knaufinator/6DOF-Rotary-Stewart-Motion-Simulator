@@ -10,6 +10,9 @@
 #include "esp_timer.h"
 #include <cstring>
 #include <atomic>
+#if defined(R14_AXIS0_COMMISSION)
+#include "R14Commission.h"
+#endif
 
 extern "C" void r14_report_normalized_drive_alarm(int axis);
 extern "C" void r14_report_transport_reconnect(void);
@@ -88,6 +91,9 @@ void task(void*) {
             latest = in;
             xSemaphoreGive(mutex);
         }
+#if defined(R14_AXIS0_COMMISSION)
+        r14_commission_tick();
+#endif
         TickType_t delay = pdMS_TO_TICKS(5);
         vTaskDelay(delay ? delay : 1);
     }
@@ -121,3 +127,14 @@ bool r14_hardware_command(const char* command, int source) {
     }
     return true;
 }
+
+#if defined(R14_AXIS0_COMMISSION)
+bool r14_hardware_snapshot(r14::BoardInputs& out) {
+    if(!mutex || xSemaphoreTake(mutex,pdMS_TO_TICKS(2))!=pdTRUE)return false;
+    out=latest;xSemaphoreGive(mutex);return true;
+}
+bool r14_hardware_torque_clock() {
+    // Called only by the I/O owner task after a validated explicit COM:ARM.
+    return io.commissioning_torque_clock();
+}
+#endif

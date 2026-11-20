@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
 #include <devguid.h>
 #include <initguid.h>
 // GUID_DEVINTERFACE_COMPORT
@@ -67,6 +68,97 @@ static bool is_native_usb_serial_jtag(const char* port) {
     }
     SetupDiDestroyDeviceInfoList(devices);
     return native;
+}
+#endif
+
+// ── USB identity ─────────────────────────────────────────────────────
+
+// Four hex digits after `key` ("VID_", "PID_") in [seg, seg_end), or -1.
+static int usb_hex4_after(const char* seg, const char* seg_end, const char* key) {
+    const size_t klen = std::strlen(key);
+    for (const char* p = seg; p + klen + 4 <= seg_end; ++p) {
+        if (_strnicmp(p, key, klen) != 0) continue;
+        int v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = p[klen + i];
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return -1;
+            v = v * 16 + d;
+        }
+        return v;
+    }
+    return -1;
+}
+
+bool ParseUsbInstanceId(const char* instance_id, int& vid, int& pid, std::string& serial) {
+    vid = -1; pid = -1; serial.clear();
+    if (!instance_id || _strnicmp(instance_id, "USB\\", 4) != 0) return false;
+    const char* seg1 = instance_id + 4;
+    const char* end = seg1 + std::strlen(seg1);
+    const char* seg1_end = std::strchr(seg1, '\\');
+    if (!seg1_end) seg1_end = end;
+    const int v = usb_hex4_after(seg1, seg1_end, "VID_");
+    const int p = usb_hex4_after(seg1, seg1_end, "PID_");
+    if (v < 0 || p < 0) return false;
+    vid = v; pid = p;
+    // Interface node of a composite device: its third field is a location id.
+    bool interface_node = false;
+    for (const char* q = seg1; q + 4 <= seg1_end; ++q)
+        if (_strnicmp(q, "&MI_", 4) == 0) { interface_node = true; break; }
+    if (!interface_node && seg1_end < end) {
+        const char* seg2 = seg1_end + 1;
+        const char* seg2_end = std::strchr(seg2, '\\');
+        if (!seg2_end) seg2_end = end;
+        // Windows writes an id with '&' when the device reports no serial number.
+        if (seg2_end > seg2 && !std::memchr(seg2, '&', (size_t)(seg2_end - seg2)))
+            serial.assign(seg2, seg2_end);
+    }
+    return true;
+}
+
+std::string NormalizeUsbSerial(const std::string& serial) {
+    std::string out;
+    out.reserve(serial.size());
+    for (char c : serial) {
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) out.push_back(c);
+    }
+    return out;
+}
+
+bool ComPortMatchesUsb(const ComPortInfo& info, int vid, int pid, const char* serial) {
+    if (vid < 0 || pid < 0 || info.vid != vid || info.pid != pid) return false;
+    if (!serial || !serial[0]) return true;
+    const std::string want = NormalizeUsbSerial(serial);
+    if (want.empty()) return false;
+    return NormalizeUsbSerial(info.serial) == want;
+}
+
+#ifdef _WIN32
+// Fill vid/pid/serial/instance_id from device metadata (no port is opened). The COM
+// port of a composite device (ESP32-S3 USB Serial/JTAG: "...&MI_00") is an interface
+// node; the serial number is on its parent, the USB device itself.
+static void fill_usb_identity(HDEVINFO devices, SP_DEVINFO_DATA& device, ComPortInfo& info) {
+    char id[MAX_DEVICE_ID_LEN + 1] = {};
+    if (!SetupDiGetDeviceInstanceIdA(devices, &device, id, MAX_DEVICE_ID_LEN, nullptr)) return;
+    info.instance_id = id;
+    if (!ParseUsbInstanceId(id, info.vid, info.pid, info.serial)) return;
+    DEVINST node = device.DevInst;
+    for (int hop = 0; hop < 2 && info.serial.empty(); ++hop) {
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
+        char parent_id[MAX_DEVICE_ID_LEN + 1] = {};
+        if (CM_Get_Device_IDA(parent, parent_id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) break;
+        int v = -1, p = -1;
+        std::string s;
+        if (!ParseUsbInstanceId(parent_id, v, p, s)) break;
+        if (v != info.vid || p != info.pid) break;   // parent is the hub, not this device
+        info.serial = s;
+        node = parent;
+    }
 }
 #endif
 
@@ -129,6 +221,7 @@ std::vector<ComPortInfo> SerialPort::enumerate() {
                     ComPortInfo info;
                     info.port = portName;
                     info.desc = friendly[0] ? friendly : portName;
+                    fill_usb_identity(devInfo, devInfoData, info);
                     ports.push_back(info);
                 }
             }
@@ -231,12 +324,34 @@ void SerialPort::close() {
     if (m_reader.joinable()) m_reader.join();
     if (m_writer.joinable()) m_writer.join();
 
+    // A sendCommandNow on another thread may be inside WriteFile: wait for it.
+    std::lock_guard<std::mutex> io(m_io_mutex);
+    m_test_sink = nullptr;
+    m_tx_short = false;
 #ifdef _WIN32
     if (H() != INVALID_HANDLE_VALUE) {
         CloseHandle(H());
         SET_H(INVALID_HANDLE_VALUE);
     }
 #endif
+}
+
+bool SerialPort::openSinkForTest(TestSink sink, const char* name) {
+    if (!sink) return false;
+    if (m_open.load()) close();
+    snprintf(m_port_name, sizeof(m_port_name), "%s", name ? name : "test-sink");
+    {
+        std::lock_guard<std::mutex> io(m_io_mutex);
+        m_test_sink = std::move(sink);
+        m_tx_short = false;
+    }
+    m_rx_bytes.store(0);
+    m_tx_bytes.store(0);
+    m_writer_stop.store(false);
+    m_write_pending.clear();
+    m_open.store(true);
+    m_writer = std::thread(&SerialPort::writerThread, this);
+    return true;
 }
 
 // ── Write (async queue — never blocks caller) ─────────────────────────────────
@@ -253,6 +368,13 @@ bool SerialPort::write(const uint8_t* data, int len) {
 
 bool SerialPort::rawWrite(const uint8_t* data, int len) {
     if (!m_open.load()) return false;
+    if (m_test_sink) {
+        const int taken = m_test_sink(data, len);
+        if (taken < 0) { m_open.store(false); return false; }
+        m_tx_bytes.fetch_add(taken);
+        m_tx_short = taken != len;
+        return taken == len;
+    }
 #ifdef _WIN32
     if (H() == INVALID_HANDLE_VALUE) { m_open.store(false); return false; }
     DWORD written = 0;
@@ -261,6 +383,7 @@ bool SerialPort::rawWrite(const uint8_t* data, int len) {
         return false;
     }
     m_tx_bytes.fetch_add((int)written);
+    m_tx_short = (int)written != len;
     return (int)written == len;
 #else
     return false;
@@ -276,6 +399,13 @@ void SerialPort::writerThread() {
             m_write_cv.wait_for(lock, std::chrono::milliseconds(50),
                 [this]{ return !m_write_pending.empty() || m_writer_stop.load(); });
             if (m_writer_stop.load()) break;
+            if (m_write_pending.empty()) continue;
+        }
+        // Take the bytes only once the device is ours, so a sendCommandNow that
+        // gets the device first writes them itself, ahead of its own command.
+        std::lock_guard<std::mutex> io(m_io_mutex);
+        {
+            std::lock_guard<std::mutex> lock(m_write_mutex);
             buf.swap(m_write_pending);
         }
         if (!buf.empty()) {
@@ -295,6 +425,45 @@ bool SerialPort::sendCommand(const char* cmd) {
     memcpy(buf, cmd, len);
     buf[len] = 'X';
     return write(buf, len + 1);
+}
+
+bool SerialPort::sendCommandNow(const char* cmd) {
+    if (!m_open.load() || !cmd) return false;
+    const int slen = (int)strlen(cmd);
+    uint8_t enc[304];
+    int enc_len = 0;
+    const bool cobs = m_cobs_mode;
+    if (cobs) {
+        // Same frame as sendCobsCommand: [CH_CMD] [string bytes], COBS, 0x00.
+        if (slen <= 0 || slen > 254) return false;
+        uint8_t frame[256];
+        frame[0] = COBS_CH_CMD;
+        memcpy(frame + 1, cmd, slen);
+        enc_len = cobs_encode(frame, 1 + slen, enc);
+        enc[enc_len++] = 0x00;  // delimiter
+    } else {
+        // Same bytes as sendCommand in ASCII mode: command + 'X' terminator.
+        if (slen + 1 > 256) return false;
+        memcpy(enc, cmd, slen);
+        enc[slen] = 'X';
+        enc_len = slen + 1;
+    }
+
+    std::lock_guard<std::mutex> io(m_io_mutex);
+    // Queued bytes first, so the wire order is the call order.
+    m_now_buf.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_write_mutex);
+        m_now_buf.swap(m_write_pending);
+    }
+    if (!m_now_buf.empty()) rawWrite(m_now_buf.data(), (int)m_now_buf.size());
+    // A short write left a frame without its delimiter on the wire: close it, so
+    // this command is not decoded as the tail of that frame.
+    if (cobs && m_tx_short) {
+        const uint8_t delimiter = 0x00;
+        if (!rawWrite(&delimiter, 1)) return false;
+    }
+    return rawWrite(enc, enc_len);
 }
 
 bool SerialPort::sendCobsData(const uint32_t raw[6], int bit_depth) {

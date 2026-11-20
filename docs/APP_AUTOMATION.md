@@ -59,6 +59,14 @@ The server command and environment are portable; the enclosing configuration syn
 
 No personal settings, recordings, plugins or workspaces are copied into a documentation session.
 
+The default of `STEWART_APP_EXE` (`app/build/Release/stewart-platform.exe`) does not exist on the bench PC: the app is built there in the shared test build directory. Set
+
+```text
+STEWART_APP_EXE = C:/GitHub/6dof-r14-fixture-handshake/build-app-tests/Release/stewart-platform.exe
+```
+
+(in general `<repo>/build-app-tests/Release/stewart-platform.exe`).
+
 ## Documentation mode is a launch policy
 
 `stewart_launch()` defaults to `documentation_mode: true`. It sets `STEWART_DOCUMENTATION_MODE=1` **before** creating the process and gives it a unique empty working directory. The app reads that policy once; there is intentionally no runtime switch back to hardware-enabled operation.
@@ -66,6 +74,7 @@ No personal settings, recordings, plugins or workspaces are copied into a docume
 In this mode:
 
 - Serial enumeration/opening and hardware UDP transport startup are blocked before device/network I/O; HIL entities remain offline.
+- Test Sequences can open one thing in this mode: the simulated board. `testseq_connect` with port `sim` starts an in-process model of the R14 board and opens no device; every other port name is refused.
 - HIL connection/command/streaming and geometry/MCA push operations are rejected. Live plugin activation and parameter changes are blocked.
 - Normal user settings, recordings, presets and workspaces are not loaded or persisted. The app does not scan user plugins or start its hardware TX thread.
 - ImGui layout persistence and secondary viewports are disabled so the app framebuffer represents the docked documentation window.
@@ -110,6 +119,8 @@ For the home-height measurement view, `stewart_ui_set(configuration={"entity": 0
 
 After changing live configuration through the API, `stewart_ui_set(configuration={"entity": 0, "dynamics_reload": true})` explicitly discards that entity's staged Dynamics edits and reloads its live values, like **Revert**. Use it only when discarding the staging buffer is intended. This is not an automatic reset or an **Apply** operation; merely changing tabs must preserve pending user edits. The action is advertised by `ui_get` and accepts `true`, not a toggle.
 
+For the commissioning wizard, `stewart_ui_set(configuration={"entity": 1, "commissioning_step": 4})` selects **Platform → Commissioning** at step 5 of 6. `commissioning_step` accepts `0..5` (`ui_get().supported.commissioning_steps` reports the names) and needs a HIL entity. The standalone window is the panel `testseq`: `{"panels": {"testseq": true}}` shows it, `{"scroll": {"testseq": 700}}` scrolls it (the panel must be shown), and `ui_get().bounds` reports it as `testseq` with `scroll_max_y`. Selecting a `layout` closes the window again. It floats over the docked panels inside the main viewport, so a screenshot shows it.
+
 ### Atomic requests and rendered state
 
 `ui_set` validates the whole configuration before changing presentation state. Unknown keys, unknown entity IDs, unsupported tabs, non-finite numbers, or invalid bounds reject the request without partially applying the UI update. This atomicity applies to `ui_set`, not every legacy raw command.
@@ -139,6 +150,35 @@ For example, the MCP calls `stewart_raw("ping")` and `stewart_raw("ui_get")` cor
 Use one request/response transaction per connection as the bridge does. Replies contain matching `id`, Boolean `ok`, and either an object `result` or an `error`. Read through the newline; a TCP read can contain only part of a response. The bridge validates framing and rejects truncated/invalid responses rather than treating them as successful commands.
 
 Do not run hardware commands in normal mode as part of documentation capture. Reading capabilities is not authorization to connect, stream, push settings, or move a platform.
+
+## Test Sequences tools
+
+`stewart_testseq_*` wrap the `testseq_*` commands one to one; [`APP_TEST_SEQUENCES.md`](APP_TEST_SEQUENCES.md) section 5 has the arguments, the rules and the status fields. In documentation mode they reach the simulated board only.
+
+| Tool | Purpose |
+|------|---------|
+| `stewart_testseq_connect(port="sim", entity=...)`, `stewart_testseq_disconnect()` | open or close the link; `sim` is the default and the only port documentation mode opens |
+| `stewart_testseq_preflight()` | board questions, no motion |
+| `stewart_testseq_presets()`, `stewart_testseq_load(...)`, `stewart_testseq_lap(...)` | choose the steps; nothing moves |
+| `stewart_testseq_precheck(entity=...)` | compute every step against the envelope |
+| `stewart_testseq_start(owner_present=...)` | run; on a real port this moves the machine |
+| `stewart_testseq_status(results=...)` | state, answered without the render loop |
+| `stewart_testseq_stop(why=...)` | hard `COM:STOP` |
+| `stewart_testseq_direction(...)`, `stewart_testseq_direction_answer(...)` | direction check |
+| `stewart_testseq_recover(...)`, `stewart_testseq_declare_home(confirm=...)` | after a stop away from home |
+| `stewart_testseq_monitor(on)`, `stewart_testseq_export(folder)`, `stewart_testseq_sim(...)` | idle polling, files, fault injection on the simulated board |
+| `stewart_testseq_wait(until, timeout_s)` | poll until `precheck`, `preflight` or `idle`; never stops or starts anything |
+
+Simulated run from an empty documentation session:
+
+1. `stewart_launch()`, `stewart_add_entity("R14 bench", "HIL")` (the wizard tab exists on HIL entities only).
+2. `stewart_testseq_connect("sim", entity=<id>)`, `stewart_testseq_preflight()`, `stewart_testseq_wait("preflight")`.
+3. `stewart_testseq_load(preset="heave_rampup", mask=33)` or `stewart_testseq_lap(file="C:/.../controller/profiles/mini/laps123_moderate.m6p", start_s="most_active", mask=63)`. Give `file` as an absolute path: a documentation session runs in an empty directory outside the repository.
+4. `stewart_testseq_precheck(entity=<id>)`, `stewart_testseq_wait("precheck")`, `stewart_testseq_preflight()`, `stewart_testseq_wait("preflight")`.
+5. `stewart_testseq_start(owner_present=True)`, then `stewart_testseq_wait("idle")` or poll `stewart_testseq_status()`; `stewart_testseq_status(results=True)` returns the verdicts.
+6. After `stewart_testseq_stop()`: `stewart_testseq_recover(owner_present=True)`, wait for `recover.home_confirm_pending`, `stewart_testseq_declare_home(confirm=True, owner_present=True)`.
+
+`owner_present` and `confirm` are statements about a person at the machine. On the simulated board they only unlock masks beyond motor 0. On a real port (normal-mode app) the app requires them, and they must be true in fact; the wrappers never supply them.
 
 ## Batch screenshot helper
 

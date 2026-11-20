@@ -1,0 +1,3892 @@
+// Graceful engagement end to end on the host: the unchanged main/R14Commission.cpp (commands,
+// poll tick, 2 kHz stage tick) with the real commissioning model, pose stage, IK and step
+// engine against the plant model and a simulated board (torque latch, pulse-permission latch
+// behind the two permission pins, E-stop input, pad counter on STEP0).
+// Every scenario checks at each 500 us tick that no axis stepped faster than the stage's rate
+// cap, and at the end that the engine's booked counts equal the signed STEP edges on the pins.
+// Component integration only; nothing here opens a port.
+//
+//   r14-plant-commission <scenario> [log]   start_ramp gap_rejoin host_lost_park held_rearm_park park_from_pose
+//                                           held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop
+//   log prints every line the firmware sent.
+//
+// Scenario matrix of the rev 10 graceful engagement (start / stop-and-loss / return-and-rejoin):
+//   r14-plant-commission matrix             every row, one line each:
+//                                           SCENARIO <row id> <name> PASS|FAIL max_step=<counts/ms> ...
+//   r14-plant-commission <row id>           one row (start-03, stop-and-loss-15, return-and-rejoin-29, ...)
+//   r14-plant-commission <row id>/<case>    one case of a row in this process (a row runs each of
+//                                           its cases in a process of its own: the firmware source
+//                                           keeps its state in statics)
+//   r14-plant-commission rows               the row ids
+// Every case records the six pin counts each stage period (1 ms) and checks the eased stretches
+// against the bound that in_ms / out_ms give, never against the rate cap (no_snap below).
+#define R14_GLUE_TEST_SIDE 1
+#include "plant_model.h"
+#include "SharedMcpwmStepEngine.h"
+#include "R14Commission.h"
+#include "R14CommissionModel.h"
+#include "R14PoseStage.h"
+#include "R14Hardware.h"
+#include "CobsTransport.h"
+#include "InverseKinematics.h"
+#include <glue_sdk.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using plant::require;
+using Model=r14::CommissionModel;
+auto& engine=SharedMcpwmStepEngine::instance();
+constexpr int kRate=20000;      // PoseTune::rate of every scenario, pulses/s
+constexpr int kEaseMs=500;      // ramp in and out (the shortest the stage takes)
+constexpr double kPi=3.14159265358979323846;
+
+// ── Simulated board ───────────────────────────────────────────────────────────────────
+struct Board {
+    bool estop=false,torque=false,pulse=false,field=true;
+    uint8_t alarm=0;
+    int pin47=1,pin48=0,mv=5000;
+    uint64_t sampled=0;
+} board;
+void gate(){plant::independent_inhibit(!board.pulse);}
+int64_t pad_zero=0;
+std::vector<std::string> lines;
+bool show_lines=false;
+void sent(std::string line){if(show_lines)std::printf("%9.3f  %s%c",double(plant::cycle/240)*1e-6,line.c_str(),10);lines.push_back(std::move(line));}
+void (*timer_callback)(void*)=nullptr;
+uint64_t next_timer=0,next_tick=0;
+uint64_t now_us(){return plant::cycle/240;}
+// Hooks into calls the firmware makes: the inhibit pin as it was at the last engine stop, a
+// one-shot action at the start of the next engine stop, and a one-shot COM:STOP from another
+// task in the middle of the next poll tick (after the tick has looked for one).
+int stop_pin47=-1;
+void (*in_stop)()=nullptr;
+bool abort_mid_tick=false;
+// Matrix scenarios: board I/O no longer sampled, engine not ready after a stop, a target the
+// engine refuses, and a count upset on one axis as the firmware reads it.
+bool stale_io=false,not_ready=false,refuse_target=false;
+int spoof_axis=-1;int32_t spoof=0;
+int torque_clocks=0;
+// Added hooks: a one-shot action inside the next IK of a stage tick, the pulse permission
+// still read as given until a time (a readback that lags), a torque clock that does not
+// latch, and an arm edge that does not set the permission latch.
+void (*in_ik)()=nullptr;
+uint64_t pulse_seen_until=0;
+bool no_clock=false,dead_latch=false;
+void rec_tick();
+
+StewartConfig geometry;
+bool no_scales=false;   // axis scales not finite: the cue output of a COM:RAW frame is refused
+float home_angles[6];
+// Same arithmetic as the commissioning ops in StepDirRuntime.cpp.
+int ik(const float* pose,int32_t* counts) {
+    if(in_ik){const auto hook=in_ik;in_ik=nullptr;hook();}
+    float a[6];int limited=0;calculateAllServoAngles(pose,&geometry,a);
+    for(int i=0;i<6;++i) {
+        if(a[i]<=IK_SERVO_MIN_RAD || a[i]>=IK_SERVO_MAX_RAD)limited|=1<<i;
+        counts[i]=(int32_t)lroundf((a[i]-home_angles[i])*(float)IK_RAD_TO_DEG*geometry.steps_per_degree);
+    }
+    return limited;
+}
+const R14CommissionOps ops_table={
+    [](){return !not_ready && engine.isInitialized() && !engine.stopTimingFault();},
+    [](){engine.resume();return engine.isRunning();},
+    [](){stop_pin47=board.pin47;if(in_stop){const auto hook=in_stop;in_stop=nullptr;hook();}engine.stop();},
+    [](){engine.emergencyStop();},
+    [](){engine.resetPosition(0);},
+    [](int i){return engine.getPosition(i)+(i==spoof_axis?spoof:0);},
+    [](int i){return engine.getTarget(i);},
+    [](int32_t p){return engine.setTarget(0,p);},
+    [](int i){engine.resetPosition(i);},
+    [](int i,int32_t p){return !refuse_target && engine.setTarget(i,p);},
+    [](int i,int32_t lo,int32_t hi){return engine.setSoftLimits(i,lo,hi);},
+    ik,
+    [](uint32_t s[32],bool){std::memset(s,0,32*sizeof(uint32_t));},
+    [](uint32_t,uint32_t,uint32_t){},
+    [](uint32_t,uint32_t,uint32_t,uint32_t){return false;},
+    [](uint32_t,uint32_t,uint32_t,uint32_t,uint32_t){return false;},
+    [](uint32_t c[11]){std::memset(c,0,11*sizeof(uint32_t));},
+    [](uint32_t,uint32_t,uint32_t){return uint32_t(0);},
+    [](int i){return engine.getTotalSteps(i);},
+    [](float scale[6]){if(no_scales){for(int i=0;i<6;++i)scale[i]=NAN;return;}AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geometry,0.90f);for(int i=0;i<6;++i)scale[i]=sc.scale[i];},
+};
+
+// ── Rate watch: STEP edges of each axis per 500 us tick ───────────────────────────────
+struct Watch {
+    uint64_t edges[6]={},at=0,total[6]={};
+    int worst=0;       // most edges of one axis in one regular tick
+    int limit=0;       // tighter per-tick bound a scenario may set for a stretch (0 = rate cap only)
+} watch;
+void watch_reset(){for(int i=0;i<6;++i)watch.edges[i]=plant::axes[i].rising_edges;watch.at=now_us();}
+void watch_tick() {
+    const uint64_t t=now_us(),dt=t-watch.at;
+    for(int i=0;i<6;++i) {
+        const uint64_t d=plant::axes[i].rising_edges-watch.edges[i];
+        watch.edges[i]+=d;watch.total[i]+=d;
+        // The stage issues at most rate * elapsed per tick; the engine may carry a step over.
+        const uint64_t cap=uint64_t(kRate)*dt/1000000+2;
+        if(d>cap)throw std::runtime_error("step burst above the rate cap: axis "+std::to_string(i)+" "+std::to_string(d)+
+            " edges in "+std::to_string(dt)+" us");
+        if(dt<=600) {
+            if(int(d)>watch.worst)watch.worst=int(d);
+            if(watch.limit && int(d)>watch.limit)throw std::runtime_error("step burst above the ramp bound: axis "+
+                std::to_string(i)+" "+std::to_string(d)+" edges in one tick, bound "+std::to_string(watch.limit));
+        }
+    }
+    watch.at=t;
+}
+
+void run_us(uint64_t us) {
+    const uint64_t end=now_us()+us;
+    while(now_us()<end) {
+        const uint64_t next=std::min(std::min(next_timer,next_tick),end);
+        if(next>now_us())plant::run_us(next-now_us());
+        if(now_us()>=next_timer) {
+            watch_tick();rec_tick();
+            if(timer_callback)timer_callback(nullptr);
+            next_timer+=500;if(next_timer<=now_us())next_timer=now_us()+500; // skip_unhandled_events
+        }
+        if(now_us()>=next_tick) {
+            if(!stale_io)board.sampled=now_us();
+            r14_commission_tick();
+            next_tick+=5000;if(next_tick<=now_us())next_tick=now_us()+5000;
+        }
+    }
+}
+void run_ms(uint64_t ms){run_us(ms*1000);}
+
+// ── Host side of the protocol ─────────────────────────────────────────────────────────
+using Fields=std::map<std::string,std::string>;
+Fields fields(const std::string& line) {
+    Fields out;size_t at=line.find(':');at=at==std::string::npos?0:at+1;
+    while(at<line.size()) {
+        size_t end=line.find(' ',at);if(end==std::string::npos)end=line.size();
+        const std::string item=line.substr(at,end-at);const size_t eq=item.find('=');
+        if(eq!=std::string::npos)out[item.substr(0,eq)]=item.substr(eq+1);
+        at=end+1;
+    }
+    return out;
+}
+long num(const Fields& f,const char* key) {
+    auto it=f.find(key);require(it!=f.end(),std::string("field missing: ")+key);
+    return std::strtol(it->second.c_str(),nullptr,10);
+}
+std::vector<long> list(const Fields& f,const char* key) {
+    auto it=f.find(key);require(it!=f.end(),std::string("field missing: ")+key);
+    std::vector<long> out;const char* p=it->second.c_str();
+    while(*p){char* end=nullptr;out.push_back(std::strtol(p,&end,10));p=*end==','?end+1:end;if(end==p && *p)break;}
+    return out;
+}
+void command(const std::string& text) {
+    require(r14_commission_command(text.c_str(),COBS_SRC_SERIAL),"command not taken: "+text);
+    require(lines.empty() || lines.back().rfind("COM:ERR",0)!=0,"command refused: "+text+" -> "+(lines.empty()?"":lines.back()));
+}
+// A read-only query: one reply line, taken out of the log.
+Fields query(const char* text,const char* prefix) {
+    const size_t mark=lines.size();command(text);
+    require(lines.size()==mark+1 && lines.back().rfind(prefix,0)==0,std::string("no reply to ")+text);
+    const std::string line=lines.back();lines.pop_back();
+    require(line.size()<=448,"reply longer than a COBS frame carries");
+    return fields(line);
+}
+Fields status(){return query("COM:STATUS","COM:state=");}
+Fields pose_status(){return query("COM:POSE?","POSE:");}
+Fields axes(){return query("COM:AXES?","AXES:");}
+int phase(){return int(num(status(),"state"));}
+std::string reason(){return status()["reason"];}
+// A queued request: true accepted, false rejected. Accepted poses are not echoed.
+bool request(const std::string& text,int kind) {
+    const size_t mark=lines.size();command(text);run_ms(10);
+    const std::string yes="COM:ACCEPT kind="+std::to_string(kind)+" ",no="COM:REJECT kind="+std::to_string(kind)+" ";
+    for(size_t i=mark;i<lines.size();++i) {
+        if(lines[i].rfind(yes,0)==0)return true;
+        if(lines[i].rfind(no,0)==0)return false;
+    }
+    require(kind==8,"no answer to "+text);
+    return true;
+}
+std::string last_line(const char* prefix) {
+    for(size_t i=lines.size();i--;)if(lines[i].rfind(prefix,0)==0)return lines[i];
+    throw std::runtime_error(std::string("line not seen: ")+prefix);
+}
+uint32_t arm_id=0;
+const uint32_t kToken=7;
+std::string ids(){return std::to_string(kToken)+" "+std::to_string(arm_id);}
+void keep(){command("COM:KEEP "+ids());}
+// Run until the phase is reached, renewing the lease; a fault on the way is an error.
+void wait_phase(int want,uint64_t timeout_ms,bool lease=true) {
+    for(uint64_t t=0;t<timeout_ms;t+=10) {
+        const int p=phase();
+        if(p==want)return;
+        require(p!=Model::FAULT || want==Model::FAULT,"fault while waiting: "+reason());
+        if(lease && t%50==0 && arm_id)keep();
+        run_ms(10);
+    }
+    throw std::runtime_error("phase "+std::to_string(want)+" not reached, at "+std::to_string(phase())+" "+reason());
+}
+std::string pose_text(const float pose[6]) {
+    char text[160];
+    std::snprintf(text,sizeof(text),"COM:POSE %s 20 %ld %ld %ld %ld %ld %ld",ids().c_str(),
+        lroundf(pose[0]*1000),lroundf(pose[1]*1000),lroundf(pose[2]*1000),
+        lroundf(pose[3]*1000000),lroundf(pose[4]*1000000),lroundf(pose[5]*1000000));
+    return text;
+}
+// One 20 ms host packet; false when the firmware rejected it.
+bool send_pose(const float pose[6]) {
+    const size_t mark=lines.size();command(pose_text(pose));run_ms(20);
+    for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("COM:REJECT kind=8",0)==0)return false;
+    return true;
+}
+double wave_t=0;
+// Heave sine, 4 mm at 1 Hz: 0.5 mm per packet at most, far inside the jump limit.
+void sine(float pose[6]){std::memset(pose,0,6*sizeof(float));pose[2]=float(4.0*std::sin(2*kPi*wave_t));wave_t+=0.02;}
+void stream_sine(int packets){float p[6];for(int i=0;i<packets;++i){sine(p);require(send_pose(p),"pose rejected");}}
+void stream(const float pose[6],int packets){for(int i=0;i<packets;++i)require(send_pose(pose),"pose rejected");}
+
+void arm() {
+    require(request("COM:ARM "+std::to_string(kToken),2),"arm rejected: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    wait_phase(Model::ARMED,800);
+    require(board.pulse && board.torque,"armed without the permissions");
+}
+void bring_up(int rate=kRate) {
+    plant::initialize();plant::timing.record_events=false;
+    board=Board{};gate();
+    initDefaultStewartConfig(&geometry);geometry.virtual_gear=2.0f;computeStepsPerDegree(&geometry);
+    const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&geometry,home_angles);
+    SharedMcpwmStepEngine::MotorConfig cfg[6];
+    for(int i=0;i<6;++i) {
+        cfg[i].stepPin=10+i;cfg[i].dirPin=i<3?20+i:33+i-3;cfg[i].invertDir=(i%2)==1;
+        cfg[i].softLimitMin=-1000000;cfg[i].softLimitMax=1000000;
+        plant::axes[i].minimum=-1000000;plant::axes[i].maximum=1000000;plant::axes[i].hall_at=-2000000;
+    }
+    // As StepDirRuntime.cpp does for the commissioning build: engine allocated, timer stopped.
+    require(engine.init(cfg),"engine initialization failed");
+    require(engine.start(),"engine start failed");
+    engine.stop();engine.emergencyStop();
+    bool limits=engine.setSoftLimits(0,-500,500);
+    for(int i=1;i<6;++i)limits=engine.setSoftLimits(i,0,0) && limits;
+    require(limits,"soft limits refused");
+    next_tick=now_us()+5000;
+    r14_commission_init(&ops_table);
+    require(timer_callback!=nullptr,"commissioning did not start its timer");
+    for(int i=0;i<6;++i)require(plant::axes[i].pin_steps==0 && plant::axes[i].physical==0,"steps before any arm");
+    watch=Watch{};watch_reset();
+    run_ms(20);
+    char tune[160];
+    std::snprintf(tune,sizeof(tune),"COM:TUNE %d 7000 0 707 0 2 0 0 0 0 %d %d 100",rate,kEaseMs,kEaseMs);
+    require(request(tune,7),"tune rejected");
+    const Fields t=query("COM:TUNE?","TUNE:");
+    require(num(t,"in_ms")==kEaseMs && num(t,"out_ms")==kEaseMs && num(t,"gap_ms")==100 &&
+            num(t,"jump_um")==2000 && num(t,"jump_urad")==20000 && num(t,"rate")==rate,"tune readback");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference rejected: "+reason());
+    arm();
+}
+// Booked counts against the pins: always equal. clean: nothing was gated off, so the drives
+// received every step too.
+void counts_agree(bool clean) {
+    for(int i=0;i<6;++i) {
+        require(engine.getPosition(i)==plant::axes[i].pin_steps,"booked count differs from the STEP pin count, axis "+std::to_string(i)+
+            ": "+std::to_string(engine.getPosition(i))+" vs "+std::to_string(plant::axes[i].pin_steps));
+        if(clean)require(plant::axes[i].physical==plant::axes[i].pin_steps,"a step did not reach the drive, axis "+std::to_string(i));
+    }
+}
+void at_home(bool clean) {
+    counts_agree(clean);
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==0 && engine.getTarget(i)==0,"not at the reference, axis "+std::to_string(i));
+    require(!board.pulse && board.pin47==1,"pulse permission left on");
+    require(plant::all_step_low(),"a STEP pin left high");
+}
+// The stage has finished easing in: following at full gain with nothing of the held counts left.
+void wait_run(uint64_t timeout_ms,const float* hold,bool wave) {
+    for(uint64_t t=0;t<timeout_ms;t+=20) {
+        const Fields s=status();
+        require(num(s,"state")==Model::TRACKING,"left tracking: "+reason());
+        if(num(s,"eng")==r14::PoseStage::RUN) {
+            require(num(s,"g")==1000 && num(s,"b")==0,"RUN without full gain");return;
+        }
+        if(wave)stream_sine(1); else stream(hold,1);
+    }
+    throw std::runtime_error("stage did not reach RUN");
+}
+// COM:PARK and the wait for its end; the host keeps streaming if a pose is given.
+void park(const char* expected,bool wave) {
+    require(request("COM:PARK "+ids(),9),"park rejected: "+reason());
+    for(int i=0;i<200 && phase()==Model::PARKING;++i) {
+        require(reason()=="PARKING_ON_COMMAND","park reason");
+        if(wave) {
+            // Later poses renew the lease and do not re-engage.
+            float p[6];sine(p);require(send_pose(p),"pose rejected during a park");
+        } else {if(i%2==0)keep();run_ms(20);}
+    }
+    const Fields s=status();
+    require(num(s,"state")==Model::OFF,"park did not end: "+s.at("reason"));
+    require(s.at("reason")==expected,"park ended with "+s.at("reason"));
+}
+void ends_referenced() {
+    const Fields s=status();
+    require(num(s,"ref")==1 && num(s,"away")==0 && num(s,"exact")==1 && num(s,"parked")==1 && num(s,"eng")==0 &&
+            num(s,"g")==0 && num(s,"b")==0 && num(s,"pos")==0 && num(s,"target")==0 && num(s,"pad")==0,"end state");
+    const Fields held=fields(last_line("COM:HELD"));
+    require(num(held,"phase")==Model::OFF && num(held,"ref")==1,"COM:HELD of the park");
+    for(long v:list(held,"pos"))require(v==0,"park stop count");
+    for(long v:list(held,"unc"))require(v==0,"park stop uncertainty");
+}
+
+// ── Scenarios ─────────────────────────────────────────────────────────────────────────
+// A pose that is far from home in the very first packet is approached by the ramp.
+void start_ramp() {
+    bring_up();
+    const float p[6]={1.0f,-0.5f,5.0f,0.004f,-0.003f,0.002f};
+    int32_t c[6];require(ik(p,c)==0,"pose at a servo limit");
+    int32_t peak=0;for(int i=0;i<6;++i)peak=std::max(peak,std::abs(c[i]));
+    require(peak>300,"pose too small to show a ramp");
+    // Ease speed limit 2/T: the largest axis moves at most 2 * peak / T counts per second.
+    watch.limit=int(std::ceil(2.0*peak/(kEaseMs*1e-3)*500e-6))+2;
+    require(watch.limit<kRate/2000,"ramp bound not below the rate cap");
+    long g_before=0;bool ramp_seen=false;
+    for(int i=0;i<40;++i) {
+        require(send_pose(p),"pose rejected");
+        const Fields s=status();
+        require(num(s,"state")==Model::TRACKING && num(s,"g")>=g_before,"gain went back");
+        g_before=num(s,"g");
+        if(num(s,"eng")==r14::PoseStage::RAMP_IN && g_before>0 && g_before<1000)ramp_seen=true;
+        // 100 ms in, an unramped start would be there already (peak / rate is under 100 ms).
+        if(i==4)for(int k=0;k<6;++k)require(std::abs(engine.getPosition(k))<std::abs(c[k])/2+2,"start was not eased");
+    }
+    require(ramp_seen,"no ramp seen");
+    wait_run(200,p,false);stream(p,5);
+    const Fields s=pose_status();
+    require(num(s,"gaps")==0 && num(s,"jumps")==0 && num(s,"rejoins")==0 && num(s,"sat")==0,"start counters");
+    // Engaged, the stage is the stage as it was: the counts are the IK of the pose.
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i],"engaged counts differ from the IK, axis "+std::to_string(i));
+    counts_agree(true);
+    park("PARKED_REFERENCE_KEPT",false);
+    at_home(true);ends_referenced();
+}
+// A stream gap shorter than the host timeout: ease out, then brake and cross-fade back in.
+void gap_rejoin() {
+    bring_up();
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(20);
+    // 160 ms of silence with the lease alive: the stage sees it (gap 100 ms), the model does not.
+    for(int i=0;i<8;++i){run_ms(20);wave_t+=0.02;}
+    Fields s=status();
+    require(num(s,"state")==Model::TRACKING,"gap ended the run: "+reason());
+    require(num(s,"gaps")==1 && num(s,"eng")==r14::PoseStage::RAMP_OUT && num(s,"g")<1000,"gap not taken as a gap");
+    bool brake=false;
+    for(int i=0;i<10;++i) {
+        stream_sine(1);
+        if(num(status(),"eng")==r14::PoseStage::BRAKE)brake=true;
+    }
+    wait_run(1500,nullptr,true);stream_sine(25);
+    s=status();
+    require(num(s,"gaps")==1 && num(s,"rejoins")==1 && num(s,"jumps")==0,"rejoin counters");
+    require(num(s,"state")==Model::TRACKING && num(s,"eng")==r14::PoseStage::RUN,"not following after the rejoin");
+    (void)brake;
+    counts_agree(true);
+    park("PARKED_REFERENCE_KEPT",true);
+    at_home(true);ends_referenced();
+}
+// Host gone: the stage eases home and the run ends parked with the reference kept.
+void host_lost_park() {
+    bring_up();
+    const float p[6]={0,0,5.0f,0,0,0};
+    stream(p,10);wait_run(1500,p,false);stream(p,10);
+    int32_t c[6];ik(p,c);require(engine.getPosition(0)==c[0] && c[0]!=0,"not at the pose");
+    // Rejoin first: silence past the heartbeat, then the stream returns during the park.
+    bool parking=false;
+    for(int i=0;i<25 && !parking;++i){run_ms(20);parking=phase()==Model::PARKING;}
+    require(parking && reason()=="HOST_LOST_PARKING","host loss did not start a park: "+reason());
+    require(send_pose(p),"pose rejected during a host-lost park");
+    require(phase()==Model::TRACKING,"pose did not rejoin: "+reason());
+    stream(p,10);wait_run(1500,p,false);stream(p,10);
+    Fields s=status();
+    require(num(s,"rejoins")==1 && num(s,"gaps")==1,"rejoin counters after host loss");
+    require(engine.getPosition(0)==c[0],"not back at the pose");
+    // Now the host stays away.
+    bool seen=false;
+    for(int i=0;i<150;++i) {
+        run_ms(20);s=status();
+        if(num(s,"state")==Model::PARKING){seen=true;require(s.at("reason")=="HOST_LOST_PARKING","park reason");}
+        else if(num(s,"state")==Model::OFF)break;
+        else require(num(s,"state")==Model::TRACKING,"host loss ended in phase "+s.at("state")+" "+s.at("reason"));
+    }
+    require(seen,"no park phase seen");
+    require(num(s,"state")==Model::OFF && s.at("reason")=="HOST_LOST_PARKED_REFERENCE_KEPT","host loss ended with "+s.at("reason"));
+    at_home(true);ends_referenced();
+    // The reference stands: a new arm needs no COM:REF.
+    arm();
+    require(request("COM:DISARM "+ids(),6),"disarm rejected");
+    require(phase()==Model::OFF && num(status(),"ref")==1,"disarm lost the reference");
+    at_home(true);
+}
+// Stops away from home keep the counts (HELD); COM:REARM arms there and the way on is a pose
+// (exact counts only) or a park.
+void held_rearm_park() {
+    bring_up();
+    const float p[6]={0,0,5.0f,0,0,0},q[6]={2.0f,0,-3.0f,0,0.01f,0};
+    int32_t c[6],d[6];ik(p,c);require(ik(q,d)==0,"pose at a servo limit");
+    stream(p,10);wait_run(1500,p,false);stream(p,10);
+    // COM:STOP standing still: nothing was in flight, the held counts are exact.
+    command("COM:STOP");run_ms(20);
+    Fields s=status();
+    require(num(s,"state")==Model::HELD && s.at("reason")=="STOP_OR_EXTERNAL_HELD","stop did not hold: "+s.at("reason"));
+    require(num(s,"ref")==1 && num(s,"away")==1 && num(s,"exact")==1,"held flags");
+    require(!board.pulse && board.torque,"held permissions");
+    Fields held=fields(last_line("COM:HELD"));
+    require(num(held,"phase")==Model::HELD && num(held,"ref")==1 && held.at("reason")=="STOP_OR_EXTERNAL_HELD","COM:HELD line");
+    std::vector<long> pos=list(held,"pos"),unc=list(held,"unc");
+    require(pos.size()==6 && unc.size()==6,"COM:HELD lists");
+    for(int i=0;i<6;++i)require(pos[i]==c[i] && unc[i]==0 && engine.getPosition(i)==c[i],"held counts");
+    counts_agree(true);
+    Fields a=axes();
+    require(num(a,"phase")==Model::HELD && num(a,"away")==1 && num(a,"exact")==1,"COM:AXES? flags");
+    for(int i=0;i<6;++i)require(list(a,"pos")[i]==c[i] && list(a,"tgt")[i]==c[i] && list(a,"stop")[i]==c[i] && list(a,"unc")[i]==0,"COM:AXES? counts");
+    run_ms(600); // no heartbeat in HELD
+    require(phase()==Model::HELD,"held state did not stand: "+reason());
+    // Neither an arm nor a pose is taken here.
+    require(!request("COM:ARM "+std::to_string(kToken),2),"arm accepted while held");
+    require(!send_pose(p),"pose accepted while held");
+    require(request("COM:REARM "+std::to_string(kToken),10),"rearm rejected: "+reason());
+    const uint32_t before=arm_id;arm_id=uint32_t(num(status(),"arm_id"));
+    require(arm_id!=before,"rearm kept the arm id");
+    wait_phase(Model::ARMED,800);
+    require(reason()=="ARMED_AT_HELD_COUNTS" && num(status(),"away")==1,"rearm state");
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i],"rearm moved an axis");
+    // A pose from held counts cross-fades to the new pose; no tick may show a step change.
+    int32_t far=0;for(int i=0;i<6;++i)far=std::max(far,std::abs(d[i]-c[i]));
+    watch.limit=int(std::ceil(2.0*far/(kEaseMs*1e-3)*500e-6))+3;
+    stream(q,10);wait_run(1500,q,false);stream(q,10);
+    watch.limit=0;
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==d[i],"cross-fade did not end on the pose, axis "+std::to_string(i));
+    counts_agree(true);
+
+    // E-stop while moving: the gate closes under the engine, the counts are in doubt.
+    wave_t=0;
+    // Bring the stream to the sine through home (the jump limit bounds each packet).
+    {float z[6]={};for(int k=1;k<=6;++k){float m[6];for(int i=0;i<6;++i)m[i]=q[i]*(1.0f-float(k)/6.0f);stream(m,1);}stream(z,5);}
+    stream_sine(50);   // crossing zero upwards: fastest travel
+    // The stage holds each packet, so the axes travel right after one arrives: stop there.
+    {float m[6];sine(m);command(pose_text(m));run_ms(8);}
+    board.estop=true;board.pulse=false;gate();
+    run_ms(20);
+    s=status();
+    require(num(s,"state")==Model::HELD && s.at("reason")=="ESTOP_HELD","E-stop did not hold: "+s.at("reason"));
+    require(num(s,"raw_estop")==1 && num(s,"ref")==1 && num(s,"away")==1,"E-stop flags");
+    held=fields(last_line("COM:HELD"));pos=list(held,"pos");unc=list(held,"unc");
+    long doubt=0,lost=0;
+    for(int i=0;i<6;++i) {
+        const long off=std::labs(long(engine.getPosition(i)-plant::axes[i].physical));
+        require(pos[i]==engine.getPosition(i),"E-stop held counts");
+        require(off<=unc[i],"count uncertainty too small, axis "+std::to_string(i)+": off by "+std::to_string(off)+", unc "+std::to_string(unc[i]));
+        doubt+=unc[i];lost+=off;
+    }
+    require(doubt>0 && lost>0,"E-stop under way lost nothing: the scenario does not test the uncertainty");
+    require(num(s,"exact")==0,"inexact counts reported exact");
+    counts_agree(false);
+    require(!request("COM:REARM "+std::to_string(kToken),10),"rearm accepted with the E-stop in");
+    board.estop=false;run_ms(20);
+    require(phase()==Model::HELD,"E-stop release changed the phase");
+    require(request("COM:REARM "+std::to_string(kToken),10),"rearm rejected after the E-stop: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    wait_phase(Model::ARMED,800);
+    // Counts in doubt: no pose from here, only the way home, and the reference ends there.
+    float w[6];sine(w);
+    require(!send_pose(w),"pose accepted from inexact held counts");
+    require(phase()==Model::ARMED,"rejected pose changed the phase: "+reason());
+    park("RETURNED_UNVERIFIED_HOME",false);
+    s=status();
+    require(num(s,"ref")==0 && num(s,"exact")==0 && num(s,"away")==0,"unverified home kept the reference");
+    at_home(false);
+    require(!request("COM:ARM "+std::to_string(kToken),2),"arm accepted without a reference");
+    // A new reference by hand clears the doubt.
+    require(request("COM:REF "+std::to_string(kToken+1)+" 63",1),"new reference rejected: "+reason());
+    a=axes();
+    require(num(a,"ref")==1 && num(a,"exact")==1,"reference did not clear the uncertainty");
+    for(long v:list(a,"unc"))require(v==0,"uncertainty left after a reference");
+}
+// The last COM:HELD line against the plant: it carries the booked counts, and no arm is
+// further from its count than the uncertainty says. Returns both sums.
+struct Doubt { long unc=0,lost=0; };
+Doubt held_counts() {
+    const Fields held=fields(last_line("COM:HELD"));
+    const std::vector<long> pos=list(held,"pos"),unc=list(held,"unc");
+    require(pos.size()==6 && unc.size()==6,"COM:HELD lists");
+    Doubt d;
+    for(int i=0;i<6;++i) {
+        const long off=std::labs(long(engine.getPosition(i)-plant::axes[i].physical));
+        require(pos[i]==engine.getPosition(i),"held counts");
+        require(off<=unc[i],"count uncertainty too small, axis "+std::to_string(i)+": off by "+std::to_string(off)+", unc "+std::to_string(unc[i]));
+        d.unc+=unc[i];d.lost+=off;
+    }
+    return d;
+}
+void rearm_held() {
+    require(request("COM:REARM "+std::to_string(kToken),10),"rearm rejected: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    wait_phase(Model::ARMED,800);
+}
+// From held counts in doubt the only way on is the park, and the reference ends there.
+void park_unverified() {
+    rearm_held();
+    park("RETURNED_UNVERIFIED_HOME",false);
+    require(num(status(),"ref")==0,"unverified home kept the reference");
+    at_home(false);
+}
+// At a held stop a new tune may not shrink the window below the held counts: the stage clamps
+// its targets to the window, and the arms would be pulled there at the rate cap.
+void held_tune_window() {
+    bring_up();
+    const float p[6]={0,0,5.0f,0,0,0};
+    int32_t c[6];ik(p,c);
+    int32_t far=0;for(int i=0;i<6;++i)far=std::max(far,std::abs(c[i]));
+    require(far>300,"pose too near home");
+    stream(p,10);wait_run(1500,p,false);stream(p,10);
+    command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD,"stop did not hold: "+reason());
+    char tune[160];
+    std::snprintf(tune,sizeof(tune),"COM:TUNE %d %d 0 707 0 2 0 0 0 0 %d %d 100",kRate,int(far-1),kEaseMs,kEaseMs);
+    require(!request(tune,7),"a window inside the held counts was accepted at a held stop");
+    require(num(query("COM:TUNE?","TUNE:"),"window")==7000,"a refused tune changed the window");
+    std::snprintf(tune,sizeof(tune),"COM:TUNE %d %d 0 707 0 2 0 0 0 0 %d %d 100",kRate,int(far),kEaseMs,kEaseMs);
+    require(request(tune,7),"a window that contains the held counts was refused");
+    require(num(query("COM:TUNE?","TUNE:"),"window")==far && phase()==Model::HELD,"tune at a held stop");
+    // The way home from there is the eased one.
+    rearm_held();
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i],"rearm moved an axis");
+    watch.limit=int(std::ceil(2.0*far/(kEaseMs*1e-3)*500e-6))+3;
+    park("PARKED_REFERENCE_KEPT",false);
+    watch.limit=0;
+    at_home(true);ends_referenced();
+}
+// COM:STOP from another task while the poll tick is under way, after the tick has looked for
+// one: with no arming action in hand it is a stop like any other, and the counts are kept.
+void stop_mid_tick() {
+    bring_up();
+    const float p[6]={0,0,5.0f,0,0,0};
+    int32_t c[6];ik(p,c);
+    stream(p,10);wait_run(1500,p,false);stream(p,10);
+    abort_mid_tick=true;run_ms(6);
+    require(!abort_mid_tick,"no poll tick ran");
+    const Fields s=status();
+    require(num(s,"state")==Model::HELD && s.at("reason")=="STOP_OR_EXTERNAL_HELD","a stop inside a poll tick did not hold: "+s.at("reason"));
+    require(num(s,"ref")==1 && num(s,"away")==1 && num(s,"exact")==1,"held flags");
+    require(!board.pulse && board.pin47==1 && board.torque,"held permissions");
+    const Doubt d=held_counts();
+    require(d.unc==0 && d.lost==0,"a stop at rest left the counts in doubt");
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i],"held counts are not the pose");
+    counts_agree(true);
+    rearm_held();
+    park("PARKED_REFERENCE_KEPT",false);
+    at_home(true);ends_referenced();
+}
+// A fault closes the gate before it stops the engine, also when every input reads good.
+void fault_gate_first() {
+    bring_up();
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(30);
+    {float m[6];sine(m);command(pose_text(m));run_ms(8);}   // under way
+    stop_pin47=-1;
+    board.torque=false;   // the torque readback goes; field, alarms, E-stop and pulse permission stand
+    run_ms(10);
+    const Fields s=status();
+    require(num(s,"state")==Model::FAULT && s.at("reason")=="HARDWARE_PERMISSION_LOST" && num(s,"ref")==0,"torque loss did not fault: "+s.at("reason"));
+    require(stop_pin47==1,"a fault stopped the engine before it closed the gate");
+    require(!board.pulse && board.pin47==1,"pulse permission left on");
+    const Fields held=fields(last_line("COM:HELD"));
+    require(num(held,"phase")==Model::FAULT && num(held,"ref")==0,"COM:HELD of the fault");
+    held_counts();
+    counts_agree(false);
+}
+// A stop the firmware takes engine first (here a park that outlasts its deadline), with the
+// E-stop closing the gate while the engine drains: the inputs of the tick were good, the
+// counts are in doubt all the same.
+void estop_in_drain() {
+    bring_up(r14::PoseTune::kRateMin);
+    float p[6]={};int32_t c[6]={};int32_t far=0;
+    for(float z=20.0f;z<80.0f && far<6000;z+=0.5f) {
+        p[2]=z;require(ik(p,c)==0,"pose at a servo limit");
+        far=0;for(int i=0;i<6;++i)far=std::max(far,std::abs(c[i]));
+    }
+    require(far>=6000 && far<=6800,"no pose near the edge of the window");
+    bool there=false;
+    for(int i=0;i<400 && !there;++i) {
+        require(send_pose(p),"pose rejected");
+        there=true;for(int k=0;k<6;++k)if(engine.getPosition(k)!=c[k])there=false;
+    }
+    require(there && num(status(),"eng")==r14::PoseStage::RUN,"did not reach the pose");
+    // At the lowest rate the way home takes longer than the park may: PARK_TIMEOUT under way.
+    require(request("COM:PARK "+ids(),9),"park rejected: "+reason());
+    in_stop=[](){board.estop=true;board.pulse=false;gate();};
+    for(int i=0;i<250 && phase()==Model::PARKING;++i){if(i%2==0)keep();run_ms(20);}
+    require(in_stop==nullptr,"the park did not end in an engine stop");
+    const Fields s=status();
+    require(num(s,"state")==Model::HELD && s.at("reason")=="PARK_TIMEOUT","the park did not time out into a held stop: "+s.at("reason"));
+    require(std::abs(engine.getPosition(0))>100,"the park had arrived: nothing was under way");
+    const Doubt d=held_counts();
+    require(d.unc>0,"an E-stop during the drain of an engine-first stop left the counts exact");
+    require(num(s,"exact")==0 && num(s,"ref")==1 && num(s,"away")==1,"held flags after the E-stop");
+    counts_agree(false);
+    board.estop=false;run_ms(20);
+    require(phase()==Model::HELD,"E-stop release changed the phase");
+    park_unverified();
+}
+// A move out and back between two poll ticks, and the E-stop on the way back: the arms end
+// where the older snapshot saw them, yet steps were lost. The doubt is the travel, not the
+// change of position.
+void reversal_estop() {
+    bring_up();
+    const float p[6]={0,0,5.0f,0,0,0};
+    float q[6]={0,0,5.0f,0,0,0};
+    int32_t c[6],d[6]={};ik(p,c);
+    int32_t out=0;
+    for(float dz=0.1f;dz<1.5f && out<50;dz+=0.02f){q[2]=p[2]+dz;require(ik(q,d)==0,"pose at a servo limit");out=std::abs(d[0]-c[0]);}
+    require(out>=50 && out<=70,"no pose 50 to 70 counts from the first");
+    stream(p,10);wait_run(1500,p,false);stream(p,10);
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i],"not at the pose");
+    // Each pose is taken by the poll tick after it: out with one, back with the next, and the
+    // gate closed 1.5 ms into the way back.
+    run_us(next_tick-now_us()+100);
+    command(pose_text(q));run_us(5000);
+    command(pose_text(p));run_us(4800);
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==d[i],"the way out took longer than a poll tick");
+    run_us(200+1500);
+    require(engine.getPosition(0)!=d[0] && engine.getPosition(0)!=c[0],"not on the way back");
+    board.estop=true;board.pulse=false;gate();
+    run_ms(20);
+    const Fields s=status();
+    require(num(s,"state")==Model::HELD && s.at("reason")=="ESTOP_HELD","E-stop did not hold: "+s.at("reason"));
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i],"the way back was not finished: not the reversal case");
+    const Doubt u=held_counts();
+    require(u.lost>0,"nothing was lost: the scenario does not test the reversal");
+    require(num(s,"exact")==0,"inexact counts reported exact");
+    counts_agree(false);
+    board.estop=false;run_ms(20);
+    park_unverified();
+}
+// COM:PARK under a live stream, and from ARMED with no run.
+void park_from_pose() {
+    bring_up();
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(33);
+    require(std::abs(engine.getPosition(0))>100,"park would start at home");
+    park("PARKED_REFERENCE_KEPT",true);
+    at_home(true);ends_referenced();
+    const Fields s=pose_status();
+    require(num(s,"gaps")==0 && num(s,"jumps")==0 && num(s,"rejoins")==0,"park counted as a stream fault");
+    // A stale arm id does nothing.
+    require(!request("COM:PARK "+ids(),9),"park accepted while off");
+    // Armed at the reference: a park is a clean end with no step.
+    arm();
+    uint64_t edges=0;for(int i=0;i<6;++i)edges+=plant::axes[i].rising_edges;
+    park("PARKED_REFERENCE_KEPT",false);
+    uint64_t after=0;for(int i=0;i<6;++i)after+=plant::axes[i].rising_edges;
+    require(after==edges,"park at the reference stepped");
+    at_home(true);ends_referenced();
+}
+
+// ── Scenario matrix: shared set-up, trajectory record and the no-snap check ───────────
+struct Setup {
+    int in=kEaseMs,out=kEaseMs,gap=100,interp=0,rate=kRate,window=7000,mask=63;
+    bool armed=true;
+} cfg;
+const Setup kDefaults={3000,3000,100,0,kRate,7000,63,true};   // r14::PoseTune as shipped
+using Pose=std::array<float,6>;
+using Row=std::array<int32_t,6>;
+const Pose kHome={0,0,0,0,0,0},kUp={0,0,5.0f,0,0,0},kSkew={1.0f,-0.5f,5.0f,0.004f,-0.003f,0.002f},
+           kTilt={2.0f,0,-3.0f,0,0.01f,0};
+// One sample per stage period (two 500 us ticks): the six STEP pin counts and what COM:STATUS said.
+struct Sample { Row c;uint64_t us;int16_t g;uint8_t eng,state; };
+std::vector<Sample> traj;
+std::string eng_seq;     // every engagement state entered, one digit each
+bool rec_on=false;int rec_half=0;
+std::string note;        // what a case wants said on its result line
+void rec_tick() {
+    if(!rec_on || (++rec_half&1))return;
+    Sample s;for(int i=0;i<6;++i)s.c[i]=int32_t(plant::axes[i].pin_steps);
+    const Fields f=status();
+    s.us=now_us();s.g=int16_t(num(f,"g"));s.eng=uint8_t(num(f,"eng"));s.state=uint8_t(num(f,"state"));
+    if(eng_seq.empty() || eng_seq.back()!=char(48+s.eng))eng_seq.push_back(char(48+s.eng));
+    traj.push_back(s);
+}
+struct Snap { int max_step=0,bound=0,max_d2=0,first=0,checked=0; } snap;
+// Largest count change of any axis in one 1 ms stage period within the 50 ms after the first
+// packet of a returning host (-1: the case has no return), and the ease bound it was held to.
+int ret50=-1,ret50_bound=0;
+void after_return(size_t m,int bound);
+size_t mark(){require(rec_on && traj.size()>=3,"no trajectory yet");return traj.size();}
+// Ease speed limit 2/T on a span of counts, plus the stream's own speed, in counts per ms; a
+// tenth for the IK not being linear in the gain and 2 for rounding and the sampling phase.
+int ease_bound(double span,int t_ms,double stream=0){return int(std::ceil((2.0*span/t_ms+stream)*1.1))+2;}
+// The no-snap check over the periods since a mark: no axis steps more than the bound in one
+// period, the step does not change by more than d2_max from one period to the next, and after
+// a start from rest the first periods show no step to speak of. The bound must itself be below
+// the rate cap, or the check would prove nothing about the ease.
+void no_snap(size_t from,int bound,const std::string& what,bool rest=false,int d2_max=3) {
+    require(bound<cfg.rate/1000,what+": the ease bound "+std::to_string(bound)+" is not below the rate cap");
+    const size_t to=traj.size();
+    require(from>=2 && to>from+5,what+": no periods to check");
+    for(size_t i=from;i<to;++i) for(int k=0;k<6;++k) {
+        const int d=traj[i].c[k]-traj[i-1].c[k],e=traj[i-1].c[k]-traj[i-2].c[k];
+        const int a=std::abs(d),dd=std::abs(d-e);
+        const std::string where=", axis "+std::to_string(k)+" at "+std::to_string(traj[i].us/1000)+" ms";
+        if(i==from && a>snap.first)snap.first=a;
+        if(rest && i<from+5)require(a<=1,what+": "+std::to_string(a)+" counts in a first period after rest"+where);
+        if(a>snap.max_step)snap.max_step=a;
+        if(dd>snap.max_d2)snap.max_d2=dd;
+        require(a<=bound,what+": step of "+std::to_string(a)+" counts in one period, ease bound "+std::to_string(bound)+where);
+        require(dd<=d2_max,what+": step changed by "+std::to_string(dd)+" counts from one period to the next (allowed "+
+            std::to_string(d2_max)+")"+where);
+    }
+    if(bound>snap.bound)snap.bound=bound;
+    ++snap.checked;
+}
+// A held (not interpolated) stream moves in stairs, one per packet: there the check is the
+// travel over any packet interval against the same per-period bound.
+void no_snap_window(size_t from,int win,int bound,const std::string& what) {
+    require(bound<cfg.rate/1000,what+": the ease bound "+std::to_string(bound)+" is not below the rate cap");
+    const size_t to=traj.size();
+    require(from>=size_t(win) && to>from+5,what+": no periods to check");
+    for(size_t i=from;i<to;++i) for(int k=0;k<6;++k) {
+        const int a=std::abs(traj[i].c[k]-traj[i-win].c[k]),per=(a+win-1)/win;
+        if(per>snap.max_step)snap.max_step=per;
+        require(a<=bound*win+4,what+": "+std::to_string(a)+" counts in "+std::to_string(win)+" ms, bound "+
+            std::to_string(bound*win+4)+", axis "+std::to_string(k)+" at "+std::to_string(traj[i].us/1000)+" ms");
+    }
+    if(bound>snap.bound)snap.bound=bound;
+    ++snap.checked;
+}
+// Nothing stepped on any pin since the mark.
+void no_motion(size_t from,const std::string& what) {
+    for(size_t i=from;i<traj.size();++i)require(traj[i].c==traj[from-1].c,what+": a STEP edge at "+std::to_string(traj[i].us/1000)+" ms");
+    for(int k=0;k<6;++k)require(int32_t(plant::axes[k].pin_steps)==traj[from-1].c[k],what+": a STEP edge");
+}
+// The gain did not go back between the mark and now.
+void gain_monotone(size_t from,const std::string& what) {
+    for(size_t i=from+1;i<traj.size();++i)require((traj[i].eng==r14::PoseStage::RAMP_IN && traj[i-1].eng!=traj[i].eng) || traj[i].g>=traj[i-1].g,what+": gain went back at "+std::to_string(traj[i].us/1000)+" ms");
+}
+uint64_t edges(){uint64_t n=0;for(int i=0;i<6;++i)n+=plant::axes[i].rising_edges;return n;}
+// The IK needs the geometry; begin() sets the same values again.
+void geom() {
+    static bool done=false;if(done)return;done=true;
+    initDefaultStewartConfig(&geometry);geometry.virtual_gear=2.0f;computeStepsPerDegree(&geometry);
+    const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&geometry,home_angles);
+}
+Row ik_of(const Pose& p){geom();Row c;require(ik(p.data(),c.data())==0,"pose at a servo limit");return c;}
+int32_t peak(const Row& c){int32_t m=0;for(int32_t v:c)m=std::max(m,std::abs(v));return m;}
+int32_t apart(const Row& a,const Row& b){int32_t m=0;for(int i=0;i<6;++i)m=std::max(m,std::abs(a[i]-b[i]));return m;}
+Row booked(){Row c;for(int i=0;i<6;++i)c[i]=engine.getPosition(i);return c;}
+void at_counts(const Row& c,const std::string& what,int tol=0) {
+    for(int i=0;i<6;++i)require(std::abs(engine.getPosition(i)-c[i])<=tol,what+": axis "+std::to_string(i)+" at "+
+        std::to_string(engine.getPosition(i))+", expected "+std::to_string(c[i]));
+}
+std::string tune_text(const Setup& s) {
+    char tune[160];
+    std::snprintf(tune,sizeof(tune),"COM:TUNE %d %d 0 707 %d 2 0 0 0 0 %d %d %d",s.rate,s.window,s.interp,s.in,s.out,s.gap);
+    return tune;
+}
+void tune_to(const Setup& s) {
+    require(request(tune_text(s),7),"tune rejected");
+    const Fields t=query("COM:TUNE?","TUNE:");
+    require(num(t,"in_ms")==s.in && num(t,"out_ms")==s.out && num(t,"gap_ms")==s.gap && num(t,"rate")==s.rate &&
+            num(t,"window")==s.window,"tune readback");
+    const int mask=cfg.mask;const bool armed=cfg.armed;cfg=s;cfg.mask=mask;cfg.armed=armed;
+}
+// bring_up() with the tune and the axis mask of the case; the trajectory record runs from here.
+void begin(const Setup& s=Setup{}) {
+    plant::initialize();plant::timing.record_events=false;
+    board=Board{};gate();
+    initDefaultStewartConfig(&geometry);geometry.virtual_gear=2.0f;computeStepsPerDegree(&geometry);
+    const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&geometry,home_angles);
+    SharedMcpwmStepEngine::MotorConfig m[6];
+    for(int i=0;i<6;++i) {
+        m[i].stepPin=10+i;m[i].dirPin=i<3?20+i:33+i-3;m[i].invertDir=(i%2)==1;
+        m[i].softLimitMin=-1000000;m[i].softLimitMax=1000000;
+        plant::axes[i].minimum=-1000000;plant::axes[i].maximum=1000000;plant::axes[i].hall_at=-2000000;
+    }
+    require(engine.init(m),"engine initialization failed");
+    require(engine.start(),"engine start failed");
+    engine.stop();engine.emergencyStop();
+    bool limits=engine.setSoftLimits(0,-500,500);
+    for(int i=1;i<6;++i)limits=engine.setSoftLimits(i,0,0) && limits;
+    require(limits,"soft limits refused");
+    next_tick=now_us()+5000;
+    r14_commission_init(&ops_table);
+    require(timer_callback!=nullptr,"commissioning did not start its timer");
+    watch=Watch{};watch_reset();
+    run_ms(20);
+    cfg=s;tune_to(s);
+    require(request("COM:REF "+std::to_string(kToken)+" "+std::to_string(s.mask),1),"reference rejected: "+reason());
+    rec_on=true;run_ms(5);
+    if(s.armed)arm();
+}
+Fields expect(int state,const char* why,int ref=-1,int away=-1,int exact=-1) {
+    const Fields s=status();
+    require(num(s,"state")==state && s.at("reason")==why,std::string("expected state ")+std::to_string(state)+" "+why+
+        ", got "+s.at("state")+" "+s.at("reason"));
+    if(ref>=0)require(num(s,"ref")==ref,std::string(why)+": ref="+s.at("ref"));
+    if(away>=0)require(num(s,"away")==away,std::string(why)+": away="+s.at("away"));
+    if(exact>=0)require(num(s,"exact")==exact,std::string(why)+": exact="+s.at("exact"));
+    return s;
+}
+// Stream a constant pose until the stage follows at full gain.
+void to_run(const Pose& p){stream(p.data(),2);wait_run(uint64_t(cfg.in)+1500,p.data(),false);stream(p.data(),3);}
+// No host: run until the model reaches the phase; returns the ms that took.
+int silent_until(int want,int timeout_ms) {
+    for(int t=0;t<timeout_ms;t+=5) {
+        const int p=phase();
+        if(p==want)return t;
+        require(p!=Model::FAULT,"fault while waiting: "+reason());
+        run_ms(5);
+    }
+    throw std::runtime_error("phase "+std::to_string(want)+" not reached in silence, at "+std::to_string(phase())+" "+reason());
+}
+// The end of a park with the reference kept: at home on all six, counts exact, pulse off.
+void end_parked(const char* why) {
+    expect(Model::OFF,why,1,0,1);
+    at_home(true);ends_referenced();
+    for(int i=0;i<6;++i)require(plant::axes[i].pin_steps==0 && plant::axes[i].physical==0,"an arm is not at 0 after the park");
+}
+// The end of a park from counts in doubt: near home, reference dropped until a new COM:REF.
+void end_unverified() {
+    expect(Model::OFF,"RETURNED_UNVERIFIED_HOME",0,0,0);
+    at_home(false);
+    require(!request("COM:ARM "+std::to_string(kToken),2),"arm accepted without a reference");
+}
+// A queued request the firmware must reject (COM:REJECT of that kind).
+bool rejected(const std::string& text,int kind) {
+    const size_t before=lines.size();command(text);run_ms(10);
+    const std::string no="COM:REJECT kind="+std::to_string(kind)+" ";
+    for(size_t i=before;i<lines.size();++i)if(lines[i].rfind(no,0)==0)return true;
+    return false;
+}
+// A command the parser must refuse with COM:ERR; the line is taken out of the log.
+void expect_err(const std::string& text) {
+    const size_t before=lines.size();
+    require(r14_commission_command(text.c_str(),COBS_SRC_SERIAL),"command not taken: "+text);
+    require(lines.size()==before+1 && lines.back().rfind("COM:ERR",0)==0,"no COM:ERR for: "+text);
+    lines.pop_back();
+}
+void park_cmd(){require(request("COM:PARK "+ids(),9),"park rejected: "+reason());}
+// Wait for a park to end (any phase but PARKING), keeping the lease; returns the ms it took.
+int park_wait(int timeout_ms=30000,bool lease=true) {
+    int t=0;
+    for(;t<timeout_ms && phase()==Model::PARKING;t+=10){if(lease && t%40==0)keep();run_ms(10);}
+    return t;
+}
+// A sine about a base pose, 4 mm of heave at 1 Hz.
+Pose wave_base=kHome;
+Pose wave_now(){Pose p=wave_base;p[2]+=float(4.0*std::sin(2*kPi*wave_t));return p;}
+void wave(int packets){for(int i=0;i<packets;++i){const Pose p=wave_now();wave_t+=0.02;require(send_pose(p.data()),"pose rejected");}}
+// Largest count swing of the wave on any axis, and its top speed in counts per ms.
+int32_t wave_span() {
+    Pose a=wave_base,b=wave_base;a[2]+=4.0f;b[2]-=4.0f;
+    return std::max(apart(ik_of(a),ik_of(wave_base)),apart(ik_of(b),ik_of(wave_base)));
+}
+double wave_speed(){return double(wave_span())*2*kPi/1000.0;}
+void wave_until_run() {
+    for(int t=0;t<cfg.in+1500;t+=20) {
+        const Fields s=status();
+        require(num(s,"state")==Model::TRACKING,"left tracking: "+reason());
+        if(num(s,"eng")==r14::PoseStage::RUN)return;
+        wave(1);
+    }
+    throw std::runtime_error("stage did not reach RUN");
+}
+// Walk the stream from one pose to another inside the jump limit, then hold it.
+void walk(const Pose& from,const Pose& to,int packets=12) {
+    for(int k=1;k<=packets;++k){Pose m;for(int i=0;i<6;++i)m[i]=from[i]+(to[i]-from[i])*float(k)/float(packets);require(send_pose(m.data()),"pose rejected");}
+    stream(to.data(),3);
+}
+// Heave pose whose largest axis count is in [lo, hi].
+Pose heave_with_peak(int32_t lo,int32_t hi) {
+    Pose p=kHome;
+    for(float z=1.0f;z<80.0f;z+=0.25f){p[2]=z;const int32_t far=peak(ik_of(p));if(far>=lo && far<=hi)return p;}
+    throw std::runtime_error("no heave pose with that count");
+}
+bool seq_has(size_t from,const char* order){return eng_seq.find(order,from)!=std::string::npos;}
+size_t seq_mark(){return eng_seq.empty()?0:eng_seq.size()-1;}
+long pose_counter(const char* key){return num(pose_status(),key);}
+// Stage counters as COM:STATUS has them.
+void counters(long gaps,long jumps,long rejoins,const std::string& what) {
+    const Fields s=status();
+    require(num(s,"gaps")==gaps && num(s,"jumps")==jumps && num(s,"rejoins")==rejoins,what+": gaps="+s.at("gaps")+
+        " jumps="+s.at("jumps")+" rejoins="+s.at("rejoins")+", expected "+std::to_string(gaps)+" "+std::to_string(jumps)+" "+std::to_string(rejoins));
+}
+struct Case { const char* row;const char* name;void (*fn)(); };
+struct RowName { const char* id;const char* name; };
+std::string case_name;
+constexpr int kRun=r14::PoseStage::RUN,kRampIn=r14::PoseStage::RAMP_IN,kRampOut=r14::PoseStage::RAMP_OUT,
+              kBrake=r14::PoseStage::BRAKE,kParked=r14::PoseStage::PARKED;
+std::string tok(){return std::to_string(kToken);}
+// A constant pose from its first packet until the stage follows at full gain, with the start
+// checks: nothing in the first periods, every period inside the ease bound of the span (the
+// counts to travel), the gain never back, RUN within in_ms. Returns the ms it took.
+int engage(const Pose& p,int32_t span,const std::string& what) {
+    const size_t m=mark();int t=0;
+    for(;;t+=20) {
+        require(t<=cfg.in+1000,what+": stage did not reach RUN");
+        require(send_pose(p.data()),what+": pose rejected");
+        const Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK");
+        require(num(f,"span")<=Model::kTrackWindow && num(f,"perr")<=Model::kTrackPadTolerance,what+": span or pad error");
+        if(num(f,"eng")==kRun){require(num(f,"g")==1000 && num(f,"b")==0,what+": RUN without full gain");break;}
+        require(num(f,"eng")==kRampIn || (t<60 && num(f,"eng")==kParked),what+": engagement state "+f.at("eng")+" on the way in");
+    }
+    require(t>=cfg.in-60 && t<=cfg.in+140,what+": RUN after "+std::to_string(t)+" ms, in_ms "+std::to_string(cfg.in));
+    no_snap(m,ease_bound(span,cfg.in),what,true);
+    gain_monotone(m,what);
+    stream(p.data(),3);
+    return t;
+}
+// COM:PARK and its end, eased over out_ms from a span of counts.
+int park_home(int32_t span,const std::string& what) {
+    const size_t m=mark();
+    park_cmd();
+    require(reason()=="PARKING_ON_COMMAND" && phase()==Model::PARKING,what+": park state");
+    const int t=park_wait();
+    if(span>0)no_snap(m,ease_bound(span,cfg.out),what); else no_motion(m,what);
+    return t;
+}
+// Host silence from a pose until the host-lost park has ended.
+void lose_host(int32_t span,const std::string& what,bool gap_first=true) {
+    const size_t m=mark();
+    const int t=silent_until(Model::PARKING,400);
+    require(t>=240 && t<=275,what+": host loss taken after "+std::to_string(t)+" ms");
+    expect(Model::PARKING,"HOST_LOST_PARKING");
+    if(gap_first)require(num(status(),"eng")==kRampOut,what+": not easing out at the host loss");
+    silent_until(Model::OFF,cfg.out+cfg.in/2+2500);
+    if(span>0)no_snap(m,ease_bound(span,cfg.out),what);
+}
+
+// start-02: the host pre-rolls the home pose after ARM until eng=RUN g=1000, then its profile.
+void start02_run(const Setup& s) {
+    begin(s);
+    const uint64_t e0=edges();const size_t m=mark(),q=seq_mark();
+    int t=0;
+    for(;;t+=20) {
+        require(t<=cfg.in+1000,"pre-roll did not reach RUN");
+        require(send_pose(kHome.data()),"home pose rejected");
+        const Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK");
+        require(num(f,"b")==0,"held-count weight during a pre-roll from the reference");
+        if(num(f,"eng")==kRun && num(f,"g")==1000)break;
+        require(num(f,"eng")==kRampIn || (t<60 && num(f,"eng")==kParked),"pre-roll engagement state "+f.at("eng"));
+    }
+    require(t>=cfg.in-60 && t<=cfg.in+140,"pre-roll took "+std::to_string(t)+" ms");
+    require(edges()==e0,"STEP edge during the pre-roll");no_motion(m,"pre-roll");
+    gain_monotone(m,"pre-roll");
+    require(eng_seq.substr(q)=="012","engagement order during the pre-roll: "+eng_seq.substr(q));
+    // The profile: a walk to a pose, held. Engaged, the counts are the IK of the pose.
+    const Row c=ik_of(kUp);const size_t m2=mark();
+    walk(kHome,kUp,12);stream(kUp.data(),5);
+    no_snap_window(m2,20,ease_bound(0,1,double(peak(c))/240.0),"profile after the pre-roll");
+    at_counts(c,"profile pose");counts_agree(true);
+    counters(0,0,0,"pre-rolled run");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="preroll_ms="+std::to_string(t)+" in_ms="+std::to_string(cfg.in);
+}
+void start02_short(){start02_run(Setup{});}
+void start02_default(){start02_run(kDefaults);}
+
+// start-03: a far first pose held constant is approached by the ramp.
+void start03_run(const Setup& s,const Pose& p) {
+    begin(s);
+    const Row c=ik_of(p);
+    require(peak(c)>300,"pose too small to show a ramp");
+    const int t=engage(p,peak(c),"far first pose");
+    at_counts(c,"engaged counts against the IK");
+    counters(0,0,0,"start");
+    require(pose_counter("sat")==0,"start saturated the rate cap");
+    counts_agree(true);
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="peak="+std::to_string(peak(c))+" run_after_ms="+std::to_string(t)+" in_ms="+std::to_string(cfg.in);
+}
+void start03_short(){start03_run(Setup{},kSkew);}
+void start03_default(){start03_run(kDefaults,kSkew);}
+void start03_default_near_window(){start03_run(kDefaults,heave_with_peak(5000,5600));}
+
+// start-05: first pose at the edge of the window.
+void start05_run(Setup s) {
+    const Pose p=heave_with_peak(6000,6800);
+    begin(s);
+    const Row c=ik_of(p);
+    const int t=engage(p,peak(c),"full-window first pose");
+    at_counts(c,"engaged counts against the IK");
+    require(pose_counter("sat")==0 && pose_counter("clamp")==0,"full-window start saturated or clamped");
+    counts_agree(true);
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="peak="+std::to_string(peak(c))+" run_after_ms="+std::to_string(t)+" in_ms="+std::to_string(cfg.in);
+}
+void start05_default(){start05_run(kDefaults);}
+void start05_1500(){Setup s;s.in=s.out=1500;start05_run(s);}
+
+// start-08: the stream is already moving when the run starts (sine, mid-wave).
+void start08_run(Setup s) {
+    begin(s);
+    wave_base=kHome;wave_t=0.125;
+    const int bound=ease_bound(wave_span(),cfg.in,wave_speed());
+    const size_t m=mark();
+    wave(1);wave_until_run();
+    const int t=int((traj.back().us-traj[m].us)/1000);
+    require(t<=cfg.in+140,"RUN after "+std::to_string(t)+" ms");
+    if(cfg.interp)no_snap(m,bound,"start under a moving stream",true,int(wave_speed())+3); else no_snap_window(m,20,bound,"start under a moving stream");
+    for(size_t i=m;i<m+5;++i)require(traj[i].c==traj[m-1].c,"a step in the first periods of the start");
+    gain_monotone(m,"start under a moving stream");
+    counters(0,0,0,"start under a moving stream");
+    // Engaged, each packet ends on the IK of its pose (the wire carries um: one count of rounding).
+    for(int i=0;i<50;++i) {
+        const Pose p=wave_now();wave(1);
+        if(!cfg.interp)at_counts(ik_of(p),"following the sine",1);
+    }
+    const Pose last=wave_now();walk(last,kUp,12);stream(kUp.data(),5);
+    at_counts(ik_of(kUp),"held pose after the sine");counts_agree(true);
+    park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note=std::string(cfg.interp?"interp":"hold")+" wave_span="+std::to_string(wave_span())+" run_after_ms="+std::to_string(t);
+}
+void start08_interp(){Setup s;s.interp=1;start08_run(s);}
+void start08_hold(){start08_run(Setup{});}
+void start08_default(){start08_run(kDefaults);}
+
+// start-12: a far pose in one or two packets, then the host is gone for good.
+void start12_two_packets() {
+    begin();
+    const Row c=ik_of(kSkew);const size_t m=mark();
+    stream(kSkew.data(),2);
+    require(num(status(),"eng")==kRampIn,"not ramping in");
+    bool gap=false;int32_t far=0;
+    for(int t=0;t<240 && phase()==Model::TRACKING;t+=5) {
+        run_ms(5);
+        const Fields f=status();
+        if(num(f,"state")==Model::TRACKING && num(f,"gaps")==1){require(num(f,"eng")==kRampOut,"gap without ease out");gap=true;}
+        far=std::max(far,peak(booked()));
+    }
+    require(gap,"stream gap not taken while still tracking");
+    const int at=silent_until(Model::PARKING,300);(void)at;
+    expect(Model::PARKING,"HOST_LOST_PARKING");
+    silent_until(Model::OFF,3500);
+    for(size_t i=m;i<traj.size();++i)far=std::max(far,peak(traj[i].c));
+    // 140 ms of a 500 ms ease in: 2 (t/T)^2 of the way, and the ease out turns it back.
+    require(far>0 && far<peak(c)/3,"excursion "+std::to_string(far)+" of "+std::to_string(peak(c)));
+    no_snap(m,ease_bound(peak(c),cfg.in),"aborted start",true);
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    counters(1,0,0,"aborted start");
+    note="excursion="+std::to_string(far)+" of "+std::to_string(peak(c));
+}
+void start12_no_packet() {
+    begin();
+    const size_t m=mark();const uint64_t e0=edges();
+    silent_until(Model::OFF,400);
+    expect(Model::OFF,"HOST_LOST_DISARMED_REFERENCE_KEPT",1,0,1);
+    require(edges()==e0,"STEP edge with no pose sent");no_motion(m,"armed, no pose");
+    at_home(true);
+    require(num(pose_status(),"on")==0,"pose stage on with no pose sent");
+    arm();   // no new reference needed
+    park_home(0,"park at the reference");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// start-14: a second pose run after a completed park, with no new reference.
+void start14_run(bool host_lost) {
+    begin();
+    const Row c=ik_of(kSkew),d=ik_of(kTilt);
+    engage(kSkew,peak(c),"first run");
+    // Leave counters behind: a stream gap and its rejoin.
+    run_ms(160);keep();stream(kSkew.data(),8);wait_run(1500,kSkew.data(),false);
+    counters(1,0,1,"first run");
+    if(host_lost){lose_host(peak(c),"host-lost park",true);end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");}
+    else {park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");}
+    const uint32_t before=arm_id;
+    arm();
+    require(arm_id!=before,"second arm kept the arm id");
+    require(num(status(),"g")==0 && num(status(),"eng")==kParked,"stage not at rest before the second run");
+    engage(kTilt,peak(d),"second run");
+    counters(host_lost?0:0,0,0,"second run");
+    at_counts(d,"second run against the IK");counts_agree(true);
+    park_home(peak(d),"second park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void start14_after_park(){start14_run(false);}
+void start14_after_host_lost_park(){start14_run(true);}
+// ── The matrix: row ids and their cases ───────────────────────────────────────────────
+
+// ── Helpers of the stop, loss and return rows ─────────────────────────────────────────
+void estop_in(){board.estop=true;board.pulse=false;gate();}
+void estop_out(){board.estop=false;}
+Row pins(){Row c;for(int i=0;i<6;++i)c[i]=int32_t(plant::axes[i].pin_steps);return c;}
+const Row kZero={0,0,0,0,0,0};
+int count_lines(const char* prefix){int n=0;for(const auto& l:lines)if(l.rfind(prefix,0)==0)++n;return n;}
+bool line_since(size_t from,const char* prefix){for(size_t i=from;i<lines.size();++i)if(lines[i].rfind(prefix,0)==0)return true;return false;}
+std::string pose_as(uint32_t token,uint32_t id,const Pose& p,int interval=20) {
+    char text[160];
+    std::snprintf(text,sizeof(text),"COM:POSE %lu %lu %d %ld %ld %ld %ld %ld %ld",(unsigned long)token,(unsigned long)id,interval,
+        lroundf(p[0]*1000),lroundf(p[1]*1000),lroundf(p[2]*1000),lroundf(p[3]*1000000),lroundf(p[4]*1000000),lroundf(p[5]*1000000));
+    return text;
+}
+// Every axis only ever nearer to home since the mark: nothing moved toward a pose.
+void toward_home(size_t from,size_t to,const std::string& what) {
+    for(size_t i=from;i<to && i<traj.size();++i)for(int k=0;k<6;++k)
+        require(std::abs(traj[i].c[k])<=std::abs(traj[i-1].c[k]),what+": axis "+std::to_string(k)+" moved away from home at "+std::to_string(traj[i].us/1000)+" ms");
+}
+// A held stop as COM:STATUS, COM:HELD and COM:AXES? give it, against the plant. exact: 1 the
+// counts must be exact (and every step reached the drives), 0 they must be in doubt, -1 either.
+Doubt held_at(const char* why,int exact,int away=1) {
+    const std::string w=why;
+    expect(Model::HELD,why,1,away,exact);
+    require(!board.pulse && board.pin47==1 && board.pin48==0,w+": pulse permission at a held stop");
+    require(board.torque,w+": torque dropped at a held stop");
+    const Fields h=fields(last_line("COM:HELD"));
+    require(num(h,"phase")==Model::HELD && num(h,"ref")==1 && h.at("reason")==w,w+": COM:HELD line: "+last_line("COM:HELD"));
+    const Doubt d=held_counts();
+    const Fields a=axes();
+    require(num(a,"phase")==Model::HELD && num(a,"ref")==1,w+": COM:AXES? flags");
+    const auto pos=list(a,"pos"),tgt=list(a,"tgt"),stop=list(a,"stop"),unc=list(a,"unc"),hu=list(h,"unc");
+    for(int i=0;i<6;++i)
+        require(pos[i]==engine.getPosition(i) && stop[i]==pos[i] && tgt[i]==pos[i] && unc[i]==hu[i],w+": COM:AXES? counts, axis "+std::to_string(i));
+    if(exact==1){require(d.unc==0 && d.lost==0,w+": counts in doubt at a stop at rest");require(num(a,"exact")==1,w+": COM:AXES? exact");counts_agree(true);}
+    else counts_agree(false);
+    if(exact==0)require(d.unc>0 && num(a,"exact")==0,w+": a stop under way left the counts exact");
+    return d;
+}
+// COM:REARM at a held stop: a new arm id, armed at the held counts, nothing moved.
+void rearm_at_held() {
+    const Row c=booked();const uint32_t before=arm_id;const uint64_t e=edges();
+    rearm_held();
+    require(arm_id!=before,"rearm kept the arm id");
+    expect(Model::ARMED,"ARMED_AT_HELD_COUNTS",1);
+    require(edges()==e,"rearm stepped");at_counts(c,"rearm moved an axis");
+    require(board.pulse && board.torque,"rearmed without the permissions");
+}
+// A new COM:REF by hand: the only thing that clears a fault or a count uncertainty. The
+// operator declares where the arms stand as zero, so the plant counts are zeroed with it.
+int raw_before=0;   // largest step per period of the trajectory before a new reference
+void reference_again() {
+    for(size_t i=1;i<traj.size();++i)for(int k=0;k<6;++k)raw_before=std::max(raw_before,std::abs(traj[i].c[k]-traj[i-1].c[k]));
+    for(int i=0;i<6;++i)if((cfg.mask>>i)&1 || i==0){plant::axes[i].pin_steps=0;plant::axes[i].physical=0;}
+    traj.clear();
+    require(request("COM:REF "+tok()+" "+std::to_string(cfg.mask),1),"new reference rejected: "+reason());
+    const Fields a=axes();
+    require(num(a,"ref")==1 && num(a,"exact")==1 && num(a,"away")==0,"reference did not clear the stop state");
+    for(long v:list(a,"unc"))require(v==0,"uncertainty left after a reference");
+    for(int i=0;i<6;++i)require(((cfg.mask>>i)&1)==0 || engine.getPosition(i)==0,"reference did not zero the counts");
+    run_ms(5);
+}
+// A fault: reference dropped, gate closed, the counts still readable, nothing accepted and
+// nothing moving afterwards. counts=false when the case upset a count on purpose.
+void faulted(const char* why,bool counts=true) {
+    const std::string w=why;
+    expect(Model::FAULT,why,0);
+    require(!board.pulse && board.pin47==1 && board.pin48==0,w+": pulse permission left on after a fault");
+    const Fields h=fields(last_line("COM:HELD"));
+    require(num(h,"phase")==Model::FAULT && num(h,"ref")==0 && h.at("reason")==w,w+": COM:HELD line of the fault: "+last_line("COM:HELD"));
+    require(list(h,"pos").size()==6 && list(h,"unc").size()==6,w+": COM:HELD lists");
+    if(counts)held_counts();
+    counts_agree(false);
+    const Fields a=axes();
+    require(num(a,"phase")==Model::FAULT && num(a,"ref")==0,w+": COM:AXES? after the fault");
+    if(counts)for(int i=0;i<6;++i)require(list(a,"pos")[i]==engine.getPosition(i),w+": COM:AXES? counts");
+    const uint64_t e=edges();
+    require(rejected("COM:ARM "+tok(),2),w+": arm accepted after a fault");
+    require(rejected("COM:REARM "+tok(),10),w+": rearm accepted after a fault");
+    if(arm_id)require(rejected(pose_as(kToken,arm_id,kUp),8),w+": pose accepted after a fault");
+    run_ms(150);
+    require(edges()==e,w+": STEP edge after a fault");
+    expect(Model::FAULT,why,0);
+    require(num(pose_status(),"on")==0,w+": pose stage left on");
+}
+// After a new reference the run can be armed again; it ends by a park at the (new) reference.
+void recover_by_reference() {
+    board.alarm=0;board.field=true;board.mv=5000;board.estop=false;stale_io=false;not_ready=false;refuse_target=false;spoof_axis=-1;
+    run_ms(20);
+    require(phase()==Model::FAULT,"a fault cleared by itself: "+reason());
+    reference_again();
+    arm();
+    const uint64_t e=edges();
+    park_cmd();park_wait();
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
+    require(edges()==e,"park at the new reference stepped");
+    at_home(false);
+}
+// A run that follows the interpolated 1 Hz sine about a pose, brought to the upward zero
+// crossing of the sine: every arm is under way at its top speed.
+void wave_run(Setup s=Setup{},const Pose& base=kUp) {
+    s.interp=1;begin(s);wave_base=base;wave_t=0;
+    const size_t m=mark();
+    wave(1);wave_until_run();
+    no_snap(m,ease_bound(peak(ik_of(base))+wave_span(),cfg.in,wave_speed()),"start under the sine",true,int(wave_speed())+3);
+    const int n=int(std::lround(wave_t/0.02));
+    wave((50-n%50)%50+50);
+}
+// One more packet and into its interpolation, 1.5 ms after a poll tick.
+void under_way() {
+    const Pose p=wave_now();wave_t+=0.02;command(pose_text(p.data()));run_ms(8);
+    run_us(next_tick-now_us()+1500);
+    const Row a=pins();run_ms(1);
+    require(a!=pins(),"not under way");
+}
+// The only way on from held counts in doubt: no pose, the eased park, and the reference ends.
+void home_unverified(const std::string& what,bool try_pose=true) {
+    rearm_at_held();
+    if(try_pose) {
+        const uint64_t e=edges();
+        require(!send_pose(kTilt.data()),what+": pose accepted from inexact held counts");
+        expect(Model::ARMED,"ARMED_AT_HELD_COUNTS",1,-1,0);
+        require(edges()==e,what+": a rejected pose stepped");
+        require(num(pose_status(),"on")==0,what+": stage on after a rejected pose");
+    }
+    park_home(peak(booked()),what+": park from counts in doubt");
+    end_unverified();
+    reference_again();
+    arm();
+    park_home(0,what+": park at the new reference");
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);at_home(false);
+}
+void to_estop_under_way(Setup s=Setup{}) {
+    wave_run(s);under_way();
+    estop_in();run_ms(20);
+    const Doubt d=held_at("ESTOP_HELD",0);
+    require(d.lost>0,"E-stop under way lost nothing: the case does not test the uncertainty");
+    require(num(status(),"raw_estop")==1,"raw_estop");
+}
+// Stream a constant pose, looking every ms, until the stage is in the given engagement state.
+void stream_until_eng(const Pose& p,int eng,int timeout_ms,const std::string& what) {
+    for(int t=0;t<timeout_ms;++t) {
+        if(t%20==0)command(pose_text(p.data()));
+        run_ms(1);
+        if(num(status(),"eng")==eng)return;
+    }
+    throw std::runtime_error(what+": engagement state "+std::to_string(eng)+" not reached, at "+status().at("eng"));
+}
+// Stream a constant pose until the stage follows again; the model must stay TRACKING.
+int until_run(const Pose& p,int timeout_ms,const std::string& what) {
+    for(int t=0;t<timeout_ms;t+=20) {
+        const Fields f=status();
+        require(num(f,"state")==Model::TRACKING,what+": left tracking: "+f.at("reason"));
+        if(num(f,"eng")==kRun){require(num(f,"g")==1000 && num(f,"b")==0,what+": RUN without full gain");return t;}
+        require(send_pose(p.data()),what+": pose rejected");
+    }
+    throw std::runtime_error(what+": stage did not reach RUN");
+}
+// Wait in silence until the stage is parked while the model still settles (phase 8).
+void to_settle(const std::string& what) {
+    for(int t=0;t<cfg.out+3000;++t) {
+        const Fields f=status();
+        require(num(f,"state")==Model::PARKING,what+": park ended before the settle was seen");
+        if(num(f,"parked")==1)return;
+        run_ms(1);
+    }
+    throw std::runtime_error(what+": stage did not park");
+}
+// COM:STOP at rest at a pose: held with exact counts on the IK.
+void stop_at(const Pose& p) {
+    command("COM:STOP");run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",1);at_counts(ik_of(p),"held counts against the IK");
+}
+
+// start-18: COM:STOP at a pose, COM:REARM, then a different pose (held or moving).
+void start18_run(const Setup& s,bool moving) {
+    begin(s);
+    const Row c=ik_of(kSkew),d=ik_of(kTilt);
+    require(*std::max_element(c.begin(),c.end())-*std::min_element(c.begin(),c.end())>50,"held counts do not differ per axis");
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    rearm_at_held();
+    if(!moving) {
+        engage(kTilt,peak(c)+peak(d),"cross-fade from held counts");
+        at_counts(d,"cross-fade end against the IK");
+    } else {
+        wave_base=kTilt;wave_t=0.125;
+        const int bound=ease_bound(peak(c)+peak(d)+wave_span(),cfg.in,wave_speed());
+        const size_t m=mark();
+        wave(1);wave_until_run();
+        no_snap_window(m,20,bound,"cross-fade under a moving stream");
+        for(size_t i=m;i<m+5;++i)require(traj[i].c==traj[m-1].c,"a step in the first periods of the cross-fade");
+        gain_monotone(m,"cross-fade under a moving stream");
+        for(int i=0;i<25;++i){const Pose p=wave_now();wave(1);at_counts(ik_of(p),"following after the cross-fade",1);}
+        walk(wave_now(),kTilt,12);stream(kTilt.data(),3);at_counts(d,"held pose after the sine");
+    }
+    counters(0,0,0,"run after the rearm");counts_agree(true);
+    park_home(peak(d),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note=std::string(moving?"moving":"static")+" held_peak="+std::to_string(peak(c))+" new_peak="+std::to_string(peak(d))+" in_ms="+std::to_string(cfg.in);
+}
+void start18_static(){start18_run(Setup{},false);}
+void start18_moving(){Setup s;s.in=s.out=1500;start18_run(s,true);}
+void start18_default(){start18_run(kDefaults,false);}
+
+// start-22: held with exact counts, COM:REARM, COM:PARK.
+void start22_run(const Setup& s) {
+    begin(s);
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    rearm_at_held();
+    const int t=park_home(peak(c),"park from exact held counts");
+    end_parked("PARKED_REFERENCE_KEPT");
+    require(num(status(),"parked")==1 || num(pose_status(),"on")==0,"stage not parked");
+    note="park_ms="+std::to_string(t)+" out_ms="+std::to_string(cfg.out);
+}
+void start22_short(){start22_run(Setup{});}
+void start22_default(){start22_run(kDefaults);}
+
+// start-23: held with counts in doubt (E-stop under way), COM:REARM, COM:PARK.
+void start23_run(const Setup& s) {
+    to_estop_under_way(s);
+    require(rejected("COM:REARM "+tok(),10),"rearm accepted with the E-stop in");
+    estop_out();run_ms(20);
+    expect(Model::HELD,"ESTOP_HELD",1,1,0);
+    home_unverified("E-stop under way",false);
+}
+void start23_short(){start23_run(Setup{});}
+void start23_default(){start23_run(kDefaults);}
+
+// start-26: a pose after REARM from counts in doubt is refused without an edge.
+void start26_refused() {
+    to_estop_under_way();
+    estop_out();run_ms(20);
+    rearm_at_held();
+    const uint64_t e=edges();const size_t m=mark();
+    const Pose tries[3]={kHome,kTilt,kUp};
+    for(const Pose& p:tries) {
+        require(rejected(pose_text(p.data()),8),"pose accepted from inexact held counts");
+        expect(Model::ARMED,"ARMED_AT_HELD_COUNTS",1,-1,0);
+        require(num(pose_status(),"on")==0,"stage started by a rejected pose");
+    }
+    require(edges()==e,"a rejected pose stepped");no_motion(m,"rejected poses");
+    park_home(peak(booked()),"the only way on");
+    end_unverified();
+    reference_again();
+}
+
+// start-28: nothing starts with the E-stop in.
+void start28_rearm() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    stop_at(kUp);
+    estop_in();run_ms(20);
+    expect(Model::HELD,"STOP_OR_EXTERNAL_HELD",1,1,1);
+    const int clocks=torque_clocks;
+    require(rejected("COM:REARM "+tok(),10),"rearm accepted with the E-stop in");
+    expect(Model::HELD,"STOP_OR_EXTERNAL_HELD",1,1,1);
+    require(torque_clocks==clocks,"torque clocked by a refused rearm");
+    estop_out();run_ms(20);
+    expect(Model::HELD,"STOP_OR_EXTERNAL_HELD",1,1,1);
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void start28_arm_at_home() {
+    Setup s;s.armed=false;begin(s);
+    const std::string r0=reason();
+    estop_in();run_ms(20);
+    expect(Model::OFF,r0.c_str(),1,0,1);
+    const int clocks=torque_clocks;const uint64_t e=edges();const size_t m=mark();
+    require(rejected("COM:ARM "+tok(),2),"arm accepted with the E-stop in");
+    run_ms(50);
+    expect(Model::OFF,r0.c_str(),1,0,1);
+    require(torque_clocks==clocks,"torque clocked with the E-stop in");
+    require(edges()==e && board.pin47==1 && !board.pulse,"permission or edge with the E-stop in");no_motion(m,"refused arm");
+    estop_out();board.pulse=false;run_ms(20);
+    arm();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"start after the release");at_counts(c,"pose");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void start28_between_arm_and_pose() {
+    begin();
+    const uint64_t e=edges();const size_t m=mark();
+    estop_in();run_ms(20);
+    const Fields f=status();
+    require(num(f,"state")==Model::HELD || num(f,"state")==Model::OFF,"E-stop while armed at the reference: phase "+f.at("state")+" "+f.at("reason"));
+    require(num(f,"ref")==1 && num(f,"exact")==1,"E-stop at rest at the reference lost the reference");
+    require(!board.pulse && board.pin47==1,"pulse permission with the E-stop in");
+    require(rejected(pose_text(kSkew.data()),8),"pose accepted with the E-stop in");
+    estop_out();run_ms(20);
+    require(rejected(pose_text(kSkew.data()),8),"pose accepted after the release without a new arm");
+    require(edges()==e,"edge before the new arm");no_motion(m,"E-stop before the first pose");
+    if(phase()==Model::HELD)rearm_at_held(); else arm();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"start after an E-stop at the reference");at_counts(c,"pose");
+    counts_agree(true);
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="E-stop while armed at the reference -> phase "+f.at("state")+" "+f.at("reason");
+}
+
+// start-30: a count or a target differs from the latched stop counts while held.
+void start30_run(bool target) {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    const uint64_t e=edges();const size_t m=mark();const int held_lines=count_lines("COM:HELD");
+    if(target)require(engine.setTarget(4,c[4]+7),"engine refused the target");
+    else {spoof_axis=3;spoof=5;}
+    run_ms(10);
+    expect(Model::FAULT,"HELD_REFERENCE_LOST",0);
+    require(count_lines("COM:HELD")==held_lines+1,"no COM:HELD line for the lost reference");
+    spoof_axis=-1;
+    require(rejected("COM:REARM "+tok(),10),"rearm accepted after the counts changed");
+    run_ms(100);
+    require(edges()==e,"STEP edge");no_motion(m,"held, counts changed");
+    faulted("HELD_REFERENCE_LOST",target);
+    recover_by_reference();
+}
+void start30_count(){start30_run(false);}
+void start30_target(){start30_run(true);}
+
+// start-32: wrong token, stale arm id, token 0 and malformed lines for ARM, REARM and the first POSE.
+void start32_arm() {
+    Setup s;s.armed=false;begin(s);
+    const std::string r0=reason();
+    const int clocks=torque_clocks;const uint64_t e=edges();const size_t m=mark();
+    require(rejected("COM:ARM "+std::to_string(kToken+1),2),"arm accepted with a wrong token");
+    expect_err("COM:ARM 0");expect_err("COM:ARM");expect_err("COM:ARM x");
+    run_ms(20);
+    const Fields f=expect(Model::OFF,r0.c_str(),1,0,1);
+    require(num(f,"arm_id")==0 && torque_clocks==clocks && edges()==e && board.pin47==1,"a refused arm did something");
+    no_motion(m,"refused arms");
+    arm();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"start after refused arms");at_counts(c,"pose");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void start32_pose() {
+    begin();
+    park_home(0,"park at the reference");end_parked("PARKED_REFERENCE_KEPT");
+    arm();   // a second arm: the first id is now a stale one
+    const uint32_t id=arm_id;
+    const uint64_t e=edges();const size_t m=mark();
+    require(rejected(pose_as(kToken+1,id,kSkew),8),"pose accepted with a wrong token");
+    require(rejected(pose_as(kToken,id-1,kSkew),8),"pose accepted with a stale arm id");
+    require(rejected(pose_as(kToken,id+1,kSkew),8),"pose accepted with a future arm id");
+    keep();
+    expect_err(pose_as(0,id,kSkew));expect_err(pose_as(kToken,0,kSkew));
+    expect_err("COM:POSE "+ids()+" 20 0 0 5000 0 0");expect_err("COM:POSE "+ids()+" x 0 0 5000 0 0 0");
+    expect_err("COM:POSE "+ids()+" 20 0 0 200001 0 0 0");expect_err("COM:POSE "+ids()+" 20 0 0 0 700001 0 0");
+    run_ms(20);keep();
+    const Fields f=expect(Model::ARMED,"ARMED_AXIS_MASK",1,0,1);
+    require(num(f,"eng")==0 && num(f,"g")==0 && uint32_t(num(f,"arm_id"))==id,"stage or arm id changed by refused poses");
+    require(num(pose_status(),"on")==0,"stage started by a refused pose");
+    require(edges()==e,"a refused pose stepped");no_motion(m,"refused poses");
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"start after refused poses");at_counts(c,"pose");
+    counters(0,0,0,"start after refused poses");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void start32_rearm() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    stop_at(kUp);
+    const int clocks=torque_clocks;const uint32_t id=uint32_t(num(status(),"arm_id"));const uint64_t e=edges();
+    require(rejected("COM:REARM "+std::to_string(kToken+1),10),"rearm accepted with a wrong token");
+    expect_err("COM:REARM 0");expect_err("COM:REARM");expect_err("COM:REARM x");
+    run_ms(20);
+    const Fields f=expect(Model::HELD,"STOP_OR_EXTERNAL_HELD",1,1,1);
+    require(uint32_t(num(f,"arm_id"))==id && torque_clocks==clocks && edges()==e,"a refused rearm did something");
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// start-34: COM:ARM and COM:POSE while held, no rearm.
+void start34_run() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    const uint64_t e=edges();const size_t m=mark();
+    require(rejected("COM:ARM "+tok(),2),"arm accepted while held");
+    require(rejected(pose_text(kTilt.data()),8),"pose accepted while held");
+    run_ms(600);   // no heartbeat in HELD
+    held_at("STOP_OR_EXTERNAL_HELD",1);
+    require(edges()==e,"an axis moved while held");no_motion(m,"held");at_counts(c,"held counts");
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// start-36: COM:TUNE in an active phase is refused; a tune at a held stop is used by the next start.
+void tune_refused(const std::string& what) {
+    Setup other=cfg;other.in=cfg.in+700;other.out=cfg.out+900;other.window=cfg.window-100;
+    require(rejected(tune_text(other),7),"tune accepted "+what);
+    const Fields t=query("COM:TUNE?","TUNE:");
+    require(num(t,"in_ms")==cfg.in && num(t,"out_ms")==cfg.out && num(t,"window")==cfg.window && num(t,"gap_ms")==cfg.gap,"a refused tune changed the tune "+what);
+}
+void start36_active() {
+    begin();
+    const Row c=ik_of(kSkew);
+    tune_refused("while armed");
+    const size_t m=mark();
+    stream(kSkew.data(),6);
+    require(num(status(),"eng")==kRampIn,"not ramping in");
+    tune_refused("during the ramp in");
+    const int before=int((traj.back().us-traj[m].us)/1000);
+    const int t=before+until_run(kSkew,cfg.in+1000,"ramp in");
+    require(t>=cfg.in-60 && t<=cfg.in+160,"ramp in took "+std::to_string(t)+" ms around a refused tune");
+    no_snap(m,ease_bound(peak(c),cfg.in),"ramp in around a refused tune",true);
+    tune_refused("while tracking");
+    stream(kSkew.data(),2);at_counts(c,"pose");
+    const size_t m2=mark();
+    park_cmd();
+    run_ms(100);
+    tune_refused("while parking");
+    const int p=120+park_wait();
+    require(p>=cfg.out-40 && p<=cfg.out+200,"park took "+std::to_string(p)+" ms around a refused tune");
+    no_snap(m2,ease_bound(peak(c),cfg.out),"park around a refused tune");
+    end_parked("PARKED_REFERENCE_KEPT");
+}
+void start36_held() {
+    begin();
+    const Row c=ik_of(kUp);const int32_t far=peak(c);
+    engage(kUp,far,"run");
+    stop_at(kUp);
+    Setup s=cfg;s.window=far-1;
+    require(rejected(tune_text(s),7),"a window inside the held counts was accepted at a held stop");
+    require(num(query("COM:TUNE?","TUNE:"),"window")==7000,"a refused tune changed the window");
+    s.window=far;s.in=1000;s.out=800;
+    tune_to(s);
+    expect(Model::HELD,"STOP_OR_EXTERNAL_HELD",1,1,1);
+    rearm_at_held();
+    const int p=park_home(far,"park with the new out_ms");
+    require(p>=800-40 && p<=800+200,"park took "+std::to_string(p)+" ms, out_ms 800");
+    end_parked("PARKED_REFERENCE_KEPT");
+    arm();
+    const int t=engage(kUp,far,"start with the new in_ms");   // checks RUN after in_ms = 1000
+    at_counts(c,"pose at the edge of the new window");
+    require(pose_counter("clamp")==0,"clamped inside the window");
+    park_home(far,"second park");end_parked("PARKED_REFERENCE_KEPT");
+    note="park_ms="+std::to_string(p)+" out_ms=800 run_after_ms="+std::to_string(t)+" in_ms=1000";
+}
+
+// start-37: a partial axis mask: only the referenced axes are ramped and stepped.
+void start37_run(int mask) {
+    Setup s;s.mask=mask;begin(s);
+    const Row c=ik_of(kSkew);Row want=c;
+    for(int i=0;i<6;++i)if(!((mask>>i)&1))want[i]=0;
+    expect(Model::ARMED,mask==1?"ARMED_AXIS0_ONLY":"ARMED_AXIS_MASK",1,0,1);
+    const int t=engage(kSkew,peak(c),"masked start");
+    at_counts(want,"masked counts");
+    const Fields p=pose_status();
+    require(num(p,"mask")==mask && num(p,"on")==1,"POSE? mask");
+    for(int i=0;i<6;++i) {
+        require(engine.getTarget(i)==want[i],"target, axis "+std::to_string(i));
+        require(num(p,("want"+std::to_string(i)).c_str())==c[i],"want of axis "+std::to_string(i)+" not the IK");
+        if(!((mask>>i)&1))require(plant::axes[i].rising_edges==0 && plant::axes[i].pin_steps==0,"an axis outside the mask stepped: "+std::to_string(i));
+    }
+    counters(0,0,0,"masked start");counts_agree(true);
+    park_home(peak(want),"park");end_parked("PARKED_REFERENCE_KEPT");
+    for(int i=0;i<6;++i)if(!((mask>>i)&1))require(plant::axes[i].rising_edges==0,"an axis outside the mask stepped in the park");
+    note="mask="+std::to_string(mask)+" run_after_ms="+std::to_string(t);
+}
+void start37_mask1(){start37_run(1);}
+void start37_mask21(){start37_run(21);}
+void start37_mask42(){start37_run(42);}
+
+// start-40: COM:MOVE through the glue and the engine (mask-1 reference).
+// One finite move: exactly n edges on STEP0, at most one per model step interval.
+void move_by(int n,const std::string& what) {
+    const uint64_t e0=plant::axes[0].rising_edges;const int32_t from=engine.getPosition(0);const size_t m=mark();
+    stop_pin47=-1;
+    require(request("COM:MOVE "+ids()+" "+std::to_string(n),4),what+": move rejected: "+reason());
+    int t=0;
+    for(;t<3000 && phase()==Model::MOVING;t+=5){if(t%40==0)keep();run_ms(5);}
+    const Fields f=expect(Model::OFF,"MOVE_DONE_DISARMED",1,-1,1);
+    require(num(f,"pos")==from+n && num(f,"pad")==from+n && num(f,"target")==from+n,what+": end counts");
+    require(plant::axes[0].rising_edges-e0==uint64_t(std::abs(n)),what+": STEP0 edges "+std::to_string(plant::axes[0].rising_edges-e0));
+    for(int i=1;i<6;++i)require(plant::axes[i].rising_edges==0,what+": another axis stepped");
+    for(size_t i=m+8;i<traj.size();++i)require(std::abs(traj[i].c[0]-traj[i-8].c[0])<=1,what+": more than one step in 8 ms");
+    require(t>=std::abs(n)*10-30 && t<=std::abs(n)*10+80,what+": took "+std::to_string(t)+" ms");
+    require(stop_pin47==0,what+": the gate closed before the engine stopped");
+    require(num(f,"eng")==0 && num(f,"g")==0 && num(pose_status(),"on")==0,what+": pose stage engaged by a move");
+    const Fields h=fields(last_line("COM:HELD"));
+    require(num(h,"ref")==1 && list(h,"pos")[0]==from+n && list(h,"unc")[0]==0,what+": COM:HELD of the move end");
+    require(!board.pulse && board.pin47==1,what+": pulse permission left on");
+    counts_agree(true);
+}
+void start40_move() {
+    Setup s;s.mask=1;begin(s);
+    expect(Model::ARMED,"ARMED_AXIS0_ONLY",1,0,1);
+    move_by(40,"move out");
+    arm();
+    move_by(-40,"move back");
+    at_counts(kZero,"back at the reference");
+    note="one STEP0 edge per 10 ms, no ease (finite move)";
+}
+void start40_stop_mid_move() {
+    Setup s;s.mask=1;begin(s);
+    require(request("COM:MOVE "+ids()+" 60",4),"move rejected");
+    for(int t=0;t<200;t+=5){if(t%40==0)keep();run_ms(5);}
+    require(phase()==Model::MOVING && engine.getPosition(0)>5 && engine.getPosition(0)<40,"not mid-move");
+    run_us(next_tick-now_us()+2500);
+    command("COM:STOP");run_ms(20);
+    const std::string why=reason();
+    require(why=="STOP_OR_EXTERNAL_FAULT" || why=="STOP_DURING_ACTION","stop mid-move: "+why);
+    faulted(why.c_str());
+    note="COM:STOP mid-move -> FAULT "+why;
+    recover_by_reference();
+}
+
+// start-41: count-TRACK through the glue and the engine.
+std::string track_text(int interval,int count){return "COM:TRACK "+ids()+" "+std::to_string(interval)+" "+std::to_string(count);}
+void track_to(int count,const std::string& what) {
+    const size_t before=lines.size();
+    command(track_text(20,count));run_ms(20);
+    require(!line_since(before,"COM:REJECT"),what+": target rejected");
+    require(!line_since(before,"COM:ACCEPT kind=5"),what+": accepted target echoed");
+}
+const Row kRow100={100,100,100,100,100,100},kRow300={300,300,300,300,300,300};
+void start41_run(bool clean) {
+    begin();
+    const size_t m=mark();
+    const size_t before=lines.size();
+    command(track_text(20,100));
+    run_us(next_tick-now_us()+10000);   // 10 ms into the first interval
+    for(int i=0;i<6;++i)require(std::abs(engine.getPosition(i)-50)<=12,"first segment is not linear: axis "+std::to_string(i)+" at "+
+        std::to_string(engine.getPosition(i))+" after 10 of 20 ms (an eased or gain-scaled start would be near 0)");
+    run_ms(15);
+    require(!line_since(before,"COM:REJECT") && !line_since(before,"COM:ACCEPT kind=5"),"first target");
+    const Fields f=expect(Model::TRACKING,"TRACKING_HOST_TARGETS",1);
+    require(num(f,"eng")==0 && num(f,"g")==0 && num(f,"goal")==100,"engagement applied to count tracking");
+    require(num(pose_status(),"on")==0,"pose stage on during count tracking");
+    at_counts(kRow100,"first target");
+    for(int k=1;k<=10;++k)track_to(100+20*k,"ramp");
+    track_to(300,"ramp end");at_counts(kRow300,"ramp end");
+    // Linear segments: the speed changes in a step by design, the travel per ms is the segment's.
+    no_snap(m,8,"count tracking",false,8);
+    require(rejected(pose_text(kUp.data()),8),"pose admitted during count tracking");
+    counts_agree(true);
+    if(clean) {
+        for(int k=1;k<=3;++k)track_to(300-100*k,"way back");
+        track_to(0,"hold at the reference");
+        at_counts(kZero,"back at the reference");
+        require(request("COM:DISARM "+ids(),6),"disarm rejected: "+reason());
+        expect(Model::OFF,"DISARMED_REFERENCE_KEPT",1,0,1);
+        at_home(true);
+        note="linear 5 counts/ms from the first packet, no ease (count tracking)";
+    } else {
+        int t=0;
+        for(;t<400 && phase()==Model::TRACKING;t+=5)run_ms(5);
+        require(t>=190 && t<=270,"host loss taken after "+std::to_string(t)+" ms");
+        faulted("HOST_HEARTBEAT_LOST");
+        at_counts(kRow300,"counts at the fault");
+        note="host silent: FAULT "+std::to_string(t+15)+" ms after the last target, reference dropped (count tracking has no park)";
+        recover_by_reference();
+    }
+}
+void start41_host_lost(){start41_run(false);}
+void start41_disarm(){start41_run(true);}
+
+// start-42: count-TRACK or MOVE in a new arm right after a pose run that ended by a park.
+void start42_track() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"pose run");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    arm();
+    require(num(pose_status(),"on")==0,"pose stage on after the park");
+    track_to(100,"track after a pose run");run_ms(5);
+    expect(Model::TRACKING,"TRACKING_HOST_TARGETS",1);
+    at_counts(kRow100,"track target");
+    // Held for 300 ms: a pose stage still alive would pull the targets home.
+    for(int i=0;i<15;++i){track_to(100,"held target");at_counts(kRow100,"track target held");for(int k=0;k<6;++k)require(engine.getTarget(k)==100,"target written against the segment");}
+    require(rejected(pose_text(kSkew.data()),8),"pose admitted during count tracking");
+    track_to(100,"held target");at_counts(kRow100,"after the refused pose");
+    require(num(pose_status(),"on")==0,"pose stage started in a count-tracking arm");
+    track_to(0,"way back");run_ms(5);
+    require(request("COM:DISARM "+ids(),6),"disarm rejected: "+reason());
+    expect(Model::OFF,"DISARMED_REFERENCE_KEPT",1,0,1);at_home(true);
+}
+void start42_move() {
+    Setup s;s.mask=1;begin(s);
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"pose run");
+    park_home(std::abs(c[0]),"park");end_parked("PARKED_REFERENCE_KEPT");
+    arm();
+    require(request("COM:MOVE "+ids()+" 30",4),"move rejected after a pose run: "+reason());
+    run_ms(50);keep();
+    require(rejected(pose_text(kSkew.data()),8),"pose admitted during a move");
+    require(num(pose_status(),"on")==0,"pose stage started during a move");
+    for(int t=0;t<1000 && phase()==Model::MOVING;t+=5){if(t%40==0)keep();run_ms(5);}
+    expect(Model::OFF,"MOVE_DONE_DISARMED",1,-1,1);
+    require(engine.getPosition(0)==30 && engine.getTarget(0)==30,"move end");
+    arm();
+    move_by(-30,"move back");
+}
+
+// ── stop-and-loss rows ────────────────────────────────────────────────────────────────
+// From a held stop to the end of the run, by what the counts allow: exact counts are parked
+// with the reference kept, counts in doubt go home unverified and need a new reference.
+bool finish_from_held(const std::string& what) {
+    const bool exact=num(status(),"exact")==1;
+    if(exact){rearm_at_held();park_home(peak(booked()),what+": park from exact held counts");end_parked("PARKED_REFERENCE_KEPT");}
+    else home_unverified(what);
+    return exact;
+}
+void states_since(size_t from,int a,int b,const std::string& what) {
+    for(size_t i=from;i<traj.size();++i)require(traj[i].state==a || traj[i].state==b,
+        what+": phase "+std::to_string(traj[i].state)+" at "+std::to_string(traj[i].us/1000)+" ms");
+}
+
+// stop-and-loss-02: COM:PARK from RUN while the host keeps streaming.
+void sal02_run(const Setup& s) {
+    begin(s);
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    const size_t m=mark();stop_pin47=-1;
+    park_cmd();
+    expect(Model::PARKING,"PARKING_ON_COMMAND",1);
+    const size_t m2=mark();
+    int t=10;
+    for(;t<cfg.out+3000 && phase()==Model::PARKING;t+=20)require(send_pose(kSkew.data()),"pose rejected during the park");
+    require(t>=cfg.out-40 && t<=cfg.out+260,"park took "+std::to_string(t)+" ms, out_ms "+std::to_string(cfg.out));
+    no_snap(m,ease_bound(peak(c),cfg.out),"park from run");
+    toward_home(m,traj.size(),"park from run");states_since(m2,Model::PARKING,Model::OFF,"park from run");
+    require(num(status(),"rejoins")==0,"a pose during the park re-engaged");
+    end_parked("PARKED_REFERENCE_KEPT");
+    require(stop_pin47==0,"the gate closed before the engine stopped at the end of the park");
+    require(rejected(pose_text(kSkew.data()),8),"pose accepted after the park");
+    note="park_ms="+std::to_string(t)+" out_ms="+std::to_string(cfg.out);
+}
+void sal02_short(){sal02_run(Setup{});}
+void sal02_default(){sal02_run(kDefaults);}
+
+// stop-and-loss-05: COM:PARK during the ramp in.
+void sal05_run(const Setup& s) {
+    begin(s);
+    const Row c=ik_of(kSkew);
+    const size_t m=mark();
+    stream(kSkew.data(),cfg.in/50);
+    const Fields f=status();
+    require(num(f,"eng")==kRampIn && num(f,"g")>150 && num(f,"g")<850,"not in the middle of the ramp in: g="+f.at("g"));
+    const Row at=booked();
+    require(peak(at)>20 && peak(at)<peak(c),"ramp in did not move");
+    const size_t m2=mark();
+    park_cmd();
+    const int t=park_wait();
+    // The gain is under way at the park: it is braked at the ease's own acceleration (at most
+    // in_ms/2) and then eased home, so the turn is smooth and comes once.
+    require(t<=cfg.out+cfg.in/2+260,"park took "+std::to_string(t)+" ms");
+    no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"park during the ramp in");
+    size_t top=m2;int32_t far=0;
+    for(size_t i=m2;i<traj.size();++i)if(peak(traj[i].c)>far){far=peak(traj[i].c);top=i;}
+    require(int(top-m2)<=cfg.in/2+40,"still moving away from home "+std::to_string(top-m2)+" ms into the park");
+    require(far<peak(c),"the park went on to the pose");
+    toward_home(top+1,traj.size(),"park after the turn");
+    require(eng_seq.find('2')==std::string::npos,"stage reached RUN: "+eng_seq);
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="parked from g="+f.at("g")+" at "+std::to_string(peak(at))+" counts, turned after "+std::to_string(top-m2)+" ms at "+std::to_string(far)+", park_ms="+std::to_string(t)+" eng="+eng_seq;
+}
+void sal05_short(){sal05_run(Setup{});}
+void sal05_default(){sal05_run(kDefaults);}
+
+// stop-and-loss-08: COM:PARK armed at the reference, no pose sent.
+void sal08_at_home() {
+    begin(kDefaults);
+    const size_t m=mark();const uint64_t e=edges();
+    park_cmd();
+    const int t=park_wait();
+    require(t<=300,"park at rest took "+std::to_string(t)+" ms");
+    require(edges()==e,"park at rest stepped");no_motion(m,"park at rest");
+    end_parked("PARKED_REFERENCE_KEPT");
+    arm();
+    engage(kUp,peak(ik_of(kUp)),"start after a park at rest");
+    park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="park_ms="+std::to_string(t)+" no edge";
+}
+
+// stop-and-loss-09: COM:PARK after COM:REARM, from exact and from inexact held counts.
+void sal09_exact() {
+    begin(kDefaults);
+    const Row c=ik_of(kTilt);
+    engage(kTilt,peak(c),"run");
+    stop_at(kTilt);
+    rearm_at_held();
+    const size_t m=mark();
+    const int t=park_home(peak(c),"park from exact held counts");
+    toward_home(m,traj.size(),"park from exact held counts");
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="park_ms="+std::to_string(t)+" from "+std::to_string(peak(c))+" counts";
+}
+void sal09_inexact() {
+    to_estop_under_way(kDefaults);
+    estop_out();run_ms(20);
+    home_unverified("park after rearm from counts in doubt");
+}
+
+// stop-and-loss-11 and return-and-rejoin-31: a gap shorter than the lease, then the host is back.
+void gap_rejoin_run(Setup s,bool sine) {
+    Row c;int bound;double v=0;
+    if(sine){wave_run(s,kUp);c=ik_of(kUp);v=wave_speed();bound=ease_bound(peak(c)+wave_span(),std::min(cfg.in,cfg.out),v);}
+    else {begin(s);c=ik_of(kSkew);engage(kSkew,peak(c),"run");bound=ease_bound(peak(c),std::min(cfg.in,cfg.out));}
+    const size_t m=mark(),q=seq_mark();const uint32_t id=arm_id;const int clocks=torque_clocks;
+    run_ms(140);   // 160 ms after the last packet
+    Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    require(num(f,"eng")==kRampOut && num(f,"gaps")==1,"no ramp out at the gap: eng="+f.at("eng")+" gaps="+f.at("gaps"));
+    if(sine) {
+        wave_t+=0.14;
+        for(int t=0;;t+=20){require(t<cfg.in+cfg.out+1500,"no rejoin");f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);if(num(f,"eng")==kRun)break;wave(1);}
+        wave(10);walk(wave_now(),kUp,12);stream(kUp.data(),5);
+    } else {
+        until_run(kSkew,cfg.in+cfg.out+1500,"rejoin");stream(kSkew.data(),3);
+    }
+    states_since(m,Model::TRACKING,Model::TRACKING,"gap and rejoin");
+    require(eng_seq.substr(q)=="23412","engagement states "+eng_seq.substr(q)+", expected 23412 (RUN, RAMP_OUT, BRAKE, RAMP_IN, RUN)");
+    counters(1,0,1,"gap and rejoin");
+    require(arm_id==id && uint32_t(num(status(),"arm_id"))==id && torque_clocks==clocks,"the rejoin needed a new arm");
+    no_snap(m,bound,"gap and rejoin",false,int(v)+3);
+    at_counts(sine?ik_of(kUp):c,"rejoined on the IK of the pose, all six");counts_agree(true);
+    park_home(peak(booked()),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note=std::string(sine?"sine":"static")+" eng="+eng_seq.substr(q,5)+" in_ms="+std::to_string(cfg.in);
+}
+void sal11_static(){gap_rejoin_run(Setup{},false);}
+void sal11_sine(){gap_rejoin_run(Setup{},true);}
+void sal11_default(){gap_rejoin_run(kDefaults,false);}
+void rr31_static(){Setup s;s.in=800;s.out=600;gap_rejoin_run(s,false);}
+void rr31_default(){gap_rejoin_run(kDefaults,true);}
+
+// stop-and-loss-14: the host goes silent for good.
+void sal14_run(const Setup& s) {
+    begin(s);
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    const size_t m=mark();stop_pin47=-1;
+    lose_host(peak(c),"host lost");
+    toward_home(m,traj.size(),"host-lost park");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    require(stop_pin47==0,"the gate closed before the engine stopped");
+    counters(1,0,0,"host lost");
+    const Fields h=fields(last_line("COM:HELD"));
+    require(num(h,"ref")==1 && h.at("reason")=="HOST_LOST_PARKED_REFERENCE_KEPT","COM:HELD of the park end");
+    arm();   // no new reference needed
+    engage(kUp,peak(ik_of(kUp)),"second run");
+    park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void sal14_static(){sal14_run(Setup{});}
+void sal14_default(){sal14_run(kDefaults);}
+void sal14_sine() {
+    wave_run(Setup{},kUp);
+    const int32_t span=peak(ik_of(kUp))+wave_span();
+    const size_t m=mark();
+    const int t=silent_until(Model::PARKING,400);
+    require(t>=230 && t<=275,"host loss taken after "+std::to_string(t)+" ms");
+    expect(Model::PARKING,"HOST_LOST_PARKING",1);
+    silent_until(Model::OFF,cfg.out+3000);
+    no_snap(m,ease_bound(span,cfg.out,wave_speed()),"host lost at the top speed of the sine",false,int(wave_speed())+3);
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    note="lost at "+std::to_string(int(wave_speed()))+" counts/ms";
+}
+
+// stop-and-loss-17: a park that cannot finish in its budget ends held, engine first.
+void to_park_timeout(void (*hook)()) {
+    // Eases long enough that the start of a 9000 count pose stays below the rate cap.
+    Setup s;s.in=1500;s.out=1500;s.window=10500;begin(s);
+    const Pose far=heave_with_peak(9300,10000);
+    const Row c=ik_of(far);
+    engage(far,peak(c),"run");
+    stop_at(far);
+    Setup slow=cfg;slow.rate=2000;   // PoseTune::kRateMin: 2 counts per ms
+    tune_to(slow);
+    rearm_at_held();
+    const size_t m=mark();stop_pin47=-1;in_stop=hook;
+    park_cmd();
+    const int t=10+park_wait();
+    const int budget=cfg.out+cfg.in/2+2000;
+    require(t>=budget-60 && t<=budget+60,"park ended after "+std::to_string(t)+" ms, budget "+std::to_string(budget));
+    for(size_t i=m;i<traj.size();++i)for(int k=0;k<6;++k)require(std::abs(traj[i].c[k]-traj[i-1].c[k])<=2,"faster than the rate cap");
+    toward_home(m,traj.size(),"rate-limited park");
+    require(stop_pin47==0,"the gate closed before the engine stopped at the timeout");
+    note="timeout_ms="+std::to_string(t)+" budget="+std::to_string(budget)+" left="+std::to_string(peak(booked()))+" counts (rate-limited, 2 counts/ms: the ease bound does not apply)";
+}
+void sal17_timeout() {
+    to_park_timeout(nullptr);
+    held_at("PARK_TIMEOUT",1);
+    require(peak(booked())>200,"nothing left to park");
+    rearm_at_held();
+    park_cmd();park_wait();
+    end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// stop-and-loss-19: one packet beyond the jump limit.
+void sal19_jump() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark();
+    Pose j=kUp;j[2]+=3.0f;
+    require(send_pose(j.data()),"the model refused the packet (the lease is the model's, the jump the stage's)");
+    Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    require(num(f,"eng")==kRampOut && num(f,"jumps")==1,"jump not taken: eng="+f.at("eng")+" jumps="+f.at("jumps"));
+    toward_home(m,traj.size(),"after the jump packet");
+    for(int k=0;k<6;++k)require(std::abs(engine.getPosition(k))<=std::abs(c[k]),"moved toward the jump pose");
+    until_run(kUp,cfg.in+cfg.out+1500,"rejoin after the jump");stream(kUp.data(),3);
+    f=status();
+    require(num(f,"rejoins")==1 && num(f,"jumps")>=1,"counters after the jump: jumps="+f.at("jumps")+" rejoins="+f.at("rejoins"));
+    states_since(m,Model::TRACKING,Model::TRACKING,"jump and rejoin");
+    no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"jump and rejoin");
+    at_counts(c,"rejoined on the IK");counts_agree(true);
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="jumps="+f.at("jumps")+" gaps="+f.at("gaps")+" rejoins="+f.at("rejoins");
+}
+
+// stop-and-loss-21: lines the parser refuses are silence to the stage and to the lease.
+void sal21_bad() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark();
+    int gap_at=-1,park_at=-1,t=20;
+    for(;t<cfg.out+3000 && phase()!=Model::OFF;t+=20) {
+        expect_err(t%40?"COM:POSE "+ids()+" 20 0 0 200001 0 0 0":"COM:POSE "+ids()+" 20 0 0 5000 0 0");
+        run_ms(20);
+        const Fields f=status();
+        require(num(f,"state")!=Model::FAULT,"fault on malformed packets: "+f.at("reason"));
+        if(gap_at<0 && num(f,"eng")==kRampOut)gap_at=t+20;
+        if(park_at<0 && num(f,"state")==Model::PARKING)park_at=t+20;
+    }
+    require(gap_at>=100 && gap_at<=140,"gap taken "+std::to_string(gap_at)+" ms after the last good packet");
+    require(park_at>=240 && park_at<=290,"host loss taken "+std::to_string(park_at)+" ms after the last good packet");
+    no_snap(m,ease_bound(peak(c),cfg.out),"park under malformed packets");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    note="gap_ms="+std::to_string(gap_at)+" park_ms="+std::to_string(park_at);
+}
+
+// stop-and-loss-23: a host that flaps for longer than one park budget.
+void sal23_flaps() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark();const uint64_t t0=now_us();int ended=0;
+    for(int k=0;k<12;++k) {
+        run_ms(250);
+        for(int i=0;i<(k%2?12:1);++i) {
+            if(phase()==Model::OFF) {
+                expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);at_home(true);
+                ++ended;arm();
+            }
+            const Fields f=status();
+            require(num(f,"state")!=Model::FAULT && num(f,"state")!=Model::HELD,"flapping host: "+f.at("reason"));
+            require(send_pose(kUp.data()),"pose rejected: "+reason());
+        }
+    }
+    const int total=int((now_us()-t0)/1000);
+    require(total>cfg.out+cfg.in/2+2000,"shorter than one park budget");
+    if(phase()!=Model::OFF)silent_until(Model::OFF,cfg.out+cfg.in+3000);
+    no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"flapping host");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    note="flapped for "+std::to_string(total)+" ms, parks completed on the way: "+std::to_string(ended);
+}
+
+// stop-and-loss-25: the host is lost while armed, before any pose of this arm.
+void sal25_home() {
+    begin(kDefaults);
+    const size_t m=mark();const uint64_t e=edges();
+    const int t=silent_until(Model::OFF,400);
+    require(t>=230 && t<=275,"host loss taken after "+std::to_string(t)+" ms");
+    expect(Model::OFF,"HOST_LOST_DISARMED_REFERENCE_KEPT",1,0,1);
+    require(edges()==e,"edge at a host loss at rest");no_motion(m,"host lost while armed");
+    at_home(true);
+    arm();
+    engage(kUp,peak(ik_of(kUp)),"start after the loss");
+    park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void sal25_away() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    rearm_at_held();
+    keep();run_ms(5);
+    const size_t m=mark();
+    int t=5;
+    for(;t<400 && phase()==Model::ARMED;t+=5)run_ms(5);
+    require(t>=230 && t<=275,"host loss taken after "+std::to_string(t)+" ms");
+    held_at("HOST_LOST_HELD",1);
+    no_motion(m,"host lost while armed away from home");at_counts(c,"held counts");
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// stop-and-loss-27: COM:STOP at rest in RUN.
+void sal27_rest() {
+    begin();
+    const Row c=ik_of(kSkew),d=ik_of(kTilt);
+    engage(kSkew,peak(c),"run");
+    const size_t m=mark();const size_t before=lines.size();
+    command("COM:STOP");
+    require(board.pin47==1 && !board.pulse,"COM:STOP did not assert the inhibit at once");
+    require(line_since(before,"COM:STOP requested; pulse inhibit asserted"),"no answer to COM:STOP");
+    run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",1);at_counts(c,"held counts against the IK");
+    no_motion(m,"stop at rest");
+    require(rejected(pose_text(kSkew.data()),8),"pose accepted while held");
+    rearm_at_held();
+    engage(kTilt,peak(c)+peak(d),"pose from exact held counts");
+    park_home(peak(d),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// stop-and-loss-28: COM:STOP while the arms are under way.
+void sal28_run(const Setup& s) {
+    wave_run(s);under_way();
+    stop_pin47=-1;
+    command("COM:STOP");
+    require(board.pin47==1 && !board.pulse,"COM:STOP did not assert the inhibit at once");
+    run_ms(20);
+    const Doubt d=held_at("STOP_OR_EXTERNAL_HELD",0);
+    require(stop_pin47==1,"a hard stop stopped the engine before the gate");
+    const size_t m=mark();run_ms(100);no_motion(m,"held after a stop under way");
+    home_unverified("stop under way");
+    note="unc="+std::to_string(d.unc)+" lost="+std::to_string(d.lost)+" counts over six axes";
+}
+void sal28_moving(){sal28_run(Setup{});}
+void sal28_default(){sal28_run(kDefaults);}
+
+// stop-and-loss-29: E-stop in RUN, at rest and under way.
+void sal29_rest() {
+    begin();
+    const Row c=ik_of(kSkew),d=ik_of(kTilt);
+    engage(kSkew,peak(c),"run");
+    const size_t m=mark();
+    estop_in();run_ms(20);
+    held_at("ESTOP_HELD",1);at_counts(c,"held counts against the IK");
+    require(num(status(),"raw_estop")==1,"raw_estop");
+    require(rejected(pose_text(kSkew.data()),8),"pose accepted with the E-stop in");
+    require(rejected("COM:REARM "+tok(),10),"rearm accepted with the E-stop in");
+    no_motion(m,"E-stop at rest");
+    estop_out();run_ms(20);
+    rearm_at_held();
+    engage(kTilt,peak(c)+peak(d),"pose from exact held counts");
+    park_home(peak(d),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void sal29_moving() {
+    to_estop_under_way();
+    const size_t m=mark();run_ms(100);no_motion(m,"held after an E-stop under way");
+    estop_out();run_ms(20);
+    home_unverified("E-stop under way");
+}
+
+// stop-and-loss-31: stopped during the ramp in.
+void sal31_run(bool estop,int packets) {
+    begin();
+    const Row c=ik_of(kSkew);
+    stream(kSkew.data(),packets);
+    const Fields f=status();
+    require(num(f,"eng")==kRampIn,"not ramping in");
+    if(estop)estop_in(); else command("COM:STOP");
+    run_ms(20);
+    const char* why=estop?"ESTOP_HELD":"STOP_OR_EXTERNAL_HELD";
+    held_at(why,-1,-1);
+    const Row at=booked();
+    for(int k=0;k<6;++k)require(std::abs(at[k])<=std::abs(c[k]) && (at[k]==0 || (at[k]>0)==(c[k]>0)),"held outside the way to the pose, axis "+std::to_string(k));
+    if(packets>8)require(peak(at)>20 && peak(at)<peak(c)-20,"not held part way: "+std::to_string(peak(at))+" of "+std::to_string(peak(c)));
+    const size_t m=mark();run_ms(100);no_motion(m,"held in the ramp in");
+    estop_out();run_ms(20);
+    const bool exact=num(status(),"exact")==1;
+    if(exact) {
+        rearm_at_held();
+        engage(kSkew,peak(c),"pose from exact held counts part way");at_counts(c,"pose");
+        park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    } else home_unverified("stop in the ramp in");
+    note="held at g="+f.at("g")+", "+std::to_string(peak(at))+" of "+std::to_string(peak(c))+" counts, exact="+std::to_string(exact?1:0);
+}
+void sal31_stop(){sal31_run(false,12);}
+void sal31_estop(){sal31_run(true,12);}
+void sal31_early(){sal31_run(false,1);}
+
+// stop-and-loss-32: stopped during the ramp out of a gap, and in the brake of a rejoin.
+void after_stop_new_run(const std::string& what) {
+    finish_from_held(what);
+    arm();
+    engage(kUp,peak(ik_of(kUp)),what+": next run");
+    counters(0,0,0,what+": counters of the next run");
+    park_home(peak(ik_of(kUp)),"park");
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);at_home(false);
+}
+void sal32_ramp_out() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    run_ms(140);
+    const Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    require(num(f,"eng")==kRampOut,"not ramping out");
+    command("COM:STOP");run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",-1);
+    const size_t m=mark();run_ms(100);no_motion(m,"held in the ramp out");
+    note="stopped at g="+f.at("g")+" exact="+status().at("exact");
+    after_stop_new_run("stop in the ramp out");
+}
+void sal32_brake() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    run_ms(180);
+    stream_until_eng(kUp,kBrake,300,"brake");
+    const Fields f=status();
+    estop_in();run_ms(20);
+    held_at("ESTOP_HELD",-1);
+    const size_t m=mark();run_ms(100);no_motion(m,"held in the brake");
+    estop_out();run_ms(20);
+    note="stopped in BRAKE at g="+f.at("g")+" exact="+status().at("exact");
+    after_stop_new_run("E-stop in the brake");
+}
+
+// stop-and-loss-34: stopped during a park.
+void sal34_stop_cmd() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    park_cmd();run_ms(cfg.out/2);
+    require(phase()==Model::PARKING,"not parking");
+    command("COM:STOP");run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",0);
+    require(peak(booked())>20 && peak(booked())<peak(c),"not held part way home");
+    const size_t m=mark();run_ms(100);no_motion(m,"held in the park");
+    home_unverified("stop in a commanded park");
+}
+void sal34_estop_lost() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    silent_until(Model::PARKING,400);run_ms(100);
+    expect(Model::PARKING,"HOST_LOST_PARKING",1);
+    estop_in();run_ms(20);
+    held_at("ESTOP_HELD",0);
+    require(peak(booked())>20 && peak(booked())<peak(c),"not held part way home");
+    estop_out();run_ms(20);
+    home_unverified("E-stop in a host-lost park");
+}
+void sal34_settle() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    park_cmd();to_settle("commanded park");
+    command("COM:STOP");run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",1,-1);at_counts(kZero,"held at the reference");
+    const Fields f=status();
+    if(phase()==Model::HELD) {
+        require(request("COM:REARM "+tok(),10),"rearm rejected: "+reason());
+        arm_id=uint32_t(num(status(),"arm_id"));wait_phase(Model::ARMED,800);
+    }
+    const uint64_t e=edges();
+    park_cmd();park_wait();
+    require(edges()==e,"park at the reference stepped");
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="stop in the settle time: held at 0, away="+f.at("away")+", reference kept";
+}
+
+// stop-and-loss-35: the pulse permission is lost.
+void pulse_off(){board.pulse=false;gate();}
+void sal35_rest() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    pulse_off();run_ms(20);
+    held_at("PULSE_LOST_HELD",1);at_counts(c,"held counts");
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void sal35_moving() {
+    wave_run();under_way();
+    stop_pin47=-1;
+    pulse_off();run_ms(20);
+    const Doubt d=held_at("PULSE_LOST_HELD",0);
+    require(stop_pin47==1,"a hard stop stopped the engine before the gate");
+    home_unverified("pulse lost under way");
+    note="unc="+std::to_string(d.unc)+" lost="+std::to_string(d.lost);
+}
+void sal35_torque() {
+    begin();
+    engage(kSkew,peak(ik_of(kSkew)),"run");
+    board.torque=false;pulse_off();run_ms(20);
+    faulted("HARDWARE_PERMISSION_LOST");
+    recover_by_reference();
+}
+
+// stop-and-loss-37: torque is lost while the arms are under way.
+void sal37_moving() {
+    wave_run();under_way();
+    stop_pin47=-1;
+    board.torque=false;run_ms(20);
+    const std::string why=reason();
+    require(phase()==Model::FAULT,"torque lost under way: phase "+std::to_string(phase())+" "+why);
+    require(stop_pin47==1,"a fault stopped the engine before the gate");
+    faulted(why.c_str());
+    require(!request("COM:ARM "+tok(),2) && !request("COM:REARM "+tok(),10),"armed without a reference");
+    note="torque lost -> FAULT "+why;
+    recover_by_reference();
+}
+
+// stop-and-loss-38: every input the model watches, one case per cause and stage state.
+void input_fault(const std::string& what) {
+    run_ms(20);
+    require(phase()==Model::FAULT,what+": no fault, phase "+std::to_string(phase())+" "+reason());
+    require(stop_pin47==1,what+": a fault stopped the engine before the gate");
+    faulted("INPUT_OR_OTHER_AXIS_FAULT");
+    recover_by_reference();
+}
+void sal38_alarm() {
+    begin();
+    engage(kSkew,peak(ik_of(kSkew)),"run");
+    stop_pin47=-1;board.alarm=1;
+    input_fault("driver alarm in RUN");
+}
+void sal38_field() {
+    begin();
+    stream(kSkew.data(),8);
+    require(num(status(),"eng")==kRampIn,"not ramping in");
+    stop_pin47=-1;board.field=false;
+    input_fault("field supply lost in the ramp in");
+}
+void sal38_supply() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    board.mv=4750;stream(kUp.data(),5);
+    expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    board.mv=5250;stream(kUp.data(),5);
+    expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    stop_pin47=-1;board.mv=5251;
+    input_fault("5 V rail at 5251 mV");
+}
+void sal38_low_ramp_out() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    run_ms(140);
+    require(num(status(),"eng")==kRampOut,"not ramping out");
+    stop_pin47=-1;board.mv=4749;
+    input_fault("5 V rail at 4749 mV in the ramp out");
+}
+void sal38_stale() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    run_ms(180);
+    stream_until_eng(kUp,kBrake,300,"brake");
+    stop_pin47=-1;stale_io=true;
+    for(int i=0;i<4 && phase()!=Model::FAULT;++i){command(pose_text(kUp.data()));run_ms(20);}
+    input_fault("board inputs stale in the brake");
+}
+
+// stop-and-loss-39: an input fault during a park.
+void sal39_field() {
+    begin();
+    engage(kSkew,peak(ik_of(kSkew)),"run");
+    park_cmd();run_ms(cfg.out/2);
+    require(phase()==Model::PARKING,"not parking");
+    stop_pin47=-1;board.field=false;
+    input_fault("field supply lost in a commanded park");
+}
+void sal39_alarm() {
+    begin();
+    engage(kSkew,peak(ik_of(kSkew)),"run");
+    silent_until(Model::PARKING,400);run_ms(100);
+    stop_pin47=-1;board.alarm=1;
+    input_fault("driver alarm in a host-lost park");
+}
+
+// stop-and-loss-41: what a held stop cannot survive.
+void sal41_run(int cause) {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    run_ms(50);
+    const uint64_t e=edges();
+    if(cause==0)board.field=false; else if(cause==1)board.torque=false; else board.alarm=1;
+    run_ms(20);
+    faulted("HELD_REFERENCE_LOST");
+    at_counts(c,"counts after the reference was lost");
+    const Fields a=axes();
+    for(int i=0;i<6;++i)require(list(a,"stop")[i]==c[i] && list(a,"unc")[i]==0,"stop counts changed by the fault");
+    require(edges()==e,"edge");
+    recover_by_reference();
+}
+void sal41_field(){sal41_run(0);}
+void sal41_torque(){sal41_run(1);}
+void sal41_alarm(){sal41_run(2);}
+
+// stop-and-loss-43: COM:STOP when nothing is active.
+void sal43_off() {
+    Setup s;s.armed=false;begin(s);
+    const std::string r0=reason();
+    const int held=count_lines("COM:HELD"),clocks=torque_clocks;const size_t before=lines.size();
+    command("COM:ARM "+tok());
+    command("COM:STOP");
+    run_ms(60);
+    expect(Model::OFF,r0.c_str(),1,0,1);
+    require(!line_since(before,"COM:ACCEPT kind=2"),"an arm queued before COM:STOP was carried out");
+    require(torque_clocks==clocks && board.pin47==1 && !board.pulse,"permissions after COM:STOP");
+    require(count_lines("COM:HELD")==held,"a COM:HELD line for a stop with nothing active");
+    command("COM:STOP");run_ms(20);
+    expect(Model::OFF,r0.c_str(),1,0,1);
+    arm();
+    engage(kUp,peak(ik_of(kUp)),"start after COM:STOP while off");
+    park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void sal43_held() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    const int held=count_lines("COM:HELD");const uint64_t e=edges();
+    command("COM:REARM "+tok());command("COM:STOP");run_ms(40);
+    command("COM:STOP");run_ms(20);
+    require(count_lines("COM:HELD")==held,"a second COM:HELD line for COM:STOP while held");
+    held_at("STOP_OR_EXTERNAL_HELD",1);at_counts(c,"held counts");
+    require(edges()==e,"edge");
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// stop-and-loss-44: COM:STOP from another task in the middle of a poll tick.
+void sal44_moving() {
+    wave_run();under_way();
+    abort_mid_tick=true;run_ms(20);
+    require(!abort_mid_tick,"the stop was not injected");
+    held_at("STOP_OR_EXTERNAL_HELD",0);
+    const size_t m=mark();run_ms(100);no_motion(m,"held after a stop inside a tick");
+    home_unverified("stop inside a tick, under way");
+}
+void sal44_parking() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    park_cmd();run_ms(cfg.out/2);
+    abort_mid_tick=true;run_ms(20);
+    require(!abort_mid_tick,"the stop was not injected");
+    held_at("STOP_OR_EXTERNAL_HELD",0);
+    home_unverified("stop inside a tick, parking");
+}
+// Arming: a stop inside the tick of an action must leave nothing armed and nothing stepping.
+void arming_stopped(const std::string& what,bool action) {
+    require(!abort_mid_tick,what+": the stop was not injected");
+    const uint64_t e=edges();
+    run_ms(500);
+    const Fields f=status();
+    require(num(f,"state")!=Model::ARMED && !board.pulse && board.pin47==1 && board.pin48==0,what+": armed after a stop inside the tick: phase "+f.at("state"));
+    require(edges()==e,what+": edge");
+    if(action)require(num(f,"state")==Model::FAULT && f.at("reason")=="STOP_DURING_ACTION",what+": phase "+f.at("state")+" "+f.at("reason")+", expected FAULT STOP_DURING_ACTION");
+    note=what+" -> phase "+f.at("state")+" "+f.at("reason")+" ref="+f.at("ref");
+    if(num(f,"state")==Model::FAULT){require(num(f,"ref")==0,what+": fault kept the reference");recover_by_reference();}
+    else if(num(f,"state")==Model::HELD){rearm_held();park_cmd();park_wait();expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);}
+    else {require(num(f,"state")==Model::OFF && num(f,"ref")==1,what+": unexpected phase");arm();park_cmd();park_wait();expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);}
+    at_home(false);
+}
+void sal44_arm() {
+    Setup s;s.armed=false;begin(s);
+    run_us(next_tick-now_us()+1000);
+    command("COM:ARM "+tok());abort_mid_tick=true;run_ms(5);
+    arming_stopped("stop in the tick of the arm request",true);
+}
+void sal44_release() {
+    Setup s;s.armed=false;begin(s);
+    run_us(next_tick-now_us()+1000);
+    command("COM:ARM "+tok());
+    for(int i=0;i<40 && !board.torque;++i)run_ms(5);
+    require(board.torque && board.pin47==1,"torque not clocked");
+    abort_mid_tick=true;run_ms(5);
+    arming_stopped("stop in the tick that releases the inhibit",false);
+}
+// Arm up to the end of the supervisor wait; returns the poll ticks that wait lasted from when
+// it was first seen. inject: the tick to put the stop in, -1 for none.
+int to_arm_edge(int inject) {
+    Setup s;s.armed=false;begin(s);
+    run_us(next_tick-now_us()+1000);
+    command("COM:ARM "+tok());
+    for(int i=0;i<40 && phase()!=Model::SUPERVISOR_WAIT;++i)run_ms(5);
+    require(phase()==Model::SUPERVISOR_WAIT,"supervisor wait not reached");
+    arm_id=uint32_t(num(status(),"arm_id"));
+    int n=0;
+    for(;n<80 && phase()==Model::SUPERVISOR_WAIT;++n){if(n%8==0)keep();if(n==inject)abort_mid_tick=true;run_ms(5);}
+    return n;
+}
+void sal44_edge() {
+    const int n=to_arm_edge(-1);
+    require(phase()==Model::PULSE_WAIT && n>=50 && n<=62,"no arm edge after the supervisor wait: phase "+std::to_string(phase())+" after "+std::to_string(n)+" ticks");
+    require(to_arm_edge(n-1)==n,"the second arming did not repeat the first");
+    arming_stopped("stop in the tick of the arm edge ("+std::to_string(n)+" ticks into the supervisor wait)",true);
+}
+void sal44_rearm() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    stop_at(kUp);
+    run_us(next_tick-now_us()+1000);
+    command("COM:REARM "+tok());abort_mid_tick=true;run_ms(5);
+    require(!abort_mid_tick,"the stop was not injected");
+    run_ms(20);
+    faulted("STOP_DURING_ACTION");
+    recover_by_reference();
+}
+void sal44_move() {
+    Setup s;s.mask=1;begin(s);
+    require(request("COM:MOVE "+ids()+" 30",4),"move rejected");
+    run_ms(52);keep();
+    const int32_t at=engine.getPosition(0);
+    abort_mid_tick=true;run_ms(5);
+    require(!abort_mid_tick,"the stop was not injected");
+    run_ms(20);
+    const std::string why=reason();
+    require(phase()==Model::FAULT && (why=="STOP_DURING_ACTION" || why=="STOP_OR_EXTERNAL_FAULT"),"stop inside a tick of a move: "+why);
+    require(std::abs(engine.getPosition(0)-at)<=1,"the move went on after the stop");
+    faulted(why.c_str());
+    note="stop inside a move tick at "+std::to_string(at)+" counts -> FAULT "+why;
+    recover_by_reference();
+}
+
+// stop-and-loss-45: an ordered stop whose counts come into doubt afterwards.
+void sal45_move() {
+    Setup s;s.mask=1;begin(s);
+    require(request("COM:MOVE "+ids()+" 10",4),"move rejected");
+    in_stop=[](){board.torque=false;};
+    for(int t=0;t<400 && phase()==Model::MOVING;t+=5){if(t%40==0)keep();run_ms(5);}
+    run_ms(30);
+    require(in_stop==nullptr,"the engine stop was not reached");
+    faulted("STOP_COUNT_IN_DOUBT");
+    const Fields a=axes();
+    require(list(a,"unc")[0]>0,"no uncertainty booked for the stop in doubt");
+    note="torque lost inside the ordered stop of a move: unc0="+std::to_string(list(a,"unc")[0]);
+    recover_by_reference();
+}
+void sal45_held() {
+    to_park_timeout([](){board.estop=true;board.pulse=false;gate();});
+    run_ms(20);
+    const Fields f=status();
+    require(num(f,"state")==Model::HELD && num(f,"ref")==1,"E-stop inside the ordered stop of a park timeout: phase "+f.at("state")+" "+f.at("reason"));
+    held_at(f.at("reason").c_str(),-1);
+    const std::string was=note;
+    estop_out();run_ms(20);
+    const bool exact=num(status(),"exact")==1;
+    rearm_at_held();
+    park_cmd();park_wait();
+    if(exact)end_parked("PARKED_REFERENCE_KEPT"); else {end_unverified();reference_again();}
+    note="E-stop inside the ordered stop: "+f.at("reason")+" exact="+std::to_string(exact?1:0)+"; "+was;
+}
+void sal45_healthy() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    silent_until(Model::PARKING,400);
+    silent_until(Model::OFF,cfg.out+3000);
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    run_ms(20);   // more than the two ticks an ordered stop stays in doubt
+    estop_in();run_ms(40);
+    const Fields a=axes();
+    require(num(a,"ref")==1 && num(a,"exact")==1,"an E-stop long after an ordered stop touched the counts");
+    for(long v:list(a,"unc"))require(v==0,"uncertainty raised long after the ordered stop");
+    expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);
+    estop_out();board.pulse=false;run_ms(20);
+    arm();
+    engage(kUp,peak(c),"next run");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void sal45_not_ready() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    in_stop=[](){not_ready=true;};
+    park_cmd();park_wait();
+    require(in_stop==nullptr,"the engine stop was not reached");
+    faulted("ENGINE_STOP_FAULT");
+    recover_by_reference();
+}
+
+// stop-and-loss-47: faults of the tracking itself.
+void sal47_refused() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    refuse_target=true;
+    for(int k=1;k<=6 && phase()!=Model::FAULT;++k){Pose p=kUp;p[2]+=0.3f*float(k);command(pose_text(p.data()));run_ms(20);}
+    require(phase()==Model::FAULT,"no fault for a refused target: "+reason());
+    refuse_target=false;
+    faulted("TRACK_TARGET_REJECTED");
+    recover_by_reference();
+}
+void sal47_refused_park() {
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    park_cmd();run_ms(cfg.out/2);
+    refuse_target=true;run_ms(20);
+    refuse_target=false;
+    faulted("TRACK_TARGET_REJECTED");
+    recover_by_reference();
+}
+void track_fault(int mask,int axis,int32_t by,const char* why) {
+    Setup s;s.mask=mask;begin(s);
+    engage(kUp,peak(ik_of(kUp)),"run");
+    stop_pin47=-1;
+    spoof_axis=axis;spoof=by;
+    for(int i=0;i<3 && phase()!=Model::FAULT;++i){command(pose_text(kUp.data()));run_ms(20);}
+    require(phase()==Model::FAULT,std::string(why)+": no fault, "+reason());
+    require(stop_pin47==1,"a fault stopped the engine before the gate");
+    faulted(why,false);
+    recover_by_reference();
+}
+void sal47_window(){track_fault(63,2,11000,"TRACK_WINDOW_EXCEEDED");}
+void sal47_pad(){track_fault(63,0,100,"TRACK_PAD_MISMATCH");}
+void sal47_other(){track_fault(1,3,1,"INPUT_OR_OTHER_AXIS_FAULT");}
+
+void after_return(size_t m,int bound) {
+    require(m>=1 && m+50<=traj.size(),"no 50 ms of trajectory after the return");
+    int most=0;
+    for(size_t i=m;i<m+50;++i)for(int k=0;k<6;++k)most=std::max(most,std::abs(traj[i].c[k]-traj[i-1].c[k]));
+    require(most<=bound,"first 50 ms after the return: "+std::to_string(most)+" counts in one ms, ease bound "+std::to_string(bound));
+    ret50=std::max(ret50,most);ret50_bound=std::max(ret50_bound,bound);
+}
+// ── return-and-rejoin rows ────────────────────────────────────────────────────────────
+// The host goes silent at a pose and is back after silence_ms (from its last packet) with
+// another pose or the same one: before the lease ends that is a gap, after it a host-lost park
+// under way. Either way the run goes on in the same arm, the arms keep easing home until the
+// stream is good again, brake, and ease in from where they are.
+void return_run(Setup s,const Pose& from,const Pose& back,int silence_ms,bool sine=false) {
+    if(sine)s.interp=1;
+    begin(s);
+    Row c=ik_of(from),d=ik_of(back);
+    for(int i=0;i<6;++i)if(!((s.mask>>i)&1))c[i]=d[i]=0;   // axes outside the mask stay at 0
+    engage(from,peak(c),"run");
+    const size_t m=mark(),q=seq_mark();const uint32_t id=arm_id;const int clocks=torque_clocks;
+    const size_t before=lines.size();
+    run_ms(silence_ms-20);
+    const bool parking=silence_ms>=260;
+    Fields f=parking?expect(Model::PARKING,"HOST_LOST_PARKING",1):expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    // At the very end of the ramp out the arms may be home already: the model is in its settle time.
+    require(num(f,"eng")==kRampOut || (parking && num(f,"eng")==kParked && peak(booked())==0),"not easing out when the host came back: eng="+f.at("eng"));
+    const Row at=booked();const int g_at=int(num(f,"g"));
+    const size_t m2=mark();
+    double v=0;int32_t swing=0;
+    if(sine){wave_base=back;wave_t=0;v=wave_speed();swing=wave_span();}
+    const Pose first=sine?wave_now():back;
+    if(sine)wave_t+=0.02;
+    require(send_pose(first.data()),"the first packet back was refused: "+reason());
+    f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    require(arm_id==id && uint32_t(num(f,"arm_id"))==id && torque_clocks==clocks,"the return needed a new arm");
+    require(!line_since(before,"COM:ACCEPT kind=2") && !line_since(before,"COM:ACCEPT kind=10"),"an arm on the way back");
+    for(int t=20;;t+=20) {
+        require(t<cfg.in+cfg.out+1500,"no rejoin");
+        f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+        if(num(f,"eng")==kRun){require(num(f,"g")==1000 && num(f,"b")==0,"RUN without full gain");break;}
+        if(sine)wave(1); else require(send_pose(back.data()),"pose rejected on the way back");
+    }
+    if(sine){wave(10);walk(wave_now(),back,12);}
+    stream(back.data(),3);
+    // Until three good packets are in, nothing moves toward the new pose.
+    toward_home(m2,m2+40,"first 40 ms after the return");
+    states_since(m2+10,Model::TRACKING,Model::TRACKING,"after the return");
+    const int bound=std::max(ease_bound(peak(c),cfg.out),ease_bound(peak(c)+peak(d)+swing,cfg.in,v));
+    no_snap(m,bound,"host back during the ease home",false,int(v)+3);
+    after_return(m2,bound);
+    const std::string seq=eng_seq.substr(q);
+    require(seq=="23412" || seq=="23012","engagement states "+seq+", expected 23412 (brake and rejoin) or 23012 (home first)");
+    const Fields e=status();
+    require(num(e,"gaps")==1 && num(e,"jumps")==0 && num(e,"rejoins")==(seq=="23412"?1:0),"counters: gaps="+e.at("gaps")+" jumps="+e.at("jumps")+" rejoins="+e.at("rejoins"));
+    at_counts(d,"back on the IK of the pose, all six");counts_agree(true);
+    park_home(peak(d),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note=std::string(parking?"park":"gap")+" silence_ms="+std::to_string(silence_ms)+" back at g="+std::to_string(g_at)+" counts="+std::to_string(peak(at))+
+        " eng="+seq+" in_ms="+std::to_string(cfg.in)+" out_ms="+std::to_string(cfg.out);
+}
+void sal15_same(){return_run(Setup{},kSkew,kSkew,350);}
+void sal15_far(){return_run(Setup{},kSkew,kTilt,350);}
+void sal15_default(){return_run(kDefaults,kSkew,kTilt,1000);}
+void rr28_short(){return_run(Setup{},kUp,kUp,300);}
+void rr28_default(){return_run(kDefaults,kUp,kUp,1600);}
+void rr29_far(){return_run(Setup{},kUp,kTilt,400);}
+void rr29_sine(){Setup s;s.in=1000;s.out=1000;return_run(s,kUp,kSkew,600,true);}
+void rr29_default(){return_run(kDefaults,kUp,kTilt,2000);}
+// return-and-rejoin-32: the return at each point of the ramp out, which starts at the gap.
+void rr32_at(const Setup& s,int percent){return_run(s,kSkew,kTilt,s.gap+20+s.out*percent/100);}
+void rr32_p01(){rr32_at(Setup{},1);}
+void rr32_p10(){rr32_at(Setup{},10);}
+void rr32_p50(){rr32_at(Setup{},50);}
+void rr32_p90(){rr32_at(Setup{},90);}
+void rr32_p99(){rr32_at(Setup{},97);}
+void rr32_default(){rr32_at(kDefaults,50);}
+
+// return-and-rejoin-30: packets with a wrong token or arm id during a host-lost park.
+void rr30_wrong() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark();const uint64_t t0=now_us();
+    silent_until(Model::PARKING,400);run_ms(60);
+    int n=0;
+    while(phase()==Model::PARKING) {
+        require(now_us()-t0<uint64_t(cfg.out+1000)*1000,"the park did not end");
+        require(rejected(n%2?pose_as(kToken+1,arm_id,kTilt):pose_as(kToken,arm_id+1,kTilt),8),"a pose with wrong ids was not rejected");
+        ++n;run_ms(10);
+        const Fields f=status();
+        require((num(f,"state")==Model::PARKING && f.at("reason")=="HOST_LOST_PARKING") || num(f,"state")==Model::OFF,"wrong ids changed the park: "+f.at("state")+" "+f.at("reason"));
+    }
+    const int total=int((now_us()-t0)/1000);
+    require(total<=cfg.gap+cfg.out+200,"wrong packets stretched the park: "+std::to_string(total)+" ms");
+    toward_home(m,traj.size(),"park under wrong packets");
+    no_snap(m,ease_bound(peak(c),cfg.out),"park under wrong packets");
+    counters(1,0,0,"wrong packets");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    note=std::to_string(n)+" packets rejected, parked "+std::to_string(total)+" ms after the last good packet";
+}
+
+// return-and-rejoin-33: poses during a commanded park never re-engage.
+void rr33_run(int mode) {
+    begin();
+    const Row c=ik_of(kUp),d=ik_of(kSkew);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark();
+    park_cmd();
+    expect(Model::PARKING,"PARKING_ON_COMMAND",1);
+    const size_t m2=mark();
+    const int steps=cfg.out/20;
+    int t=10,k=0;
+    for(;t<cfg.out+3000 && phase()==Model::PARKING;t+=20,++k) {
+        Pose p=kUp;
+        if(mode==1)for(int i=0;i<6;++i)p[i]=kUp[i]+(kSkew[i]-kUp[i])*float(std::min(k,steps))/float(steps);
+        if(mode==2 && k==5)p[2]+=3.0f;
+        const size_t before=lines.size();
+        command(pose_text(p.data()));run_ms(20);
+        require(!line_since(before,"COM:REJECT kind=8"),"pose refused during a commanded park");
+    }
+    require(t<=cfg.out+260,"the park took "+std::to_string(t)+" ms");
+    states_since(m2,Model::PARKING,Model::OFF,"commanded park with a live stream");
+    const double walk_speed=mode==1?double(apart(c,d))/cfg.out:0;
+    // The stream of these rows is held, not interpolated: a walking pose arrives in stairs.
+    if(mode==1)no_snap_window(m,20,ease_bound(std::max(peak(c),peak(d)),cfg.out,walk_speed),"commanded park with a walking stream");
+    else no_snap(m,ease_bound(std::max(peak(c),peak(d)),cfg.out,walk_speed),"commanded park with a live stream");
+    if(mode!=1)toward_home(m,traj.size(),"commanded park");
+    const Fields f=status();
+    require(num(f,"rejoins")==0,"a pose during a commanded park re-engaged");
+    require(eng_seq.find('4')==std::string::npos && eng_seq.find("31")==std::string::npos,"engagement states "+eng_seq);
+    end_parked("PARKED_REFERENCE_KEPT");
+    require(rejected(pose_text(kUp.data()),8),"pose accepted after the park");
+    note=std::string(mode==0?"constant":mode==1?"walking":"jump")+" park_ms="+std::to_string(t)+" gaps="+f.at("gaps")+" jumps="+f.at("jumps")+" eng="+eng_seq;
+}
+void rr33_constant(){rr33_run(0);}
+void rr33_walking(){rr33_run(1);}
+void rr33_jump(){rr33_run(2);}
+void rr33_takeover() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark();const uint64_t t0=now_us();
+    silent_until(Model::PARKING,400);run_ms(100);
+    expect(Model::PARKING,"HOST_LOST_PARKING",1);
+    const bool taken=request("COM:PARK "+ids(),9);
+    const std::string during=reason();
+    require(phase()==Model::PARKING,"COM:PARK during a host-lost park left the park: "+during);
+    park_wait();
+    const int total=int((now_us()-t0)/1000);
+    require(total<=cfg.gap+cfg.out+200,"COM:PARK restarted the ease: "+std::to_string(total)+" ms");
+    toward_home(m,traj.size(),"park taken over");
+    no_snap(m,ease_bound(peak(c),cfg.out),"park taken over");
+    const std::string why=reason();
+    require(why=="PARKED_REFERENCE_KEPT" || why=="HOST_LOST_PARKED_REFERENCE_KEPT","end of the park: "+why);
+    end_parked(why.c_str());
+    note=std::string("COM:PARK during a host-lost park ")+(taken?"accepted":"rejected")+", reason "+during+" -> "+why+", "+std::to_string(total)+" ms";
+}
+
+// return-and-rejoin-34: the host is back after the host-lost park has ended.
+void rr34_old_id() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    lose_host(peak(c),"host lost");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    const uint32_t old=arm_id;const uint64_t e=edges();const int clocks=torque_clocks;
+    for(int i=0;i<5;++i)require(rejected(pose_as(kToken,old,kUp),8),"a pose of the ended arm was accepted");
+    require(edges()==e && torque_clocks==clocks,"a late pose did something");
+    expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);
+    arm();   // no new reference
+    require(arm_id!=old,"the new arm kept the id");
+    require(rejected(pose_as(kToken,old,kUp),8),"a pose with the old arm id was accepted in the new arm");
+    engage(kUp,peak(c),"run in the new arm");
+    counters(0,0,0,"new arm");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// return-and-rejoin-35: ten losses and returns in one arm.
+void rr35_cycles() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark();const uint32_t id=arm_id;const int clocks=torque_clocks;
+    for(int k=0;k<10;++k) {
+        silent_until(Model::PARKING,400);
+        run_ms(20+35*k);
+        const std::string what="return "+std::to_string(k+1);
+        require(send_pose(kUp.data()),what+": first packet refused: "+reason());
+        until_run(kUp,cfg.in+cfg.out+1500,what);
+        stream(kUp.data(),3);
+        at_counts(c,"back on the IK after "+what);
+    }
+    const Fields f=status();
+    require(num(f,"gaps")==10 && num(f,"jumps")==0 && num(f,"rejoins")>=8 && num(f,"rejoins")<=10,"counters: gaps="+f.at("gaps")+" rejoins="+f.at("rejoins"));
+    require(arm_id==id && torque_clocks==clocks,"a return needed a new arm");
+    no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"ten losses and returns");
+    counts_agree(true);
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="gaps="+f.at("gaps")+" rejoins="+f.at("rejoins")+" (a return after the arms are home eases in without a brake)";
+}
+
+// return-and-rejoin-36: E-stop during a host-lost park.
+void rr36_inexact() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    silent_until(Model::PARKING,400);run_ms(120);
+    estop_in();run_ms(20);
+    const Doubt d=held_at("ESTOP_HELD",0);
+    require(rejected(pose_text(kSkew.data()),8),"a returning pose was accepted with the E-stop in");
+    const size_t m=mark();run_ms(100);no_motion(m,"held in the host-lost park");
+    estop_out();run_ms(20);
+    require(rejected(pose_text(kSkew.data()),8),"a returning pose was accepted at a held stop");
+    home_unverified("E-stop in a host-lost park");
+    note="unc="+std::to_string(d.unc)+" lost="+std::to_string(d.lost);
+}
+void rr36_settle() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    silent_until(Model::PARKING,400);
+    to_settle("host-lost park");
+    estop_in();run_ms(20);
+    const Fields f=status();
+    held_at("ESTOP_HELD",1,-1);at_counts(kZero,"held at the reference");
+    estop_out();run_ms(20);
+    require(request("COM:REARM "+tok(),10),"rearm rejected: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));wait_phase(Model::ARMED,800);
+    engage(kUp,peak(ik_of(kUp)),"pose after an E-stop in the settle time");
+    park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="E-stop in the settle time: held exact at 0, away="+f.at("away")+", reference kept";
+}
+
+// return-and-rejoin-37: the host is back at the very end of the park.
+void rr37_settle() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    silent_until(Model::PARKING,400);
+    to_settle("host-lost park");
+    at_counts(kZero,"parked");
+    const uint32_t id=arm_id;const int clocks=torque_clocks;
+    engage(kUp,peak(c),"return in the settle time");
+    require(arm_id==id && torque_clocks==clocks,"the return needed a new arm");
+    const Fields f=status();
+    require(num(f,"gaps")==1 && num(f,"jumps")==0,"counters: gaps="+f.at("gaps")+" jumps="+f.at("jumps"));
+    at_counts(c,"back on the IK");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="return in the settle time: same arm, eased in from 0, rejoins="+f.at("rejoins")+" eng="+eng_seq;
+}
+void rr37_after_off() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    silent_until(Model::PARKING,400);
+    int t=0;
+    for(;t<cfg.out+3000 && phase()==Model::PARKING;++t)run_ms(1);
+    expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);
+    const uint64_t e=edges();const size_t m=mark();
+    require(rejected(pose_text(kUp.data()),8),"a pose just after the park ended was accepted");
+    for(int i=0;i<5;++i){command(pose_text(kUp.data()));run_ms(20);}
+    require(edges()==e,"a late pose stepped");no_motion(m,"after the park");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    arm();
+    engage(kUp,peak(c),"new arm");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// return-and-rejoin-38: three packets, then silence again.
+void rr38_three() {
+    Setup s;s.out=2000;begin(s);
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark(),q=seq_mark();
+    silent_until(Model::PARKING,400);run_ms(100);
+    stream(kUp.data(),3);
+    Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    require(num(f,"eng")==kBrake,"three packets did not start the brake: eng="+f.at("eng"));
+    const int t=silent_until(Model::PARKING,400);
+    require(t>=220 && t<=275,"second host loss taken after "+std::to_string(t)+" ms");
+    silent_until(Model::OFF,cfg.out+3000);
+    f=status();
+    require(eng_seq.substr(q)=="23430","engagement states "+eng_seq.substr(q)+", expected 23430");
+    require(num(f,"gaps")==2 && num(f,"rejoins")==0 && num(f,"jumps")==0,"counters: gaps="+f.at("gaps")+" rejoins="+f.at("rejoins"));
+    toward_home(m,traj.size(),"three packets and silence");
+    no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"three packets and silence");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    note="eng="+eng_seq.substr(q)+" gaps=2 rejoins=0";
+}
+
+// return-and-rejoin-39: a host slower than the stream gap but inside the lease.
+void rr39_slow() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    const size_t m=mark(),q=seq_mark();
+    int home_at=-1;
+    for(int k=0;k<8;++k) {
+        run_ms(220);
+        const size_t before=lines.size();
+        command(pose_text(kUp.data()));run_ms(20);
+        require(!line_since(before,"COM:REJECT"),"a slow packet was refused");
+        const Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+        require(num(f,"eng")==kRampOut || num(f,"eng")==kParked,"a slow host re-engaged: eng="+f.at("eng"));
+        if(home_at<0 && peak(booked())==0)home_at=(k+1)*240;
+    }
+    require(home_at>0,"the arms did not ease home under a slow host");
+    const Fields f=status();
+    require(num(f,"rejoins")==0,"rejoined");
+    toward_home(m,traj.size(),"slow host");
+    no_snap(m,ease_bound(peak(c),cfg.out),"slow host");
+    at_counts(kZero,"at home under a slow host");
+    const int t=silent_until(Model::OFF,600);
+    const std::string why=reason();
+    end_parked(why.c_str());
+    require(why=="HOST_LOST_PARKED_REFERENCE_KEPT" || why=="HOST_LOST_DISARMED_REFERENCE_KEPT","end of a slow-host run: "+why);
+    note="model TRACKING while the stage is home (by code; owner decision): home by "+std::to_string(home_at)+" ms, gaps="+f.at("gaps")+" eng="+eng_seq.substr(q)+", then "+why+" "+std::to_string(t)+" ms after the last packet";
+}
+
+// ── Added rows (x): glue paths that had no case of their own ─────────────────────────
+Row targets(){Row c;for(int i=0;i<6;++i)c[i]=engine.getTarget(i);return c;}
+Row abort_targets;
+uint64_t hook_us=0;
+std::string dn(const Doubt& d){return "unc="+std::to_string(d.unc)+" lost="+std::to_string(d.lost);}
+// ESTOP:FULL, R14:FIELD=0 and the E-stop monitor reach the commissioning code as
+// r14_commission_abort() (StepDirRuntime.cpp; the host contract test pins those call sites).
+// The call itself must close the gate, before any poll tick runs.
+void abort_now(const std::string& what) {
+    r14_commission_abort();
+    require(board.pin47==1 && board.pin48==0 && !board.pulse,what+": the gate was not closed inside the abort call");
+}
+// One pose, then the stream until the stage follows at full gain (no start checks).
+void run_to(const Pose& p,const std::string& what) {
+    require(send_pose(p.data()),what+": first pose rejected: "+reason());
+    until_run(p,cfg.in+1500,what);
+    stream(p.data(),3);
+}
+
+// stop-and-loss-x20: the abort call as the stop source, in every state it can find.
+void xab_under_way() {
+    wave_run();under_way();          // 2.5 ms after a poll tick: 2.5 ms until the next one
+    abort_now("abort under way");
+    const Row t=targets();
+    run_us(2000);                    // four stage ticks, no poll tick
+    require(targets()==t,"the stage went on issuing targets after the abort, before the poll tick took it");
+    run_ms(20);
+    const Doubt d=held_at("STOP_OR_EXTERNAL_HELD",0);
+    const size_t m=mark();run_ms(100);no_motion(m,"held after the abort");
+    home_unverified("abort under way");
+    note="abort call under way: "+dn(d);
+}
+void xab_inside_ik() {
+    wave_run();under_way();
+    in_ik=[](){r14_commission_abort();abort_targets=targets();};
+    for(int i=0;i<40 && in_ik;++i)run_us(100);
+    require(in_ik==nullptr,"no stage evaluation ran");
+    require(board.pin47==1 && !board.pulse,"gate open after an abort inside the stage evaluation");
+    require(targets()==abort_targets,"the stage tick that was running when the abort came still issued its targets");
+    run_ms(20);
+    const Doubt d=held_at("STOP_OR_EXTERNAL_HELD",0);
+    home_unverified("abort inside a stage tick");
+    note="abort call inside the IK of a stage tick: "+dn(d);
+}
+void xab_parking() {
+    begin();
+    engage(kSkew,peak(ik_of(kSkew)),"run");
+    park_cmd();run_ms(cfg.out/2);
+    require(phase()==Model::PARKING && num(status(),"eng")==kRampOut,"not parking");
+    abort_now("abort while parking");
+    run_ms(20);
+    const Doubt d=held_at("STOP_OR_EXTERNAL_HELD",0);
+    home_unverified("abort while parking");
+    note="abort call half way through a park: "+dn(d);
+}
+void xab_armed_home() {
+    begin();
+    const uint64_t e=edges();
+    abort_now("abort armed at home");
+    run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",1,-1);at_counts(kZero,"held at the reference");
+    rearm_held();
+    park_cmd();park_wait();
+    end_parked("PARKED_REFERENCE_KEPT");
+    require(edges()==e,"an edge although nothing was away from home");
+}
+void xab_armed_held() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    stop_at(kUp);
+    rearm_at_held();
+    const uint64_t e=edges();
+    abort_now("abort armed at held counts");
+    run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",1);at_counts(c,"held counts");
+    require(edges()==e,"edge");
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+void xab_idle() {
+    Setup s;s.armed=false;begin(s);
+    const std::string r0=reason();
+    const int held=count_lines("COM:HELD"),clocks=torque_clocks;
+    abort_now("abort when idle");
+    run_ms(20);
+    expect(Model::OFF,r0.c_str(),1,0,1);
+    require(count_lines("COM:HELD")==held && torque_clocks==clocks,"an idle abort left a trace");
+    arm();
+    engage(kUp,peak(ik_of(kUp)),"start after an idle abort");
+    park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// stop-and-loss-x21: an abort or the E-stop that lands while an ordered (engine first) stop
+// drains. The gate closed first after all: the counts are in doubt, in the first report.
+long first_timeout_unc() {
+    for(const auto& l:lines) {
+        if(l.rfind("COM:HELD",0)!=0 || l.find("reason=PARK_TIMEOUT")==std::string::npos)continue;
+        long sum=0;for(long v:list(fields(l),"unc"))sum+=v;
+        return sum;
+    }
+    throw std::runtime_error("no COM:HELD line of the park timeout");
+}
+void xdr_finish(const std::string& what) {
+    rearm_at_held();
+    park_cmd();park_wait();
+    end_unverified();reference_again();
+    arm();
+    park_home(0,what+": park at the new reference");
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);at_home(false);
+}
+void xdr_abort() {
+    to_park_timeout([](){r14_commission_abort();});
+    run_ms(20);
+    const std::string was=note;
+    const Doubt d=held_at("PARK_TIMEOUT",0);
+    require(first_timeout_unc()>0,"the first COM:HELD of the stop reported exact counts");
+    require(count_lines("COM:HELD phase=9 ref=1 reason=PARK_TIMEOUT")==1,"more than one held report for one stop");
+    xdr_finish("abort in the drain");
+    note="abort call inside the ordered stop: "+dn(d)+"; "+was;
+}
+void xdr_estop() {
+    to_park_timeout([](){board.estop=true;board.pulse=false;gate();});
+    const std::string was=note;
+    require(first_timeout_unc()>0,"the first COM:HELD of the stop reported exact counts");
+    run_ms(20);
+    const Doubt d=held_at("PARK_TIMEOUT",0);
+    estop_out();run_ms(20);
+    xdr_finish("E-stop in the drain");
+    note="E-stop inside the ordered stop: "+dn(d)+"; "+was;
+}
+
+// stop-and-loss-x22: the board is read once per poll tick, so a gate that closed on the
+// hardware side during the drain of an ordered stop may show up to two ticks later. Seen in
+// the first or the second tick after the stop the counts go into doubt; in the third they stay.
+void xlate_run(int k) {
+    Setup s;s.in=1500;s.out=1500;s.window=10500;begin(s);
+    const Pose far=heave_with_peak(9300,10000);
+    engage(far,peak(ik_of(far)),"run");
+    stop_at(far);
+    Setup slow=cfg;slow.rate=2000;
+    tune_to(slow);
+    rearm_at_held();
+    hook_us=0;in_stop=[](){hook_us=now_us();};
+    park_cmd();
+    for(int t=0;t<12000 && in_stop;++t){if(t%40==0)keep();run_ms(1);}
+    require(in_stop==nullptr && hook_us && now_us()-hook_us<1000,"the park did not end in an engine stop just now");
+    expect(Model::HELD,"PARK_TIMEOUT",1,1,1);
+    require(peak(booked())>200,"nothing was under way at the timeout");
+    // Less than 1 ms after poll tick N, the tick of the ordered stop.
+    if(k>=2)run_us(next_tick-now_us()+300+uint64_t(k-2)*5000);
+    estop_in();run_ms(20);
+    Doubt d;
+    if(k<=2)d=held_at("PARK_TIMEOUT",0); else d=held_at("PARK_TIMEOUT",1);
+    estop_out();run_ms(20);
+    rearm_at_held();
+    park_cmd();park_wait();
+    if(k<=2){end_unverified();reference_again();} else end_parked("PARKED_REFERENCE_KEPT");
+    note="E-stop seen in poll tick "+std::to_string(k)+" after an ordered stop under way: "+dn(d)+(k<=2?" (in doubt)":" (exact)");
+}
+void xlate_1(){xlate_run(1);}
+void xlate_2(){xlate_run(2);}
+void xlate_3(){xlate_run(3);}
+
+// stop-and-loss-x23: the pulse permission is lost just after a poll tick and its readback
+// lags by one tick. The doubt must reach back over the tick that still looked good.
+void xpulse_late() {
+    wave_run();under_way();
+    run_us(next_tick-now_us()+300);
+    {const Pose p=wave_now();wave_t+=0.02;command(pose_text(p.data()));}   // the stream goes on
+    stop_pin47=-1;
+    pulse_seen_until=next_tick+1000;
+    pulse_off();
+    run_ms(20);
+    const Doubt d=held_at("PULSE_LOST_HELD",0);
+    require(stop_pin47==1,"a hard stop stopped the engine before the gate");
+    require(d.lost>0,"nothing was lost: the case does not test the doubt");
+    home_unverified("pulse lost, read back one tick late");
+    note="pulse permission lost, readback one poll tick late: "+dn(d);
+}
+
+// start-x20: the interval of a pose runs from its arrival, not from the poll tick that takes
+// it out of the request queue.
+void xarrive() {
+    Setup s;s.interp=1;begin(s);
+    const Row c=ik_of(kUp);
+    run_to(kUp,"run");at_counts(c,"at the pose");
+    Pose b=kUp;b[2]+=0.5f;const Row d=ik_of(b);
+    int big=0;for(int i=1;i<6;++i)if(std::abs(d[i]-c[i])>std::abs(d[big]-c[big]))big=i;
+    require(std::abs(d[big]-c[big])>=20,"the step is too small to tell 4 ms");
+    run_us(next_tick-now_us()+500);          // 4.5 ms in the request queue
+    command(pose_text(b.data()));
+    run_us(10000);
+    const std::string key="want"+std::to_string(big);
+    const long mid=num(pose_status(),key.c_str());
+    require(mid!=c[big] && mid!=d[big] && (mid-c[big])*(d[big]-c[big])>0,"not inside the interpolation 10 ms after the arrival");
+    run_us(11500);
+    const Fields p=pose_status();
+    for(int i=0;i<6;++i)require(num(p,("want"+std::to_string(i)).c_str())==d[i],
+        "21.5 ms after its arrival a 20 ms pose was not reached, axis "+std::to_string(i)+": "+p.at("want"+std::to_string(i))+" of "+std::to_string(d[i]));
+    stream(b.data(),4);at_counts(d,"new pose");counts_agree(true);
+    park_home(peak(d),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="pose taken 4.5 ms after arrival, reached 20 ms after arrival; at 10 ms want"+std::to_string(big)+"="+std::to_string(mid)+" of "+std::to_string(c[big])+".."+std::to_string(d[big]);
+}
+
+// start-x21: every way an arming can fail, by the name of its reason, for COM:ARM at the
+// reference and COM:REARM at held counts. A failed arming leaves no reference and no edge.
+void xfail_begin(bool rearm) {
+    if(rearm){begin();engage(kUp,peak(ik_of(kUp)),"run");stop_at(kUp);}
+    else {Setup s;s.armed=false;begin(s);}
+    run_us(next_tick-now_us()+1000);
+}
+void wait_sup() {
+    for(int i=0;i<80 && phase()!=Model::SUPERVISOR_WAIT;++i)run_ms(5);
+    require(phase()==Model::SUPERVISOR_WAIT,"supervisor wait not reached: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+}
+void xfail_end(bool rearm,const char* why,uint64_t e,int ms) {
+    const Row at=booked();
+    require(edges()==e,std::string(why)+": an edge during a failed arming");
+    faulted(why);
+    at_counts(at,"counts after the failed arming");
+    no_clock=false;dead_latch=false;
+    note=std::string(rearm?"COM:REARM":"COM:ARM")+" -> FAULT "+why+(ms>=0?" after "+std::to_string(ms)+" ms":"");
+    recover_by_reference();
+}
+void xfail_readback() {
+    xfail_begin(false);
+    const uint64_t e=edges();
+    no_clock=true;
+    command("COM:ARM "+tok());
+    int t=0;for(;t<400 && phase()!=Model::FAULT;t+=5)run_ms(5);
+    require(t>=190 && t<=225,"torque readback timeout after "+std::to_string(t)+" ms");
+    require(board.pin47==1 && !board.pulse,"inhibit released without torque");
+    xfail_end(false,"TORQUE_READBACK_TIMEOUT",e,t);
+}
+void xfail_torque(bool rearm) {
+    xfail_begin(rearm);
+    const uint64_t e=edges();
+    command(std::string(rearm?"COM:REARM ":"COM:ARM ")+tok());
+    wait_sup();run_ms(50);
+    board.torque=false;run_ms(20);
+    xfail_end(rearm,"TORQUE_LOST",e,-1);
+}
+void xfail_gate(bool rearm) {
+    xfail_begin(rearm);
+    const uint64_t e=edges();
+    dead_latch=true;
+    command(std::string(rearm?"COM:REARM ":"COM:ARM ")+tok());
+    wait_sup();
+    int t=0,wait=0;
+    for(;t<600 && phase()!=Model::FAULT;t+=5){if(t%40==0)keep();if(phase()==Model::PULSE_WAIT)wait+=5;run_ms(5);}
+    require(wait>=40 && wait<=65,"pulse gate timeout after "+std::to_string(wait)+" ms in the pulse wait");
+    xfail_end(rearm,"PULSE_GATE_TIMEOUT",e,wait);
+}
+void xfail_unexpected(bool rearm) {
+    xfail_begin(rearm);
+    const uint64_t e=edges();
+    command(std::string(rearm?"COM:REARM ":"COM:ARM ")+tok());
+    wait_sup();run_ms(50);
+    board.pulse=true;gate();run_ms(20);
+    xfail_end(rearm,"UNEXPECTED_PULSE_PERMISSION",e,-1);
+}
+void xfail_torque_arm(){xfail_torque(false);}
+void xfail_torque_rearm(){xfail_torque(true);}
+void xfail_gate_arm(){xfail_gate(false);}
+void xfail_gate_rearm(){xfail_gate(true);}
+void xfail_unexpected_arm(){xfail_unexpected(false);}
+void xfail_unexpected_rearm(){xfail_unexpected(true);}
+
+// stop-and-loss-x24: a stop in the later steps of a COM:REARM (the request tick itself is
+// stop-and-loss-44). step 2 the supervisor wait, 3 the pulse wait. cause 0 the E-stop, 1
+// COM:STOP, 2 the abort call, 3 the host gone. Half an arming is never kept: FAULT, no
+// reference, no edge, and only a new COM:REF leads on.
+void xstep_run(int step,int cause) {
+    static const char* why[4]={"INPUT_OR_OTHER_AXIS_FAULT","STOP_OR_EXTERNAL_FAULT","STOP_OR_EXTERNAL_FAULT","HOST_HEARTBEAT_LOST"};
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    stop_at(kUp);
+    const uint64_t e=edges();
+    if(step==3)dead_latch=true;          // the pulse wait then lasts its full 50 ms
+    run_us(next_tick-now_us()+1000);
+    command("COM:REARM "+tok());
+    wait_sup();
+    require(num(status(),"away")==1,"rearm lost the held counts");
+    if(step==2){run_ms(60);if(cause!=3)keep();}
+    else {
+        for(int i=0;i<80 && phase()!=Model::PULSE_WAIT;++i){if(i%8==0)keep();run_ms(5);}
+        require(phase()==Model::PULSE_WAIT,"pulse wait not reached: "+reason());
+        run_ms(5);
+    }
+    const int at=phase();
+    require(at==(step==2?Model::SUPERVISOR_WAIT:Model::PULSE_WAIT),"not in the step of the case");
+    int t=0;
+    if(cause==0)estop_in(); else if(cause==1)command("COM:STOP"); else if(cause==2)abort_now("abort in a rearm step");
+    if(cause==3){for(;t<400 && phase()!=Model::FAULT;t+=5)run_ms(5);} else run_ms(20);
+    dead_latch=false;
+    require(edges()==e,"an edge during a stopped rearm");
+    faulted(why[cause]);
+    at_counts(c,"counts after the stopped rearm");
+    note=std::string(step==2?"SUPERVISOR_WAIT":"PULSE_WAIT")+" of a rearm, "+(cause==0?"E-stop":cause==1?"COM:STOP":cause==2?"abort call":"host gone")+" -> FAULT "+why[cause];
+    recover_by_reference();
+}
+void xstep_sup_estop(){xstep_run(2,0);}
+void xstep_sup_stop(){xstep_run(2,1);}
+void xstep_sup_abort(){xstep_run(2,2);}
+void xstep_sup_host(){xstep_run(2,3);}
+void xstep_pulse_estop(){xstep_run(3,0);}
+void xstep_pulse_stop(){xstep_run(3,1);}
+void xstep_pulse_abort(){xstep_run(3,2);}
+// COM:STOP from another task inside the tick of the arm edge of a COM:REARM (stop-and-loss-44
+// has it for COM:ARM). In a rearm the torque is already on, so the inhibit is released in the
+// tick of the request itself: that tick is stop-and-loss-44/rearm.
+int to_rearm_edge(int inject) {
+    // A second run in the same process: the engine keeps its counts, the reference takes zero.
+    if(engine.isInitialized()){engine.stop();engine.emergencyStop();for(int i=0;i<6;++i)engine.resetPosition(i);}
+    begin();
+    engage(kUp,peak(ik_of(kUp)),"run");
+    stop_at(kUp);
+    run_us(next_tick-now_us()+1000);
+    command("COM:REARM "+tok());
+    for(int i=0;i<40 && phase()!=Model::SUPERVISOR_WAIT;++i)run_ms(5);
+    require(phase()==Model::SUPERVISOR_WAIT,"supervisor wait not reached");
+    arm_id=uint32_t(num(status(),"arm_id"));
+    int n=0;
+    for(;n<80 && phase()==Model::SUPERVISOR_WAIT;++n){if(n%8==0)keep();if(n==inject)abort_mid_tick=true;run_ms(5);}
+    return n;
+}
+void xstep_edge_mid_tick() {
+    const int n=to_rearm_edge(-1);
+    require(phase()==Model::PULSE_WAIT && n>=50 && n<=62,"no arm edge after the supervisor wait: phase "+std::to_string(phase())+" after "+std::to_string(n)+" ticks");
+    require(to_rearm_edge(n-1)==n,"the second rearm did not repeat the first");
+    arming_stopped("stop in the tick of the arm edge of a rearm ("+std::to_string(n)+" ticks into the supervisor wait)",true);
+}
+
+// stop-and-loss-x25: armed again at held counts away from home, no pose yet: each thing that
+// can go wrong. What keeps torque and supply is a held stop at the same counts; the rest
+// faults and drops the reference. No edge either way.
+void xheld_run(int cause) {
+    static const char* why[8]={"HARDWARE_PERMISSION_LOST","INPUT_OR_OTHER_AXIS_FAULT","INPUT_OR_OTHER_AXIS_FAULT","INPUT_OR_OTHER_AXIS_FAULT",
+        "INPUT_OR_OTHER_AXIS_FAULT","COUNT_OR_TARGET_MISMATCH","ESTOP_HELD","PULSE_LOST_HELD"};
+    static const char* what[8]={"torque lost","5 V rail at 5251 mV","driver alarm","board inputs stale","field supply lost","an arm count changed","E-stop","pulse permission lost"};
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    rearm_at_held();
+    keep();run_ms(40);keep();
+    expect(Model::ARMED,"ARMED_AT_HELD_COUNTS",1,1,1);
+    const uint64_t e=edges();const size_t m=mark();
+    switch(cause) {
+    case 0:board.torque=false;break;
+    case 1:board.mv=5251;break;
+    case 2:board.alarm=1;break;
+    case 3:stale_io=true;break;
+    case 4:board.field=false;break;
+    case 5:spoof_axis=2;spoof=5;break;
+    case 6:estop_in();break;
+    default:pulse_off();break;
+    }
+    for(int i=0;i<4;++i){run_ms(20);if(phase()==Model::ARMED)keep();}
+    require(edges()==e,std::string(what[cause])+": edge");no_motion(m,what[cause]);
+    if(cause>=6) {
+        held_at(why[cause],1);at_counts(c,"held counts");
+        estop_out();run_ms(20);
+        rearm_at_held();
+        park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    } else {
+        faulted(why[cause],cause!=5);
+        if(cause!=5)at_counts(c,"counts after the fault");
+        recover_by_reference();
+    }
+    note=std::string("armed at held counts, ")+what[cause]+" -> "+(cause>=6?"HELD ":"FAULT ")+why[cause];
+}
+void xheld_torque(){xheld_run(0);}
+void xheld_supply(){xheld_run(1);}
+void xheld_alarm(){xheld_run(2);}
+void xheld_stale(){xheld_run(3);}
+void xheld_field(){xheld_run(4);}
+void xheld_count(){xheld_run(5);}
+void xheld_estop(){xheld_run(6);}
+void xheld_pulse(){xheld_run(7);}
+
+// start-x22: COM:REF and COM:ARM are refused in every active phase and change nothing;
+// COM:DISARM by phase.
+void refused_both(const std::string& where) {
+    const Fields a=status();const int clocks=torque_clocks;const uint64_t held=count_lines("COM:HELD");
+    require(rejected("COM:REF "+tok()+" 63",1),where+": COM:REF accepted");
+    require(rejected("COM:ARM "+tok(),2),where+": COM:ARM accepted");
+    const Fields f=status();
+    require(f.at("state")==a.at("state") && f.at("arm_id")==a.at("arm_id") && num(f,"ref")==1 && f.at("reason")==a.at("reason"),
+        where+": a refused command changed the state: "+f.at("state")+" "+f.at("reason"));
+    require(torque_clocks==clocks && board.pulse && board.pin47==0 && count_lines("COM:HELD")==int(held),where+": a refused command touched the permissions");
+}
+void xcmd_ref_arm() {
+    begin();
+    const Row c=ik_of(kSkew);
+    const uint64_t e=edges();
+    refused_both("armed at the reference");
+    require(edges()==e,"edge");keep();
+    stream(kSkew.data(),6);
+    require(num(status(),"eng")==kRampIn,"not ramping in");
+    refused_both("ramp in");
+    until_run(kSkew,cfg.in+1500,"run");stream(kSkew.data(),3);
+    refused_both("run");
+    stream(kSkew.data(),2);at_counts(c,"at the pose after refused commands");
+    run_ms(140);
+    require(num(status(),"eng")==kRampOut && phase()==Model::TRACKING,"not ramping out in a gap");
+    refused_both("ramp out in a gap");
+    until_run(kSkew,cfg.in+cfg.out+1500,"rejoin");stream(kSkew.data(),3);
+    park_cmd();run_ms(cfg.out/2);
+    require(phase()==Model::PARKING,"not parking");
+    refused_both("parking");
+    park_wait();end_parked("PARKED_REFERENCE_KEPT");
+    arm();
+    run_to(kSkew,"second run");
+    stop_at(kSkew);
+    rearm_at_held();
+    const uint64_t e2=edges();
+    refused_both("armed at held counts");
+    require(edges()==e2,"edge");at_counts(c,"held counts after refused commands");
+    keep();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="COM:REF and COM:ARM refused, nothing changed: armed, ramp in, run, ramp out, parking, armed at held counts";
+}
+void xcmd_disarm() {
+    begin();
+    const uint64_t e=edges();
+    require(rejected("COM:DISARM "+std::to_string(kToken+1)+" "+std::to_string(arm_id),6),"disarm with a wrong token");
+    require(rejected("COM:DISARM "+tok()+" "+std::to_string(arm_id+1),6),"disarm with a wrong arm id");
+    expect(Model::ARMED,"ARMED_AXIS_MASK",1,0,1);
+    stop_pin47=-1;
+    require(request("COM:DISARM "+ids(),6),"disarm at the reference rejected");
+    expect(Model::OFF,"DISARMED_REFERENCE_KEPT",1,0,1);
+    require(stop_pin47==0,"the gate closed before the engine stopped at a disarm");
+    require(!board.pulse && board.pin47==1 && edges()==e,"disarm at the reference");
+    at_home(true);
+    require(rejected("COM:DISARM "+ids(),6),"disarm accepted when off");
+    arm();
+    const Row c=ik_of(kSkew);
+    run_to(kSkew,"run");
+    require(rejected("COM:DISARM "+ids(),6),"disarm accepted in a run away from home");
+    expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    stream(kSkew.data(),2);at_counts(c,"at the pose after a refused disarm");
+    park_cmd();run_ms(cfg.out/2);
+    require(rejected("COM:DISARM "+ids(),6),"disarm accepted while parking");
+    require(phase()==Model::PARKING,"a refused disarm ended the park");
+    park_wait();end_parked("PARKED_REFERENCE_KEPT");
+    note="disarm: wrong ids refused; at the reference OFF DISARMED_REFERENCE_KEPT; refused when off, in a run, while parking";
+}
+void xcmd_disarmed_held() {
+    begin();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run");
+    stop_at(kUp);
+    rearm_at_held();
+    const uint64_t e=edges();const size_t m=mark();
+    stop_pin47=-1;
+    require(request("COM:DISARM "+ids(),6),"disarm at held counts rejected");
+    require(stop_pin47==0,"the gate closed before the engine stopped at a disarm");
+    held_at("DISARMED_HELD",1);at_counts(c,"held counts");
+    require(rejected("COM:DISARM "+ids(),6),"second disarm accepted");
+    require(rejected(pose_text(kTilt.data()),8),"pose accepted in DISARMED_HELD");
+    require(rejected("COM:PARK "+ids(),9),"park accepted in DISARMED_HELD");
+    require(rejected("COM:ARM "+tok(),2),"arm accepted in DISARMED_HELD");
+    run_ms(400);
+    held_at("DISARMED_HELD",1);
+    require(edges()==e,"edge");no_motion(m,"disarmed at held counts");
+    rearm_at_held();
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+}
+
+// start-x23: COM:REARM at held counts that are all zero, then COM:PARK; and COM:REARM at a
+// held pose, then that same pose.
+void xzero_held() {
+    begin();
+    const uint64_t e=edges();const size_t m=mark();
+    command("COM:STOP");run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",1,-1);at_counts(kZero,"held at the reference");
+    rearm_held();
+    const Fields f=status();
+    require(num(f,"state")==Model::ARMED && num(f,"ref")==1 && num(f,"exact")==1,"rearm at zero held counts: "+f.at("reason"));
+    require(board.pulse && board.torque,"rearmed without the permissions");
+    park_cmd();
+    const int t=park_wait();
+    end_parked("PARKED_REFERENCE_KEPT");
+    require(edges()==e,"an edge in a park from zero counts");no_motion(m,"stop, rearm and park at the reference");
+    arm();
+    const Row c=ik_of(kUp);
+    engage(kUp,peak(c),"run after it");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="rearm at all-zero held counts ("+f.at("reason")+" away="+f.at("away")+"), park ended after "+std::to_string(t)+" ms with no edge";
+}
+void xsame_pose() {
+    begin();
+    const Row c=ik_of(kSkew);
+    engage(kSkew,peak(c),"run");
+    stop_at(kSkew);
+    rearm_at_held();
+    const size_t m=mark();
+    run_to(kSkew,"the held pose again");
+    int off=0,step=0;
+    for(size_t i=m;i<traj.size();++i)for(int k=0;k<6;++k){off=std::max(off,std::abs(traj[i].c[k]-c[k]));step=std::max(step,std::abs(traj[i].c[k]-traj[i-1].c[k]));}
+    // The held counts fade out as the pose fades in; the two are not exactly complementary
+    // (the IK is not linear in the gain), so the arms may breathe by a few percent on the way.
+    const int tol=std::max(3,peak(c)/12);
+    require(off<=tol && step<=1,"the same pose after a rearm moved the arms: off by "+std::to_string(off)+" counts, step "+std::to_string(step));
+    at_counts(c,"back on the IK of the pose");counts_agree(true);
+    counters(0,0,0,"same pose after rearm");
+    park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+    note="rearm at a held pose, the same pose streamed: largest excursion "+std::to_string(off)+" counts of "+std::to_string(peak(c))+", largest step "+std::to_string(step)+" count/ms";
+}
+
+// stop-and-loss-x26: partial axis masks through a host loss, a stop, a rearm and a park.
+void xmask_run(int mask) {
+    Setup s;s.mask=mask;begin(s);
+    const Row c=ik_of(kSkew);Row want=c;
+    for(int i=0;i<6;++i)if(!((mask>>i)&1))want[i]=0;
+    engage(kSkew,peak(c),"masked start");at_counts(want,"masked counts");
+    lose_host(peak(want),"masked host loss");
+    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    arm();
+    engage(kSkew,peak(c),"second masked start");
+    command("COM:STOP");run_ms(20);
+    held_at("STOP_OR_EXTERNAL_HELD",1);at_counts(want,"masked held counts");
+    rearm_at_held();
+    park_home(peak(want),"masked park");end_parked("PARKED_REFERENCE_KEPT");
+    wave_base=kUp;wave_t=0;
+    arm();
+    require(send_pose(kUp.data()),"third start");until_run(kUp,cfg.in+1500,"third run");
+    estop_in();run_ms(20);
+    held_at("ESTOP_HELD",1);
+    estop_out();run_ms(20);
+    rearm_at_held();
+    park_home(peak(booked()),"park after the E-stop");end_parked("PARKED_REFERENCE_KEPT");
+    for(int i=0;i<6;++i)if(!((mask>>i)&1))require(plant::axes[i].rising_edges==0 && plant::axes[i].pin_steps==0,"an axis outside the mask stepped: "+std::to_string(i));
+    note="mask="+std::to_string(mask)+": host-lost park, COM:STOP + rearm + park, E-stop + rearm + park";
+}
+void xmask_1(){xmask_run(1);}
+void xmask_21(){xmask_run(21);}
+void xmask_42(){xmask_run(42);}
+
+// stop-and-loss-x27: the faults of a finite move, by name.
+void xmove_wait(){for(int t=0;t<12000 && phase()==Model::MOVING;t+=5){if(t%40==0)keep();run_ms(5);}}
+void xmove_position() {
+    Setup s;s.mask=1;begin(s);
+    require(request("COM:MOVE "+ids()+" 30",4),"move rejected");
+    run_ms(100);keep();
+    require(phase()==Model::MOVING,"not moving");
+    const int32_t at=engine.getPosition(0);
+    stop_pin47=-1;
+    spoof_axis=0;spoof=1;                     // the count reads one ahead of what was issued
+    xmove_wait();
+    require(stop_pin47==1,"a fault stopped the engine before the gate");
+    require(std::abs(engine.getPosition(0)-at)<=2,"the move went on after the fault");
+    faulted("POSITION_MISMATCH",false);
+    note="count of axis 0 read one ahead during a move at "+std::to_string(at)+" counts -> FAULT POSITION_MISMATCH";
+    recover_by_reference();
+}
+void xmove_timeout() {
+    Setup s;s.mask=1;begin(s);
+    require(request("COM:MOVE "+ids()+" 30",4),"move rejected");
+    run_ms(100);keep();
+    require(phase()==Model::MOVING,"not moving");
+    const int32_t at=engine.getPosition(0);const uint64_t t0=now_us();
+    spoof_axis=0;spoof=-1;                    // the count never arrives: one behind for good
+    xmove_wait();
+    const int ms=int((now_us()-t0)/1000);
+    require(std::abs(engine.getPosition(0)-at)<=2,"steps were issued although the count never arrived");
+    faulted("MOVE_TIMEOUT",false);
+    note="count of axis 0 stayed one behind at "+std::to_string(at)+" counts -> FAULT MOVE_TIMEOUT after "+std::to_string(ms)+" ms";
+    recover_by_reference();
+}
+void xmove_pad() {
+    Setup s;s.mask=1;begin(s);
+    require(request("COM:MOVE "+ids()+" 12",4),"move rejected");
+    run_ms(60);keep();
+    require(phase()==Model::MOVING,"not moving");
+    pad_zero+=1;                              // the pad counter missed one edge
+    xmove_wait();
+    pad_zero-=1;
+    faulted("FINAL_PAD_COUNT_MISMATCH");
+    require(engine.getPosition(0)==12,"the move did not finish its counts");
+    note="pad counter one short at the end of a 12 count move -> FAULT FINAL_PAD_COUNT_MISMATCH";
+    recover_by_reference();
+}
+
+// return-and-rejoin-x20 / x21: the return with partial axis masks, and at the shipped timing.
+void xret_mask(int mask,int silence) {
+    Setup s;s.mask=mask;
+    return_run(s,kSkew,kTilt,silence);
+    for(int i=0;i<6;++i)if(!((mask>>i)&1))require(plant::axes[i].rising_edges==0 && plant::axes[i].pin_steps==0,"an axis outside the mask stepped: "+std::to_string(i));
+    note="mask="+std::to_string(mask)+" "+note;
+}
+void xret_m1_park(){xret_mask(1,350);}
+void xret_m21_park(){xret_mask(21,350);}
+void xret_m42_park(){xret_mask(42,350);}
+void xret_m1_gap(){xret_mask(1,180);}
+void xret_m21_gap(){xret_mask(21,180);}
+void xret_m42_gap(){xret_mask(42,180);}
+void xret_def_just_lost(){return_run(kDefaults,kSkew,kTilt,280);}
+void xret_def_gap(){return_run(kDefaults,kSkew,kTilt,200);}
+void xret_def_late(){return_run(kDefaults,kSkew,kTilt,2900);}
+void xret_def_sine(){return_run(kDefaults,kUp,kSkew,1500,true);}
+
+const RowName kRows[]={
+    {"start-02","preroll_home_pose_then_profile"},
+    {"start-03","far_first_pose_held"},
+    {"start-05","full_window_first_pose"},
+    {"start-08","start_under_moving_stream"},
+    {"start-12","start_then_host_gone"},
+    {"start-14","second_run_after_park_no_reference"},
+    {"start-18","rearm_then_different_pose"},
+    {"start-22","rearm_exact_then_park"},
+    {"start-23","rearm_inexact_then_park"},
+    {"start-26","pose_refused_after_inexact_rearm"},
+    {"start-28","no_start_with_estop_in"},
+    {"start-30","held_counts_changed_before_rearm"},
+    {"start-32","wrong_token_or_arm_id_at_start"},
+    {"start-34","arm_and_pose_refused_while_held"},
+    {"start-36","tune_refused_when_active_used_by_next_start"},
+    {"start-37","partial_axis_mask_start"},
+    {"start-40","finite_move_through_engine"},
+    {"start-41","count_track_through_engine"},
+    {"start-42","count_track_or_move_after_pose_run"},
+    {"stop-and-loss-02","park_from_run"},
+    {"stop-and-loss-05","park_during_ramp_in"},
+    {"stop-and-loss-08","park_at_rest_armed"},
+    {"stop-and-loss-09","park_after_rearm"},
+    {"stop-and-loss-11","short_gap_rejoin"},
+    {"stop-and-loss-14","host_lost_park"},
+    {"stop-and-loss-15","host_returns_during_park"},
+    {"stop-and-loss-17","park_timeout_held"},
+    {"stop-and-loss-19","jump_packet"},
+    {"stop-and-loss-21","malformed_packets_are_silence"},
+    {"stop-and-loss-23","flapping_host"},
+    {"stop-and-loss-25","host_lost_while_armed"},
+    {"stop-and-loss-27","stop_at_rest_in_run"},
+    {"stop-and-loss-28","stop_under_way"},
+    {"stop-and-loss-29","estop_in_run"},
+    {"stop-and-loss-31","stop_during_ramp_in"},
+    {"stop-and-loss-32","stop_during_ramp_out_or_brake"},
+    {"stop-and-loss-34","stop_during_park"},
+    {"stop-and-loss-35","pulse_lost"},
+    {"stop-and-loss-37","torque_lost"},
+    {"stop-and-loss-38","input_faults"},
+    {"stop-and-loss-39","fault_during_park"},
+    {"stop-and-loss-41","held_reference_lost"},
+    {"stop-and-loss-43","stop_when_idle"},
+    {"stop-and-loss-44","stop_mid_tick"},
+    {"stop-and-loss-45","stop_count_in_doubt"},
+    {"stop-and-loss-47","track_faults"},
+    {"return-and-rejoin-28","return_same_pose_during_park"},
+    {"return-and-rejoin-29","return_far_pose_during_park"},
+    {"return-and-rejoin-30","wrong_ids_during_host_lost_park"},
+    {"return-and-rejoin-31","gap_rejoin_ik_equality"},
+    {"return-and-rejoin-32","return_at_each_point_of_ramp_out"},
+    {"return-and-rejoin-33","poses_during_commanded_park"},
+    {"return-and-rejoin-34","after_host_lost_park_done"},
+    {"return-and-rejoin-35","repeated_loss_and_return"},
+    {"return-and-rejoin-36","estop_during_host_lost_park"},
+    {"return-and-rejoin-37","return_at_the_end_of_park"},
+    {"return-and-rejoin-38","few_packets_then_silence"},
+    {"return-and-rejoin-39","slow_host_under_lease"},
+    {"start-x20","pose_interval_runs_from_arrival"},
+    {"start-x21","arm_and_rearm_failures_by_reason"},
+    {"start-x22","ref_arm_disarm_in_active_phases"},
+    {"start-x23","rearm_at_zero_counts_or_same_pose"},
+    {"stop-and-loss-x20","abort_call_as_estop_full_or_field_off"},
+    {"stop-and-loss-x21","abort_or_estop_in_ordered_stop_drain"},
+    {"stop-and-loss-x22","gate_loss_seen_after_ordered_stop"},
+    {"stop-and-loss-x23","pulse_loss_read_one_tick_late"},
+    {"stop-and-loss-x24","stop_in_later_rearm_steps"},
+    {"stop-and-loss-x25","faults_while_armed_at_held_counts"},
+    {"stop-and-loss-x26","partial_mask_stop_and_host_loss"},
+    {"stop-and-loss-x27","finite_move_faults_by_name"},
+    {"return-and-rejoin-x20","partial_mask_return"},
+    {"return-and-rejoin-x21","return_at_shipped_timing"},
+};
+const std::vector<Case>& all_cases() {
+    static std::vector<Case> cases={
+        {"start-x20","queued_4ms",xarrive},
+        {"start-x21","arm_torque_readback_timeout",xfail_readback},
+        {"start-x21","arm_torque_lost",xfail_torque_arm},
+        {"start-x21","rearm_torque_lost",xfail_torque_rearm},
+        {"start-x21","arm_pulse_gate_timeout",xfail_gate_arm},
+        {"start-x21","rearm_pulse_gate_timeout",xfail_gate_rearm},
+        {"start-x21","arm_unexpected_pulse",xfail_unexpected_arm},
+        {"start-x21","rearm_unexpected_pulse",xfail_unexpected_rearm},
+        {"start-x22","ref_and_arm_refused",xcmd_ref_arm},
+        {"start-x22","disarm_by_phase",xcmd_disarm},
+        {"start-x22","disarmed_held",xcmd_disarmed_held},
+        {"start-x23","zero_held_counts_then_park",xzero_held},
+        {"start-x23","same_pose_after_rearm",xsame_pose},
+        {"stop-and-loss-x20","under_way",xab_under_way},
+        {"stop-and-loss-x20","inside_stage_tick",xab_inside_ik},
+        {"stop-and-loss-x20","parking",xab_parking},
+        {"stop-and-loss-x20","armed_at_home",xab_armed_home},
+        {"stop-and-loss-x20","armed_at_held_counts",xab_armed_held},
+        {"stop-and-loss-x20","idle",xab_idle},
+        {"stop-and-loss-x21","abort_call",xdr_abort},
+        {"stop-and-loss-x21","estop",xdr_estop},
+        {"stop-and-loss-x22","first_tick",xlate_1},
+        {"stop-and-loss-x22","second_tick",xlate_2},
+        {"stop-and-loss-x22","third_tick",xlate_3},
+        {"stop-and-loss-x23","under_way",xpulse_late},
+        {"stop-and-loss-x24","supervisor_wait_estop",xstep_sup_estop},
+        {"stop-and-loss-x24","supervisor_wait_stop",xstep_sup_stop},
+        {"stop-and-loss-x24","supervisor_wait_abort_call",xstep_sup_abort},
+        {"stop-and-loss-x24","supervisor_wait_host_gone",xstep_sup_host},
+        {"stop-and-loss-x24","pulse_wait_estop",xstep_pulse_estop},
+        {"stop-and-loss-x24","pulse_wait_stop",xstep_pulse_stop},
+        {"stop-and-loss-x24","pulse_wait_abort_call",xstep_pulse_abort},
+        {"stop-and-loss-x24","arm_edge_mid_tick",xstep_edge_mid_tick},
+        {"stop-and-loss-x25","torque",xheld_torque},
+        {"stop-and-loss-x25","supply",xheld_supply},
+        {"stop-and-loss-x25","alarm",xheld_alarm},
+        {"stop-and-loss-x25","stale_io",xheld_stale},
+        {"stop-and-loss-x25","field",xheld_field},
+        {"stop-and-loss-x25","count_changed",xheld_count},
+        {"stop-and-loss-x25","estop",xheld_estop},
+        {"stop-and-loss-x25","pulse",xheld_pulse},
+        {"stop-and-loss-x26","mask_1",xmask_1},
+        {"stop-and-loss-x26","mask_21",xmask_21},
+        {"stop-and-loss-x26","mask_42",xmask_42},
+        {"stop-and-loss-x27","position_mismatch",xmove_position},
+        {"stop-and-loss-x27","move_timeout",xmove_timeout},
+        {"stop-and-loss-x27","final_pad_count",xmove_pad},
+        {"return-and-rejoin-x20","mask_1_park",xret_m1_park},
+        {"return-and-rejoin-x20","mask_21_park",xret_m21_park},
+        {"return-and-rejoin-x20","mask_42_park",xret_m42_park},
+        {"return-and-rejoin-x20","mask_1_gap",xret_m1_gap},
+        {"return-and-rejoin-x20","mask_21_gap",xret_m21_gap},
+        {"return-and-rejoin-x20","mask_42_gap",xret_m42_gap},
+        {"return-and-rejoin-x21","just_after_host_lost",xret_def_just_lost},
+        {"return-and-rejoin-x21","gap",xret_def_gap},
+        {"return-and-rejoin-x21","late_in_park",xret_def_late},
+        {"return-and-rejoin-x21","sine",xret_def_sine},
+        {"start-02","short_ease",start02_short},
+        {"start-02","default_ease",start02_default},
+        {"start-03","short_ease",start03_short},
+        {"start-03","default_ease",start03_default},
+        {"start-03","default_ease_near_window",start03_default_near_window},
+        {"start-05","default_ease",start05_default},
+        {"start-05","ease_1500",start05_1500},
+        {"start-08","interp",start08_interp},
+        {"start-08","hold",start08_hold},
+        {"start-08","default_ease_hold",start08_default},
+        {"start-12","two_packets",start12_two_packets},
+        {"start-12","no_packet",start12_no_packet},
+        {"start-14","after_park",start14_after_park},
+        {"start-14","after_host_lost_park",start14_after_host_lost_park},
+        {"start-18","static",start18_static},
+        {"start-18","moving",start18_moving},
+        {"start-18","default_ease",start18_default},
+        {"start-22","short_ease",start22_short},
+        {"start-22","default_ease",start22_default},
+        {"start-23","short_ease",start23_short},
+        {"start-23","default_ease",start23_default},
+        {"start-26","refused",start26_refused},
+        {"start-28","rearm",start28_rearm},
+        {"start-28","arm_at_home",start28_arm_at_home},
+        {"start-28","between_arm_and_pose",start28_between_arm_and_pose},
+        {"start-30","count",start30_count},
+        {"start-30","target",start30_target},
+        {"start-32","arm",start32_arm},
+        {"start-32","pose",start32_pose},
+        {"start-32","rearm",start32_rearm},
+        {"start-34","held",start34_run},
+        {"start-36","active",start36_active},
+        {"start-36","held",start36_held},
+        {"start-37","mask1",start37_mask1},
+        {"start-37","mask21",start37_mask21},
+        {"start-37","mask42",start37_mask42},
+        {"start-40","move",start40_move},
+        {"start-40","stop_mid_move",start40_stop_mid_move},
+        {"start-41","host_lost",start41_host_lost},
+        {"start-41","disarm",start41_disarm},
+        {"start-42","track",start42_track},
+        {"start-42","move",start42_move},
+        {"stop-and-loss-02","short_ease",sal02_short},
+        {"stop-and-loss-02","default_ease",sal02_default},
+        {"stop-and-loss-05","short_ease",sal05_short},
+        {"stop-and-loss-05","default_ease",sal05_default},
+        {"stop-and-loss-08","at_home",sal08_at_home},
+        {"stop-and-loss-09","exact",sal09_exact},
+        {"stop-and-loss-09","inexact",sal09_inexact},
+        {"stop-and-loss-11","static",sal11_static},
+        {"stop-and-loss-11","sine",sal11_sine},
+        {"stop-and-loss-11","default_ease",sal11_default},
+        {"stop-and-loss-14","static",sal14_static},
+        {"stop-and-loss-14","sine_peak_speed",sal14_sine},
+        {"stop-and-loss-14","default_ease",sal14_default},
+        {"stop-and-loss-15","same_pose",sal15_same},
+        {"stop-and-loss-15","far_pose",sal15_far},
+        {"stop-and-loss-15","default_ease",sal15_default},
+        {"stop-and-loss-17","rate_min",sal17_timeout},
+        {"stop-and-loss-19","jump",sal19_jump},
+        {"stop-and-loss-21","bad_lines",sal21_bad},
+        {"stop-and-loss-23","flaps",sal23_flaps},
+        {"stop-and-loss-25","at_home",sal25_home},
+        {"stop-and-loss-25","away",sal25_away},
+        {"stop-and-loss-27","at_pose",sal27_rest},
+        {"stop-and-loss-28","moving",sal28_moving},
+        {"stop-and-loss-28","default_ease",sal28_default},
+        {"stop-and-loss-29","at_rest",sal29_rest},
+        {"stop-and-loss-29","moving",sal29_moving},
+        {"stop-and-loss-31","stop",sal31_stop},
+        {"stop-and-loss-31","estop",sal31_estop},
+        {"stop-and-loss-31","early",sal31_early},
+        {"stop-and-loss-32","stop_ramp_out",sal32_ramp_out},
+        {"stop-and-loss-32","estop_brake",sal32_brake},
+        {"stop-and-loss-34","stop_commanded",sal34_stop_cmd},
+        {"stop-and-loss-34","estop_host_lost",sal34_estop_lost},
+        {"stop-and-loss-34","stop_in_settle",sal34_settle},
+        {"stop-and-loss-35","at_rest",sal35_rest},
+        {"stop-and-loss-35","moving",sal35_moving},
+        {"stop-and-loss-35","with_torque",sal35_torque},
+        {"stop-and-loss-37","moving",sal37_moving},
+        {"stop-and-loss-38","alarm_run",sal38_alarm},
+        {"stop-and-loss-38","field_ramp_in",sal38_field},
+        {"stop-and-loss-38","supply_edges",sal38_supply},
+        {"stop-and-loss-38","supply_low_ramp_out",sal38_low_ramp_out},
+        {"stop-and-loss-38","stale_io_brake",sal38_stale},
+        {"stop-and-loss-39","field",sal39_field},
+        {"stop-and-loss-39","alarm",sal39_alarm},
+        {"stop-and-loss-41","field",sal41_field},
+        {"stop-and-loss-41","torque",sal41_torque},
+        {"stop-and-loss-41","alarm",sal41_alarm},
+        {"stop-and-loss-43","off",sal43_off},
+        {"stop-and-loss-43","held",sal43_held},
+        {"stop-and-loss-44","moving",sal44_moving},
+        {"stop-and-loss-44","parking",sal44_parking},
+        {"stop-and-loss-44","arm_request",sal44_arm},
+        {"stop-and-loss-44","inhibit_release",sal44_release},
+        {"stop-and-loss-44","arm_edge",sal44_edge},
+        {"stop-and-loss-44","rearm",sal44_rearm},
+        {"stop-and-loss-44","move_step",sal44_move},
+        {"stop-and-loss-45","after_move",sal45_move},
+        {"stop-and-loss-45","held_then_estop",sal45_held},
+        {"stop-and-loss-45","healthy_then_estop",sal45_healthy},
+        {"stop-and-loss-45","engine_not_ready",sal45_not_ready},
+        {"stop-and-loss-47","target_refused",sal47_refused},
+        {"stop-and-loss-47","refused_in_park",sal47_refused_park},
+        {"stop-and-loss-47","window",sal47_window},
+        {"stop-and-loss-47","pad",sal47_pad},
+        {"stop-and-loss-47","other_axis",sal47_other},
+        {"return-and-rejoin-28","short_ease",rr28_short},
+        {"return-and-rejoin-28","default_ease",rr28_default},
+        {"return-and-rejoin-29","far",rr29_far},
+        {"return-and-rejoin-29","sine",rr29_sine},
+        {"return-and-rejoin-29","default_ease",rr29_default},
+        {"return-and-rejoin-30","wrong",rr30_wrong},
+        {"return-and-rejoin-31","static",rr31_static},
+        {"return-and-rejoin-31","default_ease",rr31_default},
+        {"return-and-rejoin-32","p01",rr32_p01},
+        {"return-and-rejoin-32","p10",rr32_p10},
+        {"return-and-rejoin-32","p50",rr32_p50},
+        {"return-and-rejoin-32","p90",rr32_p90},
+        {"return-and-rejoin-32","p99",rr32_p99},
+        {"return-and-rejoin-32","default_p50",rr32_default},
+        {"return-and-rejoin-33","constant",rr33_constant},
+        {"return-and-rejoin-33","walking",rr33_walking},
+        {"return-and-rejoin-33","jump",rr33_jump},
+        {"return-and-rejoin-33","park_over_host_lost",rr33_takeover},
+        {"return-and-rejoin-34","old_id",rr34_old_id},
+        {"return-and-rejoin-35","ten_cycles",rr35_cycles},
+        {"return-and-rejoin-36","inexact",rr36_inexact},
+        {"return-and-rejoin-36","in_settle",rr36_settle},
+        {"return-and-rejoin-37","in_settle",rr37_settle},
+        {"return-and-rejoin-37","after_off",rr37_after_off},
+        {"return-and-rejoin-38","three",rr38_three},
+        {"return-and-rejoin-39","slow",rr39_slow},
+    };
+    return cases;
+}
+}
+
+// ── SDK and board surfaces of the firmware source ─────────────────────────────────────
+GlueMcpwmSignals glue_mcpwm_signals;
+int gpio_get_level(gpio_num_t pin){plant::require(pin==GPIO_NUM_21,"unexpected input pin");return board.estop?1:0;}
+int glue_gpio_set_level(gpio_num_t pin,int level) {
+    if(pin==GPIO_NUM_47){board.pin47=level?1:0;if(level)board.pulse=false;}
+    else if(pin==GPIO_NUM_48) {
+        // The arm edge sets the permission latch only with the inhibit released.
+        if(level && !board.pin48 && !board.pin47 && !board.estop && board.torque && !dead_latch)board.pulse=true;
+        board.pin48=level?1:0;
+    } else plant::require(false,"unexpected output pin");
+    gate();return ESP_OK;
+}
+bool r14_hardware_snapshot(r14::BoardInputs& in) {
+    in.sampled_us=board.sampled;in.hall_closed_mask=0;in.alarm_mask=board.alarm;in.driver_5v_mv=uint16_t(board.mv);
+    in.expander_ok=in.adc_ok=true;in.field_good=board.field;in.field_fault=!board.field;
+    in.pulse_enable=board.pulse || now_us()<pulse_seen_until;in.torque_q_all=board.torque;
+    return true;
+}
+bool r14_hardware_torque_clock(){++torque_clocks;if(!no_clock)board.torque=true;return true;}
+int pcnt_new_unit(const pcnt_unit_config_t*,pcnt_unit_handle_t* out){*out=&pad_zero;return ESP_OK;}
+int pcnt_new_channel(pcnt_unit_handle_t,const pcnt_chan_config_t* c,pcnt_channel_handle_t* out) {
+    plant::require(c->edge_gpio_num==4 && c->level_gpio_num==10,"pad counter pins");*out=&pad_zero;return ESP_OK;
+}
+int pcnt_channel_set_edge_action(pcnt_channel_handle_t,int,int){return ESP_OK;}
+int pcnt_channel_set_level_action(pcnt_channel_handle_t,int,int){return ESP_OK;}
+int pcnt_unit_enable(pcnt_unit_handle_t){return ESP_OK;}
+int pcnt_unit_start(pcnt_unit_handle_t){return ESP_OK;}
+int pcnt_unit_clear_count(pcnt_unit_handle_t){pad_zero=plant::axes[0].pin_steps;return ESP_OK;}
+// The pad counter sees the MCU pin: every STEP0 edge, whether or not the gate let it through.
+int pcnt_unit_get_count(pcnt_unit_handle_t,int* out){*out=int(plant::axes[0].pin_steps-pad_zero);return ESP_OK;}
+void esp_rom_gpio_connect_out_signal(int,int,bool,bool){}
+namespace {
+struct Queue {unsigned length,size;std::deque<std::vector<uint8_t>> items;};
+}
+QueueHandle_t xQueueCreate(unsigned length,unsigned size){return new Queue{length,size,{}};}
+int xQueueSend(QueueHandle_t handle,const void* item,unsigned) {
+    auto q=static_cast<Queue*>(handle);if(q->items.size()>=q->length)return pdFALSE;
+    const auto p=static_cast<const uint8_t*>(item);q->items.emplace_back(p,p+q->size);return pdTRUE;
+}
+int xQueueReceive(QueueHandle_t handle,void* item,unsigned) {
+    // The poll tick reads its queue once, after it has looked for an abort.
+    if(abort_mid_tick){abort_mid_tick=false;r14_commission_abort();}
+    auto q=static_cast<Queue*>(handle);if(q->items.empty())return pdFALSE;
+    std::memcpy(item,q->items.front().data(),q->size);q->items.pop_front();return pdTRUE;
+}
+int xQueueReset(QueueHandle_t handle){static_cast<Queue*>(handle)->items.clear();return pdTRUE;}
+int esp_timer_create(const esp_timer_create_args_t* args,esp_timer_handle_t* out){timer_callback=args->callback;*out=&timer_callback;return ESP_OK;}
+int esp_timer_start_periodic(esp_timer_handle_t,uint64_t period) {
+    plant::require(period==500,"stage tick period");next_timer=now_us()+period;return ESP_OK;
+}
+int64_t esp_timer_get_time(){return int64_t(now_us());}
+extern "C" {
+void serial_printf(const char* format,...) {
+    char line[256];va_list args;va_start(args,format);
+    int n=std::vsnprintf(line,sizeof(line),format,args);va_end(args);
+    if(n>=int(sizeof(line)))n=int(sizeof(line))-1; // as the firmware's 256-byte buffer does
+    while(n>0 && (line[n-1]=='\n' || line[n-1]=='\r'))--n;
+    sent(std::string(line,size_t(n)));
+}
+void serial_println(const char* text){sent(text);}
+void cobs_send(uint8_t channel,const uint8_t* payload,int length) {
+    plant::require(channel==COBS_CH_RESP && length>0 && length<=511,"reply frame");
+    sent(std::string(reinterpret_cast<const char*>(payload),size_t(length)));
+}
+}
+
+namespace {
+int run_case(const Case& c,const std::string& label) {
+    std::string error;
+    try {
+        c.fn();
+        for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
+        for(int i=0;i<6;++i)require(engine.getPosition(i)==plant::axes[i].pin_steps,"booked count differs from the STEP pin count at the end, axis "+std::to_string(i));
+    } catch(const std::exception& e) {
+        error=e.what();
+    }
+    int raw=raw_before;
+    for(size_t i=1;i<traj.size();++i)for(int k=0;k<6;++k)raw=std::max(raw,std::abs(traj[i].c[k]-traj[i-1].c[k]));
+    uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];
+    std::printf("CASE %s %s max_step=%d bound=%d max_d2=%d first=%d ret50=%d ret50_bound=%d eased_checks=%d raw_max_step=%d sim_s=%.2f edges=%llu note=%s%s%s\n",
+        label.c_str(),error.empty()?"PASS":"FAIL",snap.checked?snap.max_step:raw,snap.bound,snap.max_d2,snap.first,ret50,ret50_bound,snap.checked,raw,
+        double(now_us())*1e-6,(unsigned long long)steps,note.empty()?"-":note.c_str(),error.empty()?"":" err=",error.c_str());
+    if(!error.empty()) {
+        std::fprintf(stderr,"%s: FAILED at %.3f s: %s\n",label.c_str(),double(now_us())*1e-6,error.c_str());
+        for(size_t i=lines.size()>12?lines.size()-12:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());
+    }
+    std::fflush(stdout);
+    return error.empty()?0:1;
+}
+long value_of(const std::string& line,const char* key) {
+    const size_t at=line.find(std::string(" ")+key+"=");
+    return at==std::string::npos?0:std::strtol(line.c_str()+at+std::strlen(key)+2,nullptr,10);
+}
+// A row: each of its cases in a process of its own, then the one line the matrix is built from.
+int run_row(const char* exe,const RowName& row) {
+    int cases=0,passed=0;long max_step=0,bound=0,d2=0,first=0,r50=-1,r50b=0;double sim=0;std::string failed;
+    for(const Case& c:all_cases()) {
+        if(std::strcmp(c.row,row.id))continue;
+        ++cases;
+        const std::string label=std::string(row.id)+"/"+c.name;
+#ifdef _WIN32
+        const std::string cmd="\"\""+std::string(exe)+"\" "+label+"\"";
+        FILE* pipe=_popen(cmd.c_str(),"r");
+#else
+        const std::string cmd="\""+std::string(exe)+"\" "+label;
+        FILE* pipe=popen(cmd.c_str(),"r");
+#endif
+        bool ok=false,seen=false;char text[2048];
+        while(pipe && std::fgets(text,sizeof(text),pipe)) {
+            std::string line=text;while(!line.empty() && (line.back()==10 || line.back()==13))line.pop_back();
+            if(line.rfind("CASE ",0)!=0)continue;
+            seen=true;std::printf("  %s\n",line.c_str());
+            ok=line.find(" PASS ")!=std::string::npos;
+            max_step=std::max(max_step,value_of(line,"max_step"));bound=std::max(bound,value_of(line,"bound"));
+            d2=std::max(d2,value_of(line,"max_d2"));first=std::max(first,value_of(line,"first"));
+            if(line.find(" ret50=")!=std::string::npos && value_of(line,"ret50")>=0){r50=std::max(r50,value_of(line,"ret50"));r50b=std::max(r50b,value_of(line,"ret50_bound"));}
+            const size_t at=line.find(" sim_s=");if(at!=std::string::npos)sim+=std::strtod(line.c_str()+at+7,nullptr);
+            if(!ok){const size_t e=line.find(" err=");failed+=std::string(failed.empty()?"":" | ")+c.name+": "+(e==std::string::npos?"?":line.substr(e+5));}
+        }
+#ifdef _WIN32
+        if(pipe)_pclose(pipe);
+#else
+        if(pipe)pclose(pipe);
+#endif
+        if(!seen)failed+=std::string(failed.empty()?"":" | ")+c.name+": no result (process ended early)";
+        if(ok)++passed;
+    }
+    std::printf("SCENARIO %s %s %s max_step=%ld bound=%ld max_d2=%ld first=%ld ret50=%ld ret50_bound=%ld cases=%d/%d sim_s=%.1f%s%s\n",row.id,row.name,
+        cases && passed==cases?"PASS":"FAIL",max_step,bound,d2,first,r50,r50b,passed,cases,sim,failed.empty()?"":" failed: ",failed.c_str());
+    std::fflush(stdout);
+    return cases && passed==cases?0:1;
+}
+}
+
+int main(int argc,char** argv) {
+    const std::string name=argc>1?argv[1]:"";
+    show_lines=argc>2 && !std::strcmp(argv[2],"log");
+    if(name=="rows"){for(const RowName& r:kRows)std::printf("%s %s\n",r.id,r.name);return 0;}
+    if(name=="matrix") {
+        int bad=0,n=0;
+        for(const RowName& r:kRows){bad+=run_row(argv[0],r);++n;}
+        std::printf("MATRIX %d rows, %d failed\n",n,bad);
+        return bad?1:0;
+    }
+    for(const RowName& r:kRows)if(name==r.id)return run_row(argv[0],r);
+    if(name.find('/')!=std::string::npos) {
+        for(const Case& c:all_cases())if(name==std::string(c.row)+"/"+c.name){case_name=c.name;return run_case(c,name);}
+        std::fprintf(stderr,"unknown case\n");return 2;
+    }
+    try {
+        if(name=="start_ramp")start_ramp();
+        else if(name=="gap_rejoin")gap_rejoin();
+        else if(name=="host_lost_park")host_lost_park();
+        else if(name=="held_rearm_park")held_rearm_park();
+        else if(name=="park_from_pose")park_from_pose();
+        else if(name=="held_tune_window")held_tune_window();
+        else if(name=="stop_mid_tick")stop_mid_tick();
+        else if(name=="fault_gate_first")fault_gate_first();
+        else if(name=="estop_in_drain")estop_in_drain();
+        else if(name=="reversal_estop")reversal_estop();
+        else {std::fprintf(stderr,"unknown scenario\n");return 2;}
+        for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
+        uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];
+        std::printf("%s: ok, %.2f s, %llu STEP edges, most in one 500 us tick %d (cap %d)\n",name.c_str(),
+            double(now_us())*1e-6,(unsigned long long)steps,watch.worst,kRate/2000);
+        return 0;
+    } catch(const std::exception& e) {
+        std::fprintf(stderr,"%s: FAILED at %.3f s: %s\n",name.c_str(),double(now_us())*1e-6,e.what());
+        for(size_t i=lines.size()>12?lines.size()-12:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());
+        return 1;
+    }
+}

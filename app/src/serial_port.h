@@ -25,7 +25,28 @@
 struct ComPortInfo {
     std::string port;    // e.g. "COM3"
     std::string desc;    // e.g. "USB Serial Device (COM3)"
+    // USB identity, read from device metadata only (the port is never opened).
+    // vid/pid are -1 and serial is empty when the port is not a USB device or the
+    // value is unknown (for example a USB device that reports no serial number).
+    int vid = -1;        // e.g. 0x303A
+    int pid = -1;        // e.g. 0x1001
+    std::string serial;  // USB serial number string as Windows reports it, e.g. "10:BD:A3:53:8C:0C"
+    std::string instance_id;  // device instance id of the port node, e.g. "USB\\VID_303A&PID_1001&MI_00\\7&..."
 };
+
+// Parse a Windows device instance id ("USB\\VID_303A&PID_1001\\10:BD:A3:53:8C:0C").
+// Returns true when it is a USB id with a VID and a PID. `serial` is filled only from
+// a device node that carries a real serial number: it stays empty for an interface
+// node of a composite device ("&MI_00", the serial is on the parent) and for a
+// Windows-generated id ("7&24F2BE17&0&0000").
+bool ParseUsbInstanceId(const char* instance_id, int& vid, int& pid, std::string& serial);
+// Serial number reduced to upper-case letters and digits ("10:bd:a3:53:8c:0c" ->
+// "10BDA3538C0C"), so a USB serial string and a board fingerprint can be compared.
+std::string NormalizeUsbSerial(const std::string& serial);
+// True when the port is the USB device vid/pid and, if `serial` is not empty, has
+// that serial number (compared normalised). A port whose identity is unknown never
+// matches; neither does a requested serial that normalises to nothing.
+bool ComPortMatchesUsb(const ComPortInfo& info, int vid, int pid, const char* serial);
 
 class SerialPort : public ITransport {
 public:
@@ -54,6 +75,22 @@ public:
     bool sendCobsDataRaw(const float raw[6]) override;
     bool sendCobsCommand(const char* cmd) override;   // string command on CH_CMD
 
+    // Send a text command on the caller's thread: framed like sendCommand, then
+    // written with a blocking WriteFile before the call returns, so no unprioritised
+    // writer thread sits in the path. Bytes queued earlier by write()/sendCommand()
+    // are written first, so the order on the wire is the order of the calls. Whole
+    // frames never interleave with the writer thread or with another caller.
+    // Callable from any thread; can block for the port write timeout (50 ms) per
+    // write in progress. Returns true only when the whole command was written.
+    bool sendCommandNow(const char* cmd) override;
+
+    // TEST ONLY: mark the port open with `sink` in place of the device. No device
+    // is opened or touched (so it is allowed in documentation mode); there is no
+    // reader thread. The sink receives every write on the thread that performs it
+    // and returns the number of bytes it took (less than len = short write,
+    // negative = write failure, which closes the port like a WriteFile error).
+    using TestSink = std::function<int(const uint8_t* data, int len)>;
+    bool openSinkForTest(TestSink sink, const char* name = "test-sink");
     // Enable COBS framing mode (binary protocol uses this)
     void setCobsMode(bool v) override { m_cobs_mode = v; }
     bool isCobsMode() const  override { return m_cobs_mode; }
@@ -95,7 +132,7 @@ private:
     void readerThread();
     void writerThread();
     void parseLine(const char* line);
-    bool rawWrite(const uint8_t* data, int len);  // actual blocking WriteFile
+    bool rawWrite(const uint8_t* data, int len);  // actual blocking WriteFile; caller holds m_io_mutex
 
     void* m_handle;  // HANDLE on Windows (INVALID_HANDLE_VALUE = -1)
     char m_port_name[32] = {};
@@ -109,6 +146,12 @@ private:
     std::mutex m_write_mutex;
     std::condition_variable m_write_cv;
     std::vector<uint8_t> m_write_pending;  // main thread appends here
+    // Held around every device write (writer thread and sendCommandNow) and around
+    // closing the handle. Lock order: m_io_mutex, then m_write_mutex.
+    std::mutex m_io_mutex;
+    std::vector<uint8_t> m_now_buf;        // sendCommandNow scratch, under m_io_mutex
+    bool m_tx_short = false;               // last write was short (under m_io_mutex)
+    TestSink m_test_sink;                  // set only by openSinkForTest
 
     mutable std::mutex m_tel_mutex;
     ESP32Telemetry m_telemetry = {};

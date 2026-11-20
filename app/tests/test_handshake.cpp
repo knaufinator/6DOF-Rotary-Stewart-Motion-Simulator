@@ -88,21 +88,21 @@ void scenario(const std::string& name) {
         require(runtime_fixture::handshake_bits()==18 && runtime_fixture::handshake_cue_resets()==1,"firmware bit-setting/reset callback");
         std::vector<std::string> queries;
         for(const auto& c:commands)if(c.rfind("PEERMAC:",0)!=0)queries.push_back(c);
-        require(queries==std::vector<std::string>{"FINGERPRINT?","CONFIG?","BITS?","BITS:18"},"handshake query order");
+        require(queries==std::vector<std::string>{"FINGERPRINT?","CONFIG?","FIXTURE?","BITS?","BITS:18"},"handshake query order");
         // Stale identity/bit replies may not change the established session.
         s.app.handleHilLine(1,"FINGERPRINT:INVALID,fw=stale,proto=99");
         s.app.handleHilLine(1,"BITS:12,max_raw=4095");
         require(e.hil_handshake_ok && e.hil_device_params.bit_depth==18 &&
                 std::string(e.hil_device_params.fingerprint)=="001122334455","stale response corrupted ready session");
     } else if(name=="retry") {
-        Session s;std::array<bool,4> lost{};
+        Session s;std::array<bool,5> lost{};
         auto filter=[&](const std::string& cmd,std::vector<uint8_t>&){
-            const std::array<std::string,4> q{"FINGERPRINT?","CONFIG?","BITS?","BITS:18"};
+            const std::array<std::string,5> q{"FINGERPRINT?","CONFIG?","FIXTURE?","BITS?","BITS:18"};
             for(size_t i=0;i<q.size();++i)if(cmd==q[i] && !lost[i]){lost[i]=true;return false;}
             return true;
         };
-        const std::array<HandshakePhase,4> phases{HandshakePhase::WaitFingerprint,HandshakePhase::WaitConfig,
-            HandshakePhase::WaitBits,HandshakePhase::WaitBitsConfirm};
+        const std::array<HandshakePhase,5> phases{HandshakePhase::WaitFingerprint,HandshakePhase::WaitConfig,
+            HandshakePhase::WaitFixture,HandshakePhase::WaitBits,HandshakePhase::WaitBitsConfirm};
         for(size_t i=0;i<phases.size();++i) {
             eventually([&]{s.pump(filter);return lost[i];},"initial response not dropped");
             s.app.frame_time+=0.51;s.app.pollHilHandshake(s.entity());
@@ -111,7 +111,7 @@ void scenario(const std::string& name) {
         require(std::all_of(lost.begin(),lost.end(),[](bool v){return v;}),"retry phases not exercised");
         require(s.entity().hil_handshake_ok,"retries did not release app handshake gate");
     } else if(name=="timeout") {
-        for(const std::string dropped:{"FINGERPRINT?","CONFIG?","BITS?","BITS:18"}) {
+        for(const std::string dropped:{"FINGERPRINT?","CONFIG?","FIXTURE?","BITS?","BITS:18"}) {
             Session s;bool observed=false;
             auto filter=[&](const std::string& cmd,std::vector<uint8_t>&){if(cmd==dropped){observed=true;return false;}return true;};
             eventually([&]{s.pump(filter);return observed;},"timeout request not observed");
@@ -164,6 +164,24 @@ void scenario(const std::string& name) {
     } else if(name=="bad_bits") {
         for(const auto& text:{"BITS:12,max_raw=4095","BITS:18,max_raw=4095", "BITS:18,max_raw=nan","BITS:18oops,max_raw=262143"})
             rejected("BITS:18",text,"incorrect bit-depth confirmation accepted");
+    } else if(name=="fixture") {
+        const char* missing="FIXTURE:rev=1,hall_mask=0,estop_present=0,hw_estop=1,hw_all_torque=1,motion_locked=0";
+        rejected("FIXTURE?",missing,"missing hardware accepted by default policy");
+        for(const char* bad:{"FIXTURE:rev=1,hall_mask=63", "FIXTURE:rev=2,hall_mask=63,estop_present=1,hw_estop=1,hw_all_torque=1,motion_locked=0",
+             "FIXTURE:rev=1,hall_mask=64,estop_present=1,hw_estop=1,hw_all_torque=1,motion_locked=0",
+             "FIXTURE:rev=1,hall_mask=0,hall_mask=63,estop_present=1,hw_estop=1,hw_all_torque=1,motion_locked=0"})
+            rejected("FIXTURE?",bad,"malformed fixture accepted");
+        for(int mode=0;mode<4;++mode) {
+            Session s;s.entity().hil_block_missing_hall=false;s.entity().hil_block_missing_estop=false;
+            std::string text=missing;
+            if(mode==1) s.entity().hil_block_missing_hall=true;
+            if(mode==2) s.entity().hil_block_missing_estop=true;
+            if(mode==3) text.back()='1';
+            s.complete([&](const std::string& cmd,std::vector<uint8_t>& out){if(cmd=="FIXTURE?")out=response(text);return true;});
+            require(s.entity().hil_handshake_ok==(mode==0),"fixture policy or firmware lock ignored");
+            require(s.entity().hil_fixture_warning,"missing fixture warning absent");
+            require(s.entity().hil_device_params.hw_estop==1,"hardware interlock not retained");
+        }
     } else if(name=="malformed") {
         rejected("CONFIG?","CONFIG:garbage","incomplete geometry accepted");
         rejected("CONFIG?","CONFIG:RD=nan,PD=16,L1=7.25,L2=28.5,height=25.52,theta_r=10,theta_p=30","NaN geometry accepted");

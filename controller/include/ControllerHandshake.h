@@ -2,6 +2,7 @@
 
 // Production command formatting shared by main.cpp and host integration.
 // I/O, identity storage and cue-state ownership remain with the caller.
+#include "FixtureConfig.h"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +26,9 @@ struct HandshakeIdentity {
 
 inline bool handshake_identity_query(const char* command, uint8_t bits, float max_raw,
                                      const HandshakeIdentity& identity, HandshakeReply reply) {
-    if(std::strcmp(command,"FINGERPRINT?")==0) {
+    if(std::strcmp(command,"FIXTURE?")==0) {
+        fixture_config_reply(reply);
+    } else if(std::strcmp(command,"FINGERPRINT?")==0) {
         uint8_t mac[6];identity.read_mac(mac);
         if (identity.platform && identity.capabilities)
             reply("FINGERPRINT:%02X%02X%02X%02X%02X%02X,fw=%s,proto=%d,platform=%s,caps=%s\r\n",

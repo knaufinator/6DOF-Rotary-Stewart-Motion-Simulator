@@ -1,0 +1,50 @@
+#pragma once
+#include <cstdint>
+struct R14CommissionOps {
+    bool (*ready)();
+    bool (*resume)();
+    void (*stop)();
+    void (*clear_targets)();
+    void (*reset_axis0)();
+    int32_t (*position)(int);
+    int32_t (*target)(int);
+    bool (*set_axis0)(int32_t);
+    void (*reset_axis)(int);
+    bool (*set_target)(int,int32_t);
+    bool (*set_limits)(int,int32_t,int32_t);
+    int (*ik)(const float*,int32_t*); // pose (mm, rad) -> counts about home; servo-limit mask
+    // Step-engine figures, read-only: ISR runs, summed/worst cycles, least/summed idle gap, latch
+    // accounting (dneg dpos dbig mpos since_max booked resyncs skip_max band_skips), period in
+    // cycles, DIR inversion mask, then from [16] the 14 phase-frame figures of
+    // SharedMcpwmStepEngine::frameStats. true restarts the ISR timing figures and since_max.
+    void (*engine_stats)(uint32_t[32],bool);
+    // Diagnostic: extra ISR cycles before every gate write, after the decisions of a tick in
+    // which a motor steps, and before a gate write that ends a pulse train.
+    void (*engine_isr_delay)(uint32_t,uint32_t,uint32_t);
+    // Calibration: latch boundary, band before and after it (cycles), latch event (1 TEZ,
+    // 2 TEP). Only with the engine stopped; false when refused.
+    bool (*engine_latch_cal)(uint32_t,uint32_t,uint32_t,uint32_t);
+    // Calibration: frame acquisition and band policy (fresh gap, lock tolerance, frame source,
+    // timer-count offset, band skips in a row). Only with the engine stopped; false when refused.
+    bool (*engine_eng_cal)(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+    // The calibration in force and the last timer-count reading (SharedMcpwmStepEngine::engCal).
+    void (*engine_eng_cal_get)(uint32_t[11]);
+    // Timing histograms: op 0 starts a capture of a ticks, 1 = value b of table a (0xffffffff
+    // past its end), 2 = length of table a.
+    // Engine mode (COM:ENGMODE): op 6 selects interrupt (a = 0) or poll mode (a = 1, b = entry
+    // figure in cycles or 0xffffffff to keep it), returns 1 when in force; op 7 reads value a:
+    // 0..7 SharedMcpwmStepEngine::pollInfo, 8 core of the loop task, 9 deadman trips,
+    // 10 flash operations that found the poll engine running, 11 timer-count readings repeated
+    // at a poll-mode arm, 12 watcher trips on a pending IPC call to core 1.
+    uint32_t (*engine_hist)(uint32_t,uint32_t,uint32_t);
+    // Steps the engine has booked on an axis, both directions summed (it wraps; the stop
+    // bookkeeping takes differences). A move out and back shows here, not in the position.
+    uint32_t (*travel)(int);
+    // Axis scales at 100 % input: mm (x y z) and degrees (roll pitch yaw), device order. The
+    // cue stage (rev 11) maps its percent output to a pose with them. Null: COM:RAW is refused.
+    void (*axis_scales)(float scale[6]);
+};
+void r14_commission_init(const R14CommissionOps*);
+void r14_commission_tick();
+bool r14_commission_command(const char*,int);
+void r14_commission_abort();

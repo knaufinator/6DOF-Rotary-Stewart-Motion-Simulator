@@ -14,6 +14,7 @@
 #include "ui_panels.h"
 #include "serial_port.h"
 #include "udp_transport.h"
+#include "test_sequence_app.h"   // tseq::Machine for the testseq_* host hooks
 #include "cJSON.h"
 
 #include <string>
@@ -307,6 +308,14 @@ cJSON* stats_json(const BakeStats& st, int rate) {
     return r;
 }
 
+// Test Sequences (testseq_*): implemented in test_sequence_api.cpp. Called on the
+// render thread from handle(), and on the connection thread for the direct commands.
+std::string testseq_reply(int id, const char* cmd, cJSON* args) {
+    std::string error;
+    cJSON* r = tseq::apiHandle(cmd, args, error);
+    return r ? ok_resp(id, r) : err_resp(id, error.c_str());
+}
+
 // ── Command dispatch (runs on the render thread via drain) ──────────
 std::string handle(const std::string& line) {
     cJSON* root = cJSON_Parse(line.c_str());
@@ -329,6 +338,12 @@ std::string handle(const std::string& line) {
     if (IsDocumentationMode() && hardware_command) {
         cJSON_Delete(root);
         return err_resp(id, "hardware and live plugin activation are disabled in documentation mode");
+    }
+    // Test Sequences: in this mode only the simulated board may be opened.
+    if (IsDocumentationMode() && !strcmp(cmd, "testseq_connect") &&
+        _stricmp(strarg(a, "port", ""), "sim") != 0) {
+        cJSON_Delete(root);
+        return err_resp(id, "documentation mode: testseq_connect opens only the simulated board (port \"sim\")");
     }
     if (IsDocumentationMode() && !strcmp(cmd, "export_sequence")) {
         cJSON_Delete(root);
@@ -363,7 +378,10 @@ std::string handle(const std::string& line) {
         cJSON_AddBoolToObject(r, "documentation_mode", IsDocumentationMode());
         cJSON_AddBoolToObject(r, "hardware_io_allowed", !IsDocumentationMode());
         cJSON_AddNumberToObject(r, "frame_count", g_app.frame_count);
-        cJSON_AddItemToObject(r, "commands", cJSON_CreateStringArray(commands, int(sizeof(commands) / sizeof(commands[0]))));
+        cJSON* names = cJSON_CreateStringArray(commands, int(sizeof(commands) / sizeof(commands[0])));
+        for (int i = 0; i < tseq::apiCommandCount(); ++i)
+            cJSON_AddItemToArray(names, cJSON_CreateString(tseq::apiCommandName(i)));
+        cJSON_AddItemToObject(r, "commands", names);
         cJSON_AddItemToObject(r, "ui", UIAutomationState());
         RESULT(r);
     }
@@ -1101,6 +1119,13 @@ std::string handle(const std::string& line) {
             cJSON_AddBoolToObject(r, "network", e->hil_network);
             cJSON_AddBoolToObject(r, "open", e->serial && e->serial->isOpen());
             cJSON_AddBoolToObject(r, "handshake_ok", e->hil_handshake_ok);
+            cJSON_AddBoolToObject(r, "fixture_received", e->hil_device_params.fixture_received);
+            cJSON_AddBoolToObject(r, "fixture_warning", e->hil_fixture_warning);
+            cJSON_AddNumberToObject(r, "fixture_hall_mask", e->hil_device_params.hall_mask);
+            cJSON_AddNumberToObject(r, "fixture_estop_present", e->hil_device_params.estop_present);
+            cJSON_AddNumberToObject(r, "fixture_hw_estop", e->hil_device_params.hw_estop);
+            cJSON_AddNumberToObject(r, "fixture_hw_all_torque", e->hil_device_params.hw_all_torque);
+            cJSON_AddNumberToObject(r, "fixture_motion_locked", e->hil_device_params.motion_locked);
             cJSON_AddStringToObject(r, "handshake_msg", e->hil_handshake_msg);
             cJSON_AddBoolToObject(r, "cap_raw", e->hil_cap_raw);
             cJSON_AddBoolToObject(r, "raw_mode", e->hil_raw_mode);
@@ -1310,6 +1335,9 @@ std::string handle(const std::string& line) {
         g_app.running = false;
         RESULT(nullptr);
     }
+    else if (tseq::apiIsCommand(cmd)) {
+        out = testseq_reply(id, cmd, a);
+    }
     else {
         ERR("unknown cmd");
     }
@@ -1320,8 +1348,20 @@ std::string handle(const std::string& line) {
 
 } // namespace
 
+static std::mutex g_tseq_log_mtx;
+static std::vector<std::string> g_tseq_log;   // flushed by drain()
+
 // ── drain: execute queued commands on the render thread ─────────────
 void ControlServer::drain() {
+    {
+        // Test Sequences log lines written on other threads (App::log is render-thread only).
+        std::vector<std::string> lines;
+        {
+            std::lock_guard<std::mutex> lk(g_tseq_log_mtx);
+            lines.swap(g_tseq_log);
+        }
+        for (const std::string& l : lines) g_app.log(-1, "system", "%s", l.c_str());
+    }
     for (;;) {
         Req r;
         {
@@ -1339,6 +1379,23 @@ void ControlServer::drain() {
 
 #ifdef _WIN32
 // ── per-connection reader thread ────────────────────────────────────
+// testseq_stop, testseq_estop, testseq_end and testseq_status are answered on this
+// thread: a stop must not wait for the render loop (a stalled or minimised window),
+// and status must stay readable while the render thread is busy.
+static bool testseq_direct(const std::string& line, std::string& resp) {
+    if (line.find("testseq_") == std::string::npos) return false;
+    cJSON* root = cJSON_Parse(line.c_str());
+    if (!root) return false;                       // the queued path reports the bad JSON
+    const char* cmd = strarg(root, "cmd", "");
+    const bool direct = tseq::apiIsDirect(cmd);
+    if (direct) {
+        try { resp = testseq_reply((int)num(root, "id", 0), cmd, cJSON_GetObjectItem(root, "args")); }
+        catch (...) { resp = err_resp((int)num(root, "id", 0), "handler exception"); }
+    }
+    cJSON_Delete(root);
+    return direct;
+}
+
 static void connection_loop(SOCKET s) {
     std::string buf;
     char rx[2048];
@@ -1352,6 +1409,13 @@ static void connection_loop(SOCKET s) {
             buf.erase(0, nl + 1);
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
+
+            std::string direct;
+            if (testseq_direct(line, direct)) {
+                direct.push_back('\n');
+                if (send(s, direct.data(), (int)direct.size(), 0) <= 0) { closesocket(s); return; }
+                continue;
+            }
 
             std::future<std::string> fut;
             {
@@ -1404,6 +1468,34 @@ bool ControlServer::start(int port) {
     if (listen(g_listen, 4) != 0) {
         closesocket(g_listen); g_listen = INVALID_SOCKET; return false;
     }
+    {
+        // The Test Sequences API reads the app through these (render thread, except log).
+        tseq::ApiHost host;
+        host.machine = [](int entity_id, tseq::Machine& out, std::string& name, std::string& why) {
+            Entity* e = entity_id >= 0 ? g_app.findEntity(entity_id)
+                                       : (g_app.entities.empty() ? nullptr : &g_app.entities[0]);
+            if (!e) {
+                if (entity_id >= 0) { why = "entity not found"; return false; }
+                out = tseq::defaultMachine();
+                name = "default geometry (no entity)";
+                return true;
+            }
+            out.geometry = e->config.geometry;
+            out.axis_scales = e->config.axis_scales;
+            name = e->name;
+            return true;
+        };
+        host.port_in_use = [](const std::string& port) {
+            for (const Entity& e : g_app.entities)
+                if (e.serial && e.serial->isOpen() && !_stricmp(e.hil_port, port.c_str())) return true;
+            return false;
+        };
+        host.log = [](const std::string& text) {   // any thread: queued for drain()
+            std::lock_guard<std::mutex> lk(g_tseq_log_mtx);
+            if (g_tseq_log.size() < 1000) g_tseq_log.push_back(text);
+        };
+        tseq::apiSetHost(host);
+    }
     g_stop.store(false);
     m_port = port;
     m_running.store(true);
@@ -1432,6 +1524,7 @@ void ControlServer::stop() {
         for (auto& r : g_queue) r.resp.set_value(err_resp(0, "shutdown"));
         g_queue.clear();
     }
+    tseq::apiShutdown();
     WSACleanup();
     m_running.store(false);
 #endif

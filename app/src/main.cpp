@@ -31,6 +31,7 @@
 #include "test_harness_panel.h"
 #include "ui_panels.h"
 #include "control_server.h"
+#include "test_sequence_driver.h"
 #include "automation.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -386,6 +387,8 @@ int main(int, char**) {
 
     // ── Control API (TCP JSON, for programmatic / MCP driving) ──────
     {
+        // The Test Sequences panel and the control server share the App's one link.
+        tseq::apiSetDriver(g_app.testseq_driver.get());
         int cport = 8770;
         const char* pe = getenv("STEWART_CTRL_PORT");
         if (pe) { int p = atoi(pe); if (p > 0 && p <= 65535) cport = p; }
@@ -410,6 +413,12 @@ int main(int, char**) {
 
     // ── Cleanup ─────────────────────────────────────────────────────
     g_ctrl.stop();
+    // Test Sequences link: hard stop if it is open, then close the port.
+    if (g_app.testseq_driver) {
+        if (g_app.testseq_driver->connected()) g_app.testseq_driver->emergencyStop("APP_SHUTDOWN");
+        g_app.testseq_driver->disconnect();
+    }
+    tseq::apiSetDriver(nullptr);
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImPlot::DestroyContext();

@@ -54,6 +54,13 @@ elseif(IDF_TARGET STREQUAL "esp32s3")
             message(FATAL_ERROR "R14_BOARD_IO must be OFF on the R13 bench board")
         endif()
         list(APPEND PCB_SRCS "R14Hardware.cpp")
+        option(R14_AXIS0_COMMISSION "USB-only bounded axis-0 commissioning; normal motion stays locked" OFF)
+        if(R14_AXIS0_COMMISSION)
+            if(DEFINED ENV{CI} OR "$ENV{GITHUB_REF}" MATCHES "^refs/tags/")
+                message(FATAL_ERROR "Commissioning is not a release profile")
+            endif()
+            list(APPEND PCB_SRCS "R14Commission.cpp")
+        endif()
         list(APPEND PRIV_REQS esp_driver_i2c)
     endif()
 else()
@@ -72,6 +79,32 @@ idf_component_register(
     PRIV_REQUIRES ${PRIV_REQS}
     EMBED_FILES ${PROFILE_ASSETS}
 )
+
+# Physical fixture declarations are reported in the PC handshake. They do not
+# override the hardwired E-stop, torque gates, or current motion qualification lock.
+set(FIXTURE_HALL_MASK "63" CACHE STRING "Declared fitted Hall channels (0-63)")
+set(FIXTURE_ESTOP_PRESENT "1" CACHE STRING "Declared fitted E-stop (0 or 1)")
+if(NOT FIXTURE_HALL_MASK MATCHES "^(0|[1-9][0-9]?)$" OR FIXTURE_HALL_MASK GREATER 63)
+    message(FATAL_ERROR "FIXTURE_HALL_MASK must be 0-63")
+endif()
+if(NOT FIXTURE_ESTOP_PRESENT MATCHES "^[01]$")
+    message(FATAL_ERROR "FIXTURE_ESTOP_PRESENT must be 0 or 1")
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    FIXTURE_HALL_MASK=${FIXTURE_HALL_MASK}
+    FIXTURE_ESTOP_PRESENT=${FIXTURE_ESTOP_PRESENT})
+
+if(R14_AXIS0_COMMISSION)
+    if(NOT FIRMWARE_PROFILE STREQUAL "r14" OR NOT FIXTURE_HALL_MASK STREQUAL "0" OR NOT FIXTURE_ESTOP_PRESENT STREQUAL "1")
+        message(FATAL_ERROR "Axis-0 commissioning requires r14, explicit Hall mask 0, E-stop present 1")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_AXIS0_COMMISSION=1)
+    # Panic path forces the STEP gates LOW first (StepDirRuntime.cpp).
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+    # Poll mode of the step engine (COM:ENGMODE 1): a flash operation needs the other core,
+    # which the poll loop does not give up. Stop the engine first (StepDirRuntime.cpp).
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=spi_flash_disable_interrupts_caches_and_other_cpu")
+endif()
 
 # Enable C++11 support for all source files
 set_source_files_properties(${PCB_SRCS}
@@ -153,9 +186,11 @@ endif()
 
 # Optional overrides of the shared-engine timing (idf.py -DSMSE_...=...). The header defaults
 # match the verified bench values: PULSE_US=2 PERIOD_US_DEFAULT=4 PULSE_START=1 FORCE_UPMETHOD=1
-# TEP_BOUNDARY_CYC=955 TEP_GUARD_CYC=100 ISR_TAIL_CYC=250. CMake caches -D values per build dir.
+# TEP_BOUNDARY_CYC=955 BAND_BEFORE_CYC=192 BAND_AFTER_CYC=64 LOCK_TICKS=1024 FRESH_GAP_CYC=200.
+# CMake caches -D values per build dir.
 foreach(v SMSE_PULSE_US SMSE_PERIOD_US_DEFAULT SMSE_PULSE_START SMSE_FORCE_UPMETHOD
-          SMSE_TEP_BOUNDARY_CYC SMSE_TEP_GUARD_CYC SMSE_ISR_TAIL_CYC)
+          SMSE_TEP_BOUNDARY_CYC SMSE_BAND_BEFORE_CYC SMSE_BAND_AFTER_CYC SMSE_LOCK_TICKS
+          SMSE_FRESH_GAP_CYC)
     if(DEFINED ${v})
         target_compile_definitions(${COMPONENT_LIB} PRIVATE ${v}=${${v}})
     endif()

@@ -12,6 +12,7 @@
 #include "FirmwareProfile.h"
 #include "CobsTransport.h"
 #include "freertos/semphr.h"
+#include "driver/usb_serial_jtag_vfs.h"
 
 namespace {
 std::vector<uint8_t> rx, tx, received;
@@ -53,7 +54,12 @@ int64_t esp_timer_get_time() { return 1000; }
 int simulated_fileno(FILE* f) {return f==stdin?0:1;}
 int simulated_read(int,void* p,size_t n) {
     n=std::min({n,size_t(3),rx.size()-offset});
-    if(n)std::memcpy(p,rx.data()+offset,n);offset+=n;return int(n);
+    if(n)std::memcpy(p,rx.data()+offset,n);
+    auto* bytes = static_cast<uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i)
+        if (simulated_usb_rx_mode == ESP_LINE_ENDINGS_CR && bytes[i] == '\r')
+            bytes[i] = '\n';
+    offset+=n;return int(n);
 }
 int simulated_write(int,const void* p,size_t n) {
     const auto* b=static_cast<const uint8_t*>(p);tx.insert(tx.end(),b,b+n);return int(n);
@@ -109,6 +115,18 @@ int main() {
         stream(frame(COBS_CH_CMD,256));
         require(commands==1,"oversized framed command was truncated and dispatched");
 
+        // This command's COBS code byte is 0x0d. Console CR translation used
+        // to corrupt it on the physical USB Serial/JTAG path.
+        std::vector<uint8_t> reset{COBS_CH_CMD};
+        const std::string reset_name = "ESTOP:RESET";
+        reset.insert(reset.end(), reset_name.begin(), reset_name.end());
+        stream(reset);
+        require(commands==2 && command==reset_name,
+                "USB carriage-return conversion corrupted the COBS command");
+        require(simulated_usb_rx_mode==ESP_LINE_ENDINGS_LF &&
+                simulated_usb_tx_mode==ESP_LINE_ENDINGS_LF,
+                "USB console is not configured for binary framing");
+
         controller::HandshakeIdentity full(mac,"1.0.0",2,"DATE","TIME");
         controller::HandshakeIdentity mini(mac,"1.0.0",1,"DATE","TIME","mini-6dof","raw");
         require(controller::handshake_identity_query("FINGERPRINT?",16,65535,full,reply),"full query not handled");
@@ -117,6 +135,9 @@ int main() {
         require(replies=="FINGERPRINT:010203040506,fw=1.0.0,proto=1,platform=mini-6dof,caps=raw\r\n","Mini fingerprint changed");
         replies.clear();controller::handshake_identity_query("VERSION?",16,65535,mini,reply);
         require(replies=="VERSION:1.0.0,proto=1,platform=mini-6dof,date=DATE,time=TIME\r\n","Mini version changed");
+        replies.clear();
+        require(controller::handshake_identity_query("FIXTURE?",16,65535,full,reply),"fixture query not handled");
+        require(replies=="FIXTURE:rev=1,hall_mask=63,estop_present=1,hw_estop=-1,hw_all_torque=-1,motion_locked=-1\r\n","fixture declaration wrong");
         struct Config { float RD=1,PD=2,ServoArmLengthL1=3,ConnectingArmLengthL2=4,platformHeight=5,theta_r=6,theta_p=7; } config;
         require(controller::set_geometry_parameter(config,"RD",15.75f) && config.RD==15.75f,"shared geometry setter wrong");
         require(!controller::set_geometry_parameter(config,"not-a-key",0) && config.RD==15.75f,"unknown geometry mutated config");

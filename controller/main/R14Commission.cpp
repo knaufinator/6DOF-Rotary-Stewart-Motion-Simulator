@@ -1,0 +1,921 @@
+// Explicit, bounded commissioning about a manual reference: finite axis-0 counts and
+// host-streamed targets for a referenced axis mask. Normal motion/homing remain locked.
+// IK test mode: COM:POSE streams a platform pose through the input filter and the real IK;
+// only the referenced axis mask is stepped, the other axes are computed and reported.
+// A pose run engages and leaves by a ramp: it eases in at the start, eases home when the
+// stream or the host is lost or on COM:PARK, and a stop with torque and power good keeps the
+// counts and the reference (HELD) for COM:REARM.
+// Rev 11: COM:RAW streams telemetry frames (percent, before motion cueing) through the cue
+// engine of stewart-core (R14CueStage.h) in the poll task; each frame becomes one pose packet
+// that takes exactly the path of a COM:POSE packet. The cue stage adds no path to the engine.
+#include "R14Commission.h"
+#include "R14CommissionModel.h"
+#include "R14PoseStage.h"
+#include "R14CueStage.h"
+#include "R14Hardware.h"
+#include "CobsTransport.h"
+#include "debug_uart.h"
+#include "driver/gpio.h"
+#include "driver/pulse_cnt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
+#include "soc/mcpwm_periph.h"
+#include <atomic>
+#include <cstring>
+#include <cstdlib>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdarg>
+
+namespace {
+using Model=r14::CommissionModel;
+struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
+    uint32_t n=0; r14::CueTune cue; int cue_what=0; };
+std::atomic<const R14CommissionOps*> ops{nullptr};
+std::atomic<bool> abort_requested{false}, ready{false};
+QueueHandle_t requests=nullptr;
+pcnt_unit_handle_t counter=nullptr;
+Model model;
+portMUX_TYPE permission_lock=portMUX_INITIALIZER_UNLOCKED;
+std::atomic<int> phase{Model::OFF},position{0},target{0},pad{0};
+std::atomic<uint32_t> token{0},arm_id{0};
+std::atomic<bool> referenced{false};
+std::atomic<const char*> reason{"BOOT_LOCKED"};
+std::atomic<int> span{0},pad_error{0},track_goal{0},axis_mask{1};
+std::atomic<int64_t> sample_us{0};
+// Streamed-target interpolator: esp_timer task, 2 kHz. Each accepted host target is
+// approached linearly over its interval; one tick never adds more than kTrackTickMax.
+struct Segment { bool on=false; uint8_t mask=0; int32_t start=0,goal=0,last=0; int64_t t0=0,dur=1; } seg;
+portMUX_TYPE track_lock=portMUX_INITIALIZER_UNLOCKED;
+esp_timer_handle_t track_timer=nullptr;
+std::atomic<bool> track_failed{false};
+constexpr uint64_t kTrackTickUs=500;
+constexpr int32_t kTrackTickMax=int32_t(int64_t(Model::kTrackRateMax)*kTrackTickUs/1000000);
+// IK test mode. The stage belongs to the timer task; everything shared is under track_lock.
+r14::PoseStage stage;
+r14::PoseInput pose_in;
+r14::PoseTune tune,pose_tune;
+bool pose_on=false,pose_reset=false;
+uint8_t pose_mask=0;
+struct PosePub {
+    float u[6]={}; int32_t want[6]={},last[6]={}; int limited=0; uint32_t clamped=0,saturated=0,evals=0; int32_t ik_us=0,ik_max=0;
+    // Engagement: gain and held-count weight in thousandths, state, at rest on the reference.
+    int32_t g=0,b=0; int eng=0; bool parked=false; uint32_t gaps=0,jumps=0,rejoins=0;
+} pose_pub;
+// Counts of the six axes when a stage starts (under track_lock), and the pose sequence number.
+int32_t pose_base[6]={};
+uint32_t pose_seq=0;
+// Cue stage (rev 11). cue and stream belong to the poll task; cue_tune, cue_set and cue_pub
+// are shared with the command task under track_lock; cue_dry belongs to the command task.
+// stream: what the present arm streams, fixed by its first accepted frame (0 none, 8 COM:POSE,
+// 11 COM:RAW).
+r14::CueStage cue,cue_dry;
+r14::CueTune cue_tune,cue_dry_tune;
+bool cue_set=false,cue_dry_on=false;
+int stream=0;
+struct CuePub { bool run=false; uint32_t n=0,frames=0,primes=0,skips=0,soft=0,bound=0,bad=0; float peak[6]={}; int32_t cue_us=0; } cue_pub;
+// Stop bookkeeping, owned by the poll task: the counts latched at the last stop, how far each
+// may be off, and the positions at the last two ticks that still had pulse permission.
+int32_t now_pos[6]={},now_tgt[6]={},stop_pos[6]={},unc[6]={},snap[2][6]={};
+int snaps=0;
+// The engine's count of booked steps at the same instants: it grows in both directions, so a
+// move out and back since the snapshot is seen. doubt is what the last engine-first stop would
+// have added as a hard one; it is added after all if an input is bad within doubt_ticks ticks.
+uint32_t now_trv[6]={},trv_snap[2][6]={};
+int32_t doubt[6]={};
+int doubt_ticks=0;
+std::atomic<int32_t> pub_pos[6],pub_tgt[6],pub_stop[6],pub_unc[6];
+std::atomic<bool> away{false},exact{false};
+// Capture of the lowest driven axis at the stage rate, for the host's timing analysis.
+struct CapSample { int32_t raw; int16_t want,last,pos; uint16_t us; };
+constexpr int kCapN=2048;
+CapSample cap[kCapN];
+std::atomic<int> cap_count{0};
+std::atomic<bool> cap_on{false};
+std::atomic<int> cap_decim{1},cap_axis{2};
+std::atomic<int64_t> cap_t0{0};
+
+void inhibit() {
+    portENTER_CRITICAL(&permission_lock);
+    gpio_set_level(GPIO_NUM_47,1);gpio_set_level(GPIO_NUM_48,0);
+    portEXIT_CRITICAL(&permission_lock);
+}
+int32_t count() {int n=0;if(!counter || pcnt_unit_get_count(counter,&n)!=ESP_OK)return INT32_MAX;return n;}
+// Replies longer than the 255 characters serial_printf carries.
+void wide_printf(const char* format,...) {
+    char line[448];va_list args;va_start(args,format);
+    int n=vsnprintf(line,sizeof(line),format,args);va_end(args);
+    if(n>=int(sizeof(line)))n=int(sizeof(line))-1;
+    while(n>0 && (line[n-1]=='\n' || line[n-1]=='\r'))--n;
+    if(n>0)cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),n);
+}
+// Ease value in thousandths; 0 and 1000 only when it rests exactly on that end.
+int32_t milli(const r14::Ease& e) {
+    if(e.x<=0)return 0;
+    if(e.r<=0)return 1000;
+    const long m=lroundf(e.x*1000.0f);return int32_t(m<1?1:m>999?999:m);
+}
+void pose_tick(const R14CommissionOps* p) {
+    static uint32_t n=0,evals=0;
+    static int64_t prev=0,cap_prev=0;
+    static int32_t ik_max=0;
+    portENTER_CRITICAL(&track_lock);
+    const bool on=pose_on,fresh=pose_reset;pose_reset=false;
+    const r14::PoseInput in=pose_in;const r14::PoseTune t=pose_tune;const uint8_t mask=pose_mask;
+    int32_t base[6]={};if(fresh)std::memcpy(base,pose_base,sizeof(base));
+    portEXIT_CRITICAL(&track_lock);
+    if(!on)return;
+    const int64_t now=esp_timer_get_time();
+    // A run starts at the counts the axes hold: the reference, or the counts of a held stop.
+    if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;}
+    int32_t cost=-1;
+    if(n++%stage.tune.div==0) {
+        stage.evaluate(in,now,p->ik,mask);
+        cost=int32_t(esp_timer_get_time()-now);if(cost>ik_max)ik_max=cost;++evals;
+    }
+    int lowest=0;while(lowest<5 && !((mask>>lowest)&1))++lowest;
+    portENTER_CRITICAL(&track_lock);
+    if(pose_on && !pose_reset) {
+        for(int i=0;i<6;++i) if((mask>>i)&1) if(!p->set_target(i,stage.step(i,now-prev))) {pose_on=false;track_failed.store(true);break;}
+        for(int i=0;i<6;++i){pose_pub.u[i]=stage.u[i];pose_pub.want[i]=stage.want[i];pose_pub.last[i]=stage.last[i];}
+        pose_pub.limited=stage.limited;pose_pub.clamped=stage.clamped;pose_pub.saturated=stage.saturated;
+        pose_pub.evals=evals;pose_pub.ik_max=ik_max;if(cost>=0)pose_pub.ik_us=cost;
+        if(cost>=0) {
+            pose_pub.g=milli(stage.g);pose_pub.b=milli(stage.b);pose_pub.eng=stage.eng;
+            pose_pub.gaps=stage.gaps;pose_pub.jumps=stage.jumps;pose_pub.rejoins=stage.rejoins;
+        }
+        pose_pub.parked=stage.parked(mask);
+    }
+    portEXIT_CRITICAL(&track_lock);
+    const int count=cap_count.load();
+    if(cost>=0 && cap_on.load() && count<kCapN && evals%uint32_t(cap_decim.load())==0) {
+        if(!count){cap_t0.store(now);cap_prev=now;}
+        const int axis=cap_axis.load();
+        const float scale=axis<3?1000.0f:1000000.0f;
+        const int64_t gap=now-cap_prev;
+        cap[count]={int32_t(lroundf(in.in[axis]*scale)),int16_t(stage.want[lowest]),int16_t(stage.last[lowest]),
+                    int16_t(p->position(lowest)),uint16_t(gap>65535?65535:gap)};
+        cap_prev=now;cap_count.store(count+1);
+    }
+    prev=now;
+}
+void track_tick(void*) {
+    auto p=ops.load();if(!p)return;
+    pose_tick(p);
+    portENTER_CRITICAL(&track_lock);
+    if(seg.on) {
+        const int64_t t=esp_timer_get_time()-seg.t0;
+        const int32_t want=t>=seg.dur?seg.goal:t<=0?seg.start:
+            seg.start+int32_t(int64_t(seg.goal-seg.start)*t/seg.dur);
+        int32_t d=want-seg.last;
+        if(d>kTrackTickMax)d=kTrackTickMax; else if(d < -kTrackTickMax)d=-kTrackTickMax;
+        if(d) {
+            seg.last+=d;
+            for(int i=0;i<6;++i) if((seg.mask>>i)&1) if(!p->set_target(i,seg.last)) {seg.on=false;track_failed.store(true);break;}
+        }
+    }
+    portEXIT_CRITICAL(&track_lock);
+}
+void track_off() {
+    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;portEXIT_CRITICAL(&track_lock);
+}
+// Inhibit first: for a stop the firmware did not choose (COM:STOP, E-stop, lost permission).
+void halt() {
+    inhibit();track_off();
+    auto p=ops.load();if(p){p->stop();p->clear_targets();}
+}
+// Engine first: the step engine drains its pulse (at most 1 ms) before the gate closes, so
+// every booked step has left the board.
+void halt_ordered() {
+    track_off();
+    auto p=ops.load();if(p)p->stop();
+    inhibit();
+    if(p)p->clear_targets();
+}
+void report_stop();
+void add_doubt(int i,int64_t steps) {
+    const int64_t sum=int64_t(unc[i])+steps;
+    unc[i]=sum>INT32_MAX?INT32_MAX:int32_t(sum);
+}
+// Every stop ends here. hard: the gate may have closed while the engine still booked steps,
+// so each count is in doubt by the steps booked since the older snapshot. Latches the stop counts.
+void stopped(bool hard) {
+    auto p=ops.load();
+    if(hard)halt();
+    else {
+        halt_ordered();
+        // An abort or the E-stop that landed during the drain closed the gate first after all.
+        if(abort_requested.load() || gpio_get_level(GPIO_NUM_21)!=0)hard=true;
+        if(p && !p->ready()){model.fault("ENGINE_STOP_FAULT");hard=true;}
+    }
+    doubt_ticks=0;
+    for(int i=0;i<6;++i) {
+        const int32_t at=p?p->position(i):0;
+        if(snaps) {
+            // The larger of the engine's own step count and the change of position.
+            const int64_t d=int64_t(at)-snap[0][i],t=p?int64_t(int32_t(p->travel(i)-trv_snap[0][i])):0;
+            const int64_t far=d<0?-d:d,run=t<0?-t:t,steps=far>run?far:run;
+            if(hard)add_doubt(i,steps);
+            else {doubt[i]=steps>INT32_MAX?INT32_MAX:int32_t(steps);doubt_ticks=2;}
+        }
+        stop_pos[i]=at;
+    }
+    snaps=0;
+    report_stop();
+}
+void report_stop() {
+    serial_printf("COM:HELD phase=%d ref=%d reason=%s pos=%ld,%ld,%ld,%ld,%ld,%ld unc=%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+        int(model.phase),model.referenced?1:0,model.reason,
+        (long)stop_pos[0],(long)stop_pos[1],(long)stop_pos[2],(long)stop_pos[3],(long)stop_pos[4],(long)stop_pos[5],
+        (long)unc[0],(long)unc[1],(long)unc[2],(long)unc[3],(long)unc[4],(long)unc[5]);
+}
+bool setup_counter() {
+    pcnt_unit_config_t unit={};unit.high_limit=30000;unit.low_limit=-30000;
+    if(pcnt_new_unit(&unit,&counter)!=ESP_OK)return false;
+    pcnt_chan_config_t cfg={};cfg.edge_gpio_num=4;cfg.level_gpio_num=10;cfg.flags.io_loop_back=1;
+    pcnt_channel_handle_t channel=nullptr;
+    const auto result=pcnt_new_channel(counter,&cfg,&channel);
+    // PCNT input setup can disconnect the output matrix. Restore the existing engine.
+    esp_rom_gpio_connect_out_signal(4,mcpwm_periph_signals.groups[0].operators[0].generators[0].pwm_sig,false,false);
+    if(result!=ESP_OK)return false;
+    return pcnt_channel_set_edge_action(channel,PCNT_CHANNEL_EDGE_ACTION_INCREASE,PCNT_CHANNEL_EDGE_ACTION_HOLD)==ESP_OK &&
+           pcnt_channel_set_level_action(channel,PCNT_CHANNEL_LEVEL_ACTION_KEEP,PCNT_CHANNEL_LEVEL_ACTION_INVERSE)==ESP_OK &&
+           pcnt_unit_enable(counter)==ESP_OK && pcnt_unit_clear_count(counter)==ESP_OK && pcnt_unit_start(counter)==ESP_OK;
+}
+Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
+    Model::Inputs in;auto p=ops.load();
+    bool snapshot=r14_hardware_snapshot(board);
+    // The parts of healthy, kept apart so a stop can tell an E-stop from a lost supply.
+    in.io_ok=ready.load() && p && p->ready() && snapshot && board.fresh(now,50000);
+    in.alarm=board.alarm_mask!=0;
+    in.power_ok=board.field_good && !board.field_fault &&
+        board.driver_5v_mv>=4750 && board.driver_5v_mv<=5250;
+    in.estop=gpio_get_level(GPIO_NUM_21)!=0;
+    in.torque=board.torque_q_all;in.pulse=board.pulse_enable;
+    in.exact=true;in.moved=!p;
+    for(int i=0;i<6;++i)if(unc[i])in.exact=false;
+    if(p) {
+        // Bracket the engine count with two pad reads; a moving axis is not sampled atomically.
+        const int32_t before=count();
+        in.position=p->position(0);in.target=p->target(0);in.pad_count=count();
+        const int32_t lo=before<in.pad_count?before:in.pad_count,hi=before<in.pad_count?in.pad_count:before;
+        in.pad_error=in.position<lo?lo-in.position:in.position>hi?in.position-hi:0;
+        if(before==INT32_MAX)in.pad_count=INT32_MAX;
+        for(int i=0;i<6;++i) {
+            now_trv[i]=p->travel(i);
+            const int32_t a=p->position(i),b=p->target(i);
+            now_pos[i]=a;now_tgt[i]=b;
+            if(a!=stop_pos[i] || b!=stop_pos[i])in.moved=true;
+            if((mask>>i)&1) {
+                const int32_t m=std::abs(a)>std::abs(b)?std::abs(a):std::abs(b);
+                if(m>in.span)in.span=m;
+            } else if(i && (a!=0 || b!=0))in.other_axes_zero=false;
+        }
+    }
+    in.io_ok=in.io_ok && in.pad_count!=INT32_MAX;
+    in.healthy=in.io_ok && in.power_ok && !in.alarm && !in.estop;
+    portENTER_CRITICAL(&track_lock);
+    in.parked=pose_on && !pose_reset && pose_pub.parked;
+    portEXIT_CRITICAL(&track_lock);
+    return in;
+}
+void publish(const Model::Inputs& in) {
+    phase.store(model.phase);referenced.store(model.referenced);token.store(model.token);
+    arm_id.store(model.arm_id);position.store(in.position);target.store(in.target);pad.store(in.pad_count);reason.store(model.reason);
+    span.store(in.span);pad_error.store(in.pad_error);track_goal.store(model.track_goal);axis_mask.store(model.mask);
+    for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
+    away.store(model.away);exact.store(in.exact && !model.inexact);
+    sample_us.store(esp_timer_get_time());
+}
+// hard: how a STOP action is carried out (see stopped()).
+void apply(Model::Action action,bool hard=false) {
+    auto p=ops.load();if(!p)return;
+    bool ok=true;
+    switch(action) {
+    case Model::TORQUE:ok=r14_hardware_torque_clock();break;
+    case Model::INHIBIT_RELEASE:
+        portENTER_CRITICAL(&permission_lock);
+        if(!abort_requested.load())gpio_set_level(GPIO_NUM_47,0);
+        portEXIT_CRITICAL(&permission_lock);break;
+    case Model::ARM_EDGE:
+        portENTER_CRITICAL(&permission_lock);
+        if(!abort_requested.load()) {
+            gpio_set_level(GPIO_NUM_48,1);esp_rom_delay_us(50);gpio_set_level(GPIO_NUM_48,0);
+        }
+        portEXIT_CRITICAL(&permission_lock);break;
+    case Model::RESUME:ok=p->resume();break;
+    case Model::STEP:ok=p->set_axis0(model.issued);break;
+    case Model::STOP:stopped(hard);break;
+    default:break;
+    }
+    if(!ok){model.fault("HARDWARE_OPERATION_FAILED");stopped(true);}
+    // An abort during an arming or move action faults: a permission may be half given. With no
+    // such action in hand the poll tick takes the abort as it takes any other (aborted()).
+    const bool acting=action==Model::TORQUE || action==Model::INHIBIT_RELEASE || action==Model::ARM_EDGE ||
+        action==Model::RESUME || action==Model::STEP;
+    if(acting && abort_requested.load() && model.phase!=Model::OFF && model.phase!=Model::HELD && model.phase!=Model::FAULT) {
+        model.fault("STOP_DURING_ACTION");stopped(true);
+    }
+}
+// COM:STOP, ESTOP:FULL or the E-stop monitor; the gate is already closed. Idle, held or
+// faulted there is nothing to stop. Otherwise the model keeps the counts and the
+// reference (HELD) if torque and power stand, and faults if not.
+void aborted(const Model::Inputs& in) {
+    if(model.abort(in)==Model::STOP)stopped(true); else inhibit();
+    xQueueReset(requests);
+}
+// One accepted pose packet to the stage (COM:POSE, or the cue output of a COM:RAW frame). The
+// first packet of an arm starts the stage, at the reference or at held counts.
+void publish_pose(bool first,const float next[6],const Request& r) {
+    portENTER_CRITICAL(&track_lock);
+    if(first) {
+        pose_tune=tune;pose_mask=model.mask;pose_reset=true;pose_pub=PosePub{};
+        std::memcpy(pose_base,now_pos,sizeof(pose_base));
+    }
+    for(int i=0;i<6;++i){pose_in.from[i]=pose_pub.u[i];pose_in.in[i]=next[i];}
+    // The interval runs from arrival: the wait in the request queue does not stretch it.
+    pose_in.t0=esp_timer_get_time();pose_in.dur=int64_t(r.interval)*1000-(pose_in.t0-r.rx);
+    if(pose_in.dur<int64_t(kTrackTickUs))pose_in.dur=int64_t(kTrackTickUs);
+    // The stage tells packets apart by seq; 0 means none yet.
+    if(!++pose_seq)++pose_seq;
+    pose_in.seq=pose_seq;pose_in.park=model.phase==Model::PARKING;
+    pose_on=true;
+    portEXIT_CRITICAL(&track_lock);
+}
+void cue_publish(int32_t cost) {
+    portENTER_CRITICAL(&track_lock);
+    cue_pub.run=stream==11;cue_pub.n=cue.last_n;cue_pub.frames=cue.frames;cue_pub.primes=cue.primes;cue_pub.skips=cue.skips;
+    cue_pub.soft=cue.soft;cue_pub.bound=cue.bound;cue_pub.bad=cue.bad;
+    for(int i=0;i<6;++i)cue_pub.peak[i]=cue.peak_pct[i];
+    if(cost>cue_pub.cue_us)cue_pub.cue_us=cost;
+    portEXIT_CRITICAL(&track_lock);
+}
+const char* const kCuePresets[MCA_PRESET_COUNT]={"off","gentle","moderate","aggressive","race_pro"};
+bool unsigned_value(const char*& p,uint32_t& value) {
+    while(*p==' ')++p;
+    if(*p<'0'||*p>'9')return false;
+    errno=0;char* end=nullptr;unsigned long long n=strtoull(p,&end,10);
+    if(errno || n>UINT32_MAX || (*end && *end!=' '))return false;
+    value=uint32_t(n);p=end;return true;
+}
+bool signed_value(const char*& p,int32_t& value,int32_t lo,int32_t hi) {
+    while(*p==' ')++p;
+    errno=0;char* end=nullptr;long n=strtol(p,&end,10);
+    if(end==p || errno || n<lo || n>hi || (*end && *end!=' '))return false;
+    value=int32_t(n);p=end;return true;
+}
+bool ending(const char* p) {while(*p==' ')++p;return !*p;}
+}
+
+void r14_commission_init(const R14CommissionOps* callbacks) {
+    inhibit();
+    if(!callbacks || !callbacks->ready())return;
+    callbacks->stop();callbacks->clear_targets();
+    requests=xQueueCreate(8,sizeof(Request));
+    if(!requests || !setup_counter())return;
+    esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
+    if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
+    ops.store(callbacks);ready.store(true);
+}
+void r14_commission_abort() {
+    // Immediate electrical inhibition, regardless of the poll task's scheduling.
+    portENTER_CRITICAL(&permission_lock);
+    abort_requested.store(true);gpio_set_level(GPIO_NUM_47,1);gpio_set_level(GPIO_NUM_48,0);
+    portEXIT_CRITICAL(&permission_lock);
+    track_off();
+}
+void r14_commission_tick() {
+    if(!ready.load())return;
+    const uint64_t now=esp_timer_get_time();r14::BoardInputs board;
+    auto in=inputs(board,now,model.mask);auto p=ops.load();
+    if(doubt_ticks) {
+        // The board is read once per tick: a gate that closed on the hardware side while an
+        // engine-first stop drained shows only now. Then that stop was a hard one after all.
+        --doubt_ticks;
+        if(!in.healthy || !in.torque) {
+            bool any=false;
+            for(int i=0;i<6;++i){if(doubt[i])any=true;add_doubt(i,doubt[i]);doubt[i]=0;}
+            doubt_ticks=0;
+            if(any) {
+                // Only held counts may stand in doubt; a reference at rest is dropped.
+                if(model.referenced && !model.away){model.fault("STOP_COUNT_IN_DOUBT");stopped(true);}
+                else report_stop();
+                in=inputs(board,now,model.mask);
+            }
+        }
+    }
+    if(abort_requested.exchange(false)) {
+        aborted(in);
+        in=inputs(board,esp_timer_get_time(),model.mask);publish(in);return;
+    }
+    if(track_failed.exchange(false)) {
+        model.fault("TRACK_TARGET_REJECTED");stopped(true);
+        in=inputs(board,esp_timer_get_time(),model.mask);publish(in);return;
+    }
+    if(in.pulse && !in.estop) {
+        // snap[0] is the older one: the positions one tick before the last good tick.
+        std::memcpy(snap[0],snaps?snap[1]:now_pos,sizeof(snap[0]));
+        std::memcpy(snap[1],now_pos,sizeof(snap[1]));
+        std::memcpy(trv_snap[0],snaps?trv_snap[1]:now_trv,sizeof(trv_snap[0]));
+        std::memcpy(trv_snap[1],now_trv,sizeof(trv_snap[1]));
+        snaps=snaps?2:1;
+    }
+    if(model.pose_mode && (model.phase==Model::TRACKING || model.phase==Model::PARKING)) {
+        // The pose stage owns the targets; report the largest driven one as the goal.
+        int32_t goal=0;
+        portENTER_CRITICAL(&track_lock);
+        for(int i=0;i<6;++i) if(((model.mask>>i)&1) && std::abs(pose_pub.want[i])>std::abs(goal))goal=pose_pub.want[i];
+        portEXIT_CRITICAL(&track_lock);
+        model.pose_goal(goal);
+    }
+    Request r;
+    if(xQueueReceive(requests,&r,0)==pdTRUE) {
+        bool accepted=false;
+        if(r.kind==1) {
+            in=inputs(board,now,r.mask);
+            if(model.reference(r.token,now,in,r.mask)) {
+                // Engine stopped: zero axis 0 and the masked axes, then bound every axis.
+                halt();p->reset_axis0();
+                bool limits=true;
+                for(int i=0;i<6;++i) {
+                    const bool on=(r.mask>>i)&1;
+                    if(on)p->reset_axis(i);
+                    const int32_t window=on?Model::kTrackWindow:0;
+                    limits=p->set_limits(i,-window,window) && limits;
+                }
+                portENTER_CRITICAL(&track_lock);seg=Segment{};portEXIT_CRITICAL(&track_lock);
+                if(limits && pcnt_unit_clear_count(counter)==ESP_OK)accepted=true;
+                else {model.fault("REFERENCE_SETUP_FAILED");halt();}
+                // A new reference is the only thing that clears the count uncertainty.
+                for(int i=0;i<6;++i){stop_pos[i]=p->position(i);unc[i]=0;}
+                snaps=0;doubt_ticks=0;
+            }
+            in=inputs(board,esp_timer_get_time(),model.mask);
+        } else if(r.kind==2) {
+            accepted=model.arm(r.token,now,in);
+            if(accepted)apply(Model::TORQUE);
+        } else if(r.kind==3)accepted=model.keep(r.token,r.id,now);
+        else if(r.kind==4)accepted=model.move(r.token,r.id,r.count,now,in);
+        else if(r.kind==5) {
+            const bool first=model.phase!=Model::TRACKING;
+            accepted=model.track(r.token,r.id,r.count,r.interval,now,in);
+            if(accepted) {
+                portENTER_CRITICAL(&track_lock);
+                if(first)seg.last=0;
+                seg.mask=model.mask;seg.start=seg.last;seg.goal=r.count;
+                seg.t0=esp_timer_get_time();seg.dur=int64_t(r.interval)*1000;seg.on=true;
+                portEXIT_CRITICAL(&track_lock);
+            }
+        } else if(r.kind==6) {
+            accepted=model.disarm(r.token,r.id,in);
+            if(accepted){stopped(false);in=inputs(board,esp_timer_get_time(),model.mask);}
+        } else if(r.kind==7) {
+            // Filter, rate and ramp settings change only between runs. At a held stop the new
+            // window must still contain every held count: the stage clamps its targets to it.
+            accepted=!model.active() && r.tune.valid();
+            for(int i=0;i<6 && model.away;++i)
+                if(((model.mask>>i)&1) && (stop_pos[i]>r.tune.window || stop_pos[i] < -r.tune.window))accepted=false;
+            if(accepted){tune=r.tune;model.in_ms=uint32_t(tune.in_ms);model.out_ms=uint32_t(tune.out_ms);}
+        } else if(r.kind==8) {
+            // The first pose of an arm starts the stage, at the reference or at held counts.
+            // An arm that streams COM:RAW takes no COM:POSE.
+            const bool first=model.phase==Model::ARMED;
+            accepted=(first || stream!=11) && model.pose(r.token,r.id,r.interval,now,in);
+            if(accepted) {
+                float next[6];
+                for(int i=0;i<6;++i)next[i]=float(r.pose[i])*(i<3?1e-3f:1e-6f);
+                if(first || stream!=8){stream=8;portENTER_CRITICAL(&track_lock);cue_pub.run=false;portEXIT_CRITICAL(&track_lock);}
+                publish_pose(first,next,r);
+            }
+        } else if(r.kind==11) {
+            // COM:RAW: one telemetry frame through the cue engine, then the pose path of COM:POSE.
+            // The first frame of an arm restarts the cue filters at their steady state for that
+            // frame; after that only the frame index and a stream gap decide (R14CueStage.h).
+            const bool first=model.phase==Model::ARMED;
+            accepted=cue_set && p->axis_scales && (first || stream!=8) && model.pose(r.token,r.id,r.interval,now,in);
+            if(accepted) {
+                if(first || stream!=11) {
+                    float scale[6];p->axis_scales(scale);
+                    cue.start(cue_tune,scale,tune.gap_ms);stream=11;
+                    portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);
+                }
+                float pct[6],next[6];
+                for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
+                const int64_t t0=esp_timer_get_time();
+                const bool ok=cue.feed(r.n,pct,t0,next);
+                cue_publish(int32_t(esp_timer_get_time()-t0));
+                if(ok)publish_pose(first,next,r);
+                else {
+                    // Not finite: never forwarded. In a run the stage sees silence (its gap path);
+                    // on the first frame of an arm there is no stage yet, so the arm ends in a fault.
+                    accepted=false;
+                    if(first){model.fault("CUE_OUTPUT_INVALID");stopped(true);in=inputs(board,esp_timer_get_time(),model.mask);}
+                }
+            }
+        } else if(r.kind==12) {
+            // Cue settings change only between runs, as the tune does (kind 7).
+            r14::CueTune t=cue_tune;
+            if(r.cue_what==1)t.preset=r.cue.preset;
+            else {t.gain=r.cue.gain;t.lim_pct=r.cue.lim_pct;t.in_lp_hz=r.cue.in_lp_hz;t.hz=r.cue.hz;}
+            accepted=!model.active() && t.valid();
+            if(accepted) {
+                portENTER_CRITICAL(&track_lock);cue_tune=t;if(r.cue_what!=1)cue_set=true;portEXIT_CRITICAL(&track_lock);
+                if(r.cue_what==1)serial_printf("MCA:preset=%s\r\n",kCuePresets[t.preset]);
+            }
+        } else if(r.kind==9) {
+            // COM:PARK: ease home and stay. Armed with no run yet, the stage starts at the
+            // present counts with no pose, so it only returns the held counts to the reference.
+            const bool first=model.phase==Model::ARMED;
+            accepted=model.park(r.token,r.id,now,in);
+            if(accepted) {
+                portENTER_CRITICAL(&track_lock);
+                if(first) {
+                    pose_tune=tune;pose_mask=model.mask;pose_reset=true;pose_pub=PosePub{};
+                    std::memcpy(pose_base,now_pos,sizeof(pose_base));
+                    pose_in=r14::PoseInput{};pose_in.t0=esp_timer_get_time();pose_on=true;
+                    stream=0;cue_pub.run=false;
+                }
+                pose_in.park=true;
+                portEXIT_CRITICAL(&track_lock);
+            }
+        } else if(r.kind==10) {
+            // COM:REARM: arm again at the held counts; then only a pose or a park may follow.
+            accepted=model.rearm(r.token,now,in);
+            if(accepted){snaps=0;apply(Model::TORQUE);}
+        }
+        // Accepted stream targets are not echoed; the host reads COM:STATUS.
+        if((r.kind!=5 && r.kind!=8 && r.kind!=11) || !accepted)
+        serial_printf("COM:%s kind=%d token=%lu arm_id=%lu\r\n",accepted?"ACCEPT":"REJECT",r.kind,
+                      (unsigned long)r.token,(unsigned long)model.arm_id);
+    }
+    // A stop the firmware decides with the hardware sound and the gate open is taken engine
+    // first. Not a fault: whatever went wrong there, the gate closes before anything else.
+    const Model::Action action=model.tick(now,in);
+    apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
+    // An abort that arrived while this tick ran is taken now, not a tick later.
+    if(abort_requested.exchange(false)){in=inputs(board,esp_timer_get_time(),model.mask);aborted(in);}
+    // The stage eases home for as long as the model is parking.
+    portENTER_CRITICAL(&track_lock);pose_in.park=model.phase==Model::PARKING;portEXIT_CRITICAL(&track_lock);
+    in=inputs(board,esp_timer_get_time(),model.mask);publish(in);
+}
+
+bool r14_commission_command(const char* command,int source) {
+    const bool mca=!std::strncmp(command,"MCA",3);
+    if(std::strncmp(command,"COM:",4) && !mca)return false;
+    if(!std::strcmp(command,"COM:STOP")) {r14_commission_abort();serial_printf("COM:STOP requested; pulse inhibit asserted\r\n");return true;}
+    if(source!=COBS_SRC_SERIAL){serial_printf("COM:ERR USB console only\r\n");return true;}
+    if(!std::strcmp(command,"COM:STATUS")) {
+        portENTER_CRITICAL(&track_lock);const PosePub s=pose_pub;portEXIT_CRITICAL(&track_lock);
+        wide_printf("COM:state=%d ready=%d ref=%d token=%lu arm_id=%lu pos=%ld target=%ld pad=%ld mask=%d goal=%ld span=%ld perr=%ld raw_estop=%d reason=%s sample_us=%lld time_us=%lld"
+            " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d\r\n",
+            phase.load(),ready.load(),referenced.load(),(unsigned long)token.load(),(unsigned long)arm_id.load(),
+            (long)position.load(),(long)target.load(),(long)pad.load(),axis_mask.load(),(long)track_goal.load(),
+            (long)span.load(),(long)pad_error.load(),gpio_get_level(GPIO_NUM_21),reason.load(),
+            (long long)sample_us.load(),(long long)esp_timer_get_time(),
+            s.eng,(long)s.g,(long)s.b,s.parked?1:0,(unsigned long)s.gaps,(unsigned long)s.jumps,(unsigned long)s.rejoins,
+            away.load()?1:0,exact.load()?1:0);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:AXES?")) {
+        // Read-only, any phase: the six counts and targets, the counts latched at the last stop
+        // and how far each may be off (0 = exact), as the poll task last published them.
+        long v[24];
+        for(int i=0;i<6;++i){v[i]=pub_pos[i].load();v[6+i]=pub_tgt[i].load();v[12+i]=pub_stop[i].load();v[18+i]=pub_unc[i].load();}
+        wide_printf("AXES:phase=%d ref=%d away=%d exact=%d pos=%ld,%ld,%ld,%ld,%ld,%ld tgt=%ld,%ld,%ld,%ld,%ld,%ld stop=%ld,%ld,%ld,%ld,%ld,%ld unc=%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+            phase.load(),referenced.load()?1:0,away.load()?1:0,exact.load()?1:0,
+            v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],
+            v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23]);
+        return true;
+    }
+    if(!ready.load()){serial_printf("COM:ERR commissioning engine not ready\r\n");return true;}
+    if(mca) {
+        // The cue engine of this profile: the preset names and reply text of the normal profile.
+        // MCA:preset:<name> is a request (kind 12), taken only between runs.
+        if(!std::strcmp(command,"MCA?")) {
+            portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;portEXIT_CRITICAL(&track_lock);
+            serial_printf("MCA:preset=%s,enabled=%d,sr=%d\r\n",kCuePresets[t.preset],t.preset!=MCA_OFF?1:0,t.hz);
+            return true;
+        }
+        if(!std::strncmp(command,"MCA:preset:",11)) {
+            Request c;c.kind=12;c.cue_what=1;c.cue.preset=-1;
+            for(int i=0;i<MCA_PRESET_COUNT;++i)if(!std::strcmp(command+11,kCuePresets[i]))c.cue.preset=i;
+            if(c.cue.preset<0){serial_printf("MCA:ERR unknown preset '%.40s'\r\n",command+11);return true;}
+            if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+            return true;
+        }
+        serial_printf("MCA:ERR commissioning profile takes MCA? and MCA:preset:<name> only\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:CUE?")) {
+        portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;const CuePub c=cue_pub;const bool set=cue_set;portEXIT_CRITICAL(&track_lock);
+        float scale[6]={};if(ops.load()->axis_scales)ops.load()->axis_scales(scale);
+        wide_printf("CUE:set=%d run=%d preset=%s id=%d gain_milli=%ld lim_mpct=%ld knee_milli=800 in_lp_mhz=%ld hz=%d lin_um=%ld ang_urad=%ld"
+            " n=%lu frames=%lu primes=%lu skips=%lu soft=%lu bound=%lu bad=%lu peak_mpct=%ld,%ld,%ld,%ld,%ld,%ld cue_us=%ld\r\n",
+            set?1:0,c.run?1:0,kCuePresets[t.preset],t.preset,lroundf(t.gain*1000),lroundf(t.lim_pct*1000),lroundf(t.in_lp_hz*1000),t.hz,
+            lroundf(scale[0]*1000),lroundf(scale[3]*0.017453292519943295f*1000000),
+            (unsigned long)c.n,(unsigned long)c.frames,(unsigned long)c.primes,(unsigned long)c.skips,(unsigned long)c.soft,
+            (unsigned long)c.bound,(unsigned long)c.bad,lroundf(c.peak[0]*1000),lroundf(c.peak[1]*1000),lroundf(c.peak[2]*1000),
+            lroundf(c.peak[3]*1000),lroundf(c.peak[4]*1000),lroundf(c.peak[5]*1000),(long)c.cue_us);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CUE ",8)) {
+        // COM:CUE gain_milli lim_mpct in_lp_mhz [hz]: overall gain, soft limit (milli-percent of
+        // the axis scale), input low-pass (0 = off) and the frame rate of the stream.
+        const char* q=command+8;int32_t g=0,lim=0,lp=0,hz=100;
+        bool ok=signed_value(q,g,0,2000) && signed_value(q,lim,10000,100000) && signed_value(q,lp,0,80000);
+        if(ok && !ending(q))ok=signed_value(q,hz,50,200);
+        Request c;c.kind=12;c.cue_what=2;
+        c.cue.gain=float(g)*1e-3f;c.cue.lim_pct=float(lim)*1e-3f;c.cue.in_lp_hz=float(lp)*1e-3f;c.cue.hz=hz;
+        if(!ok || !ending(q) || lp>400*hz || !c.cue.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:CUEDRY RESET")) {
+        // Read-only shadow of the cue stage: the settings as they are now, no shared filter
+        // state, no motion. The host proves with it that its replay is this firmware.
+        if(!ops.load()->axis_scales){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        portENTER_CRITICAL(&track_lock);cue_dry_tune=cue_tune;portEXIT_CRITICAL(&track_lock);
+        float scale[6];ops.load()->axis_scales(scale);
+        cue_dry.start(cue_dry_tune,scale,1000000);cue_dry_on=true;
+        serial_printf("CUEDRY:reset preset=%s gain_milli=%ld hz=%d\r\n",kCuePresets[cue_dry_tune.preset],lroundf(cue_dry_tune.gain*1000),cue_dry_tune.hz);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CUEDRY ",11)) {
+        // COM:CUEDRY n s0..s5: one frame through the shadow; the pose as the stage would get it
+        // (um, urad) and its IK counts.
+        const char* q=command+11;uint32_t n=0;int32_t v[6];bool ok=cue_dry_on && unsigned_value(q,n) && n;
+        for(int i=0;i<6 && ok;++i)ok=signed_value(q,v[i],-100000,100000);
+        if(!ok || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        float pct[6],pose[6];int32_t c[6];
+        for(int i=0;i<6;++i)pct[i]=float(v[i])*1e-3f;
+        // The shadow has no clock: frames are taken as in sequence, only the index decides.
+        if(!cue_dry.feed(n,pct,0,pose)){serial_printf("COM:ERR cue output not finite\r\n");return true;}
+        const int limited=ops.load()->ik(pose,c);
+        serial_printf("CUEDRY:n=%lu x=%ld y=%ld z=%ld roll=%ld pitch=%ld yaw=%ld c0=%ld c1=%ld c2=%ld c3=%ld c4=%ld c5=%ld lim=%d soft=%lu\r\n",
+            (unsigned long)n,lroundf(pose[0]*1000),lroundf(pose[1]*1000),lroundf(pose[2]*1000),lroundf(pose[3]*1000000),
+            lroundf(pose[4]*1000000),lroundf(pose[5]*1000000),(long)c[0],(long)c[1],(long)c[2],(long)c[3],(long)c[4],(long)c[5],
+            limited,(unsigned long)cue_dry.soft);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:POSE?")) {
+        portENTER_CRITICAL(&track_lock);const PosePub s=pose_pub;const bool on=pose_on;const int mask=pose_mask;portEXIT_CRITICAL(&track_lock);
+        wide_printf("POSE:on=%d mask=%d want0=%ld want1=%ld want2=%ld want3=%ld want4=%ld want5=%ld last0=%ld lim=%d clamp=%lu sat=%lu evals=%lu ik_us=%ld ik_max=%ld cap=%d"
+            " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d\r\n",
+            on,mask,(long)s.want[0],(long)s.want[1],(long)s.want[2],(long)s.want[3],(long)s.want[4],(long)s.want[5],(long)s.last[0],
+            s.limited,(unsigned long)s.clamped,(unsigned long)s.saturated,(unsigned long)s.evals,(long)s.ik_us,(long)s.ik_max,cap_count.load(),
+            s.eng,(long)s.g,(long)s.b,s.parked?1:0,(unsigned long)s.gaps,(unsigned long)s.jumps,(unsigned long)s.rejoins,
+            away.load()?1:0,exact.load()?1:0);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:TUNE?")) {
+        const r14::PoseTune t=tune;
+        wide_printf("TUNE:rate=%ld window=%ld lp_mhz=%ld q_milli=%ld interp=%d div=%lu slew_um_s=%ld slew_urad_s=%ld lead_us=%ld lead_tau_us=%ld tick_us=%lu"
+            " in_ms=%ld out_ms=%ld gap_ms=%ld jump_um=%ld jump_urad=%ld\r\n",
+            (long)t.rate,(long)t.window,lroundf(t.lp_hz*1000),lroundf(t.lp_q*1000),t.interp,(unsigned long)t.div,
+            lroundf(t.slew_lin*1000),lroundf(t.slew_ang*1000000),lroundf(t.lead*1000000),lroundf(t.lead_tau*1000000),
+            (unsigned long)r14::PoseTune::kTickUs,
+            (long)t.in_ms,(long)t.out_ms,(long)t.gap_ms,lroundf(t.jump_lin*1000),lroundf(t.jump_ang*1000000));
+        return true;
+    }
+    if(!std::strcmp(command,"COM:ENG?") || !std::strcmp(command,"COM:ENG? RESET")) {
+        // Read-only: step-engine ISR timing and latch accounting. RESET restarts the timing figures after the read.
+        uint32_t s[32];ops.load()->engine_stats(s,command[8]!=0);
+        serial_printf("ENG:isr=%lu cyc=%lu max=%lu gap_min=%lu gap_sum=%lu dneg=%lu dpos=%lu dbig=%lu mpos=%lu since_max=%lu booked=%lu resync=%lu skip_max=%lu band_skip=%lu period=%lu dir_invert=%lu\r\n",
+            (unsigned long)s[0],(unsigned long)s[1],(unsigned long)s[2],(unsigned long)s[3],(unsigned long)s[4],(unsigned long)s[5],
+            (unsigned long)s[6],(unsigned long)s[7],(unsigned long)s[8],(unsigned long)s[9],(unsigned long)s[10],(unsigned long)s[11],
+            (unsigned long)s[12],(unsigned long)s[13],(unsigned long)s[14],(unsigned long)s[15]);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:ENGF?")) {
+        // Read-only: phase frame of the step engine and its gate writes (COM:ENG? RESET restarts late_max and wr_min only).
+        // The count is trustworthy while locked=1, write_unsure=0 and late_min stays near 0.
+        uint32_t s[32];ops.load()->engine_stats(s,false);
+        serial_printf("ENGF:boundary=%lu band_before=%lu band_after=%lu upmethod=%lu locked=%lu acq_pulls=%lu lock_retries=%lu ref_early=%lu write_slow=%lu write_unsure=%lu late_max=%lu late_min=%lu wr_min=%lu band_spin=%lu\r\n",
+            (unsigned long)s[24],(unsigned long)s[25],(unsigned long)s[26],(unsigned long)s[27],(unsigned long)s[23],(unsigned long)s[16],
+            (unsigned long)s[17],(unsigned long)s[18],(unsigned long)s[19],(unsigned long)s[29],(unsigned long)s[20],(unsigned long)s[21],
+            (unsigned long)s[22],(unsigned long)s[28]);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:ISRDELAY ",13)) {
+        // Diagnostic: lengthen the step-engine ISR (cycles): before the gate write of every tick, after the
+        // decisions of ticks in which a motor steps (one motor then carries the ISR load of six stepping
+        // together), and optionally before a gate write that ends a pulse train (boundary calibration).
+        const char* q=command+13;int32_t all=0,step=0,fall=0;
+        bool ok=signed_value(q,all,0,2000) && signed_value(q,step,0,2000);
+        if(ok && !ending(q))ok=signed_value(q,fall,0,2000);
+        if(!ok || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        ops.load()->engine_isr_delay(uint32_t(all),uint32_t(step),uint32_t(fall));
+        serial_printf("ISRDELAY:all=%ld step=%ld fall=%ld\r\n",(long)all,(long)step,(long)fall);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:LATCHCAL ",13)) {
+        // Calibration: latch boundary, band before and after it (cycles), latch event (1 TEZ, 2 TEP).
+        // Refused unless the engine is stopped; in force from the next arm. Band 0 0 = no skipping.
+        const char* q=command+13;int32_t boundary=0,before=0,after=0,method=0;
+        if(!signed_value(q,boundary,0,2000) || !signed_value(q,before,0,480) || !signed_value(q,after,0,480) ||
+           !signed_value(q,method,1,2) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        const bool ok=ops.load()->engine_latch_cal(uint32_t(boundary),uint32_t(before),uint32_t(after),uint32_t(method));
+        serial_printf("LATCHCAL:ok=%d boundary=%ld band_before=%ld band_after=%ld upmethod=%ld\r\n",ok?1:0,(long)boundary,(long)before,(long)after,(long)method);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:ENGCAL ",11) || !std::strcmp(command,"COM:ENGCAL?")) {
+        // Calibration: fresh-entry gap and lock tolerance (cycles), frame source (0 entries, 1 timer count,
+        // 2 entries + timer count read), timer-count offset (cycles), band skips in a row (0 = always wait).
+        // Refused unless the engine is stopped; in force from the next arm. COM:ENGCAL? reads back, with the
+        // last timer-count reading: where in the frame the count was seen to become 0, 1, 2, 3.
+        int ok=1;
+        if(command[10]==' ') {
+            const char* q=command+11;int32_t fresh=0,tol=0,src=0,tvoff=0,skipmax=0;
+            if(!signed_value(q,fresh,0,959) || !signed_value(q,tol,0,239) || !signed_value(q,src,0,2) ||
+               !signed_value(q,tvoff,0,959) || !signed_value(q,skipmax,0,8) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            ok=ops.load()->engine_eng_cal(uint32_t(fresh),uint32_t(tol),uint32_t(src),uint32_t(tvoff),uint32_t(skipmax))?1:0;
+        }
+        uint32_t c[11];ops.load()->engine_eng_cal_get(c);
+        serial_printf("ENGCAL:ok=%d fresh=%lu tol=%lu src=%lu tvoff=%lu skipmax=%lu tv_ok=%lu tv_loops=%lu tv0=%lu tv1=%lu tv2=%lu tv3=%lu\r\n",ok,
+            (unsigned long)c[0],(unsigned long)c[1],(unsigned long)c[2],(unsigned long)c[3],(unsigned long)c[4],(unsigned long)c[5],
+            (unsigned long)c[6],(unsigned long)c[7],(unsigned long)c[8],(unsigned long)c[9],(unsigned long)c[10]);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:ENGL?",9)) {
+        // Diagnostic: late step-engine ticks. Ticks per number of skipped periods, and for the first eight
+        // ticks later than cap_min cycles what they interrupted (PC, PS, task on core 1). RESET <cap_min>
+        // restarts it together with skip_max and late_max. panic_gates counts panics that forced the gates LOW.
+        const char* q=command+9;
+        if(!std::strncmp(q," RESET ",7)) {
+            q+=7;int32_t m=0;
+            if(!signed_value(q,m,100,100000) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            ops.load()->engine_hist(4,uint32_t(m),0);
+        } else if(!ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        unsigned long v[11];
+        for(uint32_t i=0;i<11;++i)v[i]=(unsigned long)ops.load()->engine_hist(3,i,0);
+        for(uint32_t j=0;j<v[8] && j<8;++j) {
+            uint32_t c[7];
+            for(uint32_t i=0;i<6;++i)c[i]=ops.load()->engine_hist(3,16+6*j+i,0);
+            c[6]=0;
+            serial_printf("ENGLC:i=%lu pc=0x%08lx ps=0x%05lx late=%lu periods=%lu task=%.8s\r\n",(unsigned long)j,
+                (unsigned long)c[0],(unsigned long)c[1],(unsigned long)c[2],(unsigned long)c[3],(const char*)&c[4]);
+        }
+        serial_printf("ENGL:skip0=%lu skip1=%lu skip2=%lu skip3=%lu skip4=%lu skip5=%lu skip6=%lu skip7=%lu caps=%lu cap_min=%lu panic_gates=%lu\r\n",
+            v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10]);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:ENGMODE?") || !std::strncmp(command,"COM:ENGMODE ",12)) {
+        // Who runs the period body of the step engine: 0 = the level-3 interrupt (default), 1 = a task
+        // that owns core 1 and polls the period flag. Optional second value: cycles from the period event
+        // to the first cycle read of an on-time poll tick (the frame is shifted by it; late_min of
+        // COM:ENGF? reads how much later the real entry is). Refused unless the engine is stopped; in
+        // force from the next arm. Mode 1 moves the core-1 loop task to core 0 first (loop_core), mode 0
+        // moves it back. While armed in mode 1 nothing but interrupts runs on core 1 and a flash
+        // operation stops the engine (flash_ops); beat counts the bodies, deadman the trips of the
+        // core-0 watcher that found it standing still, ipc its trips on a pending IPC call to core 1
+        // (either latches the engine timing fault: reboot), tv_fail the timer-count readings that had
+        // to be repeated at an arm. Mode 1 needs frame source 1 (COM:ENGCAL), and refuses the others
+        // while selected. COM:ENGMODE? reads back.
+        int ok=1;
+        if(command[11]==' ') {
+            const char* q=command+12;int32_t mode=0,entry=-1;
+            if(!signed_value(q,mode,0,1) || (!ending(q) && !signed_value(q,entry,0,479)) || !ending(q)){
+                serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            ok=ops.load()->engine_hist(6,uint32_t(mode),uint32_t(entry))?1:0;
+        }
+        unsigned long v[13];for(uint32_t i=0;i<13;++i)v[i]=(unsigned long)ops.load()->engine_hist(7,i,0);
+        serial_printf("ENGMODE:ok=%d mode=%lu entry=%lu shift=%lu boundary_eff=%lu tvoff_eff=%lu beat=%lu loops=%lu parked=%lu loop_core=%lu deadman=%lu flash_ops=%lu tv_fail=%lu ipc=%lu\r\n",
+            ok,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],v[12]);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:LOOP ",9)) {
+        // Diagnostic: period (ms) of the core-1 loop task and task-watchdog feed every n-th pass (A/B for the
+        // source of the interrupt hold-off). n x ms stays under 2 s, the task watchdog allows 5 s.
+        const char* q=command+9;int32_t ms=0,every=0;
+        if(!signed_value(q,ms,1,100) || !signed_value(q,every,1,2000) || !ending(q) || ms*every>2000){
+            serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        ops.load()->engine_hist(5,uint32_t(ms),uint32_t(every));
+        serial_printf("LOOP:ms=%ld wdt_every=%ld\r\n",(long)ms,(long)every);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:ENGH? ",10)) {
+        // Diagnostic: step-engine timing histograms. START <ticks> captures the next ticks; <table> <first>
+        // prints up to 16 values of a table (SharedMcpwmStepEngine::histStart lists them).
+        const char* q=command+10;
+        if(!std::strncmp(q,"START ",6)) {
+            q+=6;int32_t ticks=0;
+            if(!signed_value(q,ticks,1,2000000) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            ops.load()->engine_hist(0,uint32_t(ticks),0);
+            serial_printf("ENGH:start=%ld\r\n",(long)ticks);
+            return true;
+        }
+        int32_t table=0,first=0;
+        if(!signed_value(q,table,0,8) || !signed_value(q,first,0,255) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        const uint32_t len=ops.load()->engine_hist(2,uint32_t(table),0);
+        char line[200];int used=0,n=0;
+        for(uint32_t i=uint32_t(first);i<len && n<16;++i,++n)
+            used+=std::snprintf(line+used,sizeof(line)-size_t(used),"%s%lu",n?",":"",(unsigned long)ops.load()->engine_hist(1,uint32_t(table),i));
+        line[used]=0;
+        serial_printf("ENGH:t=%ld i=%ld len=%lu n=%d v=%s\r\n",(long)table,(long)first,(unsigned long)len,n,line);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:IK? ",8)) {
+        // Read-only: the firmware IK for a pose in um and urad, as counts about home.
+        const char* q=command+8;int32_t v[6];bool ok=true;
+        for(int i=0;i<6 && ok;++i)ok=signed_value(q,v[i],-1000000,1000000);
+        if(!ok || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        float pose[6];int32_t c[6];
+        for(int i=0;i<6;++i)pose[i]=float(v[i])*(i<3?1e-3f:1e-6f);
+        const int64_t t0=esp_timer_get_time();const int limited=ops.load()->ik(pose,c);
+        serial_printf("IK:c0=%ld c1=%ld c2=%ld c3=%ld c4=%ld c5=%ld lim=%d us=%ld\r\n",(long)c[0],(long)c[1],(long)c[2],
+            (long)c[3],(long)c[4],(long)c[5],limited,(long)(esp_timer_get_time()-t0));
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CAP ",8)) {
+        // COM:CAP decim pose_axis: restart the capture; it fills from the next stage period.
+        const char* q=command+8;int32_t decim=0,axis=0;
+        if(!signed_value(q,decim,1,1000) || !signed_value(q,axis,0,5) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        cap_on.store(false);cap_decim.store(decim);cap_axis.store(axis);cap_count.store(0);cap_on.store(true);
+        serial_printf("CAP:armed decim=%ld axis=%ld size=%d\r\n",(long)decim,(long)axis,kCapN);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CAP? ",9)) {
+        const char* q=command+9;int32_t first=0;
+        if(!signed_value(q,first,0,kCapN-1) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        char hex[8*24+1];int used=0;const int count=cap_count.load();
+        for(int i=first;i<first+8 && i<count;++i)
+            used+=snprintf(hex+used,sizeof(hex)-used,"%08lx%04x%04x%04x%04x",(unsigned long)uint32_t(cap[i].raw),
+                (unsigned)uint16_t(cap[i].want),(unsigned)uint16_t(cap[i].last),(unsigned)uint16_t(cap[i].pos),(unsigned)cap[i].us);
+        hex[used]=0;
+        serial_printf("CAP:i=%ld n=%d t0=%lld d=%d a=%d x=%s\r\n",(long)first,count,(long long)cap_t0.load(),cap_decim.load(),cap_axis.load(),hex);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:TUNE ",9)) {
+        // COM:TUNE rate window lp_mhz q_milli interp div slew_um_s slew_urad_s [lead_us lead_tau_us
+        //          [in_ms [out_ms [gap_ms [jump_um [jump_urad]]]]]]
+        // The engagement tail: ramp in and out, stream gap, largest pose change per packet.
+        // Values left out take the defaults of r14::PoseTune.
+        const char* q=command+9;int32_t v[15]={};bool ok=true;int tail=0;
+        for(int i=0;i<8 && ok;++i)ok=signed_value(q,v[i],0,100000000);
+        if(ok && !ending(q))ok=signed_value(q,v[8],0,100000) && signed_value(q,v[9],0,50000);
+        for(;tail<5 && ok && !ending(q);++tail)ok=signed_value(q,v[10+tail],0,1000000);
+        Request t;t.kind=7;
+        if(tail>0)t.tune.in_ms=v[10];
+        if(tail>1)t.tune.out_ms=v[11];
+        if(tail>2)t.tune.gap_ms=v[12];
+        if(tail>3)t.tune.jump_lin=float(v[13])/1000.0f;
+        if(tail>4)t.tune.jump_ang=float(v[14])/1000000.0f;
+        t.tune.rate=v[0];t.tune.window=v[1];t.tune.lp_hz=float(v[2])*1e-3f;t.tune.lp_q=float(v[3])*1e-3f;
+        t.tune.interp=v[4]!=0;t.tune.div=uint32_t(v[5]);t.tune.slew_lin=float(v[6])*1e-3f;t.tune.slew_ang=float(v[7])*1e-6f;
+        t.tune.lead=float(v[8])*1e-6f;t.tune.lead_tau=float(v[9])*1e-6f;
+        if(!ok || !ending(q) || v[4]>1 || !t.tune.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&t,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    Request r;const char* p=nullptr;r.rx=esp_timer_get_time();
+    if(!std::strncmp(command,"COM:REF ",8)){r.kind=1;p=command+8;}
+    else if(!std::strncmp(command,"COM:ARM ",8)){r.kind=2;p=command+8;}
+    else if(!std::strncmp(command,"COM:KEEP ",9)){r.kind=3;p=command+9;}
+    else if(!std::strncmp(command,"COM:MOVE ",9)){r.kind=4;p=command+9;}
+    else if(!std::strncmp(command,"COM:TRACK ",10)){r.kind=5;p=command+10;}
+    else if(!std::strncmp(command,"COM:DISARM ",11)){r.kind=6;p=command+11;}
+    else if(!std::strncmp(command,"COM:POSE ",9)){r.kind=8;p=command+9;}
+    else if(!std::strncmp(command,"COM:PARK ",9)){r.kind=9;p=command+9;}
+    else if(!std::strncmp(command,"COM:REARM ",10)){r.kind=10;p=command+10;}
+    else if(!std::strncmp(command,"COM:RAW ",8)){r.kind=11;p=command+8;}
+    bool valid=p && unsigned_value(p,r.token) && r.token;
+    // COM:REARM token: the arm does not exist yet. Every other request from KEEP on names it.
+    if(valid && r.kind>=3 && r.kind!=10)valid=unsigned_value(p,r.id) && r.id;
+    if(valid && r.kind==1 && !ending(p)) {
+        // COM:REF token [axis_mask]; the mask defaults to axis 0 only.
+        valid=unsigned_value(p,r.mask) && r.mask>=1 && r.mask<=63;
+    }
+    if(valid && r.kind==5) {
+        // COM:TRACK token arm_id interval_ms count; the model bounds window and rate.
+        valid=unsigned_value(p,r.interval);
+        while(*p==' ')++p;
+        char* end=nullptr;errno=0;long n=strtol(p,&end,10);
+        valid=valid && end!=p && !errno && n>=-Model::kTrackWindow && n<=Model::kTrackWindow && ending(end);
+        r.count=valid?int(n):0;p=end;
+    }
+    if(valid && r.kind==8) {
+        // COM:POSE token arm_id interval_ms x y z (um) roll pitch yaw (urad), about home.
+        valid=unsigned_value(p,r.interval);
+        for(int i=0;i<6 && valid;++i)valid=signed_value(p,r.pose[i],i<3?-200000:-700000,i<3?200000:700000);
+    }
+    if(valid && r.kind==11) {
+        // COM:RAW token arm_id interval_ms n s0..s5: frame index (from 1) and six telemetry
+        // values in milli-percent, app order surge sway heave roll pitch yaw.
+        valid=unsigned_value(p,r.interval) && unsigned_value(p,r.n) && r.n;
+        for(int i=0;i<6 && valid;++i)valid=signed_value(p,r.pose[i],-100000,100000);
+    }
+    if(valid && r.kind==4) {
+        while(*p==' ')++p;
+        char* end=nullptr;errno=0;long n=strtol(p,&end,10);
+        valid=end!=p && !errno && n>=-350 && n<=350 && n!=0 && ending(end);
+        r.count=valid?int(n):0;p=end;
+    }
+    valid=valid && ending(p);
+    if(!valid){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+    if(xQueueSend(requests,&r,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+    return true;
+}

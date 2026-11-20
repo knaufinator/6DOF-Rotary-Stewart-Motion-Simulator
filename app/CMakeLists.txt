@@ -108,6 +108,15 @@ add_executable(stewart-platform WIN32
     src/plugin_manager.cpp
     src/test_harness_panel.cpp
     src/control_server.cpp
+    # Test Sequences (docs/APP_TEST_SEQUENCES.md): core, baked-run source, simulated
+    # board ("sim" port), link driver, glue, control-server commands, panel.
+    src/test_sequence.cpp
+    src/baked_run.cpp
+    src/r14_sim_board.cpp
+    src/test_sequence_driver.cpp
+    src/test_sequence_app.cpp
+    src/test_sequence_api.cpp
+    src/test_sequence_panel.cpp
 )
 target_include_directories(stewart-platform PRIVATE
     src
@@ -127,7 +136,7 @@ target_compile_definitions(stewart-platform PRIVATE
 
 # Windows: link winsock2 for UDP, setupapi for serial enumeration, suppress console
 if(WIN32)
-    target_link_libraries(stewart-platform PRIVATE ws2_32 setupapi opengl32)
+    target_link_libraries(stewart-platform PRIVATE ws2_32 setupapi opengl32 winmm avrt)
     set_target_properties(stewart-platform PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
 endif()
 
@@ -170,7 +179,7 @@ if(BUILD_TESTING AND WIN32)
     target_compile_definitions(stewart-handshake-tests PRIVATE DEV_LOG_ENABLED=0)
     target_link_libraries(stewart-handshake-tests PRIVATE
         r14-transport-runtime stewart_math cjson ws2_32)
-    foreach(scenario happy retry timeout reconnect identity bad_bits malformed compatibility)
+    foreach(scenario happy retry timeout reconnect identity bad_bits malformed compatibility fixture)
         add_test(NAME handshake_${scenario} COMMAND stewart-handshake-tests
             ${scenario} ${CMAKE_CURRENT_BINARY_DIR}/runtime-handshake-${scenario}.json)
         set_tests_properties(handshake_${scenario} PROPERTIES TIMEOUT 30
@@ -232,5 +241,59 @@ if(BUILD_TESTING AND WIN32)
     target_link_libraries(stewart-docs-safety-tests PRIVATE cjson ws2_32 setupapi)
     add_test(NAME documentation_transport_guards COMMAND stewart-docs-safety-tests)
     set_tests_properties(documentation_transport_guards PROPERTIES
+        ENVIRONMENT "STEWART_DOCUMENTATION_MODE=1")
+endif()
+
+# Test Sequences core (step limits, firmware reply parsers, state machine against a fake
+# of the R14 commissioning firmware) and the baked-run source (.m6p reader, pre-run scaling).
+# Pure logic: no serial port, no UI. See docs/APP_TEST_SEQUENCES.md.
+if(BUILD_TESTING)
+    add_executable(stewart-testseq-tests
+        tests/test_test_sequence.cpp
+        src/test_sequence.cpp
+        src/baked_run.cpp
+        src/r14_sim_board.cpp
+    )
+    target_include_directories(stewart-testseq-tests PRIVATE src ${CONTROLLER_DIR}/include)
+    target_compile_definitions(stewart-testseq-tests PRIVATE _USE_MATH_DEFINES
+        TSEQ_REPO_M6P="${CONTROLLER_DIR}/profiles/mini/laps123_moderate.m6p")
+    target_link_libraries(stewart-testseq-tests PRIVATE stewart_math)
+    add_test(NAME test_sequences COMMAND stewart-testseq-tests)
+    set_tests_properties(test_sequences PROPERTIES TIMEOUT 120)
+endif()
+
+# Test Sequences link driver (against the simulated board transport) and app glue.
+# Both run with STEWART_DOCUMENTATION_MODE=1, so SerialPort::open and enumerate refuse
+# before any device access: these tests can only reach the "sim" port.
+if(BUILD_TESTING AND WIN32)
+    set(TSEQ_TEST_SUPPORT
+        src/test_sequence.cpp
+        src/baked_run.cpp
+        src/r14_sim_board.cpp
+        src/test_sequence_driver.cpp
+        src/automation.cpp
+        src/serial_port.cpp
+        src/udp_transport.cpp
+    )
+    add_executable(stewart-testseq-driver-tests
+        tests/test_testseq_driver.cpp
+        ${TSEQ_TEST_SUPPORT}
+    )
+    add_executable(stewart-testseq-app-tests
+        tests/test_testseq_app.cpp
+        src/test_sequence_app.cpp
+        ${TSEQ_TEST_SUPPORT}
+    )
+    foreach(tseq_target stewart-testseq-driver-tests stewart-testseq-app-tests)
+        target_include_directories(${tseq_target} PRIVATE
+            src ${CONTROLLER_DIR}/include ${cjson_SOURCE_DIR})
+        target_compile_definitions(${tseq_target} PRIVATE SIL_BUILD=1 _USE_MATH_DEFINES
+            TSEQ_REPO_M6P="${CONTROLLER_DIR}/profiles/mini/laps123_moderate.m6p")
+        target_link_libraries(${tseq_target} PRIVATE
+            stewart_math cjson ws2_32 setupapi winmm avrt)
+    endforeach()
+    add_test(NAME testseq_driver COMMAND stewart-testseq-driver-tests)
+    add_test(NAME testseq_app COMMAND stewart-testseq-app-tests)
+    set_tests_properties(testseq_driver testseq_app PROPERTIES TIMEOUT 300
         ENVIRONMENT "STEWART_DOCUMENTATION_MODE=1")
 endif()

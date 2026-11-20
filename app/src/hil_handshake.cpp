@@ -41,6 +41,7 @@ bool parseBits(const char* line,int& bits,float& max_raw) {
 
 void App::beginNetworkHil(Entity& e, std::shared_ptr<UdpTransport> up) {
     e.hil_cmd_queue.clear();
+    e.hil_fixture_warning=false;
     if(!up || !up->isOpen()) {failHandshake(*this,e,"Transport is closed");return;}
     up->setCobsMode(true);
     e.serial = up;
@@ -121,7 +122,8 @@ void App::log(int entity_id, const char* source, const char* fmt, ...) {
 // Handshake sequence:
 //   1. FINGERPRINT? → verify device identity (MAC, fw version, protocol)
 //   2. CONFIG?      → read geometry (RD, PD, L1, L2, height, theta_r, theta_p, servo config)
-//   3. BITS?        → read input bit depth
+//   3. FIXTURE?   -> read declared sensors/E-stop and apply PC policy
+//   4. BITS?        → read input bit depth
 //   4. Validate     → compare device params against app expectations
 //   5. Sync         → push any corrections (BITS:N) then enable motion
 //
@@ -141,6 +143,14 @@ static void advanceHandshake(App& app, Entity& e) {
             break;
 
         case HandshakePhase::WaitConfig:
+            e.hil_handshake_phase = HandshakePhase::WaitFixture;
+            e.hil_hs_last_send = app.frame_time;
+            e.hil_hs_attempts = 0;
+            e.serial->sendCommand("FIXTURE?");
+            snprintf(e.hil_handshake_msg, sizeof(e.hil_handshake_msg), "Reading fixture configuration...");
+            break;
+
+        case HandshakePhase::WaitFixture:
             // Geometry received — query bit depth next
             e.hil_handshake_phase = HandshakePhase::WaitBits;
             e.hil_hs_last_send = app.frame_time;
@@ -310,6 +320,34 @@ void App::handleHilLine(int entity_id, const char* line) {
 
     Entity* e = findEntity(entity_id);
     if (!e) return;
+    if (strncmp(line, "FIXTURE:", 8) == 0) {
+        if(e->hil_handshake_phase != HandshakePhase::WaitFixture) return;
+        auto& dp = e->hil_device_params;
+        const char* keys[] = {"rev=", "hall_mask=", "estop_present=", "hw_estop=", "hw_all_torque=", "motion_locked="};
+        int values[6];
+        for(int i=0;i<6;++i) {
+            float v;
+            if(!number(line+8, keys[i], v) || v < -1 || v > 63 || v != std::floor(v)) {
+                failHandshake(*this,*e,"Invalid fixture configuration"); return;
+            }
+            values[i] = int(v);
+        }
+        if(values[0]!=1 || values[1]<0 || values[2]<0 || values[2]>1 || values[3]>1 || values[4]>1 || values[5]>1) {
+            failHandshake(*this,*e,"Unsupported fixture configuration"); return;
+        }
+        dp.fixture_received=true; dp.hall_mask=values[1]; dp.estop_present=values[2];
+        dp.hw_estop=values[3]; dp.hw_all_torque=values[4]; dp.motion_locked=values[5];
+        e->hil_fixture_warning=dp.hall_mask!=63 || !dp.estop_present;
+        log(e->id,"hil","Fixture: Hall mask 0x%02x, E-stop fitted %d, hardware E-stop %d, all-torque gate %d, motion lock %d",
+            dp.hall_mask,dp.estop_present,dp.hw_estop,dp.hw_all_torque,dp.motion_locked);
+        if((dp.hall_mask!=63 && e->hil_block_missing_hall) || (!dp.estop_present && e->hil_block_missing_estop)) {
+            failHandshake(*this,*e,"PC policy blocks missing Hall sensors or E-stop"); return;
+        }
+        if(e->hil_fixture_warning) log(e->id,"hil","WARNING: fixture has missing Hall sensors or E-stop; PC policy is warning only");
+        if(dp.motion_locked==1) {failHandshake(*this,*e,"Firmware reports motion qualification locked"); return;}
+        advanceHandshake(*this,*e); return;
+    }
+
 
     // ── Phase 1: FINGERPRINT response ────────────────────────────────
     // Format: "FINGERPRINT:AABBCCDDEEFF,fw=1.0.0,proto=1,platform=mini6dof"
@@ -495,7 +533,7 @@ void App::handleHilLine(int entity_id, const char* line) {
 
     // Format: "SERVO:center=1500,1500,1500,1500,1500,1500,pulse_per_rad=1018.6"
     if (strncmp(line, "SERVO:", 6) == 0 &&
-        (e->hil_handshake_phase == HandshakePhase::WaitConfig || e->hil_handshake_phase == HandshakePhase::WaitBits || e->hil_handshake_phase == HandshakePhase::Ready)) {
+        (e->hil_handshake_phase == HandshakePhase::WaitConfig || e->hil_handshake_phase == HandshakePhase::WaitFixture || e->hil_handshake_phase == HandshakePhase::WaitBits || e->hil_handshake_phase == HandshakePhase::Ready)) {
         auto& dp = e->hil_device_params;
         const char* p = line + 6;
 
@@ -601,13 +639,14 @@ void App::pollHilHandshake(Entity& e) {
     // If the response is lost, resend with flush.
     if (e.serial && e.serial->isOpen() && e.hil_handshake_pending
         && (e.hil_handshake_phase == HandshakePhase::WaitConfig
+         || e.hil_handshake_phase == HandshakePhase::WaitFixture
          || e.hil_handshake_phase == HandshakePhase::WaitBits
          || e.hil_handshake_phase == HandshakePhase::WaitBitsConfirm)) {
         bool is_config  = (e.hil_handshake_phase == HandshakePhase::WaitConfig);
         bool is_confirm = (e.hil_handshake_phase == HandshakePhase::WaitBitsConfirm);
         char bits_set_cmd[32];
         snprintf(bits_set_cmd, sizeof(bits_set_cmd), "BITS:%d", e.config.bit_depth);
-        const char* cmd = is_config ? "CONFIG?" : (is_confirm ? bits_set_cmd : "BITS?");
+        const char* cmd = is_config ? "CONFIG?" : (e.hil_handshake_phase==HandshakePhase::WaitFixture ? "FIXTURE?" : (is_confirm ? bits_set_cmd : "BITS?"));
         double since_last = frame_time - e.hil_hs_last_send;
         if (since_last > 0.5 && e.hil_hs_attempts < 5) {
             e.hil_hs_attempts++;

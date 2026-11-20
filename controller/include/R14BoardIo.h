@@ -91,6 +91,14 @@ public:
         return initialized_ && put(0x15, enabled ? 0x02 : 0);
     }
 
+#if defined(R14_AXIS0_COMMISSION)
+    bool commissioning_torque_clock() {
+        // Explicit all-six latch request. Existing individual alarm/boost clears remain.
+        return initialized_ && put(0x15,0x02) && put(0x14,0x80) &&
+               put(0x15,0x82) && put(0x15,0x02);
+    }
+#endif
+
 private:
     bool put(uint8_t reg, uint8_t value) { return bus_.write(kExpander, reg, &value, 1); }
     RegisterBus& bus_;

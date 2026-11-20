@@ -103,6 +103,7 @@ endif()
 add_executable(r14-composed-scenarios integration/composed_scenarios.cpp plant/plant_model.cpp)
 target_include_directories(r14-composed-scenarios PRIVATE plant/sdk ../include)
 target_link_libraries(r14-composed-scenarios PRIVATE r14-composed-board stewart_math)
+target_compile_definitions(r14-composed-scenarios PRIVATE SMSE_FRESH_GAP_CYC=400) # see r14-plant-scenarios
 if(MSVC)
     target_compile_options(r14-composed-scenarios PRIVATE /FI${CMAKE_CURRENT_SOURCE_DIR}/integration/sdk/compat.h)
 endif()
@@ -119,11 +120,149 @@ endforeach()
 # No test SDK include or macro is added to a firmware target.
 add_executable(r14-plant-scenarios plant/plant_scenarios.cpp plant/plant_model.cpp)
 target_include_directories(r14-plant-scenarios PRIVATE plant/sdk ../include)
+# The model charges the handler exit after the engine returns, so a back-to-back re-entry
+# shows a larger gap here (about 343 cycles) than on the board (about 139). The engine's
+# fresh-entry threshold is set above it for the model builds only.
+target_compile_definitions(r14-plant-scenarios PRIVATE SMSE_FRESH_GAP_CYC=400)
 foreach(scenario vectors wrap trajectory locked limits stop_resume stop_phases irq_gap stop_timeout
         seek stall missed_steps hall_closed hall_open_boot hall_early hall_late
         wrong_direction drive_direction physical_limit estop field_loss stale deadline
-        alarm_0 alarm_1 alarm_2 alarm_3 alarm_4 alarm_5)
+        alarm_0 alarm_1 alarm_2 alarm_3 alarm_4 alarm_5 poll_mode)
     add_test(NAME plant_${scenario} COMMAND r14-plant-scenarios ${scenario}
         ${CMAKE_CURRENT_BINARY_DIR}/plant-${scenario}.json)
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 15)
 endforeach()
+
+# Graceful engagement end to end: the unchanged main/R14Commission.cpp (commands, poll tick,
+# stage tick) with the real model, pose stage, IK and step engine against the plant model and
+# a simulated board. plant/glue holds the few SDK surfaces that source needs on top of the
+# engine's; no other target sees that directory.
+add_executable(r14-plant-commission plant/plant_commission.cpp plant/plant_model.cpp
+    ../main/R14Commission.cpp)
+target_include_directories(r14-plant-commission PRIVATE plant/glue plant/sdk plant ../include)
+target_compile_definitions(r14-plant-commission PRIVATE R14_AXIS0_COMMISSION=1 SMSE_FRESH_GAP_CYC=400)
+target_link_libraries(r14-plant-commission PRIVATE stewart_math)
+if(MSVC)
+    target_compile_options(r14-plant-commission PRIVATE /FI${CMAKE_CURRENT_SOURCE_DIR}/integration/sdk/compat.h)
+endif()
+foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_pose
+        held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
+endforeach()
+
+# Timing hunt: the same engine and model with board-like interrupt timing (long handler
+# bodies, back-to-back re-entry, entry latency, masked bursts). Built with the commission
+# engine variant for its ISR delay knob and counters. Every test compares the engine's booked
+# position with the pulses the modeled pins emitted, at each rest point and at the end.
+#   label timing_hunt   all of them; leave them out with:  ctest -C Release -LE timing_hunt
+#   label timing_repro  the repro_* reproducers only: the modeled register latch sits 8 cycles
+#                       off the boundary the engine assumes and the gate write is placed where
+#                       a capped boundary guard drops it into that window. They failed on the
+#                       engine up to COM_CONFIG rev 6 and pass since the latch accounting was
+#                       reworked (rev 7); control_* are one and two motors at the same
+#                       settings. Run them with:  ctest -C Release -L timing_repro
+add_executable(r14-plant-timing plant/plant_timing.cpp plant/plant_model.cpp)
+target_include_directories(r14-plant-timing PRIVATE plant/sdk ../include)
+target_compile_definitions(r14-plant-timing PRIVATE R14_AXIS0_COMMISSION=1 SMSE_FRESH_GAP_CYC=400)
+target_link_libraries(r14-plant-timing PRIVATE stewart_math)
+foreach(scenario ideal_six_sine ideal_six_square
+        one_sine two_sine six_sine one_square two_square six_square
+        one_sine_bursts two_sine_bursts six_sine_bursts
+        one_square_bursts two_square_bursts six_square_bursts
+        one_sine_step200 one_sine_step200_bursts)
+    add_test(NAME plant_timing_${scenario} COMMAND r14-plant-timing ${scenario})
+    set_tests_properties(plant_timing_${scenario} PROPERTIES TIMEOUT 300 LABELS timing_hunt)
+endforeach()
+foreach(scenario control_one_sine control_two_sine)
+    add_test(NAME plant_timing_${scenario} COMMAND r14-plant-timing ${scenario})
+    set_tests_properties(plant_timing_${scenario} PROPERTIES TIMEOUT 300 LABELS timing_hunt)
+endforeach()
+# Poll mode of the engine (COM:ENGMODE 1): the body is run by the poll loop instead of the
+# interrupt, with the frame shifted by the entry figure. Besides the count they check the
+# frame statistics (late_min, ref_early, write_unsure) and the deadman counter.
+#   label timing_poll   these only:  ctest -C Release -L timing_poll
+foreach(scenario poll_one_sine poll_six_sine poll_one_square poll_six_square
+        poll_six_sine_bursts poll_six_square_bursts poll_one_sine_step200_bursts
+        poll_entry_low)
+    add_test(NAME plant_timing_${scenario} COMMAND r14-plant-timing ${scenario})
+    set_tests_properties(plant_timing_${scenario} PROPERTIES TIMEOUT 300 LABELS "timing_hunt;timing_poll")
+endforeach()
+foreach(scenario repro_one_step repro_six_step repro_six_sine repro_six_sine_early
+        repro_one_sine_step200)
+    add_test(NAME plant_timing_${scenario} COMMAND r14-plant-timing ${scenario})
+    set_tests_properties(plant_timing_${scenario} PROPERTIES TIMEOUT 300 LABELS "timing_hunt;timing_repro")
+endforeach()
+
+# The targets above run the engine defaults (COM_CONFIG rev 9): phase frame from the hardware
+# timer count (SMSE_LOCK_SRC 1; the model's count becomes 0 where the board's does relative
+# to the frame, one pass of the reading loop is 16 model cycles) and the gate latched at TEP.
+# The same scenarios with the settings of rev 7/8: frame from the interrupt entries and the
+# gate latched at TEZ (COM:ENGCAL / COM:LATCHCAL can still select them at run time).
+add_executable(r14-plant-timing-tez plant/plant_timing.cpp plant/plant_model.cpp)
+target_include_directories(r14-plant-timing-tez PRIVATE plant/sdk ../include)
+target_compile_definitions(r14-plant-timing-tez PRIVATE R14_AXIS0_COMMISSION=1 SMSE_FRESH_GAP_CYC=400
+    SMSE_LOCK_SRC=0 SMSE_TV_OFFSET_CYC=0 SMSE_FORCE_UPMETHOD=1 SMSE_TEP_BOUNDARY_CYC=955 SMSE_BAND_BEFORE_CYC=192)
+target_link_libraries(r14-plant-timing-tez PRIVATE stewart_math)
+foreach(scenario ideal_six_sine one_sine six_sine six_square six_sine_bursts six_square_bursts
+        one_sine_step200_bursts repro_six_step repro_six_sine repro_one_sine_step200)
+    add_test(NAME plant_timing_tez_${scenario} COMMAND r14-plant-timing-tez ${scenario})
+    set_tests_properties(plant_timing_tez_${scenario} PROPERTIES TIMEOUT 300 LABELS timing_hunt)
+endforeach()
+
+# Verify configured absence is explicit and never changes R14 hardware/lock reporting.
+foreach(fixture full absent)
+    add_executable(fixture-${fixture} test_fixture_config.cpp)
+    target_include_directories(fixture-${fixture} PRIVATE ../include)
+    target_compile_definitions(fixture-${fixture} PRIVATE R14_BOARD_IO=1)
+    if(fixture STREQUAL "absent")
+        target_compile_definitions(fixture-${fixture} PRIVATE FIXTURE_HALL_MASK=0 FIXTURE_ESTOP_PRESENT=0)
+    endif()
+    add_test(NAME fixture_${fixture} COMMAND fixture-${fixture})
+endforeach()
+
+add_executable(r14-commission-model test_r14_commission_model.cpp)
+target_include_directories(r14-commission-model PRIVATE ../include)
+add_test(NAME commission_axis0_model COMMAND r14-commission-model)
+
+add_executable(r14-pose-stage test_r14_pose_stage.cpp)
+target_include_directories(r14-pose-stage PRIVATE ../include)
+target_link_libraries(r14-pose-stage PRIVATE stewart_math)
+add_test(NAME commission_pose_stage COMMAND r14-pose-stage)
+
+# Cue stage of the commissioning profile (rev 11): telemetry frames through the cue engine of
+# stewart-core to pose packets. Unit tests, and the PC replay the host tool calls before motion.
+add_executable(r14-cue-stage test_r14_cue_stage.cpp)
+target_include_directories(r14-cue-stage PRIVATE ../include)
+target_compile_definitions(r14-cue-stage PRIVATE R14_LAP_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../profiles/mini/laps123_moderate.m6p")
+target_link_libraries(r14-cue-stage PRIVATE stewart_math)
+add_test(NAME commission_cue_stage COMMAND r14-cue-stage)
+
+# Graceful engagement, stage layer: one named case per scenario matrix row (start, stop and loss,
+# return and rejoin) on r14::PoseStage alone. Prints one SCENARIO line per case.
+add_executable(r14-engage-stage test_r14_engage_scenarios_stage.cpp)
+target_include_directories(r14-engage-stage PRIVATE ../include)
+target_link_libraries(r14-engage-stage PRIVATE stewart_math)
+add_test(NAME engage_scenarios_stage COMMAND r14-engage-stage)
+
+# Graceful engagement, model layer: one named case per scenario matrix row on the production
+# CommissionModel and PoseStage through a test copy of the glue's calls. One SCENARIO line per row.
+add_executable(r14-engage-model test_r14_engage_scenarios_model.cpp)
+target_include_directories(r14-engage-model PRIVATE ../include)
+target_link_libraries(r14-engage-model PRIVATE stewart_math)
+add_test(NAME engage_scenarios_model COMMAND r14-engage-model)
+
+# Graceful engagement, plant layer: every scenario matrix row through the unchanged
+# main/R14Commission.cpp, the real step engine and the plant model. One SCENARIO line per row.
+add_test(NAME engage_scenarios_plant_matrix COMMAND r14-plant-commission matrix)
+set_tests_properties(engage_scenarios_plant_matrix PROPERTIES TIMEOUT 900)
+
+# Graceful engagement, host layer: the host tools' link, park, re-arm and report code on a
+# byte-buffer wire (no serial module, no port), and source contracts of the stop entries.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME engage_scenarios_host_contract
+        COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_host_stop_contract
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(engage_scenarios_host_contract PROPERTIES TIMEOUT 300)
+endif()

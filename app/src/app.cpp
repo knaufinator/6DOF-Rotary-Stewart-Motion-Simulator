@@ -2,12 +2,17 @@
 #include "automation.h"
 #include "serial_port.h"
 #include "dev_log.h"
+#include "test_sequence_driver.h"
+#include "test_sequence_app.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cmath>
 #include <ctime>
 #include <chrono>
 #include "cJSON.h"
+
+// Pending Test Sequences recovery per real port (next to stewart_settings.json).
+static const char* TESTSEQ_STATE_FILE = "stewart_testseq_state.txt";
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -103,6 +108,12 @@ App::App()
     memset(input_history_time, 0, sizeof(input_history_time));
     memset(input_spectrum, 0, sizeof(input_spectrum));
 
+    testseq_driver = std::make_shared<tseq::Driver>();
+    // A recovery or home confirmation pending on a real port outlives the app: read back
+    // here (which reserves that port against the HIL auto-connect below) and stored on
+    // every change. Nothing is read or written in documentation mode (sim only).
+    if (!IsDocumentationMode()) testseq_driver->setStateFile(TESTSEQ_STATE_FILE);
+
     // Start background HIL TX thread
     hil_tx_stop.store(false);
     if (!IsDocumentationMode()) hil_tx_thread = std::thread(&App::hilTxLoop, this);
@@ -120,6 +131,10 @@ App::App()
 }
 
 App::~App() {
+    if (testseq_driver) {            // hard stop, then close (no-op when already closed)
+        if (testseq_driver->connected()) testseq_driver->emergencyStop("APP_SHUTDOWN");
+        testseq_driver->disconnect();
+    }
     plugin_mgr.deactivateActive();
     plugin_mgr.unloadAll();
     hil_tx_stop.store(true);
@@ -272,6 +287,8 @@ static void saveEntityToJSON(cJSON* ej, const Entity& e) {
         cJSON_AddNumberToObject(hil, "baud", e.hil_baud);
         cJSON_AddNumberToObject(hil, "tx_hz", e.hil_tx_hz);
         cJSON_AddNumberToObject(hil, "tick_rate_us", e.hil_tick_rate_us);
+        cJSON_AddBoolToObject(hil, "block_missing_hall", e.hil_block_missing_hall);
+        cJSON_AddBoolToObject(hil, "block_missing_estop", e.hil_block_missing_estop);
         cJSON_AddBoolToObject(hil, "auto_connect", e.hil_auto_connect);
         // Network bridge transport
         cJSON_AddBoolToObject(hil, "network", e.hil_network);
@@ -422,6 +439,8 @@ static void loadEntityFromJSON(Entity& e, cJSON* ej) {
             int v = val->valueint;
             if (v >= 4 && v <= 100) e.hil_tick_rate_us = v;
         }
+        if ((val = cJSON_GetObjectItem(hil, "block_missing_hall")) && cJSON_IsBool(val)) e.hil_block_missing_hall = cJSON_IsTrue(val);
+        if ((val = cJSON_GetObjectItem(hil, "block_missing_estop")) && cJSON_IsBool(val)) e.hil_block_missing_estop = cJSON_IsTrue(val);
         if ((val = cJSON_GetObjectItem(hil, "auto_connect"))) e.hil_auto_connect = cJSON_IsTrue(val);
         if ((val = cJSON_GetObjectItem(hil, "network"))) e.hil_network = cJSON_IsTrue(val);
         if ((val = cJSON_GetObjectItem(hil, "host")) && cJSON_IsString(val)) snprintf(e.hil_host, sizeof(e.hil_host), "%s", val->valuestring);
@@ -1897,16 +1916,32 @@ skip_input_processing:
                 && frame_time - e.hil_last_reconnect >= 3.0) {
                 e.hil_last_reconnect = frame_time;
 
-                // If no port configured, try to auto-detect first available
+                // The real port the Test Sequences link holds, or keeps reserved after
+                // its link closed (recovery or home confirmation pending, or a connect
+                // that is being retried). Empty: none.
+                const std::string testseq_port = testseq_driver ? testseq_driver->reservedPort() : std::string();
+
+                // If no port configured, try to auto-detect first available. Not while
+                // Test Sequences has the board: any other port on the PC is not this
+                // entity's board, and a port picked now would be kept as hil_port.
+                // Nothing is picked or stored; asked again at the next retry.
                 if (e.hil_port[0] == '\0') {
-                    auto ports = SerialPort::enumerate();
-                    if (!ports.empty()) {
-                        snprintf(e.hil_port, sizeof(e.hil_port), "%s", ports[0].port.c_str());
+                    std::vector<std::string> names;
+                    if (testseq_port.empty())
+                        for (const auto& p : SerialPort::enumerate()) names.push_back(p.port);
+                    const std::string pick = tseq::hilAutoDetectPort(names, testseq_port);
+                    if (!pick.empty()) {
+                        snprintf(e.hil_port, sizeof(e.hil_port), "%s", pick.c_str());
                         log(e.id, "hil", "Auto-detected port: %s", e.hil_port);
                     }
                 }
 
-                if (e.hil_port[0] != '\0') {
+                // Test Sequences owns its port while its link is open and while it
+                // keeps the port reserved: no second open, no handshake traffic on
+                // it. Retried every 3 s.
+                const bool held_by_testseq = e.hil_port[0] != '\0'
+                                             && !tseq::hilAutoConnectAllowed(e.hil_port, testseq_port);
+                if (e.hil_port[0] != '\0' && !held_by_testseq) {
                     auto sp = std::make_shared<SerialPort>();
                     DEV_LOG("hil", "Opening serial port %s at %d baud", e.hil_port, e.hil_baud);
                     if (sp->open(e.hil_port, e.hil_baud)) {

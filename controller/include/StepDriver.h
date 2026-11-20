@@ -353,11 +353,12 @@ static inline void StepDriver_report() {
 // ════════════════════════════════════════════════════════════════════
 //  SharedMcpwmStepEngine backend
 //  1 MCPWM timer (group 0) → 3 operators → 6 comparator/generator chains.
-//  Both STEP edges come from the hardware generator (fixed comparators); a direct
-//  level-3 TEP ISR (250 kHz) gates each generator's next period through its software
-//  force and keeps the count exact (latch accounting). Verified on the R13 bench
-//  2026-10-20 against a PCNT counter on the STEP pad.
-//  DIR/STEP sync: dirPending 2-tick guard ≥ 8µs setup (meets AASD-15A ≥2µs).
+//  Both STEP edges come from the hardware generator (fixed comparators); a level-3 TEP
+//  ISR (250 kHz) gates each generator's next period through its software force and
+//  books the pulses from the latch events between its gate writes (latch accounting,
+//  see SharedMcpwmStepEngine.h; reworked 2026-11-18 after the R14 count disagreement).
+//  DIR/STEP sync: DIR moves after 2 quiet latch events, first step 2 later, ≥ 13µs setup
+//  (meets AASD-15A ≥2µs).
 //  Max 250 kHz/motor. One ISR per tick (not per pulse-edge).
 // ════════════════════════════════════════════════════════════════════
 

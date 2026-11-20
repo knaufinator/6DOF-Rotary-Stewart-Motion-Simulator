@@ -161,6 +161,9 @@ void containment(const std::string& name) {
     // Fault-containment injection only: put the actual backend in a state that
     // production R14 boot cannot enter. Never a production arm/unlock path.
     containment_override=true;require(engine.start(),"containment timer start failed");
+    // The engine releases steps only once its phase frame is locked (about 4 ms after a start).
+    for(int i=0;i<500 && !engine.frameLocked();++i)plant::run_us(20);
+    require(engine.frameLocked(),"phase frame did not lock");
     for(int i=0;i<6;++i)require(engine.setTarget(i,5000),"preloaded target failed");
     plant::run_us(40);require(edges()>0,"containment injection did not emit edges");
     std::array<int64_t,6> before{};for(int i=0;i<6;++i)before[i]=plant::axes[i].physical;

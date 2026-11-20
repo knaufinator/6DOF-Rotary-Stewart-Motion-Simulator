@@ -145,6 +145,8 @@ target_link_libraries(r14-plant-commission PRIVATE stewart_math)
 if(MSVC)
     target_compile_options(r14-plant-commission PRIVATE /FI${CMAKE_CURRENT_SOURCE_DIR}/integration/sdk/compat.h)
 endif()
+# Rev 11 build 4: probe_hold (COM:PRB ENTER only in phase OFF, every other request refused
+# under the hold, EXIT only with the probe idle).
 # Rev 11 build 3: rate_max_* (COM:RATEMAX and its store), status_snapshot (COM:STATUS is the
 # sample of one critical section), pad_peak (COM:PERR?, fault threshold unchanged).
 # Review fixes: rate_max_boot (tune bound at boot), rate_max_held (no save at a held stop or in
@@ -153,7 +155,7 @@ endif()
 foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_pose
         held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop
         rate_max_setting rate_max_default status_snapshot pad_peak
-        rate_max_boot rate_max_held peak_edges status_whole)
+        rate_max_boot rate_max_held peak_edges status_whole probe_hold)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -243,6 +245,12 @@ target_include_directories(r14-rate-limit PRIVATE ../include)
 target_link_libraries(r14-rate-limit PRIVATE stewart_math)
 add_test(NAME commission_rate_limit COMMAND r14-rate-limit)
 
+# Stage-1 probes of the 500 kpps plan (COM:PRB): block renderer against a sample model, the
+# descriptor chain against a model of the DMA, width histogram, grammar and refusals.
+add_executable(r14-probe test_r14_probe.cpp)
+target_include_directories(r14-probe PRIVATE ../include)
+add_test(NAME commission_probe COMMAND r14-probe)
+
 # Cue stage of the commissioning profile (rev 11): telemetry frames through the cue engine of
 # stewart-core to pose packets. Unit tests, and the PC replay the host tool calls before motion.
 add_executable(r14-cue-stage test_r14_cue_stage.cpp)
@@ -279,6 +287,14 @@ set_tests_properties(engage_scenarios_plant_matrix PROPERTIES TIMEOUT 900)
 # byte-buffer wire (no serial module, no port), and source contracts of the stop entries.
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+    # Rev 11 build 4, host layer: tools/r14_probe.py on a fake port (no serial module, no
+    # port): order of the sequences, clean-up on failure and timeout, the result file, and
+    # every command it can send through the firmware's own parser (r14-probe --parse).
+    add_test(NAME commission_probe_host
+        COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_probe_host
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(commission_probe_host PROPERTIES TIMEOUT 300
+        ENVIRONMENT "R14_PROBE_PARSER=$<TARGET_FILE:r14-probe>")
     add_test(NAME engage_scenarios_host_contract
         COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_host_stop_contract
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

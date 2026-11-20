@@ -16,6 +16,7 @@
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
 #include "R14RateLimit.h"
+#include "R14Probe.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "debug_uart.h"
@@ -41,6 +42,9 @@ struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1
     uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; };
 std::atomic<const R14CommissionOps*> ops{nullptr};
 std::atomic<bool> abort_requested{false}, ready{false};
+// COM:PRB ENTER granted (phase OFF, engine stopped): the stage-1 probes may run and every
+// other request is refused until COM:PRB EXIT. Off at boot; nothing else sets it.
+std::atomic<bool> probe_hold{false};
 QueueHandle_t requests=nullptr;
 pcnt_unit_handle_t counter=nullptr;
 Model model;
@@ -490,7 +494,18 @@ void r14_commission_tick() {
     Request r;
     if(xQueueReceive(requests,&r,0)==pdTRUE) {
         bool accepted=false;
-        if(r.kind==1) {
+        if(r.kind==14) {
+            // COM:PRB ENTER: only disarmed with nothing in flight (phase OFF). Gate closed,
+            // engine stopped; it stays so, because no other request is taken under the hold.
+            accepted=!probe_hold.load() && model.phase==Model::OFF && !model.active();
+            if(accepted){halt();probe_hold.store(true);}
+        } else if(r.kind==15) {
+            // COM:PRB EXIT: only with the stream closed and no test running.
+            accepted=probe_hold.load() && r14_probe_idle();
+            if(accepted)probe_hold.store(false);
+        } else if(probe_hold.load()) {
+            // Refused: the probes own the board until COM:PRB EXIT.
+        } else if(r.kind==1) {
             in=inputs(board,now,r.mask);
             if(model.reference(r.token,now,in,r.mask)) {
                 // Engine stopped: zero axis 0 and the masked axes, then bound every axis.
@@ -660,7 +675,8 @@ void r14_commission_tick() {
 bool r14_commission_command(const char* command,int source) {
     const bool mca=!std::strncmp(command,"MCA",3);
     if(std::strncmp(command,"COM:",4) && !mca)return false;
-    if(!std::strcmp(command,"COM:STOP")) {r14_commission_abort();serial_printf("COM:STOP requested; pulse inhibit asserted\r\n");return true;}
+    // A running probe test ends as well (its pads go low; the hold stands until COM:PRB EXIT).
+    if(!std::strcmp(command,"COM:STOP")) {r14_commission_abort();r14_probe_abort();serial_printf("COM:STOP requested; pulse inhibit asserted\r\n");return true;}
     if(source!=COBS_SRC_SERIAL){serial_printf("COM:ERR USB console only\r\n");return true;}
     if(!std::strcmp(command,"COM:STATUS")) {
         portENTER_CRITICAL(&track_lock);const PosePub s=pose_pub;portEXIT_CRITICAL(&track_lock);
@@ -718,6 +734,17 @@ bool r14_commission_command(const char* command,int source) {
         return true;
     }
     if(!ready.load()){serial_printf("COM:ERR commissioning engine not ready\r\n");return true;}
+    if(!std::strncmp(command,"COM:PRB",7) && (!command[7] || command[7]==' ' || command[7]=='?')) {
+        // Stage-1 probes (R14Probe.h). ENTER and EXIT are requests of the poll task, answered
+        // COM:ACCEPT / COM:REJECT kind=14 / 15; everything else goes to the probe, which
+        // refuses without the hold.
+        Request c;
+        if(!std::strcmp(command+7," ENTER"))c.kind=14;
+        else if(!std::strcmp(command+7," EXIT"))c.kind=15;
+        else {r14_probe_command(command+7,probe_hold.load());return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
     if(!std::strncmp(command,"COM:RATEMAX ",12)) {
         // COM:RATEMAX <pps>        working maximum of the pose rate, kRateMin .. kRateCeiling
         // COM:RATEMAX SAVE [slot]  the working maximum to the settings store: no slot or 0 is

@@ -28,6 +28,8 @@
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
 #include "R14RateLimit.h"
+#include "R14Probe.h"
+#include "R14ProbeModel.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
@@ -1031,7 +1033,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==3,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==4,"build query");
     // Armed: a run is active, nothing of it changes.
     require(phase()==Model::ARMED,"not armed");
     require(rejected("COM:RATEMAX 100000",13),"working maximum changed while armed");
@@ -1152,6 +1154,66 @@ void rate_max_default() {
     expect_err(tune_at(r14::PoseTune::kRateCeiling+1));   // above the hard limit: not a tune at all
     require(request(tune_at(kRate),7),"tune rejected");
     at_home(true);
+}
+// Rev 11 build 4: the hold of the stage-1 probes (COM:PRB). The probe itself (main/R14Probe.cpp)
+// is hardware; what stands here in its place answers with the same grammar and refusals
+// (R14ProbeModel.h) and has the two states the commissioning side asks about.
+bool probe_open=false,probe_busy=false;int probe_aborts=0,probe_starts=0;bool probe_hold_seen=false;
+// ENTER only in phase OFF; under the hold every other request is refused and nothing moves;
+// EXIT only with the probe idle; afterwards everything is as before.
+void probe_hold() {
+    store.clear();
+    bring_up();
+    // Without the hold: the read-only queries answer, everything else is refused.
+    require(query("COM:PRB?","PRB:hold=")["hold"]=="0","hold at boot");
+    expect_err("COM:PRB STREAM OPEN");expect_err("COM:PRB GATE 1 2 1 100 4 0 20 1");expect_err("COM:PRB STREAM PANIC REBOOT");
+    expect_err("COM:PRB STREAM PANIC");expect_err("COM:PRB BOGUS");expect_err("COM:PRBX");
+    require(probe_starts==0,"a test started without the hold");
+    // Armed: no hold.
+    require(phase()==Model::ARMED,"not armed");
+    require(rejected("COM:PRB ENTER",14),"hold granted while armed");
+    require(rejected("COM:PRB EXIT",15),"exit taken with no hold");
+    require(request("COM:DISARM "+ids(),6),"disarm rejected");
+    require(phase()==Model::OFF,"not off");
+    const int aborts=probe_aborts;
+    // Phase OFF: granted. Gate closed, engine stopped.
+    uint64_t before=0;for(int i=0;i<6;++i)before+=watch.total[i];
+    require(request("COM:PRB ENTER",14),"hold refused in phase OFF");
+    require(!engine.isRunning() && !board.pulse && board.pin47==1,"engine or gate on under the hold");
+    require(rejected("COM:PRB ENTER",14),"hold granted twice");
+    command("COM:PRB STREAM OPEN 0 1000");
+    require(lines.back()=="PRB:START test=7" && probe_hold_seen && probe_starts==1,"probe test not started under the hold");
+    // Every other request is refused; the phase stands.
+    require(rejected("COM:REF "+std::to_string(kToken),1) && rejected("COM:ARM "+std::to_string(kToken),2) &&
+            rejected("COM:REARM "+std::to_string(kToken),10) && rejected("COM:RATEMAX 100000",13) &&
+            rejected(tune_at(kRate),7),"a request taken under the hold");
+    require(phase()==Model::OFF && num(rate_max(),"cur")==r14::PoseTune::kRateCeiling,"the hold changed the state");
+    // EXIT only with the probe idle.
+    probe_open=true;
+    require(rejected("COM:PRB EXIT",15),"exit with the stream open");
+    probe_open=false;probe_busy=true;
+    require(rejected("COM:PRB EXIT",15),"exit with a test running");
+    command("COM:STOP");run_ms(20);
+    require(probe_aborts==aborts+1,"COM:STOP did not reach the probe under the hold");
+    require(rejected("COM:PRB EXIT",15),"COM:STOP gave the hold back");
+    probe_busy=false;
+    require(request("COM:PRB EXIT",15),"exit refused with the probe idle");
+    require(query("COM:PRB?","PRB:hold=")["hold"]=="0","hold left on");
+    expect_err("COM:PRB STREAM OPEN");
+    // As before: nothing moved, and the board arms again.
+    uint64_t after=0;for(int i=0;i<6;++i)after+=watch.total[i];
+    require(after==before,"STEP edges under the hold");
+    require(request("COM:RATEMAX 100000",13) && num(rate_max(),"cur")==100000,"request refused after the hold");
+    require(request("COM:RATEMAX "+std::to_string(r14::PoseTune::kRateCeiling),13),"working maximum");
+    at_home(true);
+    arm();
+    // Tracking, and at a held stop: no hold.
+    stream_sine(10);wait_run(1500,nullptr,true);
+    require(rejected("COM:PRB ENTER",14),"hold granted while tracking");
+    stream_sine(5);
+    command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD && rejected("COM:PRB ENTER",14),"hold granted at a held stop");
+    require(probe_starts==1,"a test started without the hold");
 }
 // COM:STATUS is one sample: pos, target and pad are what the poll task read of axis 0 inside
 // one critical section, sample_us the time of those reads.
@@ -4221,6 +4283,20 @@ void serial_printf(const char* format,...) {
     sent(std::string(line,size_t(n)));
 }
 void serial_println(const char* text){sent(text);}
+}
+// The probe as the commissioning side sees it.
+void r14_probe_command(const char* text,bool hold) {
+    r14probe::Command c;
+    if(!r14probe::parse(text,c) || c.verb==r14probe::V_ENTER || c.verb==r14probe::V_EXIT){sent("COM:ERR invalid command or bounds");return;}
+    const r14probe::Refusal r=r14probe::admit(c.verb,hold,probe_open,probe_busy);
+    if(r!=r14probe::R_OK){sent(std::string("COM:ERR probe: ")+r14probe::refusal_text(r));return;}
+    if(c.verb==r14probe::V_STATUS){sent(std::string("PRB:hold=")+(hold?"1":"0")+" open="+(probe_open?"1":"0")+" busy="+(probe_busy?"1":"0"));return;}
+    probe_hold_seen=hold;++probe_starts;
+    sent("PRB:START test="+std::to_string(int(c.verb)));
+}
+bool r14_probe_idle(){return !probe_open && !probe_busy;}
+void r14_probe_abort(){++probe_aborts;}
+extern "C" {
 void cobs_send(uint8_t channel,const uint8_t* payload,int length) {
     plant::require(channel==COBS_CH_RESP && length>0 && length<=511,"reply frame");
     sent(std::string(reinterpret_cast<const char*>(payload),size_t(length)));
@@ -4329,6 +4405,7 @@ int main(int argc,char** argv) {
         else if(name=="rate_max_held")rate_max_held();
         else if(name=="peak_edges")peak_edges();
         else if(name=="status_whole")status_whole();
+        else if(name=="probe_hold")probe_hold();
         else {std::fprintf(stderr,"unknown scenario\n");return 2;}
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
         uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];

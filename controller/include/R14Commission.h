@@ -50,7 +50,7 @@ struct R14CommissionOps {
     bool (*setting_set)(const char* key,int32_t value);
 };
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
-constexpr int kR14CommissionBuild=3;
+constexpr int kR14CommissionBuild=4;
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 bool r14_commission_command(const char*,int);

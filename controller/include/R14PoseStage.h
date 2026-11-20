@@ -4,6 +4,9 @@
 #include <cstring>
 #include "MotionCueing.h"
 namespace r14 {
+// Finite by the bit pattern: the firmware is compiled with -ffast-math, under which the compiler
+// may take std::isfinite to be always true and remove the check. Integer tests are kept.
+inline bool pose_finite(float v){uint32_t u;std::memcpy(&u,&v,sizeof(u));return (u&0x7f800000u)!=0x7f800000u;}
 // IK test mode: host pose -> stewart-core input low-pass -> per-time slew -> engagement gain ->
 // lead -> IK about the home pose -> count targets. The caller drives only the referenced axis
 // mask; every other axis is computed and reported, never stepped. Pure logic, shared with the
@@ -121,7 +124,7 @@ public:
         for(int i=0;i<6;++i) {
             const float x=!tune.interp || t>=in.dur?in.in[i]:t<=0?in.from[i]:
                  in.from[i]+(in.in[i]-in.from[i])*(float(t)/float(in.dur));
-            if(std::isfinite(x))u[i]=x;
+            if(pose_finite(x))u[i]=x;
         }
         // Stream bookkeeping. A run is packets no more than gap_ms apart with no jump between them.
         const int64_t gap=int64_t(tune.gap_ms)*1000;
@@ -137,7 +140,7 @@ public:
             // A packet with a value that is not finite is refused in every state: it breaks the
             // run as a jump does, starts no run and is never the comparison for the next packet.
             bool bad=false;
-            for(int i=0;i<6;++i)if(!std::isfinite(in.in[i]) || !std::isfinite(in.from[i]))bad=true;
+            for(int i=0;i<6;++i)if(!pose_finite(in.in[i]) || !pose_finite(in.from[i]))bad=true;
             seen_seq=in.seq;
             if(bad){jump=true;run=0;}
             else {

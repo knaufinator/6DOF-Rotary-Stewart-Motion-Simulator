@@ -26,6 +26,7 @@
 #include "R14Commission.h"
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
+#include "R14CueStage.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
@@ -207,7 +208,8 @@ std::string reason(){return status()["reason"];}
 // A queued request: true accepted, false rejected. Accepted poses are not echoed.
 bool request(const std::string& text,int kind) {
     const size_t mark=lines.size();command(text);run_ms(10);
-    const std::string yes="COM:ACCEPT kind="+std::to_string(kind)+" ",no="COM:REJECT kind="+std::to_string(kind)+" ";
+    const int k=kind==8 && text.rfind("COM:RAW",0)==0?11:kind;   // a raw-mode row asks about its frames as poses
+    const std::string yes="COM:ACCEPT kind="+std::to_string(k)+" ",no="COM:REJECT kind="+std::to_string(k)+" ";
     for(size_t i=mark;i<lines.size();++i) {
         if(lines[i].rfind(yes,0)==0)return true;
         if(lines[i].rfind(no,0)==0)return false;
@@ -234,7 +236,45 @@ void wait_phase(int want,uint64_t timeout_ms,bool lease=true) {
     }
     throw std::runtime_error("phase "+std::to_string(want)+" not reached, at "+std::to_string(phase())+" "+reason());
 }
+// Raw mode (rev 11 rows): every pose a case sends goes out as the COM:RAW frame that the cue
+// stage maps to that pose with the preset off at gain 1 (then the cue output depends on the
+// frame alone), so a row of the pose matrix runs unchanged through the cue path. A frame is in
+// milli-percent, so the pose the firmware gets is the frame mapped back, not the pose asked
+// for: ik_of() gives the counts of that pose, with the firmware's own cue code.
+bool raw_mode=false;
+uint32_t raw_n=0;                       // frame index of the stream, from 1
+std::string raw_preset="off",raw_cue="COM:CUE 1000 100000 0 50";   // sent by begin(); "" = not sent
+void geom();
+r14::CueTune raw_tune(){r14::CueTune t;t.preset=0;t.gain=1.0f;t.lim_pct=100.0f;t.in_lp_hz=0;t.hz=50;return t;}
+void raw_scales(float scale[6]){geom();AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geometry,0.90f);for(int i=0;i<6;++i)scale[i]=sc.scale[i];}
+// The pose of one frame as the firmware computes it (first frame of an arm).
+void raw_pose(const long s[6],float pose[6]) {
+    float scale[6],pct[6];raw_scales(scale);
+    r14::CueStage c;c.start(raw_tune(),scale,100);
+    for(int i=0;i<6;++i)pct[i]=float(int32_t(s[i]))*1e-3f;
+    require(c.feed(1,pct,0,pose),"cue output of a frame not finite");
+}
+// The frame nearest to a pose: the map is measured on the cue stage, one axis at a time.
+void raw_frame(const float pose[6],long s[6]) {
+    static bool done=false;static float per[6];static int from[6];
+    if(!done) {
+        for(int i=0;i<6;++i) {
+            long f[6]={0,0,0,0,0,0};float out[6];f[i]=10000;raw_pose(f,out);
+            int j=0;for(int k=1;k<6;++k)if(std::fabs(out[k])>std::fabs(out[j]))j=k;
+            per[j]=out[j]/10000.0f;from[j]=i;
+        }
+        done=true;
+    }
+    for(int j=0;j<6;++j)s[from[j]]=lroundf(pose[j]/per[j]);
+}
+std::string raw_text(uint32_t token,uint32_t id,int interval,uint32_t n,const long s[6]) {
+    char text[200];
+    std::snprintf(text,sizeof(text),"COM:RAW %lu %lu %d %lu %ld %ld %ld %ld %ld %ld",(unsigned long)token,(unsigned long)id,interval,
+        (unsigned long)n,s[0],s[1],s[2],s[3],s[4],s[5]);
+    return text;
+}
 std::string pose_text(const float pose[6]) {
+    if(raw_mode){long s[6];raw_frame(pose,s);return raw_text(kToken,arm_id,20,++raw_n,s);}
     char text[160];
     std::snprintf(text,sizeof(text),"COM:POSE %s 20 %ld %ld %ld %ld %ld %ld",ids().c_str(),
         lroundf(pose[0]*1000),lroundf(pose[1]*1000),lroundf(pose[2]*1000),
@@ -244,7 +284,7 @@ std::string pose_text(const float pose[6]) {
 // One 20 ms host packet; false when the firmware rejected it.
 bool send_pose(const float pose[6]) {
     const size_t mark=lines.size();command(pose_text(pose));run_ms(20);
-    for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("COM:REJECT kind=8",0)==0)return false;
+    for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind(raw_mode?"COM:REJECT kind=11":"COM:REJECT kind=8",0)==0)return false;
     return true;
 }
 double wave_t=0;
@@ -780,7 +820,11 @@ void geom() {
     initDefaultStewartConfig(&geometry);geometry.virtual_gear=2.0f;computeStepsPerDegree(&geometry);
     const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&geometry,home_angles);
 }
-Row ik_of(const Pose& p){geom();Row c;require(ik(p.data(),c.data())==0,"pose at a servo limit");return c;}
+Row ik_of(const Pose& p) {
+    geom();Row c;Pose q=p;
+    if(raw_mode){long s[6];raw_frame(p.data(),s);raw_pose(s,q.data());}
+    require(ik(q.data(),c.data())==0,"pose at a servo limit");return c;
+}
 int32_t peak(const Row& c){int32_t m=0;for(int32_t v:c)m=std::max(m,std::abs(v));return m;}
 int32_t apart(const Row& a,const Row& b){int32_t m=0;for(int i=0;i<6;++i)m=std::max(m,std::abs(a[i]-b[i]));return m;}
 Row booked(){Row c;for(int i=0;i<6;++i)c[i]=engine.getPosition(i);return c;}
@@ -824,6 +868,13 @@ void begin(const Setup& s=Setup{}) {
     watch=Watch{};watch_reset();
     run_ms(20);
     cfg=s;tune_to(s);
+    if(raw_mode) {
+        raw_n=0;
+        if(!raw_cue.empty()) {
+            require(request("MCA:preset:"+raw_preset,12),"cue preset rejected");
+            require(request(raw_cue,12),"cue settings rejected");
+        }
+    }
     require(request("COM:REF "+std::to_string(kToken)+" "+std::to_string(s.mask),1),"reference rejected: "+reason());
     rec_on=true;run_ms(5);
     if(s.armed)arm();
@@ -864,7 +915,8 @@ void end_unverified() {
 // A queued request the firmware must reject (COM:REJECT of that kind).
 bool rejected(const std::string& text,int kind) {
     const size_t before=lines.size();command(text);run_ms(10);
-    const std::string no="COM:REJECT kind="+std::to_string(kind)+" ";
+    const int k=kind==8 && text.rfind("COM:RAW",0)==0?11:kind;
+    const std::string no="COM:REJECT kind="+std::to_string(k)+" ";
     for(size_t i=before;i<lines.size();++i)if(lines[i].rfind(no,0)==0)return true;
     return false;
 }
@@ -1120,9 +1172,14 @@ void estop_out(){board.estop=false;}
 Row pins(){Row c;for(int i=0;i<6;++i)c[i]=int32_t(plant::axes[i].pin_steps);return c;}
 const Row kZero={0,0,0,0,0,0};
 int count_lines(const char* prefix){int n=0;for(const auto& l:lines)if(l.rfind(prefix,0)==0)++n;return n;}
-bool line_since(size_t from,const char* prefix){for(size_t i=from;i<lines.size();++i)if(lines[i].rfind(prefix,0)==0)return true;return false;}
+bool line_since(size_t from,const char* prefix) {
+    const std::string want=raw_mode && !std::strcmp(prefix,"COM:REJECT kind=8")?"COM:REJECT kind=11":prefix;
+    for(size_t i=from;i<lines.size();++i)if(lines[i].rfind(want,0)==0)return true;
+    return false;
+}
 std::string pose_as(uint32_t token,uint32_t id,const Pose& p,int interval=20) {
     char text[160];
+    if(raw_mode){long s[6];raw_frame(p.data(),s);return raw_text(token,id,interval,++raw_n,s);}
     std::snprintf(text,sizeof(text),"COM:POSE %lu %lu %d %ld %ld %ld %ld %ld %ld",(unsigned long)token,(unsigned long)id,interval,
         lroundf(p[0]*1000),lroundf(p[1]*1000),lroundf(p[2]*1000),lroundf(p[3]*1000000),lroundf(p[4]*1000000),lroundf(p[5]*1000000));
     return text;
@@ -3445,6 +3502,8 @@ void xret_def_gap(){return_run(kDefaults,kSkew,kTilt,200);}
 void xret_def_late(){return_run(kDefaults,kSkew,kTilt,2900);}
 void xret_def_sine(){return_run(kDefaults,kUp,kSkew,1500,true);}
 
+#include "plant_cue_rows.inc"
+
 const RowName kRows[]={
     {"start-02","preroll_home_pose_then_profile"},
     {"start-03","far_first_pose_held"},
@@ -3518,6 +3577,7 @@ const RowName kRows[]={
     {"stop-and-loss-x27","finite_move_faults_by_name"},
     {"return-and-rejoin-x20","partial_mask_return"},
     {"return-and-rejoin-x21","return_at_shipped_timing"},
+    R14_CUE_ROWS
 };
 const std::vector<Case>& all_cases() {
     static std::vector<Case> cases={
@@ -3713,6 +3773,7 @@ const std::vector<Case>& all_cases() {
         {"return-and-rejoin-37","after_off",rr37_after_off},
         {"return-and-rejoin-38","three",rr38_three},
         {"return-and-rejoin-39","slow",rr39_slow},
+        R14_CUE_CASES
     };
     return cases;
 }

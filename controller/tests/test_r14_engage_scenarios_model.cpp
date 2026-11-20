@@ -20,6 +20,8 @@
 // One line per case: SCENARIO <row id> <name> PASS|FAIL max_step=<counts/ms> ...
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
+#include "R14CueStage.h"
+#include "AxisScaling.h"
 #include "InverseKinematics.h"
 #include <algorithm>
 #include <array>
@@ -52,11 +54,38 @@ static const char* phase_name(int p){
  return p>=0 && p<10?n[p]:"?";}
 // Poses. P20 is the 20 mm heave of the bench runs; the others differ from it on every axis so
 // a return that snapped to the host's latest coordinate would show on all six arms.
-static const float P20[6]={0,0,20,0,0,0};
-static const float Q12[6]={3,-2,12,0.010f,-0.008f,0.012f};
-static const float P5[6]={0,0,5,0,0,0};
-static const float Q3[6]={1,-0.5f,-3,0.004f,-0.003f,0.005f};
+static float P20[6]={0,0,20,0,0,0};
+static float Q12[6]={3,-2,12,0.010f,-0.008f,0.012f};
+static float P5[6]={0,0,5,0,0,0};
+static float Q3[6]={1,-0.5f,-3,0.004f,-0.003f,0.005f};
 static const float ZERO[6]={0,0,0,0,0,0};
+// ---- rev 11: telemetry frames through the cue stage (kind 11) and its settings (kind 12)
+using r14::CueStage;
+using r14::CueTune;
+using Frame=std::array<long,6>;
+static bool g_raw=false;          // raw mode: every pose a rig sends goes out as its COM:RAW frame
+static long g_raw_frames=0,g_raw_bad=0;
+static void cue_scales(float scale[6]){AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&cfg,0.90f);for(int i=0;i<6;++i)scale[i]=sc.scale[i];}
+static CueTune cue_tune_of(int preset,float gain,float lim,int hz){CueTune t;t.preset=preset;t.gain=gain;t.lim_pct=lim;t.in_lp_hz=0;t.hz=hz;return t;}
+// Pose of one frame with the preset off at gain 1 (no memory).
+static void frame_pose(const Frame& f,float pose[6]){
+ float scale[6],pct[6];cue_scales(scale);
+ CueStage c;c.start(cue_tune_of(0,1.0f,100.0f,100),scale,100);
+ for(int i=0;i<6;++i)pct[i]=float(int32_t(f[i]))*1e-3f;
+ if(!c.feed(1,pct,0,pose))throw std::runtime_error("cue output of a frame not finite");}
+// The frame nearest to a pose: the map is measured on the cue stage, one axis at a time.
+static Frame frame_of(const float* pose){
+ static bool done=false;static float per[6];static int from[6];
+ if(!done){
+  for(int i=0;i<6;++i){
+   Frame f={0,0,0,0,0,0};float out[6];f[i]=10000;frame_pose(f,out);
+   int j=0;for(int k=1;k<6;++k)if(std::fabs(out[k])>std::fabs(out[j]))j=k;
+   per[j]=out[j]/10000.0f;from[j]=i;}
+  done=true;}
+ Frame s={0,0,0,0,0,0};
+ for(int j=0;j<6;++j)s[from[j]]=lroundf(pose[j]/per[j]);
+ return s;}
+static void snap(const float* p,float* q){frame_pose(frame_of(p),q);}
 static PoseTune short_tune(){PoseTune t;t.in_ms=500;t.out_ms=500;return t;}
 static bool defaults(const PoseTune& t){return t.in_ms==3000 && t.out_ms==3000 && t.gap_ms==100;}
 
@@ -88,6 +117,9 @@ struct Rig {
  // Host.
  bool keepalive=true,streaming=false;float host_pose[6]={};uint32_t s_id=0;uint64_t stream_t0=0,last_pose_at=0;
  long accepted=0,rejected=0;
+ // Cue stage and stream kind, as R14Commission.cpp keeps them (kinds 11 and 12).
+ CueStage cue;CueTune cue_tune=cue_tune_of(0,1.0f,100.0f,50);bool cue_set=g_raw,scales_ok=true,bad_scales=false;
+ int stream=0;uint32_t raw_n=0;
  // Record.
  enum Kind {REST,MOVING};
  struct Mark {size_t at;Kind kind;};
@@ -150,19 +182,46 @@ struct Rig {
   if(first){seg.last=0;mark(MOVING);}
   seg.mask=m.mask;seg.start=seg.last;seg.goal=count;seg.t0=int64_t(now);seg.dur=int64_t(interval)*1000;seg.on=true;return true;}
  bool disarm(uint32_t tok,uint32_t id){if(!m.disarm(tok,id,inputs()))return false;stopped(false);return true;}
- bool pose(uint32_t tok,uint32_t id,const float* p,uint32_t interval=20){
-  const bool first=m.phase==M::ARMED,rejoin=m.phase==M::PARKING && m.park_kind==1;
-  if(!m.pose(tok,id,interval,t(),inputs()))return false;
+ void publish(bool first,bool rejoin,const float* p,uint32_t interval){
   if(first){ptune=tune;pmask=m.mask;pose_reset=true;std::memcpy(base,pos,sizeof(base));mark(REST);}
   else if(rejoin)mark(stage.eng==PoseStage::PARKED?REST:MOVING);
   for(int i=0;i<6;++i){pin.from[i]=first?0.0f:stage.u[i];pin.in[i]=p[i];}
   pin.t0=int64_t(now);pin.dur=int64_t(interval)*1000;if(!++seq)++seq;
-  pin.seq=seq;pin.park=m.phase==M::PARKING;pose_on=true;last_pose_at=t();return true;}
+  pin.seq=seq;pin.park=m.phase==M::PARKING;pose_on=true;last_pose_at=t();}
+ // kind 8. An arm that streams COM:RAW takes no COM:POSE.
+ bool pose(uint32_t tok,uint32_t id,const float* p,uint32_t interval=20){
+  if(g_raw)return raw(tok,id,++raw_n,frame_of(p),interval);
+  const bool first=m.phase==M::ARMED,rejoin=m.phase==M::PARKING && m.park_kind==1;
+  if(!(first || stream!=11) || !m.pose(tok,id,interval,t(),inputs()))return false;
+  stream=8;publish(first,rejoin,p,interval);return true;}
+ // kind 11: one telemetry frame (milli-percent) through the cue stage, then the pose path.
+ bool raw(uint32_t tok,uint32_t id,uint32_t n,const Frame& f,uint32_t interval=20){
+  const bool first=m.phase==M::ARMED,rejoin=m.phase==M::PARKING && m.park_kind==1;
+  if(!(cue_set && scales_ok && (first || stream!=8) && cue_tune.interval_ok(interval)) || !m.pose(tok,id,interval,t(),inputs()))return false;
+  if(first || stream!=11){
+   float scale[6];cue_scales(scale);
+   if(bad_scales)for(int i=0;i<6;++i)scale[i]=NAN;
+   cue.start(cue_tune,scale,int32_t(tune.gap_ms));stream=11;}
+  float pct[6],next[6];
+  for(int i=0;i<6;++i)pct[i]=float(int32_t(f[i]))*1e-3f;
+  ++g_raw_frames;
+  if(cue.feed(n,pct,int64_t(t()),next)){if(cue.got==CueStage::FORWARD)publish(first,rejoin,next,interval);return true;}
+  ++g_raw_bad;
+  if(first){m.fault("CUE_OUTPUT_INVALID");stopped(true);}
+  return false;}
+ // kind 12: cue settings change only between runs. what 1: the preset alone (MCA:preset:<name>).
+ bool cue_cfg(const CueTune& want,int what=0){
+  CueTune t=cue_tune;
+  if(what==1)t.preset=want.preset;
+  else {t.gain=want.gain;t.lim_pct=want.lim_pct;t.in_lp_hz=want.in_lp_hz;t.hz=want.hz;}
+  if(m.active() || !t.valid())return false;
+  cue_tune=t;if(what!=1)cue_set=true;
+  return true;}
  bool park(uint32_t tok,uint32_t id){
   const bool first=m.phase==M::ARMED;
   if(!m.park(tok,id,t(),inputs()))return false;
   if(first){ptune=tune;pmask=m.mask;pose_reset=true;std::memcpy(base,pos,sizeof(base));
-   pin=PoseInput{};pin.t0=int64_t(now);pose_on=true;mark(REST);}
+   pin=PoseInput{};pin.t0=int64_t(now);pose_on=true;stream=0;mark(REST);}
   pin.park=true;return true;}
  bool set_tune(const PoseTune& t){
   bool ok=!m.active() && t.valid();
@@ -1492,6 +1551,8 @@ static void x_move_faults(Row& c){
   c.req(r.until(M::OFF,300) && r.pos[0]==5,"the move after COM:REF");
   c.traj(r,0,1);}}
 
+#include "model_cue_rows.inc"
+
 struct Entry {const char* id;const char* name;void(*fn)(Row&);};
 static const Entry table[]={
  {"start-11","start-11_armed_no_pose_host_silent",start_11},
@@ -1533,6 +1594,7 @@ static const Entry table[]={
  {"stop-and-loss-x10","stop-and-loss-x10_stop_estop_host_loss_in_rearm_steps",x_rearm_steps},
  {"stop-and-loss-x11","stop-and-loss-x11_faults_while_armed_at_held_counts",x_armed_away},
  {"stop-and-loss-x12","stop-and-loss-x12_count_move_faults_by_name",x_move_faults},
+ R14_MODEL_CUE_CASES
 };
 int main(int argc,char** argv){
  initDefaultStewartConfig(&cfg);cfg.virtual_gear=2.0f;computeStepsPerDegree(&cfg);

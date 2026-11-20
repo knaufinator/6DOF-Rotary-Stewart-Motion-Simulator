@@ -100,25 +100,54 @@ static void skip_interpolates(){
   require(!std::memcmp(pa,pb,sizeof(pa)),"a skipped index is not the interpolated frames");
   require(a.skips==k-1 && a.primes==1 && b.skips==0,"skips counter");}}
 
-// 4. What primes: the first frame, an arrival gap, an index that does not advance, a far skip.
+// 4. What primes: the first frame, an arrival gap, a far skip, the frame after a refused one.
+// An index that does not advance inside a live stream is dropped. A prime after something was
+// forwarded withholds the frames until more than gap_ms + kHoldUs have passed since the last
+// forwarded one.
 static void prime_triggers(){
  CueStage c;c.start(tune_of(2,0.5f),scale,100);
  float x[6]={10,20,30,5,5,5},pose[6];int64_t t=0;uint32_t n=1;
- c.feed(n,x,t,pose);require(c.primes==1,"first frame");
- for(int i=0;i<50;++i){t+=10000;c.feed(++n,x,t,pose);}
+ c.feed(n,x,t,pose);require(c.primes==1 && c.got==CueStage::FORWARD,"first frame");
+ for(int i=0;i<50;++i){t+=10000;c.feed(++n,x,t,pose);require(c.got==CueStage::FORWARD,"in sequence not forwarded");}
  require(c.primes==1,"in sequence primed");
  t+=100000;c.feed(++n,x,t,pose);require(c.primes==1,"a gap of exactly gap_ms primed");
  t+=100001;c.feed(++n,x,t,pose);require(c.primes==2,"an arrival gap over gap_ms did not prime");
- t+=10000;c.feed(n,x,t,pose);require(c.primes==3,"a repeated index did not prime");
- t+=10000;c.feed(n-5,x,t,pose);require(c.primes==4,"an index going back did not prime");
- n=c.last_n;t+=10000;c.feed(n+=10,x,t,pose);require(c.primes==4 && c.skips==9,"10 ahead must interpolate");
- t+=10000;c.feed(n+=11,x,t,pose);require(c.primes==5 && c.skips==9,"11 ahead must prime");
- t+=10000;c.feed(n+=1,x,t,pose);require(c.primes==5,"next in sequence primed");
- require(c.frames==uint32_t(1+50+7) && c.bad==0,"frames counter");
- // A value that is not finite: refused, counted, and the next frame primes.
+ // 100.001 ms since the last forwarded frame: not yet over gap_ms + 10 ms, so withheld.
+ require(c.got==CueStage::HELD && c.held==1 && c.holding(),"the frame of a prime 100.001 ms after the last forwarded one was forwarded");
+ t+=10000;c.feed(++n,x,t,pose);require(c.got==CueStage::FORWARD && c.held==1 && !c.holding(),"110.001 ms after the last forwarded frame: not forwarded");
+ // A repeated and a backward index in a live stream: dropped, nothing changes.
+ {float y[6]={90,-90,90,-9,9,-9},was[6],got[6];std::memcpy(was,pose,sizeof(was));
+  const CueStage before=c;
+  t+=10000;require(c.feed(n,y,t,got) && c.got==CueStage::DUP && c.dups==1 && c.primes==2,"a repeated index was not dropped");
+  require(!std::memcmp(got,was,sizeof(was)),"a dropped frame did not give the last pose");
+  t+=10000;require(c.feed(n-5,y,t,got) && c.got==CueStage::DUP && c.dups==2 && c.primes==2,"an index going back was not dropped");
+  require(c.last_n==before.last_n && c.skips==before.skips && c.soft==before.soft,"a dropped frame changed the counters");
+  // The filter state is untouched: the next frame in sequence gives what it gives without the two.
+  CueStage ref=before;float a[6],b[6];
+  ref.feed(n+1,x,t+10000,a);c.feed(n+1,x,t+10000,b);++n;t+=10000;
+  require(!std::memcmp(a,b,sizeof(a)) && c.got==CueStage::FORWARD,"a dropped frame changed the filter state");}
+ const uint32_t skips0=c.skips;
+ t+=10000;c.feed(n+=10,x,t,pose);require(c.primes==2 && c.skips==skips0+9 && c.got==CueStage::FORWARD,"10 ahead must interpolate");
+ t+=10000;c.feed(n+=11,x,t,pose);require(c.primes==3 && c.skips==skips0+9,"11 ahead must prime");
+ require(c.got==CueStage::HELD && c.held==2,"the frame of a prime inside a run was forwarded");
+ // Withheld from 10 ms to 110 ms after the last forwarded frame, forwarded at 120 ms.
+ for(int i=0;i<10;++i){t+=10000;c.feed(n+=1,x,t,pose);require(c.got==CueStage::HELD && c.primes==3,"a frame after the prime was forwarded inside the gap time");}
+ require(c.held==12,"held counter");
+ t+=10000;c.feed(n+=1,x,t,pose);require(c.got==CueStage::FORWARD && c.primes==3 && !c.holding(),"not forwarded once the gap time had passed");
+ // The owner's packet time stamp is the one the hold counts from.
+ {CueStage d=c;int64_t u=t;uint32_t m=n;
+  d.forwarded(u+14000);
+  u+=10000;d.feed(m+=11,x,u,pose);
+  for(int i=0;i<10;++i){u+=10000;d.feed(m+=1,x,u,pose);}
+  u+=10000;d.feed(m+=1,x,u,pose);require(d.got==CueStage::HELD,"forwarded 106 ms after the owner's time stamp");
+  u+=10000;d.feed(m+=1,x,u,pose);require(d.got==CueStage::FORWARD,"not forwarded 116 ms after the owner's time stamp");}
+ // A value that is not finite: refused, counted; the next frame primes and is withheld.
  float bad[6]={0,0,NAN,0,0,0};
- t+=10000;require(!c.feed(n+=1,bad,t,pose) && c.bad==1 && !c.have,"a frame that is not finite was not refused");
- t+=10000;require(c.feed(n+=1,x,t,pose) && c.primes==6,"the frame after a refused one did not prime");}
+ t+=10000;require(!c.feed(n+=1,bad,t,pose) && c.bad==1 && !c.have && c.got==CueStage::BAD,"a frame that is not finite was not refused");
+ t+=10000;require(c.feed(n+=1,x,t,pose) && c.primes==4 && c.got==CueStage::HELD,"the frame after a refused one did not prime, or was forwarded");
+ // After a silence over gap_ms an index that went back is a new stream: it primes, and it is
+ // forwarded because the pose stage has seen the silence.
+ t+=300000;require(c.feed(3,x,t,pose) && c.primes==5 && c.got==CueStage::FORWARD && c.dups==2,"an index back after a silence was not taken as a new stream");}
 
 // 5. Soft limit: never beyond lim, exactly linear below the knee, counted above it.
 static void soft_limit(){
@@ -178,6 +207,14 @@ static void tune_valid(){
  require(!tune_of(1,1,9.9f).valid() && !tune_of(1,1,100.1f).valid() && !tune_of(1,1,NAN).valid(),"limit bound");
  require(!tune_of(1,1,100,-1).valid() && !tune_of(1,1,100,40.1f,100).valid() && !tune_of(1,1,100,INFINITY).valid(),"low-pass bound");
  require(!tune_of(1,1,100,0,49).valid() && !tune_of(1,1,100,0,201).valid(),"rate bound");
+ // The frame period must be a whole number of ms: 50, 100, 125, 200 Hz.
+ require(tune_of(1,1,100,0,125).valid() && !tune_of(1,1,100,0,60).valid() && !tune_of(1,1,100,0,120).valid() && !tune_of(1,1,100,0,150).valid(),"rate that is not a whole ms period");
+ // Input low-pass: off, or at least kLpMin (below it the float32 coefficients are not usable).
+ require(!tune_of(1,1,100,0.001f).valid() && !tune_of(1,1,100,0.49f).valid() && tune_of(1,1,100,0.5f).valid() && tune_of(1,1,100,0.0f).valid(),"low-pass lower bound");
+ // The stream's frame interval against the rate of the coefficients.
+ require(tune_of(1,1,100,0,100).interval_ok(10) && !tune_of(1,1,100,0,100).interval_ok(20) && !tune_of(1,1,100,0,100).interval_ok(0),"interval at 100 Hz");
+ require(tune_of(1,1,100,0,50).interval_ok(20) && !tune_of(1,1,100,0,50).interval_ok(10),"interval at 50 Hz");
+ require(tune_of(1,1,100,0,125).interval_ok(8) && tune_of(1,1,100,0,200).interval_ok(5) && !tune_of(1,1,100,0,200).interval_ok(10),"interval at 125 and 200 Hz");
  CueTune d;require(d.preset==0 && d.gain==0.0f && d.valid(),"default tune is preset off at gain 0");}
 
 // 9. A second start() leaves nothing of the first run.
@@ -229,8 +266,9 @@ static void cue_into_stage(){
   c.start(tune_of(p,gain),scale,t.gap_ms);s.start(t,zero,0x3f);
   const auto publish=[&](const float* x){
    float pose[6];require(c.feed(++n,x,now,pose),"feed");
+   if(c.got!=CueStage::FORWARD)return;
    for(int i=0;i<6;++i){in.from[i]=s.u[i];in.in[i]=pose[i];}
-   in.t0=now;in.dur=10000;++in.seq;};
+   in.t0=now;in.dur=10000;++in.seq;c.forwarded(now);};
   const auto run=[&](int ms){
    for(const int64_t end=now+int64_t(ms)*1000;now<end;now+=500,++tick){
     if(now%10000==0 && send){
@@ -252,11 +290,19 @@ static void cue_into_stage(){
   send=true;run(2000);require(c.primes==2 && s.rejoins==1 && s.eng==PoseStage::RUN,"return: one more prime and one rejoin");
   // A frame the stage must refuse as a jump: far away in one step, in sequence for the cue.
   {float far_frame[6];for(int i=0;i<6;++i)far_frame[i]=lap[frame*6+i];
-   far_frame[2]=far_frame[2]>0?-95.0f:95.0f;
    while(now%10000)run(1);
+   // The axis is the first whose far value moves the cue output (on a copy of the cue state)
+   // by clearly more than the jump limit: a channel with a low-pass does not pass a step.
+   int axis=-1;
+   for(int a=0;a<6 && axis<0;++a){
+    CueStage probe=c;float x[6],was[6],pose[6];std::memcpy(x,far_frame,sizeof(x));
+    probe.feed(n,held,now,was);probe=c;
+    x[a]=x[a]>0?-100.0f:100.0f;probe.feed(n+1,x,now,pose);
+    for(int i=0;i<6;++i)if(std::fabs(pose[i]-in.in[i])>1.2f*(i<3?t.jump_lin:t.jump_ang))axis=a;}
+   require(axis>=0,"setup: no axis passes a step beyond the jump limit");
+   far_frame[axis]=far_frame[axis]>0?-100.0f:100.0f;
    send=false;publish(far_frame);run(10);send=true;}
-  if(s.jumps!=1 || c.primes!=2)std::printf("  jumps %u primes %u gaps %u rejoins %u eng %d
-",s.jumps,c.primes,s.gaps,s.rejoins,int(s.eng));
+  if(s.jumps!=1 || c.primes!=2)std::printf("  jumps %u primes %u gaps %u rejoins %u eng %d\n",s.jumps,c.primes,s.gaps,s.rejoins,int(s.eng));
   require(s.jumps==1 && c.primes==2,"the far frame must be one jump for the stage and no prime for the cue");
   run(3000);require(s.eng==PoseStage::RUN && s.rejoins==2,"no rejoin after the jump");
   in.park=true;hold=true;
@@ -271,6 +317,147 @@ static void cue_into_stage(){
   require(worst<=bound,"a period stepped beyond the ease bound");
   require(bound<200,"setup: the bound is not below the rate cap per period");}}
 
+// The owner's loop of the firmware on a PC: 100 Hz frames into the cue stage, only FORWARD frames
+// become a pose packet, the pose stage runs at 1 kHz with the tune of the fast ("racy") run:
+// rate 200000, jump limit 50 mm / 0.5 rad, interpolation on, 40 Hz low-pass.
+struct Bench {
+ PoseTune t;PoseStage s;CueStage c;PoseInput in;int64_t now=0;uint32_t tick=0;
+ int32_t in_run=0,out_run=0,peak=0;bool measure=false;
+ Bench(int preset,float gain){
+  t.in_ms=500;t.out_ms=500;t.rate=200000;t.jump_lin=50.0f;t.jump_ang=0.5f;t.interp=true;t.lp_hz=40.0f;
+  require(t.valid(),"setup: tune");
+  const int32_t zero[6]={};
+  c.start(tune_of(preset,gain),scale,t.gap_ms);s.start(t,zero,0x3f);}
+ // One frame slot of 10 ms: the frame (or none), then 10 ms of the stage.
+ bool slot(bool send,uint32_t n,const float* x){
+  bool ok=true;
+  if(send){
+   float pose[6];ok=c.feed(n,x,now,pose);
+   if(ok && c.got==CueStage::FORWARD){
+    for(int i=0;i<6;++i){in.from[i]=s.u[i];in.in[i]=pose[i];}
+    in.t0=now;in.dur=10000;++in.seq;c.forwarded(now);}}
+  for(int k=0;k<20;++k,now+=500,++tick){
+   if(tick%2==0){
+    int32_t before[6];std::memcpy(before,s.want,sizeof(before));
+    const bool was_run=s.eng==PoseStage::RUN;
+    s.evaluate(in,now,ik,0x3f);
+    for(int i=0;i<6;++i){const int32_t d=std::abs(s.want[i]-before[i]);
+     if(measure){if(was_run && s.eng==PoseStage::RUN)in_run=std::max(in_run,d); else out_run=std::max(out_run,d);}
+     peak=std::max(peak,std::abs(s.want[i]));}}
+   for(int i=0;i<6;++i)s.step(i,500);}
+  return ok;}
+ // The pose step a prime at this frame would hand to the pose stage: mm and rad.
+ void prime_step(uint32_t n,const float* x,double& lin,double& ang) const {
+  CueStage probe=c;float pose[6];
+  probe.feed(n+11,x,now,pose);
+  for(int i=0;i<6;++i){double& m=i<3?lin:ang;m=std::max(m,double(std::fabs(pose[i]-in.in[i])));}}
+};
+
+// 12. The lap through race_pro at the gain of the fast run, with an index repeated or gone back
+// every so often (finding: a repeated index primed the filters, and the pose step of that prime
+// was inside the 50 mm jump limit, so the pose stage followed it at the rate cap). Now: no
+// prime, no gap, no jump, and no period steps further than in the same run without the faults.
+static void lap_repeated_index(){
+ const float gain=0.117f;const size_t first=3000,frames=6000;
+ Bench clean(4,gain),faulty(4,gain);
+ uint32_t nc=0,nf=0;
+ for(int k=0;k<70;++k){clean.slot(true,++nc,&lap[first*6]);faulty.slot(true,++nf,&lap[first*6]);}
+ require(clean.s.eng==PoseStage::RUN && faulty.s.eng==PoseStage::RUN,"pre-roll did not reach RUN");
+ clean.measure=faulty.measure=true;
+ uint32_t injected=0;double lin=0,ang=0;
+ for(size_t k=1;k<=frames;++k){
+  const float* x=&lap[(first+k)*6];
+  clean.slot(true,++nc,x);
+  if(k%97==0){faulty.prime_step(nf,x,lin,ang);faulty.slot(true,nf,x);++injected;}             // the same index again
+  if(k%211==0){faulty.prime_step(nf,x,lin,ang);faulty.slot(true,nf-5,x);++injected;}          // an index that went back
+  faulty.slot(true,++nf,x);}
+ std::printf("  lap_repeated_index: %u repeated or backward indices in %zu frames; a prime at those frames would have stepped the pose by up to %.2f mm / %.4f rad (jump limit %.0f mm / %.1f rad)\n",
+  injected,frames,lin,ang,double(faulty.t.jump_lin),double(faulty.t.jump_ang));
+ std::printf("  lap_repeated_index: primes %u dups %u held %u; stage gaps %u jumps %u rejoins %u; largest period step %d counts with the faults, %d without, peak %d counts\n",
+  faulty.c.primes,faulty.c.dups,faulty.c.held,faulty.s.gaps,faulty.s.jumps,faulty.s.rejoins,faulty.in_run,clean.in_run,faulty.peak);
+ require(injected>=80 && lin>1.0,"setup: the faults were not injected where a prime would move the pose");
+ require(faulty.c.primes==1 && faulty.c.dups==injected && faulty.c.held==0 && faulty.c.bad==0,"a repeated or backward index primed the cue filters");
+ require(faulty.s.eng==PoseStage::RUN && faulty.s.gaps==0 && faulty.s.jumps==0 && faulty.s.rejoins==0 && faulty.out_run==0,"the pose stage left RUN");
+ require(faulty.in_run<=clean.in_run+1,"a period stepped further than in the run without the faults");
+ require(clean.c.primes==1 && clean.s.gaps==0 && clean.s.jumps==0,"setup: the clean run was disturbed");
+ require(clean.peak>100,"setup: the run hardly moved");}
+
+// 13. A prime inside a run (an index eleven ahead in time; the frame after a refused frame): the
+// frames after it are withheld, so the pose stage meets a stream gap (eased out, rejoined at
+// gain 0), never the pose step of the prime.
+static void prime_inside_run(){
+ const float gain=0.117f;const size_t first=3000;
+ Bench b(4,gain);
+ uint32_t n=0;size_t k=0;
+ for(int i=0;i<70;++i)b.slot(true,++n,&lap[first*6]);
+ require(b.s.eng==PoseStage::RUN,"pre-roll did not reach RUN");
+ b.measure=true;
+ const auto run=[&](int slots){for(int i=0;i<slots;++i){++k;b.slot(true,++n,&lap[(first+k)*6]);}};
+ // On to a frame where a prime moves the pose by more than 6 mm.
+ const auto seek=[&]{
+  for(int i=0;i<4000;++i){
+   run(1);double lin=0,ang=0;b.prime_step(n,&lap[(first+k+1)*6],lin,ang);
+   if(lin>6.0)return lin;}
+  throw std::runtime_error("setup: no frame where a prime moves the pose by 6 mm");};
+ run(1000);
+ require(b.s.gaps==0 && b.s.jumps==0 && b.out_run==0,"setup: the stream was not followed");
+ // (a) an index eleven ahead, in time
+ const double step_a=seek();
+ ++k;n+=10;b.slot(true,++n,&lap[(first+k)*6]);
+ require(b.c.primes==2 && b.c.got==CueStage::HELD && b.c.held==1,"the frame of the prime was not withheld");
+ require(b.s.eng==PoseStage::RUN && b.s.jumps==0,"the pose of the prime reached the pose stage");
+ run(9);require(b.c.held==10 && b.s.jumps==0,"withheld frames");
+ run(200);
+ const uint32_t held_a=b.c.held;
+ require(held_a==11,"frames withheld after the prime: "+std::to_string(held_a)+", expected 11 (10 ms .. 110 ms)");
+ require(b.s.gaps==1 && b.s.jumps==0 && b.s.rejoins==1 && b.s.eng==PoseStage::RUN,"the prime was not met as one stream gap with one rejoin");
+ // (b) a frame that is not finite, then the stream goes on
+ const double step_b=seek();
+ {float bad[6];std::memcpy(bad,&lap[(first+k+1)*6],sizeof(bad));bad[2]=NAN;++k;
+  require(!b.slot(true,++n,bad) && b.c.bad==1,"a frame that is not finite was not refused");}
+ run(1);
+ require(b.c.primes==3 && b.c.got==CueStage::HELD,"the frame after a refused one was forwarded");
+ require(b.s.eng==PoseStage::RUN && b.s.jumps==0,"the pose of the prime reached the pose stage");
+ run(200);
+ require(b.c.held>held_a+8,"frames withheld after the refused frame");
+ require(b.s.gaps==2 && b.s.jumps==0 && b.s.rejoins==2 && b.s.eng==PoseStage::RUN,"the refused frame was not met as one stream gap with one rejoin");
+ // (c) a host that stalls for 105 ms (over gap_ms, inside gap_ms + 10 ms): the pose stage has
+ // only just seen the gap; the return frame primes and is forwarded 115 ms after the last one.
+ seek();
+ for(int i=0;i<11;++i)b.slot(false,0,nullptr);
+ run(200);
+ require(b.c.primes==4 && b.s.gaps==3 && b.s.jumps==0 && b.s.rejoins==3 && b.s.eng==PoseStage::RUN,"a host stall was not one prime, one gap, one rejoin");
+ // The same lap frames with no fault: the stream's own largest period step.
+ Bench clean(4,gain);
+ {uint32_t m=0;for(int i=0;i<70;++i)clean.slot(true,++m,&lap[first*6]);
+  clean.measure=true;for(size_t j=1;j<=k;++j)clean.slot(true,++m,&lap[(first+j)*6]);}
+ require(clean.s.gaps==0 && clean.s.jumps==0 && clean.out_run==0,"setup: the clean run was disturbed");
+ const int32_t stream=clean.in_run;
+ const double v=2.0/0.5,dt=1e-3;
+ const int32_t bound=int32_t(std::ceil(double(b.peak)*v*dt*1.05))+2+stream+int32_t(std::ceil(2.0*v*dt*stream));
+ std::printf("  prime_inside_run: prime steps %.2f mm and %.2f mm withheld; held %u; gaps %u jumps %u rejoins %u; largest period step outside RUN %d counts, in RUN %d, ease bound %d, peak %d counts\n",
+  step_a,step_b,b.c.held,b.s.gaps,b.s.jumps,b.s.rejoins,b.out_run,b.in_run,bound,b.peak);
+ require(b.out_run<=bound,"a period stepped beyond the ease bound");
+ require(b.in_run<=stream+2,"in RUN a period stepped further than the stream itself");
+ require(bound<200,"setup: the bound is not below the rate cap per period");}
+
+// 14. The pose stage's own guard against a value that is not finite, by the bit pattern (the
+// firmware's -ffast-math may remove std::isfinite): the packet is a jump, its pose is not used.
+static void pose_stage_refuses_not_finite(){
+ require(r14::pose_finite(0.0f) && r14::pose_finite(-1e30f) && !r14::pose_finite(NAN) && !r14::pose_finite(INFINITY) && !r14::pose_finite(-INFINITY),"pose_finite");
+ require(r14::cue_finite(3.0f) && !r14::cue_finite(NAN) && !r14::cue_finite(-INFINITY),"cue_finite");
+ Bench b(4,0.117f);uint32_t n=0;
+ for(int i=0;i<70;++i)b.slot(true,++n,&lap[3000*6]);
+ for(int k=1;k<=300;++k)b.slot(true,++n,&lap[size_t(3000+k)*6]);
+ require(b.s.eng==PoseStage::RUN && b.s.jumps==0,"setup: not in RUN");
+ float was[6];std::memcpy(was,b.s.u,sizeof(was));
+ for(int i=0;i<6;++i)b.in.from[i]=b.s.u[i];
+ b.in.in[2]=NAN;b.in.t0=b.now;b.in.dur=10000;++b.in.seq;
+ b.slot(false,0,nullptr);
+ require(b.s.jumps==1 && b.s.eng==PoseStage::RAMP_OUT,"a pose that is not finite was not refused as a jump");
+ for(int i=0;i<6;++i)require(r14::pose_finite(b.s.u[i]) && r14::pose_finite(float(b.s.want[i])),"a value that is not finite entered the pose chain");
+ require(b.s.u[2]==was[2],"the value that is not finite changed the stage's pose on its axis");}
+
 int main(){
  initDefaultStewartConfig(&cfg);cfg.virtual_gear=2.0f;computeStepsPerDegree(&cfg);
  {const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&cfg,home_a);}
@@ -279,7 +466,9 @@ int main(){
  struct T {const char* name;void(*fn)();};
  const T tests[]={{"prime_steady",prime_steady},{"chain_equals_reference",chain_equals_reference},{"skip_interpolates",skip_interpolates},
   {"prime_triggers",prime_triggers},{"soft_limit",soft_limit},{"mapping",mapping},{"gain_linear",gain_linear},{"tune_valid",tune_valid},
-  {"start_clears",start_clears},{"real_lap_all_presets",real_lap_all_presets},{"cue_into_stage",cue_into_stage}};
+  {"start_clears",start_clears},{"real_lap_all_presets",real_lap_all_presets},{"cue_into_stage",cue_into_stage},
+  {"lap_repeated_index",lap_repeated_index},{"prime_inside_run",prime_inside_run},
+  {"pose_stage_refuses_not_finite",pose_stage_refuses_not_finite}};
  const int count=int(sizeof(tests)/sizeof(tests[0]));
  int failed=0;
  try{load_lap();}catch(const std::exception& e){std::printf("FAIL load_lap: %s\n",e.what());return 1;}

@@ -237,6 +237,11 @@ target_include_directories(r14-cue-stage PRIVATE ../include)
 target_compile_definitions(r14-cue-stage PRIVATE R14_LAP_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../profiles/mini/laps123_moderate.m6p")
 target_link_libraries(r14-cue-stage PRIVATE stewart_math)
 add_test(NAME commission_cue_stage COMMAND r14-cue-stage)
+# PC replay of a cued playback: frames -> cue stage -> IK -> pose stage, JSON out. The host tool
+# runs it before any motion (gain search and limit pre-check).
+add_executable(r14-cue-replay ../tools/r14_cue_replay.cpp)
+target_include_directories(r14-cue-replay PRIVATE ../include)
+target_link_libraries(r14-cue-replay PRIVATE stewart_math)
 
 # Graceful engagement, stage layer: one named case per scenario matrix row (start, stop and loss,
 # return and rejoin) on r14::PoseStage alone. Prints one SCENARIO line per case.

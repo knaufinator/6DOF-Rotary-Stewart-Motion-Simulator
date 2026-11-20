@@ -16,6 +16,8 @@
 // One line per case: SCENARIO <row id> <name> PASS|FAIL max_step=<counts/ms> ...
 // Arguments: row ids or names to run only those. R14_ENGAGE_TRACE=1 prints the first offender.
 #include "R14PoseStage.h"
+#include "R14CueStage.h"
+#include "AxisScaling.h"
 #include "InverseKinematics.h"
 #include <algorithm>
 #include <array>
@@ -180,7 +182,12 @@ struct Sim {
  bool zero() const {for(int i=0;i<6;++i)if(s.last[i]!=0 || s.want[i]!=0)return false;return true;}
  bool pose_is(const float* p) const {return std::memcmp(s.s,p,sizeof(s.s))==0;}
 };
-struct Hold {const float* p;bool operator()(double,float* q) const {std::memcpy(q,p,6*sizeof(float));return true;}};
+// Raw mode (rev 11 rows, stage_cue_rows.inc): while g_cue is set, every packet of a held pose
+// goes out as its telemetry frame through that cue stage.
+namespace r14 { class CueStage; }
+static r14::CueStage* g_cue=nullptr;static uint32_t g_cue_n=0;static int64_t g_cue_t=0;
+static bool cue_hold(const float* p,float* q);
+struct Hold {const float* p;bool operator()(double,float* q) const {if(g_cue)return cue_hold(p,q);std::memcpy(q,p,6*sizeof(float));return true;}};
 static bool none(double,float*){return false;}
 // Slope and curvature of the counts over the engagement gain: max |d IK(g p)/dg| and
 // max |d2 IK(g p)/dg2| over g in 0..1 and the six axes, in counts.
@@ -2061,6 +2068,8 @@ static void x_phase_sweep(Case& c){
  c.ref="equal_to_silent_twin_until_third_packet";}
 
 // ---------------------------------------------------------------- table
+#include "stage_cue_rows.inc"
+
 struct Entry {const char* id;const char* name;void(*fn)(Case&);};
 static const Entry kCases[]={
  {"start-01","home_pose_stream_after_arm",start_01},
@@ -2111,7 +2120,9 @@ static const Entry kCases[]={
  {"return-and-rejoin-x01","rejoin_from_issued_counts_under_rate_cap",x_rejoin_trailing},
  {"return-and-rejoin-x02","rejoin_with_slew_restarts_on_live_pose",x_rejoin_slew},
  {"return-and-rejoin-x03","return_with_longest_and_asymmetric_ramps",x_long_ramps},
- {"return-and-rejoin-x04","return_swept_across_tick_phase",x_phase_sweep}};
+ {"return-and-rejoin-x04","return_swept_across_tick_phase",x_phase_sweep},
+ R14_STAGE_CUE_CASES
+};
 
 int main(int argc,char** argv){
  initDefaultStewartConfig(&cfg);cfg.virtual_gear=2.0f;computeStepsPerDegree(&cfg);

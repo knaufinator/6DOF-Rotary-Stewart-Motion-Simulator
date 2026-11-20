@@ -77,7 +77,9 @@ r14::CueStage cue,cue_dry;
 r14::CueTune cue_tune,cue_dry_tune;
 bool cue_set=false,cue_dry_on=false;
 int stream=0;
-struct CuePub { bool run=false; uint32_t n=0,frames=0,primes=0,skips=0,soft=0,bound=0,bad=0; float peak[6]={}; int32_t cue_us=0; } cue_pub;
+// clip: the times a cued run was ended by the firmware because the pose stage clamped an arm at
+// the window or the IK met a servo limit (it eases home as on COM:PARK).
+struct CuePub { bool run=false; uint32_t n=0,frames=0,primes=0,skips=0,soft=0,bound=0,bad=0,dups=0,held=0,clip=0; float peak[6]={}; int32_t cue_us=0; } cue_pub;
 // Stop bookkeeping, owned by the poll task: the counts latched at the last stop, how far each
 // may be off, and the positions at the last two ticks that still had pulse permission.
 int32_t now_pos[6]={},now_tgt[6]={},stop_pos[6]={},unc[6]={},snap[2][6]={};
@@ -330,7 +332,8 @@ void aborted(const Model::Inputs& in) {
 }
 // One accepted pose packet to the stage (COM:POSE, or the cue output of a COM:RAW frame). The
 // first packet of an arm starts the stage, at the reference or at held counts.
-void publish_pose(bool first,const float next[6],const Request& r) {
+// -> the arrival time the stage judges this packet on.
+int64_t publish_pose(bool first,const float next[6],const Request& r) {
     portENTER_CRITICAL(&track_lock);
     if(first) {
         pose_tune=tune;pose_mask=model.mask;pose_reset=true;pose_pub=PosePub{};
@@ -344,12 +347,14 @@ void publish_pose(bool first,const float next[6],const Request& r) {
     if(!++pose_seq)++pose_seq;
     pose_in.seq=pose_seq;pose_in.park=model.phase==Model::PARKING;
     pose_on=true;
+    const int64_t t0=pose_in.t0;
     portEXIT_CRITICAL(&track_lock);
+    return t0;
 }
 void cue_publish(int32_t cost) {
     portENTER_CRITICAL(&track_lock);
     cue_pub.run=stream==11;cue_pub.n=cue.last_n;cue_pub.frames=cue.frames;cue_pub.primes=cue.primes;cue_pub.skips=cue.skips;
-    cue_pub.soft=cue.soft;cue_pub.bound=cue.bound;cue_pub.bad=cue.bad;
+    cue_pub.soft=cue.soft;cue_pub.bound=cue.bound;cue_pub.bad=cue.bad;cue_pub.dups=cue.dups;cue_pub.held=cue.held;
     for(int i=0;i<6;++i)cue_pub.peak[i]=cue.peak_pct[i];
     if(cost>cue_pub.cue_us)cue_pub.cue_us=cost;
     portEXIT_CRITICAL(&track_lock);
@@ -489,14 +494,19 @@ void r14_commission_tick() {
                 float next[6];
                 for(int i=0;i<6;++i)next[i]=float(r.pose[i])*(i<3?1e-3f:1e-6f);
                 if(first || stream!=8){stream=8;portENTER_CRITICAL(&track_lock);cue_pub.run=false;portEXIT_CRITICAL(&track_lock);}
-                publish_pose(first,next,r);
+                (void)publish_pose(first,next,r);
             }
         } else if(r.kind==11) {
             // COM:RAW: one telemetry frame through the cue engine, then the pose path of COM:POSE.
             // The first frame of an arm restarts the cue filters at their steady state for that
             // frame; after that only the frame index and a stream gap decide (R14CueStage.h).
+            // The frame interval must be the period the cue filters are computed for. Only a
+            // frame the stage marks FORWARD becomes a pose packet: a repeated index is dropped,
+            // and after a prime inside a run the frames are withheld until the pose stage has
+            // seen a stream gap, so it eases out and rejoins at gain 0.
             const bool first=model.phase==Model::ARMED;
-            accepted=cue_set && p->axis_scales && (first || stream!=8) && model.pose(r.token,r.id,r.interval,now,in);
+            accepted=cue_set && p->axis_scales && (first || stream!=8) && cue_tune.interval_ok(r.interval) &&
+                     model.pose(r.token,r.id,r.interval,now,in);
             if(accepted) {
                 if(first || stream!=11) {
                     float scale[6];p->axis_scales(scale);
@@ -508,8 +518,10 @@ void r14_commission_tick() {
                 const int64_t t0=esp_timer_get_time();
                 const bool ok=cue.feed(r.n,pct,t0,next);
                 cue_publish(int32_t(esp_timer_get_time()-t0));
-                if(ok)publish_pose(first,next,r);
-                else {
+                if(ok) {
+                    // The first frame of an arm is always FORWARD (start() precedes it).
+                    if(cue.got==r14::CueStage::FORWARD)cue.forwarded(publish_pose(first,next,r));
+                } else {
                     // Not finite: never forwarded. In a run the stage sees silence (its gap path);
                     // on the first frame of an arm there is no stage yet, so the arm ends in a fault.
                     accepted=false;
@@ -558,6 +570,17 @@ void r14_commission_tick() {
     apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
     // An abort that arrived while this tick ran is taken now, not a tick later.
     if(abort_requested.exchange(false)){in=inputs(board,esp_timer_get_time(),model.mask);aborted(in);}
+    // A cued run that reaches the arm window or an IK servo limit is ended by the firmware: it
+    // eases home as on COM:PARK and stays there. The cue output is checked per axis only, so
+    // this is the firmware's own guard against a gain the arms cannot follow.
+    if(stream==11 && model.phase==Model::TRACKING && model.pose_mode) {
+        portENTER_CRITICAL(&track_lock);
+        const bool clip=pose_on && !pose_reset && (pose_pub.clamped || pose_pub.limited);
+        portEXIT_CRITICAL(&track_lock);
+        if(clip && model.park(model.token,model.arm_id,now,in)) {
+            portENTER_CRITICAL(&track_lock);++cue_pub.clip;portEXIT_CRITICAL(&track_lock);
+        }
+    }
     // The stage eases home for as long as the model is parking.
     portENTER_CRITICAL(&track_lock);pose_in.park=model.phase==Model::PARKING;portEXIT_CRITICAL(&track_lock);
     in=inputs(board,esp_timer_get_time(),model.mask);publish(in);
@@ -614,12 +637,13 @@ bool r14_commission_command(const char* command,int source) {
         portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;const CuePub c=cue_pub;const bool set=cue_set;portEXIT_CRITICAL(&track_lock);
         float scale[6]={};if(ops.load()->axis_scales)ops.load()->axis_scales(scale);
         wide_printf("CUE:set=%d run=%d preset=%s id=%d gain_milli=%ld lim_mpct=%ld knee_milli=800 in_lp_mhz=%ld hz=%d lin_um=%ld ang_urad=%ld"
-            " n=%lu frames=%lu primes=%lu skips=%lu soft=%lu bound=%lu bad=%lu peak_mpct=%ld,%ld,%ld,%ld,%ld,%ld cue_us=%ld\r\n",
+            " n=%lu frames=%lu primes=%lu skips=%lu soft=%lu bound=%lu bad=%lu peak_mpct=%ld,%ld,%ld,%ld,%ld,%ld cue_us=%ld dups=%lu held=%lu clip=%lu\r\n",
             set?1:0,c.run?1:0,kCuePresets[t.preset],t.preset,lroundf(t.gain*1000),lroundf(t.lim_pct*1000),lroundf(t.in_lp_hz*1000),t.hz,
             lroundf(scale[0]*1000),lroundf(scale[3]*0.017453292519943295f*1000000),
             (unsigned long)c.n,(unsigned long)c.frames,(unsigned long)c.primes,(unsigned long)c.skips,(unsigned long)c.soft,
             (unsigned long)c.bound,(unsigned long)c.bad,lroundf(c.peak[0]*1000),lroundf(c.peak[1]*1000),lroundf(c.peak[2]*1000),
-            lroundf(c.peak[3]*1000),lroundf(c.peak[4]*1000),lroundf(c.peak[5]*1000),(long)c.cue_us);
+            lroundf(c.peak[3]*1000),lroundf(c.peak[4]*1000),lroundf(c.peak[5]*1000),(long)c.cue_us,
+            (unsigned long)c.dups,(unsigned long)c.held,(unsigned long)c.clip);
         return true;
     }
     if(!std::strncmp(command,"COM:CUE ",8)) {
@@ -629,7 +653,7 @@ bool r14_commission_command(const char* command,int source) {
         bool ok=signed_value(q,g,0,2000) && signed_value(q,lim,10000,100000) && signed_value(q,lp,0,80000);
         if(ok && !ending(q))ok=signed_value(q,hz,50,200);
         Request c;c.kind=12;c.cue_what=2;
-        c.cue.gain=float(g)*1e-3f;c.cue.lim_pct=float(lim)*1e-3f;c.cue.in_lp_hz=float(lp)*1e-3f;c.cue.hz=hz;
+        c.cue.gain=float(g)/1000.0f;c.cue.lim_pct=float(lim)/1000.0f;c.cue.in_lp_hz=float(lp)/1000.0f;c.cue.hz=hz;   // divided: 100000 gives exactly 100
         if(!ok || !ending(q) || lp>400*hz || !c.cue.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
@@ -654,6 +678,7 @@ bool r14_commission_command(const char* command,int source) {
         for(int i=0;i<6;++i)pct[i]=float(v[i])*1e-3f;
         // The shadow has no clock: frames are taken as in sequence, only the index decides.
         if(!cue_dry.feed(n,pct,0,pose)){serial_printf("COM:ERR cue output not finite\r\n");return true;}
+        if(cue_dry.got==r14::CueStage::DUP){serial_printf("COM:ERR cue frame index did not advance\r\n");return true;}
         const int limited=ops.load()->ik(pose,c);
         serial_printf("CUEDRY:n=%lu x=%ld y=%ld z=%ld roll=%ld pitch=%ld yaw=%ld c0=%ld c1=%ld c2=%ld c3=%ld c4=%ld c5=%ld lim=%d soft=%lu\r\n",
             (unsigned long)n,lroundf(pose[0]*1000),lroundf(pose[1]*1000),lroundf(pose[2]*1000),lroundf(pose[3]*1000000),

@@ -85,7 +85,20 @@ int spoof_axis=-1;int32_t spoof=0;
 int32_t pad_spoof=0;
 std::map<std::string,int32_t> store;
 bool store_fails=false;int store_writes=0;
-struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,target=0,pad=0; uint64_t us=0; } crit;
+struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,target=0,pad=0; uint64_t us=0; bool await=false; } crit;
+// Review fixes of build 3. time_creep: every reading of the clock is later than the one
+// before (as on the board), so a time taken elsewhere in a tick is not the time of the sample.
+// pad_spoof_late: a pad offset on the last sample of a poll tick only (reads after the first
+// two). pcnt_fail: the pad counter cannot be read. after_init: one-shot, between boot and the
+// first tune of bring_up(). whole_on: a COM:STATUS from another task before each critical
+// section of a poll tick (mid), with the status before and after that tick.
+bool time_creep=false;uint64_t time_last=0;
+int32_t pad_spoof_late=0;int tick_reads=0;
+bool pcnt_fail=false;
+void (*after_init)()=nullptr;
+bool whole_on=false,in_tick=false,in_hook=false;
+struct Whole { std::string pre,post; std::vector<std::string> mid; };
+std::vector<Whole> whole;
 int torque_clocks=0;
 // Added hooks: a one-shot action inside the next IK of a stage tick, the pulse permission
 // still read as given until a time (a readback that lags), a torque clock that does not
@@ -173,7 +186,13 @@ void run_us(uint64_t us) {
         }
         if(now_us()>=next_tick) {
             if(!stale_io)board.sampled=now_us();
-            r14_commission_tick();
+            tick_reads=0;
+            if(whole_on) {
+                whole.emplace_back();
+                r14_commission_command("COM:STATUS",COBS_SRC_SERIAL);whole.back().pre=lines.back();lines.pop_back();
+                in_tick=true;r14_commission_tick();in_tick=false;
+                r14_commission_command("COM:STATUS",COBS_SRC_SERIAL);whole.back().post=lines.back();lines.pop_back();
+            } else r14_commission_tick();
             next_tick+=5000;if(next_tick<=now_us())next_tick=now_us()+5000;
         }
     }
@@ -337,6 +356,7 @@ void bring_up(int rate=kRate) {
     for(int i=0;i<6;++i)require(plant::axes[i].pin_steps==0 && plant::axes[i].physical==0,"steps before any arm");
     watch=Watch{};watch_reset();
     run_ms(20);
+    if(after_init){auto f=after_init;after_init=nullptr;f();}
     char tune[160];
     std::snprintf(tune,sizeof(tune),"COM:TUNE %d 7000 0 707 0 2 0 0 0 0 %d %d 100",rate,kEaseMs,kEaseMs);
     require(request(tune,7),"tune rejected");
@@ -1078,6 +1098,49 @@ void rate_max_setting() {
     at_home(true);ends_referenced();
     store.clear();
 }
+// A boot value under the tune rate the firmware starts with: the tune is brought under it at
+// boot, before any COM:TUNE.
+void rate_max_boot() {
+    store.clear();store["pose_rmax"]=10000;
+    after_init=[]{
+        const Fields f=rate_max();
+        require(num(f,"cur")==10000 && num(f,"boot")==10000 && num(f,"tune_rate")==10000,
+            "tune rate at boot above the saved working maximum: "+f.at("tune_rate"));
+        require(num(query("COM:TUNE?","TUNE:"),"rate")==10000,"COM:TUNE? at boot above the saved working maximum");
+        require(rejected(tune_at(10001),7),"a tune rate above the saved working maximum was accepted at boot");
+    };
+    bring_up(10000);
+    require(after_init==nullptr,"boot check not run");
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(20);
+    counts_agree(true);
+    park("PARKED_REFERENCE_KEPT",false);
+    at_home(true);ends_referenced();
+    store.clear();
+}
+// COM:RATEMAX SAVE is a flash write: taken only disarmed (state 0). At a held stop the arm is
+// held away from the reference by its drive, and in a fault nothing is written either. The
+// working maximum itself may still be set there (no write).
+void rate_max_held() {
+    store.clear();
+    bring_up();
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(5);
+    command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD,"stop did not hold: "+reason());
+    require(!engine.isRunning(),"engine running at a held stop");   // the store itself would take the write
+    require(rejected("COM:RATEMAX SAVE 1",13) && rejected("COM:RATEMAX SAVE",13),"save taken at a held stop");
+    require(store_writes==0 && store.empty() && num(rate_max(),"p1")==-1 && num(rate_max(),"boot")==-1,"a refused save wrote the store");
+    require(request("COM:RATEMAX 100000",13) && num(rate_max(),"cur")==100000 && store_writes==0,"working maximum refused at a held stop");
+    require(phase()==Model::HELD,"held state did not stand: "+reason());
+    // In a fault.
+    require(request("COM:REARM "+std::to_string(kToken),10),"rearm rejected: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    wait_phase(Model::ARMED,800);
+    stream_sine(10);wait_run(1500,nullptr,true);
+    pad_spoof=65;run_ms(10);pad_spoof=0;
+    require(phase()==Model::FAULT,"no fault: "+reason());
+    require(rejected("COM:RATEMAX SAVE 2",13) && store_writes==0 && store.empty(),"save taken in a fault");
+    require(request("COM:RATEMAX 90000",13) && num(rate_max(),"cur")==90000,"working maximum refused in a fault");
+}
 // Nothing saved: the working maximum is the hard limit, as in every build before this one.
 void rate_max_default() {
     store.clear();
@@ -1093,6 +1156,7 @@ void rate_max_default() {
 // COM:STATUS is one sample: pos, target and pad are what the poll task read of axis 0 inside
 // one critical section, sample_us the time of those reads.
 void status_snapshot() {
+    time_creep=true;   // sample_us has to be the clock reading of the sample, not a later one
     bring_up();
     require(crit.pad_outside==0 && crit.pos_reads>0 && crit.pad_reads==2*crit.pos_reads,"the bracket reads are not inside a critical section");
     require(glue_critical_depth==0,"critical section left open");
@@ -1107,7 +1171,7 @@ void status_snapshot() {
             "status is not the sample of the critical section: pos "+s.at("pos")+" pad "+s.at("pad")+" at "+s.at("sample_us"));
         require(wide(s,"sample_us")==(long long)crit.us,"sample_us is not the time of the sample");
         const long long age=wide(s,"time_us")-wide(s,"sample_us");
-        require(age>=0 && age<=5000,"sample older than one poll tick");
+        require(age>0 && age<=5100,"sample older than one poll tick");
         // The plant's pad counter and the engine count are the same pulses: one sample agrees.
         require(num(s,"pad")==num(s,"pos") && num(s,"perr")==0,"pad and pos of one sample differ: "+s.at("pos")+" "+s.at("pad"));
         if(crit.pos!=0)++moving;
@@ -4008,6 +4072,98 @@ int pcnt_new_unit(const pcnt_unit_config_t*,pcnt_unit_handle_t* out){*out=&pad_z
 int pcnt_new_channel(pcnt_unit_handle_t,const pcnt_chan_config_t* c,pcnt_channel_handle_t* out) {
     plant::require(c->edge_gpio_num==4 && c->level_gpio_num==10,"pad counter pins");*out=&pad_zero;return ESP_OK;
 }
+// The pad error of the sample COM:STATUS reports (the end of a poll tick) is in the peak hold;
+// a held stop keeps the hold and its rearm clears it; a pad counter that cannot be read is no
+// figure.
+void peak_edges() {
+    bring_up();
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(5);
+    Fields e=query("COM:PERR?","PERR:");
+    require(num(e,"n")>0 && num(e,"peak")==0 && num(e,"bad")==0,"peak hold of a clean run");
+    // One poll tick whose last sample alone has the pad 40 counts ahead: the sample the model
+    // judges at the start of the tick is clean, the one COM:STATUS reports is not.
+    pad_spoof_late=40;run_us(5000);pad_spoof_late=0;
+    Fields s=status();
+    require(num(s,"perr")==40 && num(s,"state")==Model::TRACKING,"offset of the last sample not seen: perr "+s.at("perr"));
+    const long long at=wide(s,"sample_us");
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==40 && wide(e,"at_us")==at && num(e,"diff")==40 && wide(e,"diff_at_us")==at,
+        "a pad error COM:STATUS reported is not in the peak hold: peak "+e.at("peak"));
+    stream_sine(3);
+    require(num(status(),"perr")==0 && num(query("COM:PERR?","PERR:"),"peak")==40,"peak not held");
+    // Two samples a tick are held.
+    const long n0=num(query("COM:PERR?","PERR:"),"n");run_us(5000);
+    require(num(query("COM:PERR?","PERR:"),"n")==n0+2,"samples held in one poll tick");
+    // A held stop keeps it; the rearm clears it.
+    command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD,"stop did not hold: "+reason());
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==40 && wide(e,"at_us")==at && num(e,"arm_id")==long(arm_id),"peak not kept at a held stop");
+    require(request("COM:REARM "+std::to_string(kToken),10),"rearm rejected: "+reason());
+    const uint32_t before=arm_id;arm_id=uint32_t(num(status(),"arm_id"));
+    e=query("COM:PERR?","PERR:");
+    require(arm_id!=before && num(e,"n")==0 && num(e,"peak")==0 && wide(e,"at_us")==0 && num(e,"diff")==0 &&
+            wide(e,"diff_at_us")==0 && num(e,"bad")==0 && num(e,"arm_id")==long(arm_id),"rearm did not clear the peak hold");
+    wait_phase(Model::ARMED,800);
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(5);
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"n")>0 && num(e,"peak")==0,"peak hold of the run after a rearm");
+    // The pad counter cannot be read: the run ends in a fault, and the sample is not a figure.
+    const Fields was=e;
+    pcnt_fail=true;run_ms(10);pcnt_fail=false;
+    s=status();
+    require(num(s,"state")==Model::FAULT && s.at("reason")=="INPUT_OR_OTHER_AXIS_FAULT","unread pad counter did not fault: "+s.at("reason"));
+    e=query("COM:PERR?","PERR:");
+    require(num(e,"peak")==0 && num(e,"diff")==0 && e.at("at_us")==was.at("at_us") && e.at("diff_at_us")==was.at("diff_at_us") &&
+            num(e,"n")==num(was,"n") && num(e,"bad")>=1,
+        "an unread pad counter is in the peak hold: peak "+e.at("peak")+" diff "+e.at("diff")+" bad "+e.at("bad"));
+}
+// COM:STATUS is whole: asked from another task at any point of a poll tick, the line is the
+// status before that tick or the one after it, never the state of one with the reason, counts
+// or flags of the other.
+void status_whole() {
+    // The fields of the poll task's status. Not part of it: the time of the query, the live pin
+    // and ready flag, and the pose stage's own publication (eng g b parked gaps jumps rejoins).
+    const auto key=[](const std::string& line) {
+        const Fields f=fields(line);Fields k;
+        for(const char* name:{"state","ref","token","arm_id","pos","target","pad","mask","goal","span","perr","reason","sample_us","away","exact"})k[name]=f.at(name);
+        return k;
+    };
+    bring_up();
+    whole_on=true;
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(10);
+    park_cmd();park_wait();
+    require(phase()==Model::OFF,"park did not end: "+reason());
+    arm();
+    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(5);
+    command("COM:STOP");run_ms(20);
+    require(phase()==Model::HELD,"stop did not hold: "+reason());
+    require(request("COM:REARM "+std::to_string(kToken),10),"rearm rejected: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    wait_phase(Model::ARMED,800);
+    stream_sine(10);wait_run(1500,nullptr,true);
+    pad_spoof=65;run_ms(10);pad_spoof=0;
+    require(phase()==Model::FAULT,"no fault: "+reason());
+    whole_on=false;
+    int ticks=0,mids=0,changes=0,seen=0;std::map<long,int> states;
+    for(const Whole& w:whole) {
+        ++ticks;
+        const Fields a=key(w.pre),b=key(w.post);
+        const bool change=a.at("state")!=b.at("state") || a.at("reason")!=b.at("reason");
+        if(change){++changes;++states[std::strtol(b.at("state").c_str(),nullptr,10)];}
+        for(const std::string& m:w.mid) {
+            ++mids;
+            const Fields f=key(m);
+            require(f==a || f==b,"COM:STATUS in the middle of a poll tick is neither the status before it nor the one after:\n  before "+w.pre+"\n  middle "+m+"\n  after  "+w.post);
+        }
+        if(change && !w.mid.empty())++seen;
+    }
+    require(ticks>400 && mids>4*ticks,"too few queries inside poll ticks: "+std::to_string(mids)+" in "+std::to_string(ticks));
+    require(changes>=8 && seen==changes,"too few state changes watched: "+std::to_string(changes));
+    for(int p:{int(Model::ARMED),int(Model::TRACKING),int(Model::PARKING),int(Model::OFF),int(Model::HELD),int(Model::FAULT)})
+        require(states[p]>0,"no poll tick watched into state "+std::to_string(p));
+    std::printf("status_whole: %d poll ticks, %d queries inside them, %d ticks that changed the state\n",ticks,mids,changes);
+}
 int pcnt_channel_set_edge_action(pcnt_channel_handle_t,int,int){return ESP_OK;}
 int pcnt_channel_set_level_action(pcnt_channel_handle_t,int,int){return ESP_OK;}
 int pcnt_unit_enable(pcnt_unit_handle_t){return ESP_OK;}
@@ -4015,9 +4171,20 @@ int pcnt_unit_start(pcnt_unit_handle_t){return ESP_OK;}
 int pcnt_unit_clear_count(pcnt_unit_handle_t){pad_zero=plant::axes[0].pin_steps;return ESP_OK;}
 // The pad counter sees the MCU pin: every STEP0 edge, whether or not the gate let it through.
 int pcnt_unit_get_count(pcnt_unit_handle_t,int* out) {
-    *out=int(plant::axes[0].pin_steps-pad_zero)+pad_spoof;
-    if(glue_critical_depth>0){++crit.pad_reads;crit.pad=*out;crit.us=now_us();} else ++crit.pad_outside;
+    if(pcnt_fail)return -1;
+    *out=int(plant::axes[0].pin_steps-pad_zero)+pad_spoof+(tick_reads>=2?pad_spoof_late:0);
+    ++tick_reads;
+    // The time of the sample is the next clock reading inside this critical section.
+    if(glue_critical_depth>0){++crit.pad_reads;crit.pad=*out;crit.await=true;} else ++crit.pad_outside;
     return ESP_OK;
+}
+// Before a critical section of the firmware is entered: here another task can run.
+void glue_critical_enter() {
+    if(!whole_on || !in_tick || in_hook)return;
+    in_hook=true;
+    r14_commission_command("COM:STATUS",COBS_SRC_SERIAL);
+    whole.back().mid.push_back(lines.back());lines.pop_back();
+    in_hook=false;
 }
 void esp_rom_gpio_connect_out_signal(int,int,bool,bool){}
 namespace {
@@ -4039,7 +4206,12 @@ int esp_timer_create(const esp_timer_create_args_t* args,esp_timer_handle_t* out
 int esp_timer_start_periodic(esp_timer_handle_t,uint64_t period) {
     plant::require(period==500,"stage tick period");next_timer=now_us()+period;return ESP_OK;
 }
-int64_t esp_timer_get_time(){return int64_t(now_us());}
+int64_t esp_timer_get_time() {
+    uint64_t t=now_us();
+    if(time_creep){if(t<=time_last)t=time_last+1;time_last=t;}
+    if(glue_critical_depth>0 && crit.await){crit.us=t;crit.await=false;}
+    return int64_t(t);
+}
 extern "C" {
 void serial_printf(const char* format,...) {
     char line[256];va_list args;va_start(args,format);
@@ -4153,6 +4325,10 @@ int main(int argc,char** argv) {
         else if(name=="rate_max_default")rate_max_default();
         else if(name=="status_snapshot")status_snapshot();
         else if(name=="pad_peak")pad_peak();
+        else if(name=="rate_max_boot")rate_max_boot();
+        else if(name=="rate_max_held")rate_max_held();
+        else if(name=="peak_edges")peak_edges();
+        else if(name=="status_whole")status_whole();
         else {std::fprintf(stderr,"unknown scenario\n");return 2;}
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
         uint64_t steps=0;for(int i=0;i<6;++i)steps+=watch.total[i];

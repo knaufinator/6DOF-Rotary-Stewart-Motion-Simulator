@@ -100,6 +100,29 @@ class Wire(unittest.TestCase):
         self.assertEqual([self.parts(x) for x in lines], [(501 + k, 199) for k in range(50)])
         self.assertEqual(s.skipped, 0)
 
+    def test_slice_start_between_two_sends_with_send_jitter(self):
+        # The slice time lies half a period off the send grid (the host sets it 100 ms after the pre-roll,
+        # whatever the phase of the stream then is) and the sends jitter by up to 1.5 ms. The frame is a
+        # function of the index alone: each file frame once, in order. (Two rounded clocks sent a frame
+        # twice and left the next one out here.)
+        for offset in (0.004, 0.005, 0.0055, 0.006, 0.0099, 0.0):
+            s, t0 = self.stream(), 50.0
+            jitter = lambda k: 0.0 if k == 0 else 0.0015 * (1 if k % 3 == 0 else -1 if k % 3 == 1 else 0.4)  # noqa: E731
+            lines = [s.line(t0 + 0.010 * k + jitter(k), 1, 2, 10) for k in range(300)]
+            self.assertEqual([self.parts(x) for x in lines], [(k + 1, 0) for k in range(300)])
+            s.begin(t0 + 3.2 + offset)
+            lines = [s.line(t0 + 0.010 * k + jitter(k), 1, 2, 10) for k in range(300, 560)]
+            got = [self.parts(x) for x in lines]
+            self.assertEqual([n for n, _ in got], list(range(301, 561)), "one index per send")
+            frames = [f for _, f in got]
+            start = next(i for i, f in enumerate(frames) if f > 0) - 1
+            self.assertEqual(frames[start:start + 200], list(range(200)), f"offset {offset}: each frame once, in order")
+            self.assertEqual(set(frames[:start]), {0})
+            self.assertEqual(set(frames[start + 200:]), {199})
+            self.assertEqual(s.skipped, 0)
+            self.assertLessEqual(abs(s.slice_at() - s.t_slice), 0.005 + 1e-9, "the slice starts within half a period of its time")
+            self.assertEqual(s.prerolled, 300 + start)
+
     def test_same_sample_is_not_sent_twice(self):
         s = self.stream()
         self.assertIsNotNone(s.line(10.000, 1, 2, 20))

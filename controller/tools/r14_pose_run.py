@@ -972,6 +972,9 @@ def cue_end(link, before, tolerate_skips=0):
     record, dirty = r14_cue.after_run(before["cue_before"], link.ask("COM:CUE?", "CUE:"), tolerate_skips)
     stream = link.cue_stream
     record.update(raw_sent=stream.sent, raw_prerolled=stream.prerolled, raw_skipped_by_host=stream.skipped, raw_last_n=stream.last_n)
+    if stream.slice_at() is not None:
+        # The slice starts on a whole index of the stream: this far from the time the host set for it.
+        record["raw_slice_offset_ms"] = 1000.0 * (stream.slice_at() - stream.t_slice)
     return record, dirty
 
 
@@ -1607,11 +1610,17 @@ def main():
         for name, _, _ in a.arms:
             y = cam.blob_median(name, 0.6)[0]
             result["camera_arms_after_px"][name] = None if y is None else y - bases[name]["y"]
-        cam.sup = None
+        if a.cue:
+            # A cued slice ends away from home and COM:PARK moves the arms back there: the camera keeps
+            # judging the travel limits through the park (not the deviation: the park is the firmware's ramp).
+            cam.sup, cam.blob_sup = loose
+        else:
+            cam.sup = None
         result["pose_counters"] = fields(link.ask("COM:POSE?", "POSE:"))
         if engage:
             # Clean end on rev 10: the firmware ramps its gain out at home and disarms with the reference kept.
             done = park(link, (a.out_ms + a.in_ms / 2) / 1000.0 + 3.0)
+            cam.sup = None
             result["parked"] = dict(done)
             if done.get("reason") not in PARKED_KEPT or done.get("ref") != "1":
                 raise RuntimeError("park did not keep the reference: " + str(done.get("reason")))

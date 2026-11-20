@@ -9,8 +9,8 @@
 // engine of stewart-core (R14CueStage.h) in the poll task; each frame becomes one pose packet
 // that takes exactly the path of a COM:POSE packet. The cue stage adds no path to the engine.
 // Rev 11 build 3: the working maximum of the pose rate is a setting (COM:RATEMAX, R14RateLimit.h),
-// COM:STATUS is one sample (pos, target and pad of one instant, published as a whole), and the
-// pad error of a run is peak-held (COM:PERR?).
+// COM:STATUS is one sample (state, reason, pos, target and pad of one instant, published as a
+// whole), and the pad error of a run is peak-held (COM:PERR?).
 #include "R14Commission.h"
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
@@ -50,9 +50,11 @@ std::atomic<bool> referenced{false};
 // Peak hold of the axis-0 pad error while a run tracks or parks, cleared when an arm is accepted
 // (COM:ARM, COM:REARM). perr is the figure the model judges against kTrackPadTolerance (engine
 // count outside the two bracketing pad reads); diff is pad - pos of the sample with the largest
-// |pad - pos|. Each with the sample time of its first maximum; n counts the samples.
+// |pad - pos|. Each with the sample time of its first maximum; n counts the samples. Both
+// samples of a poll tick are held: the one the model judges (tick start) and the one COM:STATUS
+// reports (tick end). A sample whose pad counter could not be read is no figure: counted in bad.
 struct PadPeak {
-    int32_t perr=0,diff=0; int64_t perr_us=0,diff_us=0; uint32_t n=0;
+    int32_t perr=0,diff=0; int64_t perr_us=0,diff_us=0; uint32_t n=0,bad=0;
     void hold(int32_t error,int32_t pad_minus_pos,int64_t at) {
         if(!n || error>perr){perr=error;perr_us=at;}
         const int32_t a=pad_minus_pos<0?-pad_minus_pos:pad_minus_pos,b=diff<0?-diff:diff;
@@ -62,9 +64,12 @@ struct PadPeak {
 } pad_peak;
 // What COM:STATUS reports of the poll task: one sample, written and read as a whole under
 // status_lock. (Rev 11 build 2 kept these in separate atomics; a status read that met a publish
-// took pos and target of one sample and pad, goal and span of the next.)
+// took pos and target of one sample and pad, goal and span of the next.) The state and its
+// flags are part of it: the atomics phase, referenced, away and exact stay for COM:AXES? only,
+// so a status line never pairs a new state with the reason and counts of the tick before.
 struct StatusPub {
     uint32_t token=0,arm_id=0; int32_t pos=0,target=0,pad=0,goal=0,span=0,perr=0; int mask=1;
+    int phase=Model::OFF; bool ref=false,away=false,exact=false;
     const char* reason="BOOT_LOCKED"; int64_t us=0; PadPeak peak;
 } status_pub;
 portMUX_TYPE status_lock=portMUX_INITIALIZER_UNLOCKED;
@@ -323,10 +328,18 @@ void publish(const Model::Inputs& in) {
     StatusPub s;
     s.token=model.token;s.arm_id=model.arm_id;s.pos=in.position;s.target=in.target;s.pad=in.pad_count;
     s.goal=model.track_goal;s.span=in.span;s.perr=in.pad_error;s.mask=model.mask;s.reason=model.reason;
+    s.phase=model.phase;s.ref=model.referenced;s.away=model.away;s.exact=in.exact && !model.inexact;
     s.us=sample_at;s.peak=pad_peak;
     portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;portEXIT_CRITICAL(&status_lock);
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
+}
+// Peak hold of the pad error on one sample of a run (tracking or parking).
+void hold_peak(const Model::Inputs& in) {
+    if(model.phase!=Model::TRACKING && model.phase!=Model::PARKING)return;
+    if(in.pad_count==INT32_MAX){++pad_peak.bad;return;}
+    const int64_t d=int64_t(in.pad_count)-in.position;
+    pad_peak.hold(in.pad_error,d>INT32_MAX?INT32_MAX:d<-INT32_MAX?-INT32_MAX:int32_t(d),sample_at);
 }
 // hard: how a STOP action is carried out (see stopped()).
 void apply(Model::Action action,bool hard=false) {
@@ -598,10 +611,12 @@ void r14_commission_tick() {
             if(accepted){pad_peak=PadPeak{};snaps=0;apply(Model::TORQUE);}
         } else if(r.kind==13) {
             // COM:RATEMAX: the working maximum of the pose rate changes only between runs, as
-            // the tune does (kind 7). op 0 sets it, 1 saves it (boot value or preset; a flash
-            // write, the engine is stopped whenever no run is active), 2 takes a saved one.
+            // the tune does (kind 7). op 0 sets it, 1 saves it (boot value or preset), 2 takes
+            // a saved one. The save is a flash write that holds this task up: it is taken only
+            // disarmed (phase OFF: engine stopped, no arm held by its drive away from the
+            // reference), not at a held stop and not in a fault.
             // A tune rate above the new maximum comes down to it.
-            accepted=!model.active();
+            accepted=!model.active() && (r.op!=1 || model.phase==Model::OFF);
             if(accepted) {
                 if(r.op==0)accepted=rate_limit.set(r.count);
                 else if(r.op==1)accepted=rate_limit.save(r.count,p->setting_set);
@@ -620,10 +635,7 @@ void r14_commission_tick() {
     // A stop the firmware decides with the hardware sound and the gate open is taken engine
     // first. Not a fault: whatever went wrong there, the gate closes before anything else.
     // Peak hold of the pad error, on the sample the model judges in this tick.
-    if(model.phase==Model::TRACKING || model.phase==Model::PARKING) {
-        const int64_t d=int64_t(in.pad_count)-in.position;
-        pad_peak.hold(in.pad_error,d>INT32_MAX?INT32_MAX:d<-INT32_MAX?-INT32_MAX:int32_t(d),sample_at);
-    }
+    hold_peak(in);
     const Model::Action action=model.tick(now,in);
     apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
     // An abort that arrived while this tick ran is taken now, not a tick later.
@@ -641,7 +653,8 @@ void r14_commission_tick() {
     }
     // The stage eases home for as long as the model is parking.
     portENTER_CRITICAL(&track_lock);pose_in.park=model.phase==Model::PARKING;portEXIT_CRITICAL(&track_lock);
-    in=inputs(board,esp_timer_get_time(),model.mask);publish(in);
+    // The sample COM:STATUS reports is held as well, so no published perr is above the peak.
+    in=inputs(board,esp_timer_get_time(),model.mask);hold_peak(in);publish(in);
 }
 
 bool r14_commission_command(const char* command,int source) {
@@ -651,16 +664,17 @@ bool r14_commission_command(const char* command,int source) {
     if(source!=COBS_SRC_SERIAL){serial_printf("COM:ERR USB console only\r\n");return true;}
     if(!std::strcmp(command,"COM:STATUS")) {
         portENTER_CRITICAL(&track_lock);const PosePub s=pose_pub;portEXIT_CRITICAL(&track_lock);
-        // pos, target, pad, goal, span and perr are one sample of the poll task, taken at sample_us.
+        // state, ref, reason, away, exact, pos, target, pad, goal, span and perr are one sample
+        // of the poll task, taken at sample_us.
         portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         wide_printf("COM:state=%d ready=%d ref=%d token=%lu arm_id=%lu pos=%ld target=%ld pad=%ld mask=%d goal=%ld span=%ld perr=%ld raw_estop=%d reason=%s sample_us=%lld time_us=%lld"
             " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d\r\n",
-            phase.load(),ready.load(),referenced.load(),(unsigned long)c.token,(unsigned long)c.arm_id,
+            c.phase,ready.load(),c.ref,(unsigned long)c.token,(unsigned long)c.arm_id,
             (long)c.pos,(long)c.target,(long)c.pad,c.mask,(long)c.goal,
             (long)c.span,(long)c.perr,gpio_get_level(GPIO_NUM_21),c.reason,
             (long long)c.us,(long long)esp_timer_get_time(),
             s.eng,(long)s.g,(long)s.b,s.parked?1:0,(unsigned long)s.gaps,(unsigned long)s.jumps,(unsigned long)s.rejoins,
-            away.load()?1:0,exact.load()?1:0);
+            c.away?1:0,c.exact?1:0);
         return true;
     }
     if(!std::strcmp(command,"COM:AXES?")) {
@@ -684,10 +698,11 @@ bool r14_commission_command(const char* command,int source) {
         // of the present arm (cleared when an arm is accepted), as the poll task last published
         // it. peak: largest perr, the figure judged against tol; diff: pad - pos of the sample
         // with the largest |pad - pos|; each with the sample time (sample_us) of its first maximum.
+        // n: samples held (two per poll tick); bad: samples left out, the pad counter not read.
         portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
-        serial_printf("PERR:peak=%ld at_us=%lld diff=%ld diff_at_us=%lld n=%lu tol=%d arm_id=%lu\r\n",
+        serial_printf("PERR:peak=%ld at_us=%lld diff=%ld diff_at_us=%lld n=%lu tol=%d arm_id=%lu bad=%lu\r\n",
             (long)c.peak.perr,(long long)c.peak.perr_us,(long)c.peak.diff,(long long)c.peak.diff_us,(unsigned long)c.peak.n,
-            Model::kTrackPadTolerance,(unsigned long)c.arm_id);
+            Model::kTrackPadTolerance,(unsigned long)c.arm_id,(unsigned long)c.peak.bad);
         return true;
     }
     if(!std::strcmp(command,"COM:RATEMAX?")) {
@@ -706,7 +721,7 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strncmp(command,"COM:RATEMAX ",12)) {
         // COM:RATEMAX <pps>        working maximum of the pose rate, kRateMin .. kRateCeiling
         // COM:RATEMAX SAVE [slot]  the working maximum to the settings store: no slot or 0 is
-        //                          the boot value, 1..4 a preset
+        //                          the boot value, 1..4 a preset; disarmed only (state 0)
         // COM:RATEMAX LOAD <slot>  a saved value becomes the working maximum (0 = boot value)
         // A request (kind 13), taken only between runs; answered COM:ACCEPT / COM:REJECT.
         const char* q=command+12;Request c;c.kind=13;int32_t v=0;bool ok=false;

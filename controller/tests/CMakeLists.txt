@@ -147,9 +147,13 @@ if(MSVC)
 endif()
 # Rev 11 build 3: rate_max_* (COM:RATEMAX and its store), status_snapshot (COM:STATUS is the
 # sample of one critical section), pad_peak (COM:PERR?, fault threshold unchanged).
+# Review fixes: rate_max_boot (tune bound at boot), rate_max_held (no save at a held stop or in
+# a fault), peak_edges (end-of-tick sample held, rearm clears, unread counter), status_whole
+# (COM:STATUS asked in the middle of a poll tick is one whole status).
 foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_pose
         held_tune_window stop_mid_tick fault_gate_first estop_in_drain reversal_estop
-        rate_max_setting rate_max_default status_snapshot pad_peak)
+        rate_max_setting rate_max_default status_snapshot pad_peak
+        rate_max_boot rate_max_held peak_edges status_whole)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()

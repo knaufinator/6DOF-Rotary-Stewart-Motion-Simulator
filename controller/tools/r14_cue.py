@@ -249,21 +249,30 @@ class RawStream:
     """Which COM:RAW line goes out now. The index n is the sample clock of the stream:
     n = 1 + round((now - first send) * hz), so a late pass of the host skips indices (the firmware
     interpolates the frames it did not get) and the playback never slips behind the file.
-    Before begin() and before the slice time the file's frame 0 is held (pre-roll); after the last
-    frame the last one is held (through COM:PARK)."""
+    Before begin() and before the slice the file's frame 0 is held (pre-roll); after the last
+    frame the last one is held (through COM:PARK).
+    The file frame is a function of the index alone: the slice starts at the index n0 nearest to its
+    start time and frame k goes out as n0 + k. (Two clocks, one from the first send and one from the
+    slice time, differ by a fraction of a period; rounded apart, send jitter then sent a frame twice
+    and left the next one out.) The slice on the wire so starts within half a period of its time."""
 
     def __init__(self, milli, hz):
         self.milli, self.hz = np.asarray(milli, dtype=int), float(hz)
-        self.t_first = self.t_slice = None
+        self.t_first = self.t_slice = self.n0 = None
         self.last_n = 0
         self.sent = self.skipped = self.prerolled = 0
 
     def begin(self, t_slice):
-        """The slice starts at this host time (frame 0 of the file is due then)."""
-        self.t_slice = t_slice
+        """The slice starts at this host time (frame 0 of the file is due at the index nearest to it)."""
+        self.t_slice, self.n0 = t_slice, None
 
-    def index(self, now):
-        return 0 if self.t_slice is None else min(max(int(round((now - self.t_slice) * self.hz)), 0), len(self.milli) - 1)
+    def index(self, n):
+        """File frame of the wire index n."""
+        return 0 if self.n0 is None else min(max(n - self.n0, 0), len(self.milli) - 1)
+
+    def slice_at(self):
+        """Host time of the index the slice starts on (None before it is known)."""
+        return None if self.n0 is None else self.t_first + (self.n0 - 1) / self.hz
 
     def line(self, now, token, arm_id, interval_ms):
         """-> wire text, or None when this sample has gone out already."""
@@ -275,8 +284,10 @@ class RawStream:
         if self.last_n and n > self.last_n + 1:
             self.skipped += n - self.last_n - 1
         self.last_n = n
-        k = self.index(now)
-        if self.t_slice is None or now < self.t_slice - 0.5 / self.hz:
+        if self.t_slice is not None and self.n0 is None:
+            self.n0 = max(1 + int(round((self.t_slice - self.t_first) * self.hz)), 1)
+        k = self.index(n)
+        if self.n0 is None or n < self.n0:
             self.prerolled += 1
         self.sent += 1
         return raw_line(token, arm_id, interval_ms, n, self.milli[k])

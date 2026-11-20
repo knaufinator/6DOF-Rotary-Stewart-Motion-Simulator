@@ -34,8 +34,11 @@ struct portMUX_TYPE {int owner=0;};
 #define portMUX_INITIALIZER_UNLOCKED {}
 // Depth of the critical sections the source under test is in (the harness defines it): a read
 // the harness serves can tell whether it was asked for inside one.
+// glue_critical_enter() (the harness defines it too) is called before each section is entered:
+// the place where another task can run, so the harness can ask a query from there.
 extern int glue_critical_depth;
-#define portENTER_CRITICAL(lock) ((void)(lock),(void)++glue_critical_depth)
+void glue_critical_enter();
+#define portENTER_CRITICAL(lock) ((void)(lock),glue_critical_enter(),(void)++glue_critical_depth)
 #define portEXIT_CRITICAL(lock) ((void)(lock),(void)--glue_critical_depth)
 
 using esp_timer_handle_t=void*;

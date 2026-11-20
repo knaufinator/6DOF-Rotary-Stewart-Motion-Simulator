@@ -7,17 +7,22 @@ does. The tests that need the board's cue code on the PC (r14-cue-replay) are sk
 ctest passes its path in R14_CUE_REPLAY_EXE.
 """
 import ast
+import json
 import math
 import sys
+import tempfile
+import threading
+import time as real_time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import r14_cue  # noqa: E402
-from test_r14_host_stop_contract import MAIN, POSE, PREROLL_CALL, Bench, parks, pieces  # noqa: E402
+from test_r14_host_stop_contract import MAIN, POSE, PREROLL_CALL, TRACK, Bench, parks, pieces  # noqa: E402
 
 try:
     r14_cue.replay_program()
@@ -422,6 +427,175 @@ class WholeFlow(unittest.TestCase):
             self.assertIsNone(b.link.cue_stream, "no stream is set up on a board that is not as predicted")
             self.assertEqual(b.fw.sent("COM:REF", "COM:ARM", "COM:RAW"), [])
 
+
+class Camera:
+    """Stands where r14_track_run.Camera stands in main(): a steady arm, and a record of the supervision set."""
+    every, band, extra, preset = 2, None, (), {}
+
+    def __init__(self, out, index, on_abort):
+        self.started = threading.Event()
+        self.started.set()
+        self.error, self.on_abort = None, on_abort
+        self.sup, self.blob_sup, self.baseline = None, {}, None
+        self.latest, self.blobs, self.extremes, self.templates = None, {}, {}, {}
+        self.rt = self.rt_skipped = 0
+        self.closed = False
+
+    def median(self, seconds):
+        return 10.0, 0.01, 1.0
+
+    def close(self):
+        self.closed = True
+
+
+@unittest.skipUnless(HAVE_EXE, "r14-cue-replay is not built (" + r14_cue.REPLAY_BUILD + ")")
+class MainRuns(unittest.TestCase):
+    """main() of the tool itself, with --cue, from the argument parser to result.json, on the fake wire.
+
+    Every top-level function, class and constant of r14_pose_run.py runs as it is in the source. Replaced: the
+    serial port (the bench wire), the clock, the camera (the class above), the list of ports, ctypes (no process
+    priority, no timer period), the telemetry file (cue_plan gets a synthetic source) and the two analysis
+    functions that plot the run (analyse, analyse_arms)."""
+
+    def run_main(self, *extra):
+        b = bench()
+        tool, fw, clock = b.tool, b.fw, b.clock
+        nodes = [node for node in ast.parse(POSE).body if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Assign))]
+        nodes = pieces(TRACK, "PULSES_PER_DEG", "USB_SERIAL", "sine_profile", "fit_sine") + nodes
+        import argparse, csv, hashlib, secrets  # noqa: E401
+        cams, at_park, analysed = [], [], []
+
+        def camera(out, index, on_abort):
+            cams.append(Camera(out, index, on_abort))
+            return cams[-1]
+        tool.update(argparse=argparse, csv=csv, hashlib=hashlib, json=json, secrets=secrets, Path=Path, Camera=Camera,
+                    r14_m6p=types.SimpleNamespace(CUE_PRESETS=("off",), CUE_LABEL=""), r14_armcam=None,
+                    comports=lambda: [types.SimpleNamespace(vid=0x303a, pid=0x1001, serial_number=tool["USB_SERIAL"], device=None)],
+                    time=types.SimpleNamespace(perf_counter=clock.perf_counter, sleep=clock.sleep, strftime=real_time.strftime,
+                                               gmtime=real_time.gmtime))
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<tools>", "exec"), tool)
+        tool["Camera"] = camera
+        camera.every = 2
+        tool["analyse"] = lambda *args, **kw: analysed.append(len(args)) or {"stub": True}
+        base_init = tool["Link"].__init__
+
+        def init(link, port, out):
+            base_init(link, None, None)                # no port: the bench wire
+            clock.link, b.link = link, link
+        tool["Link"].__init__ = init
+        tool["Link"].close = lambda link: None
+        clock.link = None
+        # The console beside the cue stage.
+        tune = {}
+
+        def take_tune(text):
+            v = text.split()[1:]
+            tune.update(rate=v[0], window=v[1], lp_mhz=v[2], interp=v[4], div=v[5], lead_us=v[8], lead_tau_us=v[9],
+                        in_ms=v[10], out_ms=v[11], gap_ms=v[12], jump_um=v[13], jump_urad=v[14])
+        six = ",".join(["0"] * 6)
+        fw.reply.update({
+            "FINGERPRINT?": lambda text: fw.say("FINGERPRINT:10BDA3538C0C,bench"),
+            "VERSION?": lambda text: fw.say("VERSION:bench"),
+            "FIXTURE?": lambda text: (fw.say("FIXTURE:hall_mask=0 motion_locked=1 estop_present=1"),
+                                      fw.say("COM_CONFIG:" + " ".join(f"{k}={v}" for k, v in CONFIG.items()))),
+            "R14:STATUS": lambda text: fw.say("R14:iox=1 alarms=0x00 pulse_enable=0 field_good_local=1 field_fault=0"),
+            "COM:IK?": lambda text: fw.say("IK:" + " ".join(f"c{i}={int(round(int(text.split()[3]) * 0.2))}" for i in range(6))
+                                           + " lim=0 us=30"),
+            "COM:ENG?": lambda text: fw.say("ENG:dir_invert=42 dneg=0 dpos=0 dbig=0 mpos=0 booked=0 resync=0 band_skip=0 "
+                                            "period=640 skip_max=0 max=100 gap_min=500 cyc=1000 isr=10"),
+            "COM:ENGF?": lambda text: fw.say("ENGF:locked=1"),
+            "COM:TUNE": take_tune,
+            "COM:TUNE?": lambda text: fw.say("TUNE:" + " ".join(f"{k}={v}" for k, v in tune.items())),
+            "COM:CAP": lambda text: fw.say("CAP:armed"),
+            "COM:CAP?": lambda text: fw.say("CAP:i=0 n=0 t0=0 d=1"),
+            "COM:POSE?": lambda text: fw.say("POSE:gaps=0 jumps=0 rejoins=0 clamp=0 lim=0 sat=0"),
+            "COM:AXES?": lambda text: fw.say(f"AXES:phase={fw.row['state']} ref=1 away=0 exact=1 pos={six} tgt={six} stop={six} unc={six}"),
+            "COM:PERR?": lambda text: fw.say("PERR:peak=3 at_us=1 diff=-3 diff_at_us=1 n=1200 tol=64 arm_id=6 bad=0"),
+        })
+        Board(fw)                                      # COM:RATEMAX? before the gate
+        plan, boards = tool["cue_plan"], []
+
+        def cue_plan(a, config, limits, amp_pulses, window, duration):
+            built = plan(a, config, limits, amp_pulses, window, duration, source=sine(), say=lambda *_: None)
+            boards.append((Board(fw, built=built, in_ms=a.in_ms, park_ms=a.out_ms), built))
+            park = fw.reply["COM:PARK"]
+            fw.reply["COM:PARK"] = lambda text: (at_park.append((cams[-1].sup, dict(cams[-1].blob_sup))), park(text))
+            return built
+        tool["cue_plan"] = cue_plan
+        out = Path(tempfile.mkdtemp(prefix="r14-cue-main-")) / "run"
+        argv = ["r14_pose_run.py", "--out", str(out), "--manual-reference", "--amp-deg", "9.4", "--m6p", "lap.m6p", "--cue", "gentle",
+                "--m6p-duration", "3", "--interp", "--in-ms", "600", "--out-ms", "600", *extra]
+        try:
+            import cv2  # noqa: F401 - main() imports it at its end; not under the ctypes stand-in below
+        except ImportError:
+            pass
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(sys.modules, {"ctypes": mock.MagicMock()}):
+            code = tool["main"]()
+        result = json.loads((out / "result.json").read_text())
+        board, built = boards[-1] if boards else (None, None)
+        return types.SimpleNamespace(b=b, code=code, result=result, board=board, built=built, cam=cams[-1] if cams else None,
+                                     at_park=at_park, analysed=analysed, out=out)
+
+    def test_cued_run_from_the_arguments_to_the_result_file(self):
+        r = self.run_main()
+        fw, result = r.b.fw, r.result
+        self.assertIsNotNone(r.board, f"main() ended before the cue gate: {result.get('error')} / {result.get('final_error')}")
+        self.assertNotIn("error", result, result.get("error"))
+        self.assertNotIn("final_error", result, result.get("final_error"))
+        self.assertEqual((r.code, result["status"]), (0, "PASS_MOTION_COMPLETE"))
+        self.assertTrue(result["cue"]["clean"])
+        self.assertEqual(result["cue"]["dirty"], {})
+        self.assertEqual(result["rate_limits"]["source"], "COM:RATEMAX?")
+        self.assertEqual(result["pad_error_peak"]["peak"], "3")
+        self.assertEqual(result["pad_error_peak"]["bad"], "0")
+        self.assertEqual(result["parked"]["reason"], "PARKED_REFERENCE_KEPT")
+        self.assertTrue(result["engagement"]["clean"])
+        # The wire, in the order of the flow.
+        texts = [text for _, text in fw.got]
+        first = lambda word: next(i for i, text in enumerate(texts) if text.split()[0] == word)  # noqa: E731
+        last = lambda word: max(i for i, text in enumerate(texts) if text.split()[0] == word)  # noqa: E731
+        order = [first("COM:RATEMAX?"), first("COM:TUNE"), first("MCA:preset:gentle"), first("COM:CUE"), first("COM:CUE?"),
+                 first("COM:CUEDRY"), last("COM:CUEDRY"), first("R14:FIELD=1"), first("COM:REF"), first("COM:ARM"), first("COM:RAW"),
+                 first("COM:PARK"), last("COM:RAW"), last("COM:CUE?"), first("R14:FIELD=0"), first("COM:PERR?")]
+        self.assertEqual(order, sorted(order), "main() left the order of the cued flow")
+        self.assertEqual((len(fw.sent("COM:REF")), len(fw.sent("COM:ARM")), len(fw.sent("COM:PARK"))), (1, 1, 1))
+        self.assertEqual(fw.sent("COM:STOP", "COM:POSE", "COM:DISARM"), [], "a clean cued run sends none of these")
+        # The slice went out frame by frame as the gate built it, each frame once.
+        stream = r.b.link.cue_stream
+        sent = [f for t, n, f in r.board.raw if n >= stream.n0][:len(r.built["milli"])]
+        self.assertEqual(sent, [[int(v) for v in row] for row in r.built["milli"]])
+        self.assertEqual([n for t, n, f in r.board.raw], list(range(1, len(r.board.raw) + 1)))
+        self.assertEqual((r.board.c["primes"], r.board.c["dups"], r.board.c["skips"]), (1, 0, 0))
+        self.assertLessEqual(abs(result["cue"]["raw_slice_offset_ms"]), 5.0 + 1e-6)
+        # The camera judges the travel limits while COM:PARK moves the arms home, and nothing after the park.
+        self.assertEqual(len(r.at_park), 1)
+        sup = r.at_park[0][0]
+        self.assertIsNotNone(sup, "no camera supervision while the park of a cued slice moves the arms")
+        self.assertEqual((sup["limit"], sup["tol"]), (9.4 + 2.0, 2 * (9.4 + 2.0)))
+        self.assertIsNone(r.cam.sup)
+        self.assertTrue(r.cam.closed)
+        self.assertEqual(len(r.analysed), 1, "the run reached its analysis")
+        self.assertTrue((r.out / "track.npz").is_file())
+        print(f"SCENARIO cue main(): exit {r.code}, {result['status']}, {len(r.board.raw)} COM:RAW, {len(fw.got)} commands, "
+              f"slice offset {result['cue']['raw_slice_offset_ms']:+.2f} ms")
+
+    def test_working_maximum_under_the_tune_rate_ends_before_anything_moves(self):
+        # The board states a working maximum of 10000: main() refuses the tune rate of 20000 before the tune goes out.
+        original = Board.__init__
+
+        def low(board, fw, *args, **kw):
+            kw.setdefault("ratemax", (10000, 250000))
+            original(board, fw, *args, **kw)
+        with mock.patch.object(Board, "__init__", low):
+            r = self.run_main()
+        fw, result = r.b.fw, r.result
+        self.assertIsNone(r.board, "the cue gate was reached")
+        self.assertNotEqual(r.code, 0)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("working maximum of 10000", result["error"])
+        self.assertEqual(result["rate_limits"]["working"], 10000)
+        self.assertEqual(fw.sent("COM:TUNE", "COM:CUE", "COM:RAW", "COM:REF", "COM:ARM", "R14:FIELD=1", "COM:RATEMAX"), [],
+                         "nothing is set and nothing moves on a board whose working maximum is under the tune rate")
 
 if __name__ == "__main__":
     unittest.main()

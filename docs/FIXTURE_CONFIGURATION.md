@@ -16,7 +16,7 @@ idf.py -B build-r14-fixture -D FIRMWARE_PROFILE=r14 -D FIXTURE_HALL_MASK=0 -D FI
 FIXTURE:rev=1,hall_mask=0,estop_present=0,hw_estop=1,hw_all_torque=1,motion_locked=1
 ```
 
-`hw_estop` and `hw_all_torque` declare hardwired requirements; `motion_locked` declares the profile's qualification lock. R14 reports all three as 1 even with missing equipment declared. Other profiles report -1 (not established). Nothing in this change suppresses E-stop sampling, changes the homing state machine, drives latch pins, or enables an absent-Hall commissioning path. A future commissioning implementation must consume the fixture declarations and preserve independently measured bounds.
+`hw_estop` and `hw_all_torque` declare hardwired requirements; `motion_locked` declares the profile's qualification lock. R14 reports all three as 1 even with missing equipment declared. Other profiles report -1 (not established). Nothing in this change suppresses E-stop sampling, changes the homing state machine, drives latch pins, or enables an absent-Hall commissioning path. A future commissioning implementation must consume the fixture declarations and preserve independently measured bounds. Note 2026-11-19: such a commissioning path was added later as a separate build option; see [R14 commissioning mode](R14_AXIS0_COMMISSIONING.md) and the [R14 bench status](R14_BENCH_STATUS.md).
 
 Direct USB/Ethernet PC handshake order is FINGERPRINT?, CONFIG?, FIXTURE?, BITS?, BITS:N. Motion streaming remains gated until the handshake succeeds. Missing/invalid/duplicate/unsupported fixture fields fail the handshake; lost replies retry and then time out. Old firmware without FIXTURE? therefore needs updating for the new direct handshake.
 

@@ -1,3 +1,5 @@
+> **Superseded (note added 2026-11-19, file moved from `docs/`).** This 14 November preparation for a USB handshake image was overtaken by the commissioning build described in [R14 commissioning mode](../R14_AXIS0_COMMISSIONING.md). Current state: [R14 bench status](../R14_BENCH_STATUS.md).
+
 # R14 laptop test preparation ? 14 November 2026
 
 Scope: prepare and qualify a USB configuration-handshake image. No motion admission, hardware bypass, powered-rail qualification, or Hall-free commissioning is implemented by this preparation.

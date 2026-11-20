@@ -8,6 +8,10 @@ The [unification verification record](../docs/testing/firmware-unification/READM
 `legacy` using `FIRMWARE_PROFILE`; see the [profile/build guide](../docs/FIRMWARE.md).
 `controller/test_harness/` remains a separate signal-analyzer project.
 
+> **2026-11-19:** an R14 board has run six motors on the bench in the engineering
+> commissioning build only; the normal R14 build stays locked.
+> [R14 bench status](../docs/R14_BENCH_STATUS.md)
+>
 > **2026-11-02:** R14C2 is ordered; R13 one-axis source and evidence are retained. The R14
 > diagnostic build is locked against motion while new hardware and timing changes
 > await qualification. [R14 firmware status](../hardware/pcb/6dof2_r14/FIRMWARE_STATUS.md)
@@ -78,7 +82,7 @@ The desktop app also builds this same core; changes require both builds.
 ### PCBv2 — ESP32-S3 ("6DOF 2" board)
 
 - **MCU**: ESP32-S3-WROOM-1-N8R2 module on the custom 6DOF 2 board (8 MB flash, 2 MB PSRAM); not a socketed DevKit
-- **Motor I/O**: Direct GPIO (shared MCPWM pulse generation; independent pulse validation pending)
+- **Motor I/O**: Direct GPIO (shared MCPWM pulse generation; independent pulse validation pending; the commissioning build has a pulse counter on the axis 0 STEP pin only)
 - **Servo drivers**: 6 × AASD-15A
 - **Interface**: Three AM26LS31 quad differential line drivers; the SN75174N breadboard interface is historical
 - **E-Stop**: GPIO 21, active HIGH — J2 normally-closed loop with 10 k pull-up; monitoring enabled, boot holds paused if the loop is open
@@ -90,6 +94,8 @@ These GPIO assignments match the r12 schematic reviewed September 22 and are
 retained in the saved r13 schematic. The selected shared MCPWM backend's counters are software
 counters, not independent PCNT/RMT evidence. Diagnostic output commands remain subject to the current motion-admission guard;
 physical output timing and fault behavior still require qualification.
+The commissioning build adds a PCNT counter on the axis 0 STEP pin (at the MCU pin, not at the
+connector); see the [R14 bench status](../docs/R14_BENCH_STATUS.md), 2026-11-19.
 
 | Motor / board port | STEP | DIR |
 |---|---|---|

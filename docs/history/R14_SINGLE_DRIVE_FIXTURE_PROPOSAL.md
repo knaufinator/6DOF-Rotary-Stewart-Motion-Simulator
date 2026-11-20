@@ -1,3 +1,5 @@
+> **Superseded (note added 2026-11-19, file moved from `docs/`).** No record was found that this fixture was built; by 2026-11-18 all six drives were connected, and bench work continued in the commissioning build described in [R14 commissioning mode](../R14_AXIS0_COMMISSIONING.md). Current state: [R14 bench status](../R14_BENCH_STATUS.md).
+
 # R14C2 single-drive bench fixture proposal ? 14 November 2026
 
 Status: PROPOSAL ONLY. Not assembled, connected, flashed or qualified. This changes absent-drive fault coverage and needs owner disposition before implementation. It does not itself enable motor testing.

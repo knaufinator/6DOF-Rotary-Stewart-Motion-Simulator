@@ -3,6 +3,8 @@
 > **Current status — 2026-10-26:** R14 is ordered, confirmed by the owner.
 > See [current PCB/schematic and decisions](6dof2_r14/README.md) and
 > [firmware evidence](6dof2_r14/FIRMWARE_STATUS.md). Hardware testing is pending.
+> **Update 2026-11-19:** an R14 board is on the bench in an engineering commissioning build;
+> acceptance testing is still pending. See the [R14 bench status](../../docs/R14_BENCH_STATUS.md).
 > Dated sections below are history and do not establish current qualification.
 
 
@@ -46,6 +48,10 @@ Hardware/package status: [6DOF2_BOARD.md](6DOF2_BOARD.md).
   commanded, the step engine already loads core 1 enough that an SPI polling transaction
   there took ~1 ms instead of ~15 us; whatever ISR runs continuously should idle when there
   is nothing to step.
+  Note 2026-11-19: R14 commissioning builds run a reworked step engine from a polling task and
+  showed agreement between the booked count and a pulse counter on the axis 0 STEP pin over
+  six-motor runs. This item stays open: one axis, counted at the MCU pin, commissioning build
+  only. See the [R14 bench status](../../docs/R14_BENCH_STATUS.md).
 - [ ] **F03 (original text) — Fix physical pulse generation and counting.** In
   `controller/include/SharedMcpwmStepEngine.h`, actively suppress the waveform during
   direction-setup/hold guards, idle, final-step completion and stop. Confirm the IDF

@@ -1,5 +1,9 @@
 # 6DOF 2 single-axis commissioning gate — not yet executable
 
+> **Note 2026-11-19:** this gate dates from 2026-09-22 (R13). Later bench work (R13 one axis, then
+> the R14 commissioning build) did not follow it. It is kept in place because other documents link
+> here. Current state: [R14 bench status](../../docs/R14_BENCH_STATUS.md).
+
 **UNTESTED HARDWARE / FIRMWARE BLOCKED**, 2026-09-22. This replaces the historical
 ESP32 DevKit + SN75174N breadboard plan. That plan used a different pulse backend,
 swapped DB25 STEP-/DIR- contacts and identified the wrong COM contact. Do not use

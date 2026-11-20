@@ -3,6 +3,8 @@
 > **Current status — 2026-10-26:** R14 is ordered, confirmed by the owner.
 > See [current PCB/schematic and decisions](6dof2_r14/README.md) and
 > [firmware evidence](6dof2_r14/FIRMWARE_STATUS.md). Hardware testing is pending.
+> **Update 2026-11-19:** an R14 board is on the bench in an engineering commissioning build;
+> acceptance testing is still pending. See the [R14 bench status](../../docs/R14_BENCH_STATUS.md).
 > Dated sections below are history and do not establish current qualification.
 
 

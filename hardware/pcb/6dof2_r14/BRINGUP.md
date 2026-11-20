@@ -14,6 +14,12 @@ Inspect J12 versus U20/D13/R87/C53, U19 solder joints and via locations, J1/J2 r
 The [original package](exports/2026-10-26/README.md) is retained as history; use the C2 reference above for the new delivery.
 All hardware acceptance steps below remain NOT RUN on R14. Record the actual
 hardware/package hash, firmware image/ELF hash, instrument and setup for each result.
+
+**Note 2026-11-19.** An R14 board has since been powered and has moved six motors in an
+engineering commissioning build. Those runs did not follow this plan and did not record the
+evidence each case asks for, so every row in the table below stays NOT RUN. Motor direction,
+the pulse count on axis 0 at the microcontroller pin and unloaded motion were exercised in
+part; see the [R14 bench status](../../../docs/R14_BENCH_STATUS.md).
 Keep motion admission locked until the applicable gates pass.
 
 1. With drive cables disconnected, inspect population, polarity, pin-1 orientation,

@@ -2,7 +2,7 @@
 
 [Repository](../README.md) · [Controller](../controller/README.md) · [App](../app/README.md) · [Documentation](../docs/README.md)
 
-**R14C2 ordered, 2 November 2026; awaiting physical testing.** The original R14 was ordered on 26 October and later required the J12 clearance correction. C2 preserves that correction and changes three supplier-code groups. R13 was demonstrated on one bench axis; that evidence does not qualify the new R14 circuits or a loaded platform.
+**R14C2 ordered, 2 November 2026. As of 19 November an R14 board is on the bench in an engineering commissioning build, not qualified ([R14 bench status](../docs/R14_BENCH_STATUS.md)).** The original R14 was ordered on 26 October and later required the J12 clearance correction. C2 preserves that correction and changes three supplier-code groups. R13 was demonstrated on one bench axis; that evidence does not qualify the new R14 circuits or a loaded platform.
 
 ![R14C2 top copper and silkscreen](pcb/6dof2_r14/images/r14c2-pcb-top.png)
 

@@ -25,11 +25,13 @@ learned along the way—not just the latest PCB package.
 
 ## Current development status
 
-> **2026-11-02: R14C2 ordered; awaiting physical testing.**
+> **2026-11-19: an R14 board is on the bench in an engineering commissioning build; normal motion stays locked.**
+> Six motors have run bounded test motion without home sensors. This is not a qualification;
+> see the [R14 bench status](docs/R14_BENCH_STATUS.md). R14C2 was ordered on 2026-11-02.
 > The frozen snapshot contains all 324 fitted parts, including the Amphenol DB25 sockets and Hanrun MagJack.
 > Fresh EasyEDA exports match the reviewed C2 source and manufacturing geometry.
 > See the [ordered snapshot and acceptance limits](hardware/pcb/6dof2_r14/review/2026-11-02-ordered/README.md).
-> Ethernet performance, external mounting fit and powered operation still require bench qualification.
+> Ethernet performance, external mounting fit and the bring-up acceptance cases still require bench qualification.
 > The R14C1 J12 correction is retained; the original ordered placement still has confirmed interference.
 > The recovered R13 firmware baseline and original ordered exports are preserved.
 > See the [R14 board, schematic and status](hardware/pcb/6dof2_r14/README.md),
@@ -61,7 +63,8 @@ The R14C2 order was confirmed on 2 November 2026. Read the
 [review methodology](hardware/pcb/6dof2_r14/REVIEW_METHOD.md) and
 [hardware-test plan](hardware/pcb/6dof2_r14/BRINGUP.md). The C2 source retains the
 J12 clearance correction; the current firmware keeps normal motion admission
-locked until physical qualification.
+locked until physical qualification. A separate commissioning build has been
+run on the bench ([status, 2026-11-19](docs/R14_BENCH_STATUS.md)).
 
 <details>
 <summary>R14 schematic preview — full sheet and detail pages in the PDF</summary>
@@ -189,7 +192,8 @@ arrived in February, bringing 3D visualization, motion cueing, recording and
 software/hardware-in-the-loop workflows together. In July, the shared math was
 extracted into `stewart-core`, and the desktop-scale Mini-6DOF hobby-servo firmware
 joined this repository. October work includes manufactured R13 single-axis bench testing, recovery of the
-exact tested firmware, and R14 power, torque-latch and Hall-interface review. The
+exact tested firmware, and R14 power, torque-latch and Hall-interface review. November work includes the first powered R14 bench runs in an
+engineering commissioning build ([status](docs/R14_BENCH_STATUS.md)). The
 hardware/controller/app split and illustrated app documentation remain separate
 from physical hardware qualification.
 
@@ -215,7 +219,9 @@ The newer **“6DOF 2” controller** is an ESP32-S3 PCB design with W5500 Ether
 six matching DB25 servo connectors, differential STEP/DIR outputs, conditioned
 alarm inputs and a supervised stop/inhibit circuit. R13 has one-axis bench evidence. R14 adds independent torque latches, protected
 remote Hall power and additional monitoring; its new circuits and six-axis
-firmware still need physical qualification.
+firmware still need physical qualification. As of 2026-11-19 six motors have run
+bounded commissioning motion on the bench; that is not a qualification
+([R14 bench status](docs/R14_BENCH_STATUS.md)).
 
 The six arm home sensors (NJK-5002D Hall switches) wire to a separate
 **[home-sensor collector board](#home-sensor-collector-board)**, which a single
@@ -268,7 +274,8 @@ hardware acceptance tests.
    Wire the home sensors with the
    [collector board hook-up guide](hardware/pcb/sensor_collector/README.md).
    Buying and bench-use guidance is indexed in [Hardware](hardware/README.md);
-   R14C2 is **ordered, awaiting physical testing**.
+   R14C2 was ordered on 2026-11-02; a board is on the bench in a commissioning build
+   and is **not qualified** ([status, 2026-11-19](docs/R14_BENCH_STATUS.md)).
 
 ## Repository layout
 

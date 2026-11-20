@@ -10,9 +10,14 @@ hardware through the app.**
   the "Commissioning" tab of Platform setup, the MCP wrappers (`stewart_testseq_*`).
 - Run in the app (2026-11-19, documentation mode, port `sim`): preflight, heave ladder on motors
   0+5, lap ladder 2/4/6/8 deg on all six, stop mid-lap, recovery by counts, declare home, rerun.
-  Screenshots and the export are under `C:/6dof-soak/app-playback-shots/`.
+  Screenshots and the export are local bench evidence, not in the repository.
 - Not done: any run on COM10 (bench order in section 5.6), the rev 10 engagement states in the
   sequencer (section 5.5), `testseq_end` (answers "not available yet").
+- Correction 2026-11-19 (later the same day): the app source now reads the rev 10 keys
+  `engage`, `in_ms`, `out_ms`, `gap_ms`, handles states 8 and 9, and the simulated board defaults
+  to rev 10. Statements below that say rev 10 is "not usable from the app yet" or that the
+  simulated board models rev 9 describe the earlier state. Still simulated board only; bench
+  state of the firmware: [R14 bench status](R14_BENCH_STATUS.md).
 
 ## 1. Purpose
 
@@ -296,6 +301,8 @@ The app reads the mode from the board at preflight (`COM_CONFIG` line), never fr
   `engage=1,in_ms,out_ms,gap_ms`, so a rev 10 board is not recognised as ramp firmware; and the
   sequencer does not know states 8 (PARKING) and 9 (HELD), so it aborts on them (fail closed).
   `testseq_end` (clean end of run) waits for the same work.
+  SUPERSEDED 2026-11-19: both gaps were closed in the app source later the same day (see the
+  correction in the status list at the top); not checked against the real board.
 
 ### 5.6 Bench order
 
@@ -400,7 +407,9 @@ pulse engine or drives.
 ## 9. Firmware rev 10: graceful engagement (firmware side)
 
 Written from `controller/main/R14Commission.cpp`; the host scenarios in section 9.5 run that file
-unchanged against the plant model. Nothing here has run on the bench.
+unchanged against the plant model. Nothing here had run on the bench when this was written;
+for the first bench runs of rev 10 see the [R14 bench status](R14_BENCH_STATUS.md). The remark
+below about `parseFirmwareCaps` is superseded (see the correction at the top).
 
 `FIXTURE?` answers `COM_CONFIG:rev=10,...,engage=1,in_ms=3000,out_ms=3000,gap_ms=100`. The four new
 keys are the firmware defaults of the ramp settings (`hz_max` left the line to keep it inside one

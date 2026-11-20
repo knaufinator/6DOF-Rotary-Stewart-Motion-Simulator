@@ -1,6 +1,11 @@
 # R14 Hall-absent axis 0 commissioning
 
-17 November 2026. This is an explicit engineering commissioning mode, not normal six-axis motion admission or homing. Current installed application SHA-256: 4926b4ccf6958c2f764fa4cb9b27e9f63c03362582721a78773dcd044785c1c7. Full pre-flash 8 MB backup and flash verification receipt are in G:/My Drive/projects/6dof/firmware/bringup/2026-11-17-axis0-commission/.
+> **Status note 2026-11-19.** Everything below that is not marked "rev 10" records the 17 November
+> axis 0 build: one pulse per 10 ms, a window of 500 counts, one finite move per arm, axis 0 only.
+> Later commissioning revisions follow a pose stream on six motors, and the image named below is
+> no longer the installed one. Current summary: [R14 bench status](R14_BENCH_STATUS.md).
+
+17 November 2026. This is an explicit engineering commissioning mode, not normal six-axis motion admission or homing. Application installed on 17 November, SHA-256: 4926b4ccf6958c2f764fa4cb9b27e9f63c03362582721a78773dcd044785c1c7. Full pre-flash 8 MB backup and flash verification receipt are local bench evidence, not in the repository.
 
 ## Build and unchanged normal gate
 
@@ -40,7 +45,7 @@ States: 0 OFF, 1 torque wait, 2 supervisor wait, 3 pulse-gate wait, 4 ARMED, 5 M
 
 ## Graceful engagement (COM_CONFIG rev 10)
 
-Host-tested only (plant scenarios below); not yet run on the bench. FIXTURE? reports `COM_CONFIG:rev=10,...,engage=1,in_ms=3000,out_ms=3000,gap_ms=100`; the last three are the default ramp-in time, ramp-out time and longest tolerated pose gap. `hz_max` is no longer on that line (one reply holds 255 characters). The heartbeat stays 250 ms.
+Host-tested (plant scenarios below). First bench runs on 2026-11-19 covered start, park, host stalls and a killed host program on motor 0; stop by command, re-arm and the E-stop have not been run on the bench ([R14 bench status](R14_BENCH_STATUS.md)). FIXTURE? reports `COM_CONFIG:rev=10,...,engage=1,in_ms=3000,out_ms=3000,gap_ms=100`; the last three are the default ramp-in time, ramp-out time and longest tolerated pose gap. `hz_max` is no longer on that line (one reply holds 255 characters). The heartbeat stays 250 ms.
 
 - Start: the first COM:POSE after arming ramps in over in_ms from where the axes stand. Status shows `eng=1` and the gain `g` rising to 1000, then `eng=2`.
 - Late or jumping stream: a pose later than gap_ms, or one further than jump_um / jump_urad from the last, makes the stage brake to rest (`eng=4`). Three good poses in a row start a cross-fade back onto the stream over in_ms. The state stays 7; `gaps`, `jumps` and `rejoins` count the events.
@@ -87,4 +92,4 @@ The installed COM:STATUS line repeats static configuration and can exceed the ex
 
 No physical E-stop opening, injected drive alarm during motion, motion-phase transport loss, rail dropout, pad-level differential STEP/DIR waveform, external pulse-count instrument, geometric camera calibration, encoder-following error, homing, game telemetry or faster/larger travel has been qualified. Do not expand the bounds automatically. Next smallest work: fix status framing length and preserve the no-motion/finite-count behavior, then qualify a deliberate low-energy stop and calibrated camera measurement within the existing window.
 
-Session end: COM:STOP, protected field feed off, pulse_enable=0, torque_q_all=1 (healthy drives may hold), ref=0, all six positions/targets and axis-0 pad count zero, alarms=0x00. Serial/camera handles closed. No home is valid. Changes are uncommitted; no push performed.
+Session end (17 November): COM:STOP, protected field feed off, pulse_enable=0, torque_q_all=1 (healthy drives may hold), ref=0, all six positions/targets and axis-0 pad count zero, alarms=0x00. Serial/camera handles closed. No home is valid. Changes are uncommitted; no push performed.

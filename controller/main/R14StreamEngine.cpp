@@ -363,8 +363,12 @@ bool render_one(bool task,bool& any) {
 // wanted. The interrupt takes no lock (it would wait for the service in the middle of a
 // block); the task looks under the lock, as it always did, and sleeps again if nothing is
 // wanted. The hand-off rule is not touched: next() and commit() are the task's as before.
+// eof_n: the interrupts taken; eof_busy: of them, those that found the task at work (no wake);
+// eof_first: wakes by the interrupt alone (the service had not asked) that rendered a block.
+volatile uint32_t eof_n=0,eof_busy=0,eof_first=0;
 bool eof_wake() {
-    if(e.awake || !e.render)return false;
+    eof_n=eof_n+1;
+    if(e.awake || !e.render){eof_busy=eof_busy+1;return false;}
     if(!e.eof_at)e.eof_at=uint32_t(now_us())|1u;
     BaseType_t woken=pdFALSE;
     vTaskNotifyGiveFromISR(e.render,&woken);
@@ -379,6 +383,7 @@ void render_loop(void*) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(render_quit.load())break;
         portENTER_CRITICAL(&lock);
+        const bool asked=e.wake_at!=0;
         if(e.wake_at){const uint32_t w=uint32_t(now_us()-e.wake_at);if(w>e.wake_max)e.wake_max=w;e.wake_at=0;++e.wake_n;}
         const uint32_t ea=e.eof_at;
         if(ea){const uint32_t w=(uint32_t(now_us())|1u)-ea;e.eof_at=0;if(w>e.ewake_max)e.ewake_max=w;++e.ewake_n;}
@@ -386,6 +391,7 @@ void render_loop(void*) {
         portEXIT_CRITICAL(&lock);
         bool any=false;
         while(render_one(true,any)){}
+        if(ea && !asked && any)eof_first=eof_first+1;
     }
     if(e.hooked)r14lcd::eof_irq(false);
     render_gone.store(true);
@@ -482,7 +488,7 @@ void stats_clear() {
     for(int a=0;a<kAxes;++a)core.made[a]=0;
     e.dma=e.lcd=e.r_max=e.r_n=e.r_over=e.svc_max=e.svc_n=e.fill_max=e.wake_max=0;e.r_sum=e.svc_sum=0;
     e.r_min=UINT32_MAX;e.r_core=-1;e.wake_at=0;
-    e.wake_n=e.ewake_n=e.ewake_max=0;e.eof_at=0;e.lead_min=INT32_MAX;e.flash_ops=0;
+    e.wake_n=e.ewake_n=e.ewake_max=0;e.eof_at=0;e.lead_min=INT32_MAX;e.flash_ops=0;eof_n=0;eof_busy=0;eof_first=0;
 }
 
 // -- Restart --------------------------------------------------------------------------
@@ -650,13 +656,13 @@ inline uint32_t us_of(uint32_t cyc){const uint32_t t=esp_rom_get_cpu_ticks_per_u
 void more(const char* what,const Sum& s,const char* extra="") {
     const unsigned rstack=e.render?unsigned(uxTaskGetStackHighWaterMark(e.render)):0u;
     say("ENG:MORE test=%s set=%d where=%d rcore=%d r_n=%lu r_min=%lu r_avg=%lu r_max=%lu r_over=%lu limit_us=%lu r_wake=%lu rstack=%u svc_n=%lu svc_avg=%lu svc_max=%lu entries=%lu missed=%lu dropped=%lu underruns=%lu udf=%d dscr=%d dma=0x%lx lcd=0x%lx"
-        " wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d flash_ops=%lu%s",
+        " wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d flash_ops=%lu eof=%lu,%lu,%lu%s",
         what,e.set,e.where,s.r_core,(unsigned long)s.r_n,(unsigned long)(s.r_n?us_of(s.r_min):0),(unsigned long)(s.r_n?us_of(uint32_t(s.r_sum/s.r_n)):0),(unsigned long)us_of(s.r_max),
         (unsigned long)s.r_over,(unsigned long)r14probe::kRenderLimitUs,(unsigned long)s.wake_max,rstack,(unsigned long)s.svc_n,(unsigned long)(s.svc_n?us_of(uint32_t(s.svc_sum/s.svc_n)):0),
         (unsigned long)us_of(s.svc_max),(unsigned long)s.entries,(unsigned long)s.missed,(unsigned long)s.dropped,(unsigned long)s.underruns,
         (s.dma&kUdf)?1:0,(s.dma&kDscr)?1:0,(unsigned long)s.dma,(unsigned long)s.lcd,
         (unsigned long)s.wake_n,(unsigned long)s.ewake_n,(unsigned long)s.ewake_max,(long)(s.lead_min==INT32_MAX?-1:s.lead_min),
-        e.render?unsigned(uxTaskPriorityGet(e.render)):0u,e.hooked?1:0,(unsigned long)s.flash_ops,extra);
+        e.render?unsigned(uxTaskPriorityGet(e.render)):0u,e.hooked?1:0,(unsigned long)s.flash_ops,(unsigned long)eof_n,(unsigned long)eof_busy,(unsigned long)eof_first,extra);
 }
 // COM:PRB ENG TASKS?: the tasks of the board as the scheduler has them now, name:core:
 // priority:least stack left (core -1: not pinned), and the interrupt lines enabled on each
@@ -879,7 +885,7 @@ void test_stops(const Command& c) {
     int shot_step=0,shot_err=0;       // where the other context failed: 1 no task, 2 no timer, 3 not started, 4 never came
     if(from) {
         shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.timer=nullptr;
-        if(xTaskCreatePinnedToCore(shot_loop,"r14engstop",4096,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;++no_shot;shot_step=1;}
+        if(xTaskCreatePinnedToCore(shot_loop,"r14engstop",2560,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;++no_shot;shot_step=1;}
         if(!no_shot) {
             esp_timer_create_args_t args={};args.name="r14engstop";
             if(from==kFromIsr){args.callback=shot_isr;args.dispatch_method=ESP_TIMER_ISR;}
@@ -950,7 +956,9 @@ void test_stops(const Command& c) {
     portENTER_CRITICAL(&lock);if(!e.dead)core.halt();portEXIT_CRITICAL(&lock);
     wait_quiet(200);
     if(shot.timer){esp_timer_stop(shot.timer);esp_timer_delete(shot.timer);shot.timer=nullptr;}
+    unsigned shot_stack=0;
     if(shot.task) {
+        shot_stack=unsigned(uxTaskGetStackHighWaterMark(shot.task));
         shot.quit.store(true);xTaskNotifyGive(shot.task);
         while(!shot.gone.load())vTaskDelay(1);
         shot.task=nullptr;
@@ -959,9 +967,9 @@ void test_stops(const Command& c) {
     const bool ok=n==c.a[0] && !bad && !over && !drop_bad && !not_quiet && !refused && !s.fault && !s.dead && !s.first_bad && exact(s) && !(s.dma&kUdf) && !(s.dma&kDscr) &&
         us_of(s.fill_max)<=uint32_t(r14stream::kStopFillUs) && stops_from_ok(from,no_shot,between) && !watch_bad;
     more("STOPS",s);
-    say("ENG:SHOT test=STOPS from=%lu from_core=%d no_shot=%lu between=%lu last_us_hard_max=%lu last_us_ordered_max=%lu watch_bad=%lu measured=%d step=%d err=0x%x heap=%lu,%lu",
+    say("ENG:SHOT test=STOPS from=%lu from_core=%d no_shot=%lu between=%lu last_us_hard_max=%lu last_us_ordered_max=%lu watch_bad=%lu measured=%d step=%d err=0x%x heap=%lu,%lu stack=%u",
         (unsigned long)from,from_core,(unsigned long)no_shot,(unsigned long)between,(unsigned long)last_hard,(unsigned long)last_ordered,(unsigned long)watch_bad,from?1:0,shot_step,unsigned(shot_err),
-        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),(unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),(unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),shot_stack);
     char l[160],k[80];
     list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
     finish("ENG:STOPS ok=%d set=%d core=%d n=%lu hard=%lu ordered=%lu live=%lu between=%lu drop_bad=%lu bad=%lu plan_bad=%lu over=%lu after_pulses_max=%lu doubt_max=%lu cleared_max=%lu fill_us_max=%lu first_bad=%lu"

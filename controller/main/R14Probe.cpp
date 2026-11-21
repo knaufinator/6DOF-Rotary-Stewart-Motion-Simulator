@@ -477,8 +477,10 @@ bool render_one(bool task) {
 // interrupt of the DMA, taken on core 1 (a block was just played to its end, one more is
 // wanted), unless option 32 asks for the task of build 19. The interrupt is on in the
 // engine tests only, and takes no lock.
+volatile uint32_t eof_n=0,eof_busy=0,eof_first=0;      // taken; found the task at work; woke it alone and a block was rendered
 bool eof_wake() {
-    if(!s.engine || s.awake || !s.render_task)return false;
+    eof_n=eof_n+1;
+    if(!s.engine || s.awake || !s.render_task){eof_busy=eof_busy+1;return false;}
     if(!s.eof_at)s.eof_at=uint32_t(now_us())|1u;
     BaseType_t woken=pdFALSE;
     vTaskNotifyGiveFromISR(s.render_task,&woken);
@@ -491,12 +493,15 @@ void render_loop(void*) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(render_quit.load())break;
         portENTER_CRITICAL(&lock);
+        const bool asked=s.wake_at!=0;
         if(s.wake_at){const uint32_t w=uint32_t(now_us()-s.wake_at);if(w>s.wake_max)s.wake_max=w;s.wake_at=0;++s.wake_n;}
         const uint32_t ea=s.eof_at;
         if(ea){const uint32_t w=(uint32_t(now_us())|1u)-ea;s.eof_at=0;if(w>s.ewake_max)s.ewake_max=w;++s.ewake_n;}
         s.awake=true;
         portEXIT_CRITICAL(&lock);
-        while(render_one(true)){}
+        bool any=false;
+        while(render_one(true))any=true;
+        if(ea && !asked && any)eof_first=eof_first+1;
     }
     render_gone.store(true);
     vTaskDelete(nullptr);
@@ -658,7 +663,7 @@ void stream_start() {
     s.r_min=UINT32_MAX;s.r_evn=0;for(int i=0;i<kRenderBins;++i)s.r_hist[i]=0;
     s.svc_at=0;s.gap_max=0;s.gap_long=0;s.gap_write=0;s.ends_fed=0;s.ends_gap=0;s.ends_write=0;
     s.stopped=false;s.wake_at=0;s.staged_at=0;s.wake_max=0;s.drops=0;s.after_link=0;s.svc_n=0;s.svc_sum=0;s.r_core=-1;
-    s.eof_at=0;s.wake_n=0;s.ewake_n=0;s.ewake_max=0;s.r_cut=0;s.lead_min=INT32_MAX;
+    s.eof_at=0;s.wake_n=0;s.ewake_n=0;s.ewake_max=0;s.r_cut=0;s.lead_min=INT32_MAX;eof_n=0;eof_busy=0;eof_first=0;
     portEXIT_CRITICAL(&lock);
 }
 void stream_close() {
@@ -1796,11 +1801,11 @@ void test_render(const Command& c) {
         say("PRB:RLINES var=%lu ints=0x%lx v=%s",(unsigned long)c.a[2],(unsigned long)ints,text);
     }
     finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu case=%s load1=%lu,%lu,%lu ran_ms=%lld dscr=%d ends=%lu"
-        " loadp=%lu,%lu,%u cut=%lu wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d",
+        " loadp=%lu,%lu,%u cut=%lu wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d eof=%lu,%lu,%lu",
         (unsigned long)s.options,r_core,rstack,(unsigned long)(svc_n?uint32_t(svc_sum/svc_n/cpu):0u),(unsigned long)svc_n,(unsigned long)wake_max,(unsigned long)drops,
         render_case_text(render_case(c.a[2])),(unsigned long)c.a[3],(unsigned long)load_n,(unsigned long)load_pm,(long long)(ran/1000),dscr?1:0,(unsigned long)ends,
         (unsigned long)(c.a[3]?c.a[4]:0u),(unsigned long)(c.a[3]?c.a[5]:0u),unsigned(c.a[3]?load_prio:0),(unsigned long)r_cut,(unsigned long)wake_n,(unsigned long)ewake_n,(unsigned long)ewake_max,
-        (long)(lead_min==INT32_MAX?-1:lead_min),rprio,s.hooked?1:0);
+        (long)(lead_min==INT32_MAX?-1:lead_min),rprio,s.hooked?1:0,(unsigned long)eof_n,(unsigned long)eof_busy,(unsigned long)eof_first);
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
         " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,

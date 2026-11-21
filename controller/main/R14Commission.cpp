@@ -740,7 +740,7 @@ void r14_commission_tick() {
             // reference). Dry: Model::stream_dry_start (no reference, the dry rule), with the
             // pin counter of axis 0 zeroed first: on a dry board it has no reference to keep.
             const bool dry=r.kind==21;
-            bool ok=r14_stream_m0_can() && book0.load()==0;
+            bool ok=r14_stream_m0_can() && (dry || book0.load()==0);  // the dry way zeroes its own count below
             if(ok && dry) {
                 m0_dry_wanted=true;
                 // A dry board (no field supply, the inhibit asserted) without a reference has no

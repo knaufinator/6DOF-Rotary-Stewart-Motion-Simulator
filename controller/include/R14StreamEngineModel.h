@@ -184,7 +184,7 @@ template<class Port> struct Core {
     }
     // Last step: a staged chain is entered only by a call that rendered nothing.
     void finish(int64_t now,bool rendered_any) {
-        r14stream::Ops ops;
+        r14stream::Ops ops{};        // as in finish_split
         if(!rendered_any && !chain.live && chain.staged && (!feed || chain.staged>=chain.want()) && chain.enter(now,ops))apply(ops);
     }
     // The same with the renderer in another context than the service (a task of core 1): the

@@ -46,6 +46,7 @@ class Board:
         self.out = bytearray()
         self.seen = []
         self.result = "PRB:RESULT none"
+        self.more = "PRB:MORE none"   # build 17: the second line of the last test
         self.pending = None
         self.fail = set()             # words of commands whose test answers ok=0
         self.hang = set()             # words of commands whose test never ends (until STOP)
@@ -109,6 +110,8 @@ class Board:
             return self.say(f"PRB:hold={int(self.hold)} open={int(self.open)} busy={int(self.busy > 0)} test=none")
         if c == "COM:PRB RESULT?":
             return self.say(self.result)
+        if c == "COM:PRB MORE?" and self.build >= 17:
+            return self.say(self.more)
         if c == "COM:PRB LAST?":
             if self.rebooted:
                 return self.say(f"PRB:LAST kind={self.rebooted} {self.last}")
@@ -148,6 +151,7 @@ class Board:
         if verb == "CLOSE":
             self.open = False
         ok = 0 if verb in self.fail else 1
+        self.more = f"PRB:MORE test={verb} opt=9 rcore=1 drops=3" if verb in ("STOPS", "UNDER", "RENDER") else "PRB:MORE none"
         self.pending = f"PRB:{verb} ok={ok} n=5 cnt0=100 lnk0=100"
         if verb in self.lines:
             scripted = self.lines[verb]
@@ -918,7 +922,9 @@ class StageS1Source(unittest.TestCase):
 
     def test_stops_is_judged_by_the_model_and_bounds_its_wait(self):
         body, model = self.body("stops"), (TOOL.parent.parent / "include" / "R14ProbeModel.h").read_text(encoding="utf-8")
-        self.assertIn("const bool ok=stops_ok(v) && !stop.load();", body)
+        self.assertIn("const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && !step && !stop.load();", body)
+        self.assertIn("const bool control=(s.options&kOptNoRecheck)!=0;", body)
+        self.assertIn("v.after_link=after_link;", body)
         for field in ("v.none=none;", "v.cleared_min=uint32_t(cl_min);", "v.late=late;", "v.linked=lnk>0;", "v.addr_ok=sum.ok;"):
             self.assertIn(field, body)
         self.assertIn("if(us>limit)++late;", body, "late is counted in both modes")
@@ -943,10 +949,10 @@ class StageS1Source(unittest.TestCase):
         self.assertLess(first.index("f.t=now_us();"), first.index("f.d=s.e.nearest(f.t,&word);"))
         self.assertLess(first.index("f.d=s.e.nearest(f.t,&word);"), first.index("r14lcd::fill(f.d,"))
         self.assertLess(first.index("r14lcd::fill(f.d,"), first.index("f.k2=cycles();"))
-        self.assertLess(body.index("stop_first(f);"), body.index("cleared=s.e.revoke(f.t,ops,doubt);\n            s.feed=false;\n            first_ok="))
+        self.assertLess(body.index("stop_first(f);"), body.index("cleared=s.e.revoke(f.t,ops,doubt);\n                s.feed=false;\n                first_ok="))
         self.assertIn("if(first>uint32_t(r14stream::kStopFillUs))++late_clear;", body)
         self.assertIn("v.late_clear=late_clear;v.first_bad=first_bad;", body)
-        self.assertIn("if(v.late_clear || v.first_bad)return false;", model)
+        self.assertIn("if(v.late_clear || v.first_bad || v.after_link)return false;", model)
         self.assertIn("constexpr int kStopFillUs=kRevokeLeadUs-kEditLeadUs;", stream)
         for field in (" first_us=%lu,%lu", " late_clear=%lu", " first_bad=%lu", " lead_min=%ld", " leaks=%lu", " mg=%ld,%ld,%ld"):
             self.assertIn(field, body)
@@ -1016,6 +1022,50 @@ class Tool(unittest.TestCase):
         done = subprocess.run([parser, "--parse"], input="\n".join(bad) + "\n", capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 1)
         self.assertTrue(all(line.startswith("0 ") for line in done.stdout.splitlines()))
+
+
+class StageS7(unittest.TestCase):
+    """The renderer on core 1 (rev 11 build 17): the S1 tests with OPEN option 8, hard stops from an
+    interrupt and from the other core, and the control of the hand-off."""
+
+    def test_sequences(self):
+        for name in ("render", "under", "stops"):
+            for swap in (False, True):
+                plain, core1 = probe.sequence_s1(name, False, swap, probe.LIVE_S, 300), probe.sequence_s7(name + "1", False, swap, 300)
+                self.assertEqual(core1[1:], plain[1:], "the same tests, the same waits")
+                a, b = plain[0][0].split(), core1[0][0].split()
+                self.assertEqual((a[:3], a[4:], int(b[3])), (b[:3], b[4:], int(a[3]) | 8))
+        for name, options in (("xstops0", 1), ("xstops1", 9)):
+            steps = [c for c, _ in probe.sequence_s7(name, False)]
+            self.assertEqual(steps, [f"COM:PRB STREAM OPEN {options} 2000", "COM:PRB STREAM STOPS 5000 5 3", "COM:PRB STREAM STOPS 5000 9 4",
+                                     "COM:PRB STREAM STOPS 5000 4 5", "COM:PRB STREAM STOPS 5000 8 6", "COM:PRB STREAM CLOSE"])
+        self.assertEqual([c for c, _ in probe.sequence_s7("xctl", True)],
+                         ["COM:PRB STREAM OPEN 17 2000", "COM:PRB STREAM STOPS 50 5 7", "COM:PRB STREAM CLOSE",
+                          "COM:PRB STREAM OPEN 25 2000", "COM:PRB STREAM STOPS 50 5 7", "COM:PRB STREAM CLOSE",
+                          "COM:PRB STREAM OPEN 25 2000", "COM:PRB STREAM STOPS 50 9 7", "COM:PRB STREAM CLOSE"])
+        with self.assertRaises(probe.ProbeError):
+            probe.sequence_s7("render", False)
+
+    def test_run_reads_the_second_line(self):
+        board = Board(build=17)
+        result = run(board, ["xstops1"])
+        self.assertTrue(result["pass"], result["error"])
+        stops = [s for s in result["steps"] if " STOPS " in s["command"]]
+        self.assertEqual(len(stops), 4)
+        for s in stops:
+            self.assertEqual((s["more"]["test"], s["more"]["rcore"], s["more"]["drops"]), ("STOPS", "1", "3"))
+        self.assertEqual(board.seen.count("COM:PRB MORE?"), len([s for s in result["steps"] if "result" in s]))
+
+    def test_older_firmware_is_sent_nothing(self):
+        for build in (15, 16):
+            board = Board(build=build)
+            result = run(board, ["render1"])
+            self.assertFalse(result["pass"])
+            self.assertIn("build 17", result["error"])
+            self.assertEqual(tests_of(board), [])
+        board = Board(build=15)
+        self.assertTrue(run(board, ["gate"])["pass"])
+        self.assertNotIn("COM:PRB MORE?", board.seen, "build 15 has no second line")
 
 
 class LinkBoard(Board):

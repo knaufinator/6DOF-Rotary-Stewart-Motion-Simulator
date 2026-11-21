@@ -564,7 +564,12 @@ struct Cfg {
     int hold=kDirHoldWords,setup=kDirSetupWords;
     bool watch=false;          // the service reads the descriptor address and holds it against the time bound
     bool narrow=false;         // and cuts the bound of the chain by it (with watch)
+    // Build 17, the renderer in another context than the service (core 1): a block is chosen,
+    // then rendered while the time runs on and the service does its part (maintain, an entry,
+    // one time in split_stop_per a hard stop), then linked if the hand-off still stands.
+    bool split=false;int split_stop_per=0;
     // Controls: faults the run has to catch.
+    bool no_recheck=false;     // split: the block is linked without the look at the hand-off, as build 15 did
     bool addr_late=false;      // the address is taken for a read 500 us older than it was: the bound is cut to the wrong slot
     bool addr_reuse=false;     // the service renders into the descriptor the address stands at, as without the watch
     bool low_idle=false;       // the idle buffers stay all low, as in the probe
@@ -576,7 +581,8 @@ struct Cfg {
 };
 struct Stats {
     unsigned long long blocks=0,played=0,dropped=0,underruns=0,reentries=0,discards=0,revokes=0,entry_stops=0,two_chains=0,mid_idle=0,cleared=0,
-        rest_checks=0,quiet_checks=0,brackets=0,pulses=0,reversals=0,idle_fills=0,slots=0,idle_slots=0,doubt_sum=0,after_stop=0;
+        rest_checks=0,quiet_checks=0,brackets=0,pulses=0,reversals=0,idle_fills=0,slots=0,idle_slots=0,doubt_sum=0,after_stop=0,
+        split_stops=0,split_drops=0,split_enters=0,split_ends=0;    // split: stops, blocks not linked, entries and chain ends while a block was rendered
     long long widest=0;
     unsigned long long addr_seen=0,addr_one=0,addr_unseen=0,narrows=0,stops_at[6]={};long long after_max[6]={};     // stops_at, after_max: by the slots the bound was wide at the stop
     void add(const Stats& s) {
@@ -587,6 +593,7 @@ struct Stats {
         rest_checks+=s.rest_checks;quiet_checks+=s.quiet_checks;brackets+=s.brackets;pulses+=s.pulses;reversals+=s.reversals;
         idle_fills+=s.idle_fills;slots+=s.slots;idle_slots+=s.idle_slots;doubt_sum+=s.doubt_sum;after_stop+=s.after_stop;
         if(s.widest>widest)widest=s.widest;
+        split_stops+=s.split_stops;split_drops+=s.split_drops;split_enters+=s.split_enters;split_ends+=s.split_ends;
     }
 };
 // Targets, stepped once per rendered block: dwells, steady rates in every band, the cap,
@@ -618,7 +625,7 @@ struct Stage {
 };
 struct Rig {
     Cfg cfg;Stats st;
-    Chain<N> chain;Renderer<N> ren;Pins pins;Stage stage;Rng rng;
+    Chain<N> chain;Renderer<N> ren;Pins pins;Stage stage;Rng rng;Handoff hand;
     std::vector<uint16_t> buf;int64_t wtime[kDescs];
     // DMA
     int desc[kDescs];          // the links as the hardware has them: the patches, nothing else
@@ -736,7 +743,10 @@ struct Rig {
     }
     void drop_staged(int n){for(int i=0;i<n;++i){require(!expect.empty(),"staged block not in the play list");expect.pop_back();++st.dropped;}}
     void wait(bool with_doubt) {
-        ren.restore(chain.dir_linked);stage.hold(chain.planned);
+        // Split: the lanes belong to the renderer, which may be in a block; the books are cut
+        // and it restores itself before its next block.
+        if(cfg.split)hand.cut();else ren.restore(chain.dir_linked);
+        stage.hold(chain.planned);
         mode=WAIT;wait_doubt=with_doubt;expect_end=chain.live;enter_at=chain.want();
     }
     void hard_stop() {
@@ -814,6 +824,7 @@ struct Rig {
             if(chain.live?chain.ahead(now)>=chain.want():chain.staged>=chain.want())break;
             const int d=cfg.watch && !cfg.addr_reuse?r14probe::free_other(chain,addr):chain.free_block();
             if(d<0)break;
+            if(cfg.split && hand.begin())ren.restore(chain.dir_planned);
             stage.step();
             if(cfg.forget_carry)for(int a=0;a<N;++a)ren.lane[a].since_fall=kLongLow;
             int32_t n[N];uint16_t pos[N],neg[N];
@@ -832,9 +843,21 @@ struct Rig {
             }
             if(out!=before_dir)++st.reversals;
             if(cfg.misbook && rendered%1000==999)++pos[0];
+            if(cfg.split) {
+                // The render took its time (100 to 299 us); the service ran in it.
+                now+=100+int64_t(rng.next()%200u);advance(now);written(d,now);
+                if(cfg.watch)addr_poll();
+                Patch p[1]={};Ops one;one.patches=chain.maintain(now,p);
+                if(one.patches){one.patch[0]=p[0];++st.split_ends;}
+                apply(one);
+                if(cfg.split_stop_per && rng.next()%uint32_t(cfg.split_stop_per)==0){++st.split_stops;hard_stop();}
+                else if((rng.next()&3)==0 && !chain.live && chain.staged>=enter_at && wtime[chain.first]+75<=chain.start(chain.slot_from(now)) && chain.enter(now,ops)){apply(ops);++st.split_enters;}
+                if(!hand.end(mode==RUN) && !cfg.no_recheck){++st.split_drops;return false;}
+            }
             require(chain.link(now,d,pos,neg,out,ops),"a free block not taken");
             apply(ops);
             tag[d]=rendered++;expect.push_back(tag[d]);++st.blocks;
+            if(mode!=RUN)return false;         // the control: linked behind a stop
         }
         // An entry at fewer than want() blocks may hold a block rendered in this very call:
         // its buffer has to be complete 75 us before the first slot it can play in.
@@ -941,6 +964,7 @@ static Stats run(const Cfg& c) {
     if(c.stall_per)require(s.underruns>0 && s.reentries>0 && s.discards>0 && s.idle_slots>0,"the run had no late renderer"+describe(c));
     if(c.revoke_per)require(s.revokes>0 && s.cleared>0 && s.doubt_sum>0,"the run had no hard stop"+describe(c));
     if(c.stop_entry_per)require(s.entry_stops>0,"the run had no hard stop behind an entry"+describe(c));
+    if(c.split && c.split_stop_per)require(s.split_stops>0 && s.split_drops==s.split_stops,"split: not every block rendered across a hard stop was dropped, or there was none"+describe(c));
     require(s.rest_checks>0 && s.reversals>0 && s.idle_fills>0 && s.pulses>0,"the run did not cover dwells and reversals"+describe(c));
     if(c.watch && !c.addr_late)require(s.addr_seen>0 && s.addr_seen+s.addr_unseen<=s.played && s.addr_seen+s.addr_unseen+16>=s.played,"the address was not held against the blocks played"+describe(c));
     if(c.narrow && !c.addr_late)require(s.narrows>0,"the address cut no bound"+describe(c));
@@ -975,6 +999,10 @@ static void controls() {
     // plays without the address changing (after an idle), so nothing is learned from it.
     Cfg late;late.watch=late.narrow=true;late.addr_late=true;fails(late,"block played outside its slot bounds","pin count outside the bracket");
     Cfg reuse;reuse.watch=reuse.narrow=true;reuse.addr_reuse=true;fails(reuse,"a block played in the descriptor the address stood at");
+    // Build 17: a block rendered across a hard stop and linked all the same (the stop-versus-
+    // service race of build 15) plays behind the stop: seen first as a DIR pin moved against
+    // a block that was rendered from another DIR, or as pulses the stop did not know.
+    for(uint32_t seed=1;seed<=6;++seed){Cfg race;race.seed=seed;race.split=true;race.split_stop_per=40;race.no_recheck=true;race.stall_per=seed&1?97:0;fails(race,"pin: DIR","hard stop");}
     Cfg stale;stale.revoke_per=600;stale.stop_entry_per=2;stale.stall_per=30;stale.early_entry=true;stale.stale_idle=true;fails(stale,"a DIR pin moved behind the first cleared block");
 }
 static void print(const char* name,const Stats& s) {
@@ -989,6 +1017,20 @@ static void print_addr(const Stats& s) {
         s.addr_seen,s.addr_one,s.addr_unseen,s.narrows);
     for(int i=0;i<6;++i)if(s.stops_at[i])std::printf(" %d: %llu, %lld;",i,s.stops_at[i],s.after_max[i]);
     std::printf("\n");
+}
+// The hand-off alone.
+static void handoff_rules() {
+    Handoff h;
+    require(!h.begin() && h.busy && h.end(true) && !h.busy,"hand-off: a block with nothing between is linked, the renderer as it stands");
+    require(!h.begin() && !h.end(false),"hand-off: a block is linked though none is asked for");
+    require(h.begin() && h.end(true),"hand-off: after a block not linked the renderer is put back, and the next is linked");
+    h.begin();h.cut();
+    require(!h.end(true),"hand-off: a block is linked across a cut");
+    require(h.begin() && h.end(true),"hand-off: the block after a cut");
+    h.cut();h.cut();
+    require(h.begin() && !h.begin(),"hand-off: a cut between two blocks puts the renderer back once");
+    h.end(true);h.cut();h.fresh();
+    require(!h.begin() && h.end(true),"hand-off: fresh() after a reset of the renderer");
 }
 static Stats long_run(long long blocks,uint32_t seed) {
     // The measured link lead (1077..1583 us before the block), late renders up to 20 ms one
@@ -1011,7 +1053,7 @@ int main(int argc,char** argv){try{
         same+=renderer_same(kDirHoldWords,kDirSetupWords,26,60000,1)+renderer_same(8,26,27,20000,1)+renderer_same(0,2,28,20000,1);     // the block one word off the boundary
         std::printf("r14 stream model: render() word for word as render_ref() in %llu blocks\n",(unsigned long long)same);
     }
-    planner();chain_rules();
+    planner();chain_rules();handoff_rules();
     Stats all;
     for(uint32_t seed=1;seed<=4;++seed) for(int stalls=0;stalls<2;++stalls) for(int stops=0;stops<2;++stops) {
         Cfg c;c.seed=seed;c.blocks=6000;c.stall_per=stalls?97:0;c.revoke_per=stops?600:0;
@@ -1044,6 +1086,21 @@ int main(int argc,char** argv){try{
     print("bound cut by the address",cut);print_addr(cut);
     require(cut.stops_at[0]>0 && cut.mid_idle>0,"no hard stop with the bound cut to one slot, or none behind a re-entry");
     require(all.mid_idle>0,"no hard stop in the short runs cleared the tail of a chain behind a re-entry");
+    // Build 17: the same rules with the renderer in another context than the service.
+    Stats two;
+    for(uint32_t seed=1;seed<=4;++seed) for(int stalls=0;stalls<2;++stalls) for(int mode=0;mode<2;++mode) {
+        Cfg c;c.seed=seed+20;c.blocks=6000;c.split=true;c.split_stop_per=150;c.stall_per=stalls?97:0;c.revoke_per=600;
+        c.stop_entry_per=3;c.early_entry=(seed&1)!=0;c.watch=c.narrow=mode!=0;
+        two.add(run(c));
+        c.lead_lo=0;c.lead_hi=2000;two.add(run(c));
+        c.lead_lo=c.lead_hi=0;two.add(run(c));
+        c.lead_lo=100;c.lead_hi=2000;c.offset=100;two.add(run(c));
+    }
+    {Cfg c;c.seed=41;c.blocks=100000;c.split=true;c.split_stop_per=300;c.stall_per=400;c.revoke_per=700;c.stop_entry_per=8;c.early_entry=true;c.watch=c.narrow=true;two.add(run(c));}
+    print("renderer in its own context",two);
+    std::printf("r14 stream model:   hand-off: %llu hard stops while a block was rendered, %llu blocks not linked, %llu entries and %llu chain ends in a render\n",
+        two.split_stops,two.split_drops,two.split_enters,two.split_ends);
+    require(two.split_enters>0 && two.split_ends>0,"split: no entry or no chain end while a block was rendered");
     controls();
     const Stats s=long_run(kLongBlocks,2026);
     print("long run",s);

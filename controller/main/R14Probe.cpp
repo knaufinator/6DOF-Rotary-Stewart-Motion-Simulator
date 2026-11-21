@@ -13,6 +13,11 @@
 // STOPS, LIVE, UNDER, RENDER and SKEW are added, three of them (STOPS, UNDER,
 // RENDER) with the chain and the renderer of the stream engine (R14StreamModel.h) on the
 // same three pads. Still no other pad is driven.
+// Build 17 (design stage S7, measured only): the engine tests can render in a task on core 1
+// (OPEN option 8) in place of the esp_timer task on core 0; the same build renders either way.
+// A rendered block is linked only if the books were not cut while it was rendered
+// (r14stream::Handoff), and STOPS can fire its stops from a timer interrupt on core 0 or a
+// task on core 1.
 #include "R14Probe.h"
 #include "R14ProbeModel.h"
 #include "R14StreamModel.h"
@@ -31,6 +36,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_timer.h"
+#include "esp_task.h"
 #include "esp_system.h"
 #include "esp_attr.h"
 #include "esp_cpu.h"
@@ -83,6 +89,7 @@ portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 std::atomic<bool> busy{false},stop{false};
 QueueHandle_t jobs=nullptr;
 char result[504]="PRB:RESULT none";
+char more[504]="PRB:MORE none";        // what the result line of the last test had no room for (COM:PRB MORE?)
 const char* volatile test="none";
 volatile uint32_t done=0,of=0;         // progress of the running test
 
@@ -100,6 +107,14 @@ void finish(const char* format,...) {
     if(n<=0)return;
     portENTER_CRITICAL(&lock);std::memcpy(result,line,size_t(n)+1);portEXIT_CRITICAL(&lock);
     cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),n);
+}
+// Before finish(): the fields of build 17, kept for COM:PRB MORE?.
+void finish_more(const char* format,...) {
+    char line[504];va_list args;va_start(args,format);
+    int n=vsnprintf(line,sizeof(line),format,args);va_end(args);
+    if(n>=int(sizeof(line)))n=int(sizeof(line))-1;
+    if(n<=0)return;
+    portENTER_CRITICAL(&lock);std::memcpy(more,line,size_t(n)+1);portEXIT_CRITICAL(&lock);
 }
 inline int64_t now_us(){return esp_timer_get_time();}
 inline uint32_t cycles(){return uint32_t(esp_cpu_get_cycle_count());}
@@ -252,8 +267,20 @@ struct Stream {
     // ends_write by the call behind a gap in a write.
     bool writing=false;int64_t svc_at=0;uint32_t gap_max=0,gap_long=0,gap_write=0,ends_fed=0,ends_gap=0,ends_write=0;
     TaskHandle_t svc_task=nullptr;
+    // Build 17. hand: the hand-off between the renderer and whoever books. The lanes of r,
+    // rng, sign and gate_low belong to the context that renders, whichever it is.
+    //   render_task  the renderer on core 1 (OPEN option 8), woken by the service on core 0
+    //   awake        it runs (set and cleared by it); wake_at: when the service last woke it
+    //   staged_at    when the first block of a staged chain was complete (enter waits kEditLeadUs)
+    //   stopped      a hard stop came and no block was ordered since; after_link: blocks
+    //                linked while it was set; drops: blocks rendered and not linked
+    r14stream::Handoff hand;
+    TaskHandle_t render_task=nullptr;
+    bool awake=false,stopped=false;int64_t wake_at=0,staged_at=0;
+    uint32_t wake_max=0,drops=0,after_link=0,svc_n=0;uint64_t svc_sum=0;int r_core=-1;
 };
 Stream s;
+std::atomic<bool> render_quit{false},render_gone{false};
 WidthHist hist;
 
 inline lcd_cam_dev_t* lcd(){return LCD_LL_GET_HW(0);}
@@ -371,10 +398,84 @@ IRAM_ATTR __attribute__((noinline,flatten)) uint16_t render_ram(uint16_t* b,cons
 __attribute__((noinline,flatten)) uint16_t render_flash(uint16_t* b,const int32_t* n,uint16_t* pos,uint16_t* neg,bool ref) {
     return ref?s.r.render_ref(b,n,pos,neg):s.r.render(b,n,pos,neg);
 }
+// One block of the engine tests: chosen under the lock, rendered outside it, linked under
+// the lock if the hand-off still stands (no hard stop, discard or reset since it was chosen,
+// and blocks still asked for). Called by the one context that renders: the service on core 0
+// or, with OPEN option 8, the render task on core 1. False: nothing to render.
+// Option 16 is the control: the block is linked whatever happened, as build 15 did.
+bool render_one(bool task) {
+    r14stream::Ops ops;
+    portENTER_CRITICAL(&lock);
+    const int64_t t=now_us();
+    const bool need=s.open && s.engine && s.feed && !s.frozen && (s.e.live?s.e.ahead(t)<s.e.want():s.e.staged<s.e.want());
+    const int d=need?free_for(s.e):-1;
+    const uint64_t index=s.index;
+    if(d>=0){if(s.hand.begin())s.r.restore(s.e.dir_planned);}
+    else if(task)s.awake=false;
+    portEXIT_CRITICAL(&lock);
+    if(d<0)return false;
+    int32_t n[kLanes];uint16_t pos[kLanes],neg[kLanes];
+    generate(index,n);
+    const uint16_t dir_was=s.r.dir_word();
+    const bool mask=s.r_mask;const uint32_t hold=s.r_hold;
+    if(hold)esp_cpu_intr_disable(hold);
+    const uint32_t level=mask?portSET_INTERRUPT_MASK_FROM_ISR():0u;
+    const uint32_t c0=cycles();
+    const uint16_t dir=s.r_flash?render_flash(block(d),n,pos,neg,s.ref):render_ram(block(d),n,pos,neg,s.ref);      // the block is free: nothing reads it
+    const uint32_t took=cycles()-c0;
+    if(mask)portCLEAR_INTERRUPT_MASK_FROM_ISR(level);
+    if(hold)esp_cpu_intr_enable(hold);
+    if(s.fill_or)gate_write(block(d));
+    portENTER_CRITICAL(&lock);
+    const bool stands=s.hand.end(s.feed && !s.frozen);
+    if(stands || (s.options&kOptNoRecheck)) {
+        const uint16_t before=s.e.dir_planned,bit=ERender::dir_bit(kLane);
+        const int64_t now=now_us();
+        describe(d,s.e.idle);
+        if(s.e.link(now,d,pos,neg,dir,ops)) {
+            apply(ops);
+            ++s.index;s.made+=uint64_t(pos[kLane])+uint64_t(neg[kLane]);
+            if(!(before&bit) && (dir&bit))++s.dir_rises;
+            if(!s.e.live && s.e.staged==1)s.staged_at=now;
+            if(s.stopped)++s.after_link;
+        }
+    } else ++s.drops;
+    if(took>s.r_max)s.r_max=took;
+    s.r_sum+=took;++s.r_n;
+    if(dir!=dir_was){if(took>s.turn_max)s.turn_max=took;s.turn_sum+=took;++s.turn_n;}
+    else if(took>s.plain_max)s.plain_max=took;
+    if(took<s.r_min)s.r_min=took;
+    if(s.r_bin){const uint32_t bin=took/s.r_bin;++s.r_hist[bin<uint32_t(kRenderBins)?bin:uint32_t(kRenderBins-1)];}
+    if(s.r_limit && took>=s.r_limit) {
+        if(s.r_evn<uint32_t(kRenderEvents))s.r_ev[s.r_evn++]=Stream::Over{uint32_t((t-s.opened)/1000),took};
+        ++s.r_over;
+    }
+    if(s.index>=s.stop_index)s.feed=false;
+    s.r_core=int(xPortGetCoreID());
+    portEXIT_CRITICAL(&lock);
+    return true;
+}
+// The renderer on core 1 (OPEN option 8): sleeps until the service on core 0 finds blocks
+// wanted, renders until none is, sleeps again. It holds the lock to choose and to link only.
+void render_loop(void*) {
+    for(;;) {
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(render_quit.load())break;
+        portENTER_CRITICAL(&lock);
+        if(s.wake_at){const uint32_t w=uint32_t(now_us()-s.wake_at);if(w>s.wake_max)s.wake_max=w;s.wake_at=0;}
+        s.awake=true;
+        portEXIT_CRITICAL(&lock);
+        while(render_one(true)){}
+    }
+    render_gone.store(true);
+    vTaskDelete(nullptr);
+}
 // The engine's half of the service: entered with the lock held, leaves without it.
-// A staged chain is entered only by a call that rendered nothing (R14StreamModel.h, enter).
+// Renderer on core 0: two blocks at most a call, and a staged chain is entered only by a call
+// that rendered nothing (R14StreamModel.h, enter). Renderer on core 1: the service wakes it
+// and enters a staged chain kEditLeadUs or more after its first block was complete.
 void service_engine(int64_t t1,int64_t t2) {
-    r14stream::Patch q;r14stream::Ops ops;
+    r14stream::Patch q;r14stream::Ops ops{};
     if(s.gen==G_DENSE || s.gen==G_ONE) {
         // One direction only: the pad counter against the signed bracket of the chain.
         int64_t lo[kLanes],hi[kLanes],unused[kLanes];
@@ -383,50 +484,18 @@ void service_engine(int64_t t1,int64_t t2) {
         if(count<lo[kLane] || count>hi[kLane])++s.live_bad;
     }
     if(s.e.maintain(t2,&q))r14lcd::link(q.desc,q.next);
+    if(s.render_task) {
+        const int64_t t=now_us();
+        const bool wake=!s.awake && s.feed && (s.e.live?s.e.ahead(t)<s.e.want():s.e.staged<s.e.want());
+        if(wake && !s.wake_at)s.wake_at=t;
+        if(!s.e.live && s.e.staged && (!s.feed || s.e.staged>=s.e.want()) && t-s.staged_at>=r14stream::kEditLeadUs && s.e.enter(t,ops))apply(ops);
+        portEXIT_CRITICAL(&lock);
+        if(wake)xTaskNotifyGive(s.render_task);
+        return;
+    }
     portEXIT_CRITICAL(&lock);
     bool rendered=false;
-    for(int k=0;k<2;++k) {
-        portENTER_CRITICAL(&lock);
-        const int64_t t=now_us();
-        const bool need=s.feed && (s.e.live?s.e.ahead(t)<s.e.want():s.e.staged<s.e.want());
-        const int d=need?free_for(s.e):-1;
-        const uint64_t index=s.index;
-        portEXIT_CRITICAL(&lock);
-        if(d<0)break;
-        int32_t n[kLanes];uint16_t pos[kLanes],neg[kLanes];
-        generate(index,n);
-        const uint16_t dir_was=s.r.dir_word();
-        const bool mask=s.r_mask;const uint32_t hold=s.r_hold;
-        if(hold)esp_cpu_intr_disable(hold);
-        const uint32_t level=mask?portSET_INTERRUPT_MASK_FROM_ISR():0u;
-        const uint32_t c0=cycles();
-        const uint16_t dir=s.r_flash?render_flash(block(d),n,pos,neg,s.ref):render_ram(block(d),n,pos,neg,s.ref);      // the block is free: nothing reads it
-        const uint32_t took=cycles()-c0;
-        if(mask)portCLEAR_INTERRUPT_MASK_FROM_ISR(level);
-        if(hold)esp_cpu_intr_enable(hold);
-        if(s.fill_or)gate_write(block(d));
-        portENTER_CRITICAL(&lock);
-        const uint16_t before=s.e.dir_planned,bit=ERender::dir_bit(kLane);
-        describe(d,s.e.idle);
-        if(s.e.link(now_us(),d,pos,neg,dir,ops)) {
-            apply(ops);
-            ++s.index;s.made+=uint64_t(pos[kLane])+uint64_t(neg[kLane]);
-            if(!(before&bit) && (dir&bit))++s.dir_rises;
-        }
-        if(took>s.r_max)s.r_max=took;
-        s.r_sum+=took;++s.r_n;
-        if(dir!=dir_was){if(took>s.turn_max)s.turn_max=took;s.turn_sum+=took;++s.turn_n;}
-        else if(took>s.plain_max)s.plain_max=took;
-        if(took<s.r_min)s.r_min=took;
-        if(s.r_bin){const uint32_t bin=took/s.r_bin;++s.r_hist[bin<uint32_t(kRenderBins)?bin:uint32_t(kRenderBins-1)];}
-        if(s.r_limit && took>=s.r_limit) {
-            if(s.r_evn<uint32_t(kRenderEvents))s.r_ev[s.r_evn++]=Stream::Over{uint32_t((t-s.opened)/1000),took};
-            ++s.r_over;
-        }
-        if(s.index>=s.stop_index)s.feed=false;
-        portEXIT_CRITICAL(&lock);
-        rendered=true;
-    }
+    for(int k=0;k<2 && render_one(false);++k)rendered=true;
     portENTER_CRITICAL(&lock);
     if(!rendered && !s.e.live && s.e.staged && (!s.feed || s.e.staged>=s.e.want()) && s.e.enter(now_us(),ops))apply(ops);
     portEXIT_CRITICAL(&lock);
@@ -495,6 +564,7 @@ void service(void*) {
     if(late){++s.gap_long;if(writing)++s.gap_write;}
     const uint32_t ended=(s.engine?s.e.missed:s.chain.missed)-ends;
     if(fed && ended<16u){s.ends_fed+=ended;if(late)s.ends_gap+=ended;if(late && writing)s.ends_write+=ended;}
+    s.svc_sum+=took;++s.svc_n;
     if(!s.svc_task)s.svc_task=xTaskGetCurrentTaskHandle();
 }
 
@@ -528,25 +598,43 @@ void feed(Pattern pattern,uint32_t seed,uint32_t pad_mask,uint64_t target,uint64
 }
 // Descriptors as at rest, DMA and LCD started on idle X, both chains and the counters at
 // zero, the address watch off. The idle buffers hold the gate line alone (UNDER) or nothing.
+// No block is asked for and none is being rendered: until feed is set again the renderer
+// touches neither a buffer nor its lanes, whichever core it runs on.
+void park() {
+    portENTER_CRITICAL(&lock);s.feed=false;s.hand.cut();portEXIT_CRITICAL(&lock);
+    for(;;) {
+        portENTER_CRITICAL(&lock);const bool busy=s.hand.busy;portEXIT_CRITICAL(&lock);
+        if(!busy)return;
+        vTaskDelay(1);
+    }
+}
 void stream_start() {
+    park();
     portENTER_CRITICAL(&lock);s.frozen=true;s.feed=false;s.watch=false;portEXIT_CRITICAL(&lock);
     r14lcd::start(s.fill_or);
     portENTER_CRITICAL(&lock);
     const int64_t t=now_us();
     r14lcd::go();
     s.chain.reset(t,s.guard,kSettleUs,s.words/2);
-    s.e.reset(t,s.guard,kSettleUs,0);s.r.reset(0);s.sign=1;s.gate_low=r14stream::kLongLow;
+    s.e.reset(t,s.guard,kSettleUs,0);s.r.reset(0);s.hand.cut();s.hand.fresh();s.sign=1;s.gate_low=r14stream::kLongLow;
     for(int i=0;i<3;++i)if(s.cnt[i].hw>=0){s.cnt[i].last=raw(s.cnt[i].hw);s.cnt[i].total=0;}
     s.flags=0;s.lcd=0;s.live_bad=0;s.manual=false;s.frozen=false;s.opened=t;
     s.dir_rises=0;s.r_sum=0;s.r_max=0;s.r_n=0;s.svc_max=0;
     s.turn_sum=0;s.turn_max=0;s.turn_n=0;s.plain_max=0;s.r_over=0;
     s.r_min=UINT32_MAX;s.r_evn=0;for(int i=0;i<kRenderBins;++i)s.r_hist[i]=0;
     s.svc_at=0;s.gap_max=0;s.gap_long=0;s.gap_write=0;s.ends_fed=0;s.ends_gap=0;s.ends_write=0;
+    s.stopped=false;s.wake_at=0;s.staged_at=0;s.wake_max=0;s.drops=0;s.after_link=0;s.svc_n=0;s.svc_sum=0;s.r_core=-1;
     portEXIT_CRITICAL(&lock);
 }
 void stream_close() {
+    park();
     if(s.timer){esp_timer_stop(s.timer);esp_timer_delete(s.timer);s.timer=nullptr;}
     portENTER_CRITICAL(&lock);s.open=false;s.feed=false;s.watch=false;s.engine=false;portEXIT_CRITICAL(&lock);
+    if(s.render_task) {
+        render_quit.store(true);xTaskNotifyGive(s.render_task);
+        while(!render_gone.load())vTaskDelay(1);
+        s.render_task=nullptr;
+    }
     r14lcd::halt();
     // Not driven from here on; the pulls are set last (deleting a counter turns them off).
     for(int pad=0;pad<kPads;++pad)gpio_set_direction(gpio_num_t(kPadGpio[pad]),GPIO_MODE_DISABLE);
@@ -562,9 +650,14 @@ int stream_open(uint32_t options,int32_t guard,int words) {
     if(!counter_open(s.cnt[0],kPadGpio[0],0,0))return 2;
     if(!counter_open(s.cnt[1],kPadGpio[1],0,1u<<s.cnt[0].hw))return 3;
     if(!counter_open(s.cnt[2],kPadGpio[0],900,(1u<<s.cnt[0].hw)|(1u<<s.cnt[1].hw)))return 4;
-    const int step=r14lcd::open(words,options);      // 1 memory, 5..7 the DMA channel
+    const int step=r14lcd::open(words,options&kOptLcd);      // 1 memory, 5..7 the DMA channel
     if(step)return step;
     stream_start();
+    if(options&kOptCore1) {
+        // Same priority as the esp_timer task it takes the work from, on the other core.
+        render_quit.store(false);render_gone.store(false);
+        if(xTaskCreatePinnedToCore(render_loop,"r14render",4096,nullptr,ESP_TASK_TIMER_PRIO,&s.render_task,1)!=pdPASS){s.render_task=nullptr;return 10;}
+    }
     for(int pad=0;pad<kPads;++pad)r14lcd::route(kPadGpio[pad],pad);
     esp_timer_create_args_t timer={};timer.callback=service;timer.name="r14probe";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&s.timer)!=ESP_OK){s.timer=nullptr;return 8;}
@@ -575,6 +668,7 @@ int stream_open(uint32_t options,int32_t guard,int words) {
 // The engine tests: the chain and the renderer of the stream engine on the same transport.
 // Pad 0 shows STEP of lane kLane, pad 1 its DIR, pad 2 the gate line.
 void engine_on(Gen gen,uint32_t seed,bool narrow,bool gate,bool keep_idle) {
+    park();
     portENTER_CRITICAL(&lock);
     s.frozen=true;s.feed=false;
     s.engine=true;s.gen=gen;s.rng=Rng(seed);s.narrow=narrow;s.keep_idle=keep_idle;s.fill_or=gate?kGateBit:0;
@@ -584,6 +678,7 @@ void engine_on(Gen gen,uint32_t seed,bool narrow,bool gate,bool keep_idle) {
     stream_start();
 }
 void engine_off() {
+    park();
     portENTER_CRITICAL(&lock);
     s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.ref=false;s.r_limit=0;
     s.r_flash=false;s.r_mask=false;s.r_bin=0;s.r_hold=0;
@@ -1138,70 +1233,182 @@ IRAM_ATTR __attribute__((noinline,flatten)) void stop_first(First& f) {
     if(f.d>=0)r14lcd::fill(f.d,uint16_t(word|s.fill_or));
     f.k2=cycles();
 }
+// The stop from another context (build 17). Modes 0 to 3 make the whole stop, the wait for
+// the last pulse included, in one critical section of the probe task on core 0: nothing else
+// runs on that core meanwhile, so the service never meets a stop half way. Here the stop is
+// one short critical section (shot_stop) entered from
+//   +4  a one-shot esp_timer dispatched from its interrupt on core 0: it cuts into the
+//       service wherever that is outside the lock, in the middle of a render too;
+//   +8  a task on core 1 above the render task: at the same time as the service on core 0,
+//       and in the middle of a render when the renderer is on core 1.
+// The time is random against the service both ways. The wait for the last pulse is made by
+// the same task on core 1 with the lock taken for single reads only, so the service and the
+// renderer run on through and behind the stop. Counted besides what modes 0 and 1 count:
+// (the first two in the line of COM:PRB MORE?, with from: the core the last stop came from)
+//   drops       blocks that were being rendered when the books were cut and were not linked
+//   after_link  blocks linked between a stop and the next order to render: fails the test
+// and the pad count is read once more behind the drain: more pulses than doubt since the
+// stop count as over, a difference to the link count as bad. With OPEN option 16 (control:
+// no look at the hand-off before the link) the test is ok when after_link is above zero.
+struct Shot {
+    std::atomic<int> state{0};        // 1: the task makes the stop; 2: made; 3: watched to the end
+    std::atomic<bool> quit{false},gone{false};
+    TaskHandle_t task=nullptr;esp_timer_handle_t timer=nullptr;
+    uint32_t delay=0;int64_t wait_us=0;
+    // written by the stop
+    r14stream::Ops ops;uint32_t doubt[kLanes];First f;
+    bool live=false,first_ok=false;uint64_t c0=0;int v0=0,slots=0,cleared=0,lead=-1,core=-1;uint32_t crit=0;
+    // written by the watch
+    int64_t last=0;bool rest=false,exact=false;uint64_t after=0;long long err=0;
+};
+Shot shot;
+void shot_stop() {
+    Shot& x=shot;
+    portENTER_CRITICAL_SAFE(&lock);
+    x.live=s.e.live;
+    counters_poll();
+    x.c0=s.cnt[0].total;x.v0=raw(s.cnt[0].hw);
+    stop_first(x.f);
+    x.lead=x.f.d>=0?int(s.e.start(s.e.block[x.f.d].lo)-x.f.t):-1;
+    x.slots=stop_width(s.e,x.f.t,r14stream::kRevokeLeadUs);
+    x.cleared=s.e.revoke(x.f.t,x.ops,x.doubt);
+    s.feed=false;s.hand.cut();s.stopped=true;
+    x.first_ok=x.cleared?(x.f.d>=0 && x.ops.fills>0 && x.ops.fill[0].desc==x.f.d):x.f.d<0;
+    apply(x.ops,x.first_ok && x.ops.fills?1:0);
+    x.crit=cycles()-x.f.k0;
+    portEXIT_CRITICAL_SAFE(&lock);
+    x.core=int(xPortGetCoreID());
+}
+void shot_isr(void*) {
+    shot_stop();
+    shot.state.store(2);
+    BaseType_t woken=pdFALSE;
+    vTaskNotifyGiveFromISR(shot.task,&woken);
+    if(woken)esp_timer_isr_dispatch_need_yield();
+}
+void shot_loop(void*) {
+    Shot& x=shot;
+    for(;;) {
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(x.quit.load())break;
+        if(x.state.load()==1){esp_rom_delay_us(x.delay);shot_stop();}
+        const int64_t t=x.f.t;int64_t last=t;int v0=x.v0;bool rest=false;
+        for(int64_t u=now_us();u-t<x.wait_us;u=now_us()) {
+            const int v=raw(s.cnt[0].hw);
+            if(v!=v0){v0=v;last=now_us();}
+            portENTER_CRITICAL(&lock);const bool r=s.e.at_rest(u);portEXIT_CRITICAL(&lock);
+            if(r){rest=true;break;}
+        }
+        portENTER_CRITICAL(&lock);
+        counters_poll();
+        x.after=s.cnt[0].total-x.c0;
+        x.exact=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
+        x.err=(long long)s.cnt[0].total-(long long)s.e.linked[kLane];
+        portEXIT_CRITICAL(&lock);
+        x.last=last;x.rest=rest;
+        x.state.store(3);
+    }
+    x.gone.store(true);
+    vTaskDelete(nullptr);
+}
 void test_stops(const Command& c) {
-    const bool narrow=(c.a[1]&1u)!=0,old=(c.a[1]&2u)!=0,eof=(s.options&r14lcd::kEof)!=0;
+    const bool narrow=(c.a[1]&kStopNarrow)!=0,old=(c.a[1]&kStopOld)!=0,by_isr=(c.a[1]&kStopIsr)!=0,by_task=(c.a[1]&kStopCore1)!=0,eof=(s.options&r14lcd::kEof)!=0;
+    const bool control=(s.options&kOptNoRecheck)!=0;
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
     const uint32_t limit=stops_limit(narrow,s.guard,kSettleUs),design=uint32_t(r14stream::kRevokeLeadUs+r14stream::kBlockUs);
     const int64_t wait_us=int64_t(limit)+kSettleUs+r14stream::kBlockUs;
+    int step=0;
+    if(by_isr || by_task) {
+        shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.wait_us=wait_us;shot.timer=nullptr;
+        if(xTaskCreatePinnedToCore(shot_loop,"r14stop",4096,nullptr,ESP_TASK_TIMER_PRIO+1,&shot.task,1)!=pdPASS){shot.task=nullptr;step=1;}
+        if(!step && by_isr) {
+            esp_timer_create_args_t args={};args.callback=shot_isr;args.dispatch_method=ESP_TIMER_ISR;args.name="r14stop";
+            if(esp_timer_create(&args,&shot.timer)!=ESP_OK){shot.timer=nullptr;step=2;}
+        }
+    }
     engine_on(G_DENSE,c.a[2],narrow,false,false);
     if(narrow || eof)watch_on();
     Rng rng(c.a[2]);
     uint32_t n=0,bad=0,over=0,late=0,above=0,none=0,stuck=0,wide=0,after_max=0,doubt_max=0,crit_max=0,hold_max=0;int cl_min=INT32_MAX,cl_max=0;
     uint32_t late_clear=0,first_bad=0,leaks=0,first_min=UINT32_MAX,first_max=0;
     int32_t lead_min=INT32_MAX,mg_leak_min=INT32_MAX,mg_leak_max=INT32_MIN,mg_ok_min=INT32_MAX;
-    long long err_was=0;
+    long long err_was=0;int from=-1;
     of=c.a[0];
-    for(uint32_t rep=0;rep<c.a[0] && !stop.load();++rep) {
-        portENTER_CRITICAL(&lock);s.feed=true;portEXIT_CRITICAL(&lock);
+    for(uint32_t rep=0;rep<c.a[0] && !step && !stop.load();++rep) {
+        portENTER_CRITICAL(&lock);s.stopped=false;s.feed=true;portEXIT_CRITICAL(&lock);
         vTaskDelay(8+rng.next()%6u);
         r14stream::Ops ops;uint32_t doubt[kLanes];
-        portENTER_CRITICAL(&lock);
-        const uint32_t h0=cycles();
-        esp_rom_delay_us(rng.next()%500u);      // any phase of the block and of the service
-        const bool live=s.e.live;
-        counters_poll();
-        const uint64_t c0=s.cnt[0].total;
-        First f;int slots=0,cleared=0,lead=-1;bool first_ok=true;
-        if(old) {
-            // As build 14: the first fill comes behind stop_width() and revoke().
-            f.t=now_us();f.k0=cycles();
-            slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
-            cleared=s.e.revoke(f.t,ops,doubt);
-            s.feed=false;
-            if(ops.fills){f.d=ops.fill[0].desc;r14lcd::fill(f.d,uint16_t(ops.fill[0].word|s.fill_or));}
-            f.k2=cycles();
-            if(f.d>=0)lead=int(s.e.start(s.e.block[f.d].lo)-f.t);
-            apply(ops,ops.fills?1:0);
+        First f;int slots=0,cleared=0,lead=-1;bool first_ok=true,live=false,rest=false,exact=false;
+        uint64_t c0=0,after=0;long long err=0;int64_t last=0;uint32_t crit=0,held=0;
+        if(by_isr || by_task) {
+            shot.delay=rng.next()%500u;
+            esp_rom_delay_us(rng.next()%250u);
+            shot.state.store(by_task?1:0);
+            if(by_task)xTaskNotifyGive(shot.task);
+            else if(esp_timer_start_once(shot.timer,60+shot.delay)!=ESP_OK){step=3;break;}
+            int ticks=0;
+            while(shot.state.load()!=3 && ticks<500){vTaskDelay(1);++ticks;}
+            if(shot.state.load()!=3){step=4;break;}      // the stop never came: nothing more is asked of it
+            f=shot.f;slots=shot.slots;cleared=shot.cleared;lead=shot.lead;first_ok=shot.first_ok;live=shot.live;rest=shot.rest;exact=shot.exact;
+            c0=shot.c0;after=shot.after;err=shot.err;last=shot.last;crit=held=shot.crit/cpu;from=shot.core;
+            for(int a=0;a<kLanes;++a)doubt[a]=shot.doubt[a];
         } else {
-            stop_first(f);
-            if(f.d>=0)lead=int(s.e.start(s.e.block[f.d].lo)-f.t);
-            slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
-            cleared=s.e.revoke(f.t,ops,doubt);
-            s.feed=false;
-            first_ok=cleared?(f.d>=0 && ops.fills>0 && ops.fill[0].desc==f.d):f.d<0;
-            apply(ops,first_ok && ops.fills?1:0);
+            portENTER_CRITICAL(&lock);
+            const uint32_t h0=cycles();
+            esp_rom_delay_us(rng.next()%500u);      // any phase of the block and of the service
+            live=s.e.live;
+            counters_poll();
+            c0=s.cnt[0].total;
+            if(old) {
+                // As build 14: the first fill comes behind stop_width() and revoke().
+                f.t=now_us();f.k0=cycles();
+                slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
+                cleared=s.e.revoke(f.t,ops,doubt);
+                s.feed=false;
+                if(ops.fills){f.d=ops.fill[0].desc;r14lcd::fill(f.d,uint16_t(ops.fill[0].word|s.fill_or));}
+                f.k2=cycles();
+                if(f.d>=0)lead=int(s.e.start(s.e.block[f.d].lo)-f.t);
+                apply(ops,ops.fills?1:0);
+            } else {
+                stop_first(f);
+                if(f.d>=0)lead=int(s.e.start(s.e.block[f.d].lo)-f.t);
+                slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
+                cleared=s.e.revoke(f.t,ops,doubt);
+                s.feed=false;
+                first_ok=cleared?(f.d>=0 && ops.fills>0 && ops.fill[0].desc==f.d):f.d<0;
+                apply(ops,first_ok && ops.fills?1:0);
+            }
+            const int64_t t=f.t;
+            s.hand.cut();s.stopped=true;      // the renderer goes back to dir_linked before its next block
+            crit=(cycles()-f.k0)/cpu;
+            last=t;int v0=raw(s.cnt[0].hw);
+            for(int64_t u=now_us();u-t<wait_us;u=now_us()) {
+                const int v=raw(s.cnt[0].hw);
+                if(v!=v0){v0=v;last=u;}
+                if(s.e.at_rest(u)){rest=true;break;}
+            }
+            counters_poll();
+            after=s.cnt[0].total-c0;
+            exact=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
+            err=(long long)s.cnt[0].total-(long long)s.e.linked[kLane];
+            held=(cycles()-h0)/cpu;
+            from=int(xPortGetCoreID());
+            portEXIT_CRITICAL(&lock);
         }
-        const int64_t t=f.t;const uint32_t k0=f.k0;
-        s.r.restore(s.e.dir_linked);
-        const uint32_t crit=(cycles()-k0)/cpu,first=(f.k2-k0+cpu-1)/cpu;
-        int64_t last=t;int v0=raw(s.cnt[0].hw);bool rest=false;
-        for(int64_t u=now_us();u-t<wait_us;u=now_us()) {
-            const int v=raw(s.cnt[0].hw);
-            if(v!=v0){v0=v;last=u;}
-            if(s.e.at_rest(u)){rest=true;break;}
-        }
-        counters_poll();
-        const uint64_t after=s.cnt[0].total-c0;
-        const bool exact=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
-        const long long err=(long long)s.cnt[0].total-(long long)s.e.linked[kLane];
-        const uint32_t held=(cycles()-h0)/cpu;
-        portEXIT_CRITICAL(&lock);
+        const int64_t t=f.t;const uint32_t first=(f.k2-f.k0+cpu-1)/cpu;
         const uint32_t us=after?uint32_t(last-t):0;
+        if(!drain(100))++stuck;
+        // Once more behind the drain: nothing may have come since that the stop did not leave.
+        portENTER_CRITICAL(&lock);
+        counters_poll();
+        const uint64_t after2=s.cnt[0].total-c0;
+        const bool exact2=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
+        portEXIT_CRITICAL(&lock);
         if(!live)++none;
         if(!rest)++stuck;
         if(slots>0)++wide;
-        if(!exact)++bad;
-        if(after>doubt[kLane])++over;
+        if(!exact || !exact2)++bad;
+        if(after>doubt[kLane] || after2>doubt[kLane])++over;
         if(us>after_max)after_max=us;
         if(us>limit)++late;
         if(us>design)++above;
@@ -1221,13 +1428,20 @@ void test_stops(const Command& c) {
             else if(left<mg_ok_min)mg_ok_min=left;
         }
         if(err!=err_was){++leaks;err_was=err;}
-        if(!drain(100))++stuck;
         ++n;done=rep;
     }
+    if(shot.timer){esp_timer_stop(shot.timer);esp_timer_delete(shot.timer);shot.timer=nullptr;}
+    if(shot.task) {
+        shot.quit.store(true);xTaskNotifyGive(shot.task);
+        while(!shot.gone.load())vTaskDelay(1);
+        shot.task=nullptr;
+    }
+    drain(100);
     portENTER_CRITICAL(&lock);
     counters_poll();flags_poll();
     const long long lnk=s.e.linked[kLane];const uint64_t cnt0=s.cnt[0].total,filt=s.cnt[2].total,blocks=s.e.blocks;
     const uint32_t narrows=s.e.narrows,entries=s.e.entries,missed=s.e.missed,live_bad=s.live_bad,flags=s.flags;
+    const uint32_t drops=s.drops,after_link=s.after_link,svc_max=s.svc_max,wake_max=s.wake_max;const int r_core=s.r_core;
     portEXIT_CRITICAL(&lock);
     char addr[200];const AddrSum sum=addr_text(addr,sizeof(addr),blocks);
     engine_off();
@@ -1237,10 +1451,12 @@ void test_stops(const Command& c) {
     if(mg_leak_min==INT32_MAX)mg_leak_min=mg_leak_max=0;
     if(mg_ok_min==INT32_MAX)mg_ok_min=0;
     StopsSum v;
-    v.late_clear=late_clear;v.first_bad=first_bad;
+    v.late_clear=late_clear;v.first_bad=first_bad;v.after_link=after_link;
     v.asked=c.a[0];v.n=n;v.bad=bad;v.over=over;v.late=late;v.none=none;v.stuck=stuck;v.live_bad=live_bad;v.cleared_min=uint32_t(cl_min);v.narrows=narrows;
     v.narrow=narrow;v.eof=eof;v.exact=(long long)cnt0==lnk;v.linked=lnk>0;v.addr_ok=sum.ok;v.udf=udf_bits(flags)!=0;
-    const bool ok=stops_ok(v) && !stop.load();
+    const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && !step && !stop.load();
+    finish_more("PRB:MORE test=STOPS step=%d opt=%lu ctl=%d from=%d rcore=%d drops=%lu after_link=%lu svc_max=%lu r_wake=%lu",
+        step,(unsigned long)s.options,control?1:0,from,r_core,(unsigned long)drops,(unsigned long)after_link,(unsigned long)((svc_max+cpu-1)/cpu),(unsigned long)wake_max);
     finish("PRB:STOPS ok=%d n=%lu mode=%lu seed=%lu bad=%lu over=%lu late=%lu none=%lu stuck=%lu after_max=%lu limit=%lu doubt_max=%lu cleared=%d,%d crit_us=%lu"
         " lnk=%lld cnt0=%llu filt=%llu narrows=%lu entries=%lu missed=%lu live_bad=%lu%s dma=0x%lx udf=0x%lx design=%lu,%lu wide=%lu hold_us=%lu wait_us=%lu blocks=%llu"
         " first_us=%lu,%lu late_clear=%lu first_bad=%lu lead_min=%ld leaks=%lu mg=%ld,%ld,%ld aborted=%d",
@@ -1273,7 +1489,7 @@ void test_under(const Command& c) {
     counter_close(lent);
     const uint32_t taken=(1u<<s.cnt[0].hw)|(1u<<s.cnt[1].hw);
     const int step=gated_open(g,kPadGpio[1],kPadGpio[2],taken)?0:1;
-    uint32_t reps=0,missed=0,entries=0,flags=0,lcd_flags=0;uint64_t viol=0,rises=0,exp=0,steps=0,made=0,blocks=0;bool quiet=false;
+    uint32_t reps=0,missed=0,entries=0,flags=0,lcd_flags=0,drops=0;uint64_t viol=0,rises=0,exp=0,steps=0,made=0,blocks=0;bool quiet=false;int r_core=-1;
     if(!step) {
         gpio_set_pull_mode(gpio_num_t(kPadGpio[0]),GPIO_PULLDOWN_ONLY);      // deleting the lent counter turned it off
         engine_on(G_FLIP,c.a[2],false,true,control);
@@ -1295,6 +1511,7 @@ void test_under(const Command& c) {
         counters_poll();flags_poll();poll(g);
         viol=g.total;rises=s.cnt[1].total;exp=s.dir_rises;steps=s.cnt[0].total;made=s.made;
         missed=s.e.missed;entries=s.e.entries;blocks=s.e.blocks;flags=s.flags;lcd_flags=s.lcd;
+        drops=s.drops;r_core=s.r_core;
         portEXIT_CRITICAL(&lock);
     }
     // Back to the probe's own pads and counters.
@@ -1308,6 +1525,7 @@ void test_under(const Command& c) {
     stream_start();
     const bool common=!step && restore && missed>=c.a[0] && steps==made && !udf_bits(flags) && !stop.load();
     const bool ok=control?(common && viol>0):(common && quiet && !viol && rises==exp);
+    finish_more("PRB:MORE test=UNDER opt=%lu rcore=%d drops=%lu",(unsigned long)s.options,r_core,(unsigned long)drops);
     finish("PRB:UNDER ok=%d step=%d n=%lu mode=%lu seed=%lu reps=%lu missed=%lu entries=%lu viol=%llu rises=%llu exp=%llu steps=%llu made=%llu blocks=%llu"
         " quiet=%d restore=%d dma=0x%lx udf=0x%lx lcd=0x%lx ms=%lld aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long)c.a[2],(unsigned long)reps,(unsigned long)missed,(unsigned long)entries,
@@ -1324,6 +1542,10 @@ void test_under(const Command& c) {
 // Passes below 150 us a block with more than 1024 bytes free, one entry, no chain end, the
 // counts of lane 1 exact.
 //   turn=<max>,<avg>,<n>  the blocks in which a DIR bit changed; plain=<max>: the others
+// In the line of COM:PRB MORE?:
+//   rcore   the core the last block was rendered on; rstack: the least the render task on
+//           core 1 had free (0: no such task); svc_avg, svc_n: the mean service call and how
+//           many; r_wake: the longest from the service's wake to the render task running, us
 //   r_over  blocks at or above the limit; quiet: the chain drained at the end
 // [variant] (build 15, for the attribution of the time; the verdict is the same):
 //   +1  the renderer as build 14 had it (Renderer::render_ref)
@@ -1372,6 +1594,7 @@ void test_render(const Command& c) {
     uint32_t hist[kRenderBins];Stream::Over ev[kRenderEvents];
     for(int i=0;i<kRenderBins;++i)hist[i]=s.r_hist[i];
     for(uint32_t i=0;i<r_evn;++i)ev[i]=s.r_ev[i];
+    const uint32_t svc_n=s.svc_n,wake_max=s.wake_max,drops=s.drops;const uint64_t svc_sum=s.svc_sum;const int r_core=s.r_core;
     portEXIT_CRITICAL(&lock);
     const bool quiet=drain(200);
     if(tick){esp_timer_stop(tick);esp_timer_delete(tick);}
@@ -1380,9 +1603,12 @@ void test_render(const Command& c) {
     const uint64_t steps=s.cnt[0].total,made=s.made,rises=s.cnt[1].total,exp=s.dir_rises,blocks=s.e.blocks;const uint32_t flags=s.flags,lcd_flags=s.lcd;
     portEXIT_CRITICAL(&lock);
     const unsigned stack=s.svc_task?unsigned(uxTaskGetStackHighWaterMark(s.svc_task)):0u;
+    // The render task's own stack is held to the same bound as the esp_timer task's.
+    const unsigned rstack=s.render_task?unsigned(uxTaskGetStackHighWaterMark(s.render_task)):0u;
+    const bool rstack_ok=!s.render_task || rstack>1024;
     engine_off();
     const uint32_t max_us=(r_max+cpu-1)/cpu,avg_us=r_n?uint32_t(r_sum/r_n/cpu):0;
-    const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && !udf_bits(flags) && !stop.load();
+    const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && rstack_ok && !udf_bits(flags) && !stop.load();
     {
         char text[320];int at=0;
         for(int i=0;i<kRenderBins;++i)at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu",i?",":"",(unsigned long)hist[i]);
@@ -1404,6 +1630,8 @@ void test_render(const Command& c) {
         }
         say("PRB:RLINES var=%lu ints=0x%lx v=%s",(unsigned long)c.a[2],(unsigned long)ints,text);
     }
+    finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu",
+        (unsigned long)s.options,r_core,rstack,(unsigned long)(svc_n?uint32_t(svc_sum/svc_n/cpu):0u),(unsigned long)svc_n,(unsigned long)wake_max,(unsigned long)drops);
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
         " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,
@@ -1700,6 +1928,7 @@ void task(void*) {
     for(;;) {
         if(xQueueReceive(jobs,&c,portMAX_DELAY)!=pdTRUE)continue;
         done=0;of=0;
+        portENTER_CRITICAL(&lock);std::strcpy(more,"PRB:MORE none");portEXIT_CRITICAL(&lock);
         switch(c.verb) {
         case V_OPEN:test_open(c);break;
         case V_CLOSE:test_close();break;
@@ -1749,6 +1978,11 @@ void r14_probe_command(const char* text,const std::atomic<bool>& held) {
     if(c.verb==V_RESULT) {
         char line[504];
         portENTER_CRITICAL(&lock);std::memcpy(line,result,sizeof(line));portEXIT_CRITICAL(&lock);
+        line[sizeof(line)-1]=0;cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),int(std::strlen(line)));return;
+    }
+    if(c.verb==V_MORE) {
+        char line[504];
+        portENTER_CRITICAL(&lock);std::memcpy(line,more,sizeof(line));portEXIT_CRITICAL(&lock);
         line[sizeof(line)-1]=0;cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),int(std::strlen(line)));return;
     }
     if(c.verb==V_LAST){print_last();return;}

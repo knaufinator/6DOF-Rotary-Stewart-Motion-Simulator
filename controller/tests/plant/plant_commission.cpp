@@ -29,6 +29,7 @@
 #include "R14CueStage.h"
 #include "R14RateLimit.h"
 #include "R14Probe.h"
+#include "../../main/R14StreamEngine.h"
 #include "R14ProbeModel.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
@@ -1332,6 +1333,297 @@ void burst_up() {
     watch.burst=true;
 }
 uint64_t edges0(){return plant::axes[0].rising_edges;}
+// ---- Rev 11 build 21: the stream of motor 0 (COM:STREAM, R14StreamM0Model.h) ----
+// The engine itself (main/R14StreamEngine.cpp: the LCD transport, the chain, the service) is
+// not in this build. Its stand-in plays the generator of R14StreamM0Model.h on the STEP0 pin
+// of the plant, block by block (500 us), from the calls the commissioning code makes; it has
+// the states and the two stops of the engine, and the pads go back as the engine gives them
+// back (the DIR pad at the level engine 0 left). What runs unchanged here is the
+// commissioning side: the commands, the model, the booking, the hand-over to engine 0 and
+// the way home.
+struct M0Fake {
+    int state=0,open_fail=0,starts=0,stops=0,halts=0,fault_at=-1,fault_kind=0;
+    bool can=true,dry_ok=false,permit=false,halt=false,dry=false,dir_before=false,ran_with_engine0=false;
+    r14m0::Params p;r14m0::Gen gen;
+    int32_t linked=0;int64_t pin0=0;uint64_t next=0,blocks=0,pulses=0,other_edges=0;
+    R14StreamM0Result r;
+} m0f;
+uint64_t other_edges(){uint64_t n=0;for(int i=1;i<6;++i)n+=plant::axes[i].rising_edges;return n;}
+void m0_end(int fault,bool dead) {
+    auto& f=m0f;
+    f.r.linked=f.linked;f.r.pin=int32_t(plant::axes[0].pin_steps-f.pin0);f.r.fault=fault;f.r.dead=dead;f.r.quiet=true;
+    f.r.done=f.gen.done;f.r.halted=f.halt;f.r.pulses=f.pulses;f.r.blocks=f.blocks;f.r.cycles=f.gen.cycles_done();
+    f.r.peak_hi=f.gen.peak_hi;f.r.peak_lo=f.gen.peak_lo;f.r.underruns=fault==1?1u:0u;
+    require(other_edges()==f.other_edges,"a pulse on axes 1-5 while the stream of motor 0 had the pads");
+    plant::force_dir(0,f.dir_before);        // the DIR pad is the latch of engine 0 again
+    f.state=3;f.next=now_us()+1000;
+}
+void m0_advance() {
+    auto& f=m0f;const uint64_t now=now_us();
+    if(f.state==1 && now>=f.next) {
+        f.r=R14StreamM0Result();
+        if(f.open_fail){f.r.open_step=f.open_fail;f.state=4;return;}
+        if(!f.permit){f.r.open_step=40;f.state=4;return;}
+        if(engine.isRunning())f.ran_with_engine0=true;
+        require(plant::all_step_low(),"the stream opened on a STEP pin that is high");
+        f.pin0=plant::axes[0].pin_steps;f.dir_before=plant::dir_level(0);f.linked=0;f.blocks=f.pulses=0;f.halt=false;
+        f.other_edges=other_edges();
+        f.gen=r14m0::Gen(f.p);f.state=2;f.next=now;
+    }
+    if(f.state==2 && now>=f.next) {
+        for(int due=int((now-f.next)/500)+1;due>0 && f.state==2;--due) {
+            f.next+=500;
+            if(!f.permit){m0_end(6,true);break;}
+            if(f.halt){m0_end(0,false);break;}
+            int64_t t[6]={};t[0]=f.linked;
+            f.gen.step(t,f.linked);
+            require(r14m0::m0_target_ok(t,f.p.limit),"the generator left the limit or wrote another axis");
+            const int d=int(t[0]-f.linked);
+            require(d<=250 && d>=-250,"more than 250 pulses in a block");
+            if(d) {
+                if(engine.isRunning())f.ran_with_engine0=true;
+                if(plant::dir_level(0)!=(d>0)){plant::force_dir(0,d>0);plant::run_us(10);}
+                plant::external_pulses(0,d>0?d:-d);
+            }
+            f.linked=int32_t(t[0]);f.pulses+=uint64_t(d>0?d:-d);++f.blocks;
+            if(int(f.blocks)==f.fault_at) {
+                if(f.fault_kind==1){m0_end(1,false);break;}                               // an underrun: silence, exact books
+                plant::external_pulses(0,1);                                               // a pulse nobody booked
+                if(f.fault_kind==3){m0_end(3,true);break;}                                 // the bracket check saw it
+                f.fault_at=-1;                                                             // kind 4: nobody saw it
+            }
+            if(f.gen.done){m0_end(0,false);break;}
+        }
+    }
+    if(f.state==3 && now_us()>=f.next)f.state=4;
+}
+// COM:STREAM? answers with three lines; they are taken out of the log.
+std::map<std::string,Fields> stream_query() {
+    const size_t mark=lines.size();command("COM:STREAM?");
+    require(lines.size()==mark+3,"COM:STREAM? did not answer with three lines");
+    std::map<std::string,Fields> out;
+    out["state"]=fields(lines[mark]);out["result"]=fields(lines[mark+1]);out["timing"]=fields(lines[mark+2]);
+    require(lines[mark].rfind("STREAM:state=",0)==0 && lines[mark+1].rfind("STREAM:RESULT ",0)==0 && lines[mark+2].rfind("STREAM:TIMING ",0)==0,"COM:STREAM? lines");
+    for(size_t i=mark;i<mark+3;++i)require(lines[i].size()<=448,"reply longer than a COBS frame carries");
+    lines.resize(mark);
+    return out;
+}
+// Axis 0 alone referenced at home, disarmed.
+void stream_up() {
+    m0f=M0Fake();store.clear();
+    bring_up();
+    // Six axes referenced and armed: not a stream.
+    require(rejected("COM:STREAM "+ids()+" 100000 2000 1",20) && m0f.starts==0,"stream with six axes referenced");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(request("COM:REF "+std::to_string(kToken)+" 1",1),"axis-0 reference");
+    watch.burst=true;
+}
+// Keeps the lease while the stream is in hand. -> the furthest booked count COM:STATUS showed.
+long stream_wait(int end_phase,uint64_t timeout_ms,bool lease=true) {
+    long top=0;
+    for(uint64_t t=0;t<timeout_ms;++t) {
+        const Fields s=status();
+        const long pos=num(s,"pos");
+        if(std::labs(pos)>std::labs(top))top=pos;
+        if(num(s,"state")==end_phase)return top;
+        require(num(s,"state")==Model::STREAM,"left the stream: "+reason());
+        if(lease && t%50==0)keep();
+        run_ms(1);
+    }
+    throw std::runtime_error("the stream did not end: "+reason());
+}
+void stream_start(const std::string& pattern){require(request("COM:STREAM "+ids()+" "+pattern,20) && phase()==Model::STREAM,"stream refused: "+reason());}
+// The end of a run that came home in order: disarmed, the reference kept, every count at 0.
+void stream_home_kept(const char* end) {
+    const Fields s=status();
+    require(s.at("reason")=="STREAM_DONE_DISARMED_REFERENCE_KEPT" && num(s,"ref")==1 && num(s,"pos")==0 && num(s,"pad")==0 && num(s,"exact")==1,"end of the stream: "+s.at("reason"));
+    auto q=stream_query();
+    require(q["state"].at("end")==end,"end of the stream is "+q["state"].at("end")+", not "+end);
+    require(num(q["result"],"diff")==0 && num(q["result"],"booked")==num(q["result"],"pin") && num(q["result"],"have")==1,"booked and pin of the stream");
+    require(q["timing"].at("pin_other")=="0,0,0,0,0","pin counters of the other axes");
+    require(other_edges()==0,"an edge on axes 1-5");
+    require(!m0f.ran_with_engine0,"the stream played while engine 0 ran");
+    require(plant::axes[0].physical==0 && plant::axes[0].pin_steps==0,"the plant is not home");
+    at_home(true);
+}
+void stream_m0_run() {
+    stream_up();
+    const std::string run=" 100000 2000 3";
+    require(rejected("COM:STREAM "+ids()+run,20),"stream while disarmed");
+    // Grammar and bounds: refused before anything is queued, the reason named.
+    struct Bad {const char* tail;const char* why;};
+    for(const Bad& b:{Bad{" 100000 13889 1","N_OVER_LIMIT"},Bad{" 502000 2000 1","RATE"},Bad{" 99000 2000 1","RATE"},Bad{" 100000 199 1","N_TOO_SMALL"},
+                      Bad{" 100000 2000 0","CYCLES"},Bad{" 100000 2001 1 1","N_ODD_CENTRED"},Bad{" 100000 2000 1 0 251","RAMP"},
+                      Bad{" 100000 2000 1 0 0 34723","LIMIT_OVER_CEILING"},Bad{" 100000 2000 1 0 0 29001","LIMIT_OVER_PIN_COUNTER"},
+                      Bad{" 500000 29001 1 0 0 29000","N_OVER_LIMIT"},Bad{" 500000 41666 1 0 0 41666","LIMIT_OVER_CEILING"}}) {
+        const size_t mark=lines.size();
+        require(r14_commission_command(("COM:STREAM "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
+        require(lines.size()==mark+2 && lines[mark].rfind("STREAM:REFUSED reason="+std::string(b.why)+" ",0)==0 && lines[mark+1].rfind("COM:ERR",0)==0,
+                std::string("no refusal ")+b.why+" for"+b.tail);
+        lines.resize(mark);
+    }
+    expect_err("COM:STREAM "+ids()+" 100000 2000");expect_err("COM:STREAM "+ids()+" 100000 2000 1 0 0 13888 1");expect_err("COM:STREAM");
+    arm();
+    require(rejected("COM:STREAM "+std::to_string(kToken+1)+" "+std::to_string(arm_id)+run,20) &&
+            rejected("COM:STREAM "+std::to_string(kToken)+" "+std::to_string(arm_id+1)+run,20),"stream with a stale token or arm");
+    require(rejected("COM:STREAM DRY "+std::to_string(kToken)+run,21),"a dry stream on a referenced board");
+    require(m0f.starts==0 && edges0()==0 && phase()==Model::ARMED,"a refused stream did something");
+    // Three cycles of 2000 at 100 000 pulses/s.
+    stream_start(run.substr(1));
+    require(rejected("COM:DISARM "+ids(),6) && rejected("COM:MOVE "+ids()+" 5",4) && rejected("COM:STREAM "+ids()+run,20) &&
+            rejected("COM:REF "+std::to_string(kToken)+" 1",1),"a request taken during a stream");
+    long top=stream_wait(Model::OFF,3000);
+    require(top>0 && top<=2000,"booked count while the stream ran: "+std::to_string(top));
+    auto q=stream_query();
+    require(num(q["result"],"pulses")==12000 && num(q["result"],"done")==1 && num(q["result"],"cycles")==3 && num(q["result"],"peak_hi")==2000 &&
+            num(q["result"],"peak_lo")==0 && num(q["result"],"booked")==0,"result of the stream");
+    require(edges0()==12000 && plant::axes[0].narrow_pulses==12000,"pulses of the stream on the pin");
+    require(m0f.starts==1 && m0f.stops==0,"engine calls");
+    stream_home_kept("PATTERN_DONE");
+    // Centred and ramped, down first.
+    arm();
+    stream_start("100000 -4000 2 1 5");
+    top=stream_wait(Model::OFF,5000);
+    q=stream_query();
+    require(num(q["result"],"pulses")==16000 && num(q["result"],"done")==1 && num(q["result"],"peak_hi")==2000 && num(q["result"],"peak_lo")==-2000,"result of the centred stream");
+    stream_home_kept("PATTERN_DONE");
+    // The largest pattern anything allows: 29 000 pulses at 500 000 pulses/s under a limit of 29 000.
+    arm();
+    stream_start("500000 29000 1 0 0 29000");
+    top=stream_wait(Model::OFF,3000);
+    q=stream_query();
+    require(num(q["result"],"pulses")==58000 && num(q["result"],"peak_hi")==29000 && top<=29000,"result of the largest stream");
+    stream_home_kept("PATTERN_DONE");
+    // The engine could not be opened: nothing was played, the reference stands.
+    arm();
+    uint64_t edges=edges0();
+    m0f.open_fail=11;
+    stream_start(run.substr(1));
+    stream_wait(Model::OFF,2000);
+    m0f.open_fail=0;
+    q=stream_query();
+    require(num(q["result"],"open_step")==11 && edges0()==edges,"a stream that did not open");
+    stream_home_kept("OPEN_FAILED");
+    // The engine is not free: refused, still armed.
+    arm();
+    m0f.can=false;
+    require(rejected("COM:STREAM "+ids()+run,20) && phase()==Model::ARMED,"stream with the engine not free");
+    m0f.can=true;
+    // The board is as after any disarm: it moves by engine 0, and from there no stream starts.
+    require(request("COM:MOVE "+ids()+" 5",4),"move after a stream");
+    wait_phase(Model::OFF,1000);
+    require(engine.getPosition(0)==5 && plant::axes[0].pin_steps==5,"move after a stream: counts");
+    counts_agree(true);
+    arm();
+    require(rejected("COM:STREAM "+ids()+run,20) && phase()==Model::ARMED && m0f.starts==4,"a stream away from home");
+}
+// Every ordered end and the hard stop, in the middle of a leg.
+void stream_m0_stops() {
+    stream_up();
+    const std::string run="100000 13888 50";
+    // COM:STREAM STOP.
+    arm();
+    stream_start(run);
+    for(int i=0;i<6;++i){keep();run_ms(10);}
+    require(rejected("COM:STREAM STOP "+std::to_string(kToken)+" "+std::to_string(arm_id+1),22),"stream stop with a stale arm");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop refused");
+    long top=stream_wait(Model::OFF,8000);
+    auto q=stream_query();
+    require(num(q["result"],"booked")>2000 && num(q["result"],"done")==0 && num(q["result"],"halted")==1,"the stop did not land inside a leg");
+    require(m0f.halts==1 && m0f.stops==0,"engine calls of the ordered stop");
+    stream_home_kept("CONSOLE_STOP");
+    // The host falls silent.
+    arm();
+    stream_start(run);
+    for(int i=0;i<6;++i){keep();run_ms(10);}
+    top=stream_wait(Model::OFF,8000,false);
+    q=stream_query();
+    require(num(q["result"],"booked")>2000 && num(q["result"],"halted")==1,"host silence did not end the stream inside a leg");
+    stream_home_kept("HOST_SILENT");
+    // An underrun of the engine: silence with exact books.
+    arm();
+    m0f.fault_at=60;m0f.fault_kind=1;
+    stream_start(run);
+    top=stream_wait(Model::OFF,8000);
+    m0f.fault_at=-1;
+    q=stream_query();
+    require(num(q["result"],"fault")==1 && num(q["result"],"underruns")==1 && num(q["result"],"booked")==3000,"the underrun");
+    stream_home_kept("UNDERRUN");
+    // COM:STOP: the inhibit first; the counts are held; armed again there, engine 0 walks home.
+    arm();
+    stream_start(run);
+    for(int i=0;i<6;++i){keep();run_ms(10);}
+    command("COM:STOP");
+    require(board.pin47==1,"COM:STOP did not assert the inhibit at once");
+    run_ms(20);
+    Fields s=status();
+    require(num(s,"state")==Model::HELD && num(s,"ref")==1 && num(s,"away")==1,"not held after COM:STOP: "+s.at("reason"));
+    const long held=num(s,"pos");
+    require(held>2000 && held==num(s,"pad") && plant::axes[0].pin_steps==held,"held counts after COM:STOP");
+    require(m0f.stops>=1 && !board.pulse,"hard stop of the engine");
+    q=stream_query();
+    require(num(q["result"],"booked")==held && num(q["result"],"diff")==0 && num(q["result"],"dead")==1,"result after COM:STOP");
+    require(rejected("COM:STREAM HOME "+ids(),23),"the way home without a new arm");
+    require(request("COM:REARM "+std::to_string(kToken),10),"rearm rejected: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    wait_phase(Model::ARMED,800);
+    require(rejected("COM:STREAM "+ids()+" 100000 2000 1",20),"a stream from held counts");
+    require(request("COM:STREAM HOME "+ids(),23) && phase()==Model::STREAM,"the way home refused: "+reason());
+    stream_wait(Model::OFF,8000);
+    s=status();
+    require(num(s,"pos")==0 && num(s,"pad")==0 && plant::axes[0].pin_steps==0,"not home after the way home");
+    // The plant took every pulse (the stand-in stops at once): the drive is home too. The
+    // firmware cannot know that after a stop at speed and says which it is.
+    require(plant::axes[0].physical==0,"the plant is not home");
+    const bool exact=num(s,"ref")==1;
+    require(exact?s.at("reason")=="STREAM_DONE_DISARMED_REFERENCE_KEPT":s.at("reason")=="RETURNED_UNVERIFIED_HOME","end of the way home: "+s.at("reason"));
+    std::printf("stream_m0_stops: after COM:STOP at %ld the way home ended %s\n",held,s.at("reason").c_str());
+    require(other_edges()==0 && !m0f.ran_with_engine0,"other axes, or the stream with engine 0 running");
+    require(exact==(num(s,"exact")==1),"reference and exactness after the way home");
+}
+// The E-stop input in the middle of a leg: the counts are held, booked and pin equal.
+void stream_m0_estop() {
+    stream_up();
+    arm();
+    stream_start("100000 13888 50");
+    for(int i=0;i<6;++i){keep();run_ms(10);}
+    board.estop=true;board.pulse=false;gate();
+    run_ms(20);
+    Fields s=status();
+    require(num(s,"state")==Model::HELD && num(s,"pos")==num(s,"pad") && num(s,"pos")>2000,"not held after the E-stop: "+s.at("reason"));
+    require(plant::axes[0].pin_steps==num(s,"pos") && board.pin47==1,"pin count or inhibit after the E-stop");
+    auto q=stream_query();
+    require(num(q["result"],"diff")==0 && num(q["result"],"booked")==num(s,"pos"),"result after the E-stop");
+    require(!request("COM:REARM "+std::to_string(kToken),10),"rearm accepted with the E-stop in");
+    require(other_edges()==0 && !m0f.ran_with_engine0,"other axes, or the stream with engine 0 running");
+    std::printf("stream_m0_estop: held at %ld, %s\n",num(s,"pos"),s.at("reason").c_str());
+}
+// A count that does not agree ends in a fault: inhibited, the reference gone, nothing retried.
+void stream_m0_fault(int kind) {
+    {
+        stream_up();
+        arm();
+        m0f.fault_at=30;m0f.fault_kind=kind;
+        stream_start("100000 13888 50");
+        for(int i=0;i<400 && phase()==Model::STREAM;++i){if(i%50==0)keep();run_ms(1);}
+        if(kind==4) {
+            // Nobody saw the pulse: the stream goes on to its end; the result shows it.
+            for(int i=0;i<20000 && phase()==Model::STREAM;++i){if(i%50==0)keep();run_ms(1);}
+        }
+        const Fields s=status();
+        require(num(s,"state")==Model::FAULT && num(s,"ref")==0,"no fault after a count that disagrees: "+s.at("reason"));
+        require(s.at("reason")==(kind==3?"STREAM_ENGINE_FAULT":"STREAM_COUNT_MISMATCH") || s.at("reason").rfind("TRACK_PAD_MISMATCH",0)==0 ||
+                s.at("reason").rfind("PAD_",0)==0,"reason of the fault: "+s.at("reason"));
+        std::printf("stream_m0_fault: kind %d ended %s\n",kind,s.at("reason").c_str());
+        require(!board.pulse && board.pin47==1,"pulse permission left on after the fault");
+        auto q=stream_query();
+        require(num(q["result"],"diff")==-1,"the result does not show the disagreement");
+        require(!request("COM:ARM "+std::to_string(kToken),2),"armed after the fault without a reference");
+        require(rejected("COM:STREAM "+ids()+" 100000 2000 1",20),"a stream after the fault");
+        require(other_edges()==0,"an edge on axes 1-5");
+        lines.clear();
+    }
+}
 void burst_run() {
     burst_up();
     const Fields b=burst_status();
@@ -5124,6 +5416,27 @@ bool r14_burst_fire(uint32_t n,uint32_t sym) {
     return true;
 }
 void r14_probe_abort(){++probe_aborts;}
+// The stream engine on motor 0 as the commissioning side sees it (R14StreamEngine.h): the stand-in above.
+int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
+    if(m0f.state!=0 || !r14m0::bounds(p))return 1;
+    if(!m0f.can)return 3;
+    m0f.p=p;m0f.dry=dry;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
+    return 0;
+}
+int r14_stream_m0_state(){m0_advance();return m0f.state;}
+bool r14_stream_m0_can(){return m0f.can && m0f.state==0;}
+bool r14_stream_m0_linked(int32_t& v){m0_advance();if(m0f.state!=2 && m0f.state!=3)return false;v=m0f.linked;return true;}
+void r14_stream_m0_permit(bool on){m0f.permit=on;}
+void r14_stream_m0_halt(){if(m0f.state==2){m0f.halt=true;m0f.gen.land();}++m0f.halts;}
+bool r14_stream_m0_stop(int32_t& linked) {
+    m0f.permit=false;++m0f.stops;
+    if(m0f.state==2)m0_end(6,true);
+    if(m0f.state!=2 && m0f.state!=3)return false;
+    linked=m0f.linked;return true;
+}
+bool r14_stream_m0_take(R14StreamM0Result& r){if(m0f.state!=4)return false;r=m0f.r;m0f.state=0;return true;}
+bool r14_stream_m0_dry(){return m0f.dry_ok;}
+void r14_stream_m0_heap(uint32_t& free_bytes,uint32_t& largest){free_bytes=54000;largest=31744;}
 extern "C" {
 void cobs_send(uint8_t channel,const uint8_t* payload,int length) {
     plant::require(channel==COBS_CH_RESP && length>0 && length<=511,"reply frame");
@@ -5244,6 +5557,11 @@ int main(int argc,char** argv) {
         else if(name=="width_profile")width_profile();
         else if(name=="burst_run")burst_run();
         else if(name=="burst_fault")burst_fault();
+        else if(name=="stream_m0_run")stream_m0_run();
+        else if(name=="stream_m0_stops")stream_m0_stops();
+        else if(name=="stream_m0_fault")stream_m0_fault(3);
+        else if(name=="stream_m0_mismatch")stream_m0_fault(4);
+        else if(name=="stream_m0_estop")stream_m0_estop();
         else if(name=="burst_relead")burst_relead();
         else if(name=="burst_long")burst_long();
         else if(name=="pads_select")pads_select();

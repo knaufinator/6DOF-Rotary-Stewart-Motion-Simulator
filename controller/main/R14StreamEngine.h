@@ -75,6 +75,9 @@ bool r14_stream_m0_stop(int32_t& linked);
 bool r14_stream_m0_take(R14StreamM0Result& r);
 // The dry rule as it reads now (task context).
 bool r14_stream_m0_dry();
+// The memory the transport is made of (internal, DMA capable): free bytes and the largest block.
+// The transport needs 18 blocks of 2 kB and two task stacks of 4 kB.
+void r14_stream_m0_heap(uint32_t& free_bytes,uint32_t& largest);
 #ifdef __cplusplus
 extern "C" {
 #endif

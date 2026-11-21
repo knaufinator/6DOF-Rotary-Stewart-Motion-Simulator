@@ -1383,6 +1383,10 @@ bool r14_stream_m0_take(R14StreamM0Result& r) {
     r=m0_result;m0_state.store(0);return true;
 }
 bool r14_stream_m0_dry(){return dry_read().ok;}
+void r14_stream_m0_heap(uint32_t& free_bytes,uint32_t& largest) {
+    free_bytes=uint32_t(heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
+    largest=uint32_t(heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
+}
 void r14_stream_engine_abort(){stop.store(true);}
 
 void r14_stream_engine_command(const char* text,const std::atomic<bool>& held,std::atomic<bool>& busy,bool probe_open) {

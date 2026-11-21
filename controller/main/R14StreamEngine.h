@@ -18,6 +18,13 @@
 void r14_stream_engine_command(const char* text,const std::atomic<bool>& held,std::atomic<bool>& busy,bool probe_open);
 // The engine has the twelve pads.
 bool r14_stream_engine_open();
+// Settings writes against a live stream (design 4.7; Gate in R14StreamEngineModel.h). The
+// probe takes the hold while its stream is open: true when no write is under way any more.
+// Every writing call of the settings store is refused while the engine or the probe holds.
+bool r14_stream_settings_hold(bool on);
+// Tests only (the control): the writes pass although a stream is live.
+void r14_stream_settings_bypass(bool on);
+uint32_t r14_stream_settings_refused();
 // The engine was opened since the boot: the hold stays.
 bool r14_stream_engine_dry();
 // A running test ends with a hard stop at its next check.
@@ -31,6 +38,9 @@ void r14_stream_engine_panic_hook(void);
 // At the boot, right after the inhibit pads are set and before any peripheral is: completes
 // the record of a handler and takes pads and LCD_CAM back if a restart left them.
 void r14_stream_engine_boot(void);
+// From the wrapper of the flash layer (StepDirRuntime.cpp), cache still on: counts the flash
+// operations that come while the engine is open.
+void r14_stream_engine_flash_op(void);
 #ifdef __cplusplus
 }
 #endif

@@ -378,6 +378,19 @@ template<class C> inline int stop_width(const C& c,int64_t now,int32_t lead) {
 // the address may not disagree with the time bound (addr_ok); with narrow the bound was
 // also cut once or more per stop (every stop is on a chain of its own).
 constexpr uint32_t kOptLcd=7,kOptCore1=8,kOptNoRecheck=16;      // OPEN options: the transport's, and the two of build 17
+// Build 20: the render task of core 1 has the priority next to the highest and is woken by
+// the end-of-frame interrupt of the DMA on core 1 as well as by the service. Option 32
+// (with 8) is the task as build 19 had it: the priority of the esp_timer task, woken by the
+// service alone. It is there to compare.
+constexpr uint32_t kOptRender19=32;
+// RENDER, the load of core 1 (build 20): where the task that burns stands.
+//   0  above the render task, woken by an esp_timer of core 0 (build 19 had it so, every 500 us)
+//   1  below the render task, woken by a timer interrupt of core 1
+//   2  above the render task, woken by a timer interrupt of core 1 (the control)
+// The timer of core 1 is not locked to the blocks: every period is the one asked for with
+// -32..+31 us added at random.
+constexpr uint32_t kLoadAbove0=0,kLoadBelow=1,kLoadAbove1=2;
+constexpr uint32_t kLoadPeriodMin=200,kLoadPeriodMax=2000,kLoadPeriodDefault=500,kLoadJitterUs=32;
 constexpr uint32_t kStopNarrow=1,kStopOld=2,kStopIsr=4,kStopCore1=8;
 // Build 19: all six lanes run with six different counts and turn every 64 blocks (the
 // pattern of RENDER variant 8) in place of lane 1 alone going one way. The pad counter of
@@ -478,9 +491,11 @@ inline bool parse(const char* text,Command& c) {
             // OPEN [options: 1 = end-of-frame flag on every data block, 2 = descriptor write-back,
             //       4 = the two bytes of a word swapped on the way out, 8 = the engine tests render
             //       in a task on core 1 (build 17), 16 = control: a rendered block is linked without
-            //       the look at the hand-off, as build 15 did] [guard_us] [block words: 500|1000|2000]
+            //       the look at the hand-off, as build 15 did, 32 = with 8: the render task as build 19
+            //       had it] [guard_us] [block words: 500|1000|2000]
             v=V_OPEN;c.a[1]=2000;c.a[2]=kBlockSamples;
-            if(*p && !arg(p,c.a[0],0,31))return false;
+            if(*p && !arg(p,c.a[0],0,63))return false;
+            if((c.a[0]&kOptRender19) && !(c.a[0]&kOptCore1))return false;
             if(*p && !arg(p,c.a[1],100,4000))return false;
             if(*p && (!arg(p,c.a[2],500,2000) || (c.a[2]!=500 && c.a[2]!=1000 && c.a[2]!=2000)))return false;
         } else if(word(p,"CLOSE"))v=V_CLOSE;
@@ -524,10 +539,15 @@ inline bool parse(const char* text,Command& c) {
             // RENDER <ms> <us a stand-in for the track tick burns every 500 us> [variant: +1 the renderer of build 14, +2 no lane turns, +4 one lane,
             //        +8 six different counts, +16 interrupts masked around every block, +32 the renderer from flash,
             //        +64*(L+1) the interrupt line L of the CPU alone held off around every block]; one of 2, 4, 8 at most
-            //        [us a task of core 1, above the render task, burns every 500 us (build 19)]
+            //        [us a task of core 1 burns every period (build 19)] [its period, us: 200..2000, 500 if not given]
+            //        [where it stands: 0 above the render task, woken from core 0 | 1 below it, woken on core 1 |
+            //        2 above it, woken on core 1]
             v=V_RENDER;if(!arg(p,c.a[0],10,3600000) || !arg(p,c.a[1],0,300))return false;
+            c.a[4]=kLoadPeriodDefault;
             if(*p && !arg(p,c.a[2],0,63+64*32))return false;
             if(*p && !arg(p,c.a[3],0,300))return false;
+            if(*p && !arg(p,c.a[4],kLoadPeriodMin,kLoadPeriodMax))return false;
+            if(*p && !arg(p,c.a[5],0,2))return false;
             if(((c.a[2]>>1)&1u)+((c.a[2]>>2)&1u)+((c.a[2]>>3)&1u)>1)return false;
         } else if(word(p,"SKEW")) {
             // SKEW <LCD line on pad 0> <LCD line on pad 1> <readings>

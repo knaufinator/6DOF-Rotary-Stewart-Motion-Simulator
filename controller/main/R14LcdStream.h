@@ -88,6 +88,16 @@ inline int eof_desc() {
     if(a<base || off%sizeof(dma_descriptor_t) || off/sizeof(dma_descriptor_t)>=uint32_t(kDescs))return -1;
     return int(off/sizeof(dma_descriptor_t));
 }
+// Build 20: the end-of-frame event as an interrupt. eof_hook() installs the interrupt of
+// the DMA channel on the core of the caller (once for a channel; it goes with the channel at
+// halt()) and leaves it off; eof_irq() turns the one event on and off, from any core. fn is
+// called in the interrupt, once for every data block read to its end, and returns true when
+// a task was woken. The handler clears the end-of-frame event alone (eof_desc() is not
+// touched). dma_events() still clears every event it finds: one it clears before the CPU
+// has taken the interrupt is not delivered, so the caller must not depend on every one.
+typedef bool (*EofFn)();
+bool eof_hook(EofFn fn);
+inline void eof_irq(bool on){gdma_ll_tx_enable_interrupt(GDMA_LL_GET_HW(0),uint32_t(hw.ch),GDMA_LL_EVENT_TX_EOF,on);}
 // The two byte order bits as the register holds them: bit 0 lcd_byte_order, bit 1 lcd_8bits_order.
 inline uint32_t byte_order(){return uint32_t(LCD_CAM.lcd_user.lcd_byte_order)|(uint32_t(LCD_CAM.lcd_user.lcd_8bits_order)<<1);}
 }

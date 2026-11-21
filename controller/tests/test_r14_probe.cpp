@@ -563,6 +563,11 @@ static void build14() {
     require(!stops_mode_ok(22) && !stops_mode_ok(28) && !stops_mode_ok(32) && !parse(" STREAM STOPS 600 26 3",c) && !parse(" STREAM STOPS 600 22 3",c),"STOPS modes of six lanes");
     require(parse(" STREAM RENDER 60000 0 8 150",c) && c.verb==V_RENDER && c.a[2]==8 && c.a[3]==150 && parse(" STREAM RENDER 60000 150 8",c) && c.a[3]==0,"render with core 1 loaded");
     require(!parse(" STREAM RENDER 60000 0 8 301",c) && !parse(" STREAM RENDER 60000 0 8 150 1",c),"render: the load is 0..300 and the last argument");
+    // Build 20: the render task above the tasks of core 1, the load of core 1 with its period and its place.
+    require(parse(" STREAM OPEN 40",c) && c.a[0]==(kOptCore1|kOptRender19) && parse(" STREAM OPEN 63",c) && !parse(" STREAM OPEN 32",c) && !parse(" STREAM OPEN 39",c) && !parse(" STREAM OPEN 64",c),"the render task of build 19 only with the render task");
+    require(parse(" STREAM RENDER 60000 0 8 150",c) && c.a[4]==kLoadPeriodDefault && c.a[5]==kLoadAbove0,"the load as build 19 had it");
+    require(parse(" STREAM RENDER 60000 0 8 150 330 1",c) && c.a[3]==150 && c.a[4]==330 && c.a[5]==kLoadBelow && parse(" STREAM RENDER 60000 0 8 300 1000 2",c) && c.a[4]==1000 && c.a[5]==kLoadAbove1,"the load with its period and its place");
+    require(!parse(" STREAM RENDER 60000 0 8 150 199 1",c) && !parse(" STREAM RENDER 60000 0 8 150 2001",c) && !parse(" STREAM RENDER 60000 0 8 150 330 3",c) && !parse(" STREAM RENDER 60000 0 8 150 330 1 0",c),"the load: period 200..2000, place 0..2");
     require(render_case(0)==kRenderWritten && render_case(8)==kRenderHard && render_case(1)==kRenderOther && render_case(24)==kRenderOther && render_case(8+64)==kRenderOther,"the two cases of S1.8");
     require(kDmaDscr==4u && dscr_bits(0x7u)==4u && !dscr_bits(0xa3u) && !(kDmaDscr&kDmaUdf),"the descriptor-error bit");
     require(parse(" MORE?",c) && c.verb==V_MORE && admit(V_MORE,false,false,true)==R_OK,"the second result line, read at any time");

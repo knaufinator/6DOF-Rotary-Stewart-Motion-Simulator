@@ -112,6 +112,12 @@ if(R14_AXIS0_COMMISSION)
     # Poll mode of the step engine (COM:ENGMODE 1): a flash operation needs the other core,
     # which the poll loop does not give up. Stop the engine first (StepDirRuntime.cpp).
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=spi_flash_disable_interrupts_caches_and_other_cpu")
+    # Settings writes are refused while a stream has the LCD (design 4.7, R14StreamEngine.cpp):
+    # every writing call of the store, of any caller in the image.
+    foreach(r14_nvs_call nvs_set_i8 nvs_set_u8 nvs_set_i16 nvs_set_u16 nvs_set_i32 nvs_set_u32 nvs_set_i64 nvs_set_u64
+            nvs_set_str nvs_set_blob nvs_erase_key nvs_erase_all nvs_commit)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${r14_nvs_call}")
+    endforeach()
 endif()
 
 # Enable C++11 support for all source files

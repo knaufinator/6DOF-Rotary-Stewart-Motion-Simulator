@@ -9,13 +9,18 @@
 //   Service    every 250 us. Where it runs is runner_start() alone (OPEN <set> <where>):
 //              0 the esp_timer task (core 0), the renderer in it; 1 a task of core 1 the
 //              timer wakes, the renderer in it; 2 the esp_timer task (core 0), and the
-//              renderer a task of core 1 the service wakes (as the probe's OPEN option 8).
+//              renderer a task of core 1 (as the probe's OPEN option 8): build 20 has it
+//              at kRenderPrio and wakes it from the end-of-frame interrupt of the DMA on
+//              core 1 as well as from the service; 3 is the task as build 19 had it.
 //   Renderer   Renderer::render (the shared-pass one), run from RAM. A block is chosen
 //              with the lock, rendered without it and linked with it if the hand-off still
 //              stands: r14stream::Handoff, kept by Core (next, commit), the one rule for
 //              all three places.
 //   Stops      the hard stop writes the inhibit first, then the fill of the nearest block.
-//              The tests make their stops from a task of core 1, at any phase of the service.
+//              The tests make their stops from a task of core 1, at any phase of the service,
+//              and (build 20) from a timer interrupt of core 0 or a task above the renderer.
+//   Settings   a write to the settings store is refused while the engine or the probe has
+//              the LCD (Gate, R14StreamEngineModel.h; the nvs calls are wrapped at link time).
 //   Down       panic, hang, watchdog (panic handler) and restart (shutdown handler): inhibit
 //              first, the six STEP pads to plain outputs, low, then the record (kept over
 //              the restart, completed and judged at the next boot).
@@ -35,6 +40,11 @@
 #include "esp_attr.h"
 #include "esp_cpu.h"
 #include "esp_task_wdt.h"
+#include "esp_ipc.h"
+#include "nvs.h"
+#include "soc/soc.h"
+#include "soc/interrupt_core1_reg.h"
+#include "soc/interrupts.h"
 #include "esp_rom_gpio.h"
 #include "esp_rom_sys.h"
 #include "hal/gpio_ll.h"
@@ -62,6 +72,12 @@ static_assert(kUdf==r14probe::kDmaUdf && kDscr==r14probe::kDmaDscr,"the event bi
 constexpr int64_t kFieldAgeUs=500000;                      // the field supply must have been read this lately
 static_assert(r14stream::kBlockWords==1000 && r14stream::kRing==r14lcd::kRing,"the transport is opened for these");
 static_assert(kAxes==6 && kStepPad[0]==4 && kStepPad[5]==9,"the handlers take GPIO 4..9");
+// The priority plan of core 1 (build 20). The highest level of the scheduler stays with
+// the IPC task of the core (a flash operation and esp_ipc park the core through it) and
+// with a test's task that must cut into a render; the render task has the next one, above
+// every other task that runs on core 1; a test's watch runs below the renderer.
+constexpr UBaseType_t kAbovePrio=configMAX_PRIORITIES-1,kRenderPrio=configMAX_PRIORITIES-2,kRenderPrio19=ESP_TASK_TIMER_PRIO,kWatchPrio=ESP_TASK_TIMER_PRIO-1;
+static_assert(kRenderPrio>kRenderPrio19 && kWatchPrio<kRenderPrio19,"the order of the plan");
 
 // What Core stores through.
 struct LcdPort {
@@ -87,8 +103,12 @@ struct Engine {
     bool pads;uint32_t sel[2*kAxes];   // the selection of the twelve pads as found at OPEN
     uint32_t dir_latch,dir_pins;
     esp_timer_handle_t timer;TaskHandle_t runner;
-    TaskHandle_t render;               // where 2: the render task of core 1
-    bool awake;int64_t wake_at;        // it runs; when the service woke it
+    TaskHandle_t render;               // where 2, 3: the render task of core 1
+    volatile bool awake;int64_t wake_at;       // it runs; when the service woke it
+    volatile uint32_t eof_at;          // when the end-of-frame interrupt woke it (us, low word, never 0)
+    bool hooked;                       // the end-of-frame interrupt is installed (where 2)
+    uint32_t wake_n,ewake_n,ewake_max;int32_t lead_min;
+    volatile uint32_t flash_ops;       // flash operations of any caller while the engine was open
     Counter cnt[kCounters];
     Pattern pat;
     uint64_t r_sum,svc_sum;
@@ -100,7 +120,8 @@ struct Engine {
     int64_t field_seen;
 } e;
 Published<Books> pub;
-std::atomic<bool> render_quit{false},render_gone{false};
+Gate gate;                             // settings writes against a live stream
+std::atomic<bool> render_quit{false},render_gone{false},render_ready{false};
 volatile bool hook_on=false;
 volatile uint32_t armed_kind=0;
 RTC_NOINIT_ATTR Down down;
@@ -284,10 +305,11 @@ IRAM_ATTR __attribute__((noinline,flatten)) void stop_first(First& f) {
     if(f.d>=0)r14lcd::fill(f.d,word);
     f.took=cycles()-c0;
 }
-int hard_stop_locked(int why) {
+int hard_stop_locked(int why,int64_t* at=nullptr) {
     First f;
     stop_first(f);
     if(f.d>=0 && f.took>e.fill_max)e.fill_max=f.took;
+    if(at)*at=f.now;
     return core.stop(f.now,f.d,why);
 }
 // The dry rule is broken: hard stop, and the STEP pads are no longer the stream's.
@@ -305,6 +327,11 @@ IRAM_ATTR __attribute__((noinline,flatten)) void render_ram(Ticket& t){core.rend
 bool render_one(bool task,bool& any) {
     Ticket t;
     portENTER_CRITICAL(&lock);
+    if(e.open && !e.dead && core.feed && core.chain.live) {
+        // How far the tail is ahead when the renderer comes to look, in blocks.
+        const int32_t lead=int32_t(core.chain.ahead(now_us()));
+        if(lead<e.lead_min)e.lead_min=lead;
+    }
     const bool on=e.open && !e.dead && core.next(now_us(),e.pat,t);
     if(!on){if(task)e.awake=false;portEXIT_CRITICAL(&lock);return false;}
     e.rendering=true;
@@ -328,19 +355,38 @@ bool render_one(bool task,bool& any) {
     portEXIT_CRITICAL(&lock);
     return true;
 }
-// Where 2: the renderer on core 1. It sleeps until the service finds blocks wanted, renders
-// until none is, sleeps again.
+// Where 2, 3: the renderer on core 1. It sleeps until blocks are wanted, renders until none
+// is, sleeps again. Who wakes it: the service of core 0 when it finds blocks wanted (every
+// 250 us, and only as timely as core 0 is), and with where 2 the end-of-frame interrupt of
+// the DMA, taken on this core: a block has just been played to its end, so one more is
+// wanted. The interrupt takes no lock (it would wait for the service in the middle of a
+// block); the task looks under the lock, as it always did, and sleeps again if nothing is
+// wanted. The hand-off rule is not touched: next() and commit() are the task's as before.
+bool eof_wake() {
+    if(e.awake || !e.render)return false;
+    if(!e.eof_at)e.eof_at=uint32_t(now_us())|1u;
+    BaseType_t woken=pdFALSE;
+    vTaskNotifyGiveFromISR(e.render,&woken);
+    return woken==pdTRUE;
+}
 void render_loop(void*) {
+    // The interrupt is installed on the core of the caller: this task's.
+    e.hooked=e.where==int(kWhereSplit) && r14lcd::eof_hook(eof_wake);
+    if(e.hooked)r14lcd::eof_irq(true);
+    render_ready.store(true);
     for(;;) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(render_quit.load())break;
         portENTER_CRITICAL(&lock);
-        if(e.wake_at){const uint32_t w=uint32_t(now_us()-e.wake_at);if(w>e.wake_max)e.wake_max=w;e.wake_at=0;}
+        if(e.wake_at){const uint32_t w=uint32_t(now_us()-e.wake_at);if(w>e.wake_max)e.wake_max=w;e.wake_at=0;++e.wake_n;}
+        const uint32_t ea=e.eof_at;
+        if(ea){const uint32_t w=(uint32_t(now_us())|1u)-ea;e.eof_at=0;if(w>e.ewake_max)e.ewake_max=w;++e.ewake_n;}
         e.awake=true;
         portEXIT_CRITICAL(&lock);
         bool any=false;
         while(render_one(true,any)){}
     }
+    if(e.hooked)r14lcd::eof_irq(false);
     render_gone.store(true);
     vTaskDelete(nullptr);
 }
@@ -360,7 +406,7 @@ void service_body() {
     const bool hard=core.begin(d,t1,t2,count,e.mask);
     if(!dry){dry_fault_locked();publish(now_us());portEXIT_CRITICAL(&lock);return;}
     if(hard)hard_stop_locked(0);
-    if(e.where==2) {
+    if(where_split(uint32_t(e.where))) {
         // The renderer is the task of core 1: wake it, and enter a staged chain.
         const int64_t t=now_us();
         const bool wake=!e.awake && core.wants(t);
@@ -397,8 +443,9 @@ void service() {
 }
 // Where the service and the renderer run. This is the one place that says so: 0 both in
 // the esp_timer task (core 0, as build 15); 1 both in a task of core 1 that the timer
-// wakes; 2 the service in the esp_timer task and the renderer in a task of core 1 at the
-// priority of the esp_timer task (as the probe's OPEN option 8).
+// wakes; 2 the service in the esp_timer task and the renderer in a task of core 1 at
+// kRenderPrio (build 20; render_loop says who wakes it); 3 the same task at the priority of
+// the esp_timer task, woken by the service alone (build 19).
 void runner_tick(void*) {
     if(e.where!=1)service();
     else if(e.runner)xTaskNotifyGive(e.runner);
@@ -409,9 +456,11 @@ void runner_task(void*) {
 bool runner_start() {
     if(e.where==1 && !e.runner &&
        xTaskCreatePinnedToCore(runner_task,"r14engsvc",4096,nullptr,configMAX_PRIORITIES-3,&e.runner,1)!=pdPASS){e.runner=nullptr;return false;}
-    if(e.where==2 && !e.render) {
-        render_quit.store(false);render_gone.store(false);
-        if(xTaskCreatePinnedToCore(render_loop,"r14engrnd",4096,nullptr,ESP_TASK_TIMER_PRIO,&e.render,1)!=pdPASS){e.render=nullptr;return false;}
+    if(where_split(uint32_t(e.where)) && !e.render) {
+        render_quit.store(false);render_gone.store(false);render_ready.store(false);
+        if(xTaskCreatePinnedToCore(render_loop,"r14engrnd",4096,nullptr,e.where==int(kWhereSplit)?kRenderPrio:kRenderPrio19,&e.render,1)!=pdPASS){e.render=nullptr;return false;}
+        for(int i=0;i<100 && !render_ready.load();++i)vTaskDelay(1);
+        if(!render_ready.load() || (e.where==int(kWhereSplit) && !e.hooked))return false;
     }
     esp_timer_create_args_t timer={};timer.callback=runner_tick;timer.name="r14eng";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&e.timer)!=ESP_OK){e.timer=nullptr;return false;}
@@ -432,6 +481,7 @@ void stats_clear() {
     for(int a=0;a<kAxes;++a)core.made[a]=0;
     e.dma=e.lcd=e.r_max=e.r_n=e.r_over=e.svc_max=e.svc_n=e.fill_max=e.wake_max=0;e.r_sum=e.svc_sum=0;
     e.r_min=UINT32_MAX;e.r_core=-1;e.wake_at=0;
+    e.wake_n=e.ewake_n=e.ewake_max=0;e.eof_at=0;e.lead_min=INT32_MAX;e.flash_ops=0;
 }
 
 // -- Restart --------------------------------------------------------------------------
@@ -453,6 +503,7 @@ void on_shutdown() {
 void engine_close() {
     runner_stop();
     portENTER_CRITICAL(&lock);e.open=false;portEXIT_CRITICAL(&lock);
+    gate.release(1);
     hook_on=false;
     if(e.pads) {
         // The pads back as they were found, STEP first. The DIR pads show their latch again.
@@ -464,10 +515,16 @@ void engine_close() {
     for(int k=0;k<kCounters;++k)counter_close(e.cnt[k]);
 }
 // 0: open. Else the step that failed, everything taken down again: 1 the dry rule, 2..4 a
-// counter (the detail in `detail`), 10+ the transport (r14lcd::open), 20 the runner.
+// counter (the detail in `detail`), 10+ the transport (r14lcd::open), 20 the runner, 21 a
+// settings write was under way and did not end.
 int engine_open(int set,int where,int& detail) {
     detail=0;
     if(!dry_read().ok)return 1;
+    // No settings write from here on; one that is under way ends first.
+    gate.hold(1);
+    for(int i=0;i<500 && !gate.idle();++i)vTaskDelay(1);
+    if(!gate.idle()){gate.release(1);return 21;}
+    e.hooked=false;
     dry_latch.store(true);             // from here on only a reboot ends dry mode
     e.set=set;e.where=where;e.mask=count_mask(set);e.dead=false;
     e.stall_us=0;e.rendering=false;e.down_req=0;armed_kind=0;e.awake=false;
@@ -521,6 +578,7 @@ struct Sum {
     uint64_t rendered,rests,brackets,blocks,r_sum,svc_sum;
     uint32_t dropped,underruns,stops,halts,dwells,bracket_bad,dwell_bad,addr_n,addr_one,addr_bad,first_bad,missed,entries;
     uint32_t dma,lcd,r_max,r_min,r_n,r_over,svc_max,svc_n,fill_max,wake_max;int r_core;
+    uint32_t wake_n,ewake_n,ewake_max,flash_ops;int32_t lead_min;
     int fault,bad_axis;int64_t bad_count,bad_lo,bad_hi;
     bool live,feed,quiet,dead,landed;
 };
@@ -537,6 +595,7 @@ Sum sum() {
     s.first_bad=core.first_bad;s.missed=c.missed;s.entries=c.entries;
     s.dma=e.dma;s.lcd=e.lcd;s.r_max=e.r_max;s.r_min=e.r_min;s.r_n=e.r_n;s.r_over=e.r_over;s.svc_max=e.svc_max;s.svc_n=e.svc_n;s.svc_sum=e.svc_sum;
     s.fill_max=e.fill_max;s.wake_max=e.wake_max;s.r_core=e.r_core;
+    s.wake_n=e.wake_n;s.ewake_n=e.ewake_n;s.ewake_max=e.ewake_max;s.flash_ops=e.flash_ops;s.lead_min=e.lead_min;
     s.fault=core.fault;s.bad_axis=core.bad_axis;s.bad_count=core.bad_count;s.bad_lo=core.bad_lo;s.bad_hi=core.bad_hi;
     s.live=c.live;s.feed=core.feed;s.quiet=!c.live && c.restore<0 && c.quiet(now_us());s.dead=e.dead;s.landed=core.landed();
     portEXIT_CRITICAL(&lock);
@@ -578,17 +637,127 @@ inline uint32_t us_of(uint32_t cyc){const uint32_t t=esp_rom_get_cpu_ticks_per_u
 //   where, rcore   OPEN's place of the renderer, and the core the last block was rendered on
 //   r_*            the renders: number, shortest, mean, longest (us), and how many took
 //                  kRenderLimitUs or more
-//   r_wake         where 2: the longest from the service's wake to the render task running, us
-//   rstack         where 2: the least stack the render task ever had left, bytes
+//   r_wake         where 2, 3: the longest from the service's wake to the render task running, us
+//   wake           (build 20) the wakes of the render task: by the service, by the end-of-frame
+//                  interrupt, and the longest from that interrupt to the task running, us
+//   lead_min       the least the tail was ahead when the renderer came to look, blocks
+//   prio, hook     the priority of the render task; the end-of-frame interrupt is installed
+//   flash_ops      flash operations of any caller during the test (each holds both cores)
+//   rstack         where 2, 3: the least stack the render task ever had left, bytes
 //   svc_*          the service calls: number, mean, longest (us)
 //   udf, dscr      the DMA ran empty; the DMA met a descriptor it could not use
-void more(const char* what,const Sum& s) {
+void more(const char* what,const Sum& s,const char* extra="") {
     const unsigned rstack=e.render?unsigned(uxTaskGetStackHighWaterMark(e.render)):0u;
-    say("ENG:MORE test=%s set=%d where=%d rcore=%d r_n=%lu r_min=%lu r_avg=%lu r_max=%lu r_over=%lu limit_us=%lu r_wake=%lu rstack=%u svc_n=%lu svc_avg=%lu svc_max=%lu entries=%lu missed=%lu dropped=%lu underruns=%lu udf=%d dscr=%d dma=0x%lx lcd=0x%lx",
+    say("ENG:MORE test=%s set=%d where=%d rcore=%d r_n=%lu r_min=%lu r_avg=%lu r_max=%lu r_over=%lu limit_us=%lu r_wake=%lu rstack=%u svc_n=%lu svc_avg=%lu svc_max=%lu entries=%lu missed=%lu dropped=%lu underruns=%lu udf=%d dscr=%d dma=0x%lx lcd=0x%lx"
+        " wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d flash_ops=%lu%s",
         what,e.set,e.where,s.r_core,(unsigned long)s.r_n,(unsigned long)(s.r_n?us_of(s.r_min):0),(unsigned long)(s.r_n?us_of(uint32_t(s.r_sum/s.r_n)):0),(unsigned long)us_of(s.r_max),
         (unsigned long)s.r_over,(unsigned long)r14probe::kRenderLimitUs,(unsigned long)s.wake_max,rstack,(unsigned long)s.svc_n,(unsigned long)(s.svc_n?us_of(uint32_t(s.svc_sum/s.svc_n)):0),
         (unsigned long)us_of(s.svc_max),(unsigned long)s.entries,(unsigned long)s.missed,(unsigned long)s.dropped,(unsigned long)s.underruns,
-        (s.dma&kUdf)?1:0,(s.dma&kDscr)?1:0,(unsigned long)s.dma,(unsigned long)s.lcd);
+        (s.dma&kUdf)?1:0,(s.dma&kDscr)?1:0,(unsigned long)s.dma,(unsigned long)s.lcd,
+        (unsigned long)s.wake_n,(unsigned long)s.ewake_n,(unsigned long)s.ewake_max,(long)(s.lead_min==INT32_MAX?-1:s.lead_min),
+        e.render?unsigned(uxTaskPriorityGet(e.render)):0u,e.hooked?1:0,(unsigned long)s.flash_ops,extra);
+}
+// COM:PRB ENG TASKS?: the tasks of the board as the scheduler has them now, name:core:
+// priority:least stack left (core -1: not pinned), and the interrupt lines enabled on each
+// core with, for core 1, the interrupt sources routed to every line (the numbers of
+// soc/interrupts.h; a line without a source is one of the CPU itself: its tick or a
+// software interrupt). The priority plan of core 1 is read from this.
+void mask_of_core(void* arg){*static_cast<uint32_t*>(arg)=esp_cpu_intr_get_enabled_mask();}
+void print_tasks() {
+    static TaskStatus_t st[48];        // one console task calls this
+    const UBaseType_t n=uxTaskGetSystemState(st,48,nullptr);
+    char line[440];int at=0;
+    for(UBaseType_t i=0;i<n;++i) {
+        const BaseType_t c=xTaskGetCoreID(st[i].xHandle);
+        at+=snprintf(line+at,sizeof(line)-size_t(at),"%s%s:%d:%u:%u",at?",":"",st[i].pcTaskName,c==tskNO_AFFINITY?-1:int(c),unsigned(st[i].uxCurrentPriority),unsigned(st[i].usStackHighWaterMark));
+        if(at>360 || i+1==n){say("ENG:TASKS n=%u v=%s",unsigned(n),line);at=0;line[0]=0;}
+    }
+    uint32_t mask[2]={0,0};
+    const int here=int(xPortGetCoreID());
+    mask[here]=esp_cpu_intr_get_enabled_mask();
+    esp_ipc_call_blocking(uint32_t(1-here),mask_of_core,&mask[1-here]);
+    at=0;line[0]=0;
+    for(uint32_t l=0;l<32u;++l) {
+        if(!((mask[1]>>l)&1u) || at>int(sizeof(line))-48)continue;
+        at+=snprintf(line+at,sizeof(line)-size_t(at),"%s%lu:",at?",":"",(unsigned long)l);
+        bool any=false;
+        for(uint32_t i=0;i<uint32_t(ETS_MAX_INTR_SOURCE) && at<int(sizeof(line))-8;++i) {
+            if((REG_READ(INTERRUPT_CORE1_MAC_INTR_MAP_REG+4u*i)&31u)!=l)continue;
+            at+=snprintf(line+at,sizeof(line)-size_t(at),"%s%lu",any?"+":"",(unsigned long)i);any=true;
+        }
+    }
+    say("ENG:LINES ints0=0x%lx ints1=0x%lx core1=%s",(unsigned long)mask[0],(unsigned long)mask[1],line);
+}
+
+// -- Stops from another context (build 20) --------------------------------------------
+// The stops of STOPS were made by the test task, which runs below the render task: with
+// the renderer on core 1 it never met a block between its render and its link. Here the
+// stop is one short critical section (shot_stop) entered from
+//   from 1   a one-shot esp_timer dispatched from its interrupt on core 0: it cuts into the
+//            service wherever that is outside the lock, and falls at any phase of a render
+//            on core 1;
+//   from 2   a task of core 1 above the render task, woken by an esp_timer of core 0 (the test
+//            task runs on core 1 below the renderer, so a wake of its own would never come
+//            while a block is rendered): it takes the core from the renderer in the middle
+//            of a block, holds it for a random 0..500 us and makes the stop.
+// Behind the stop the same task (below the renderer again) reads the three counters until
+// all is quiet: last is when it last saw one move, so last-t is the time of the last pulse
+// after the request, at most (the read loop turns in a few us; from 1 it starts when the
+// task is woken, and a pulse before that is seen at the first read).
+struct Shot {
+    std::atomic<int> state{0};        // 1: the task makes the stop; 2: made; 3: watched to the end
+    std::atomic<bool> quit{false},gone{false};
+    TaskHandle_t task=nullptr;esp_timer_handle_t timer=nullptr;
+    uint32_t delay=0;bool hard=false;
+    // written by the stop
+    bool in_render=false,live=false;uint32_t dropped=0,doubt[kAxes];int64_t at[kCounters],t=0;int v0[kCounters],cleared=0,from=-1;
+    // written by the watch
+    int64_t last=0;bool quiet=false;
+};
+Shot shot;
+void shot_stop() {
+    Shot& x=shot;
+    portENTER_CRITICAL_SAFE(&lock);
+    x.in_render=e.rendering;x.live=core.chain.live;x.dropped=core.dropped;
+    counters_poll();
+    for(int k=0;k<kCounters;++k){x.at[k]=e.cnt[k].total;x.v0[k]=e.cnt[k].last;}
+    x.cleared=0;
+    if(x.hard)x.cleared=hard_stop_locked(0,&x.t);
+    else {x.t=now_us();core.halt();}
+    for(int a=0;a<kAxes;++a)x.doubt[a]=core.doubt[a];
+    portEXIT_CRITICAL_SAFE(&lock);
+    x.from=int(xPortGetCoreID());
+}
+void shot_isr(void*) {
+    shot_stop();
+    shot.state.store(2);
+    BaseType_t woken=pdFALSE;
+    vTaskNotifyGiveFromISR(shot.task,&woken);
+    if(woken)esp_timer_isr_dispatch_need_yield();
+}
+void shot_kick(void*){if(shot.task)xTaskNotifyGive(shot.task);}
+void shot_loop(void*) {
+    Shot& x=shot;
+    for(;;) {
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(x.quit.load())break;
+        if(x.state.load()==1){esp_rom_delay_us(x.delay);shot_stop();}
+        vTaskPrioritySet(nullptr,kWatchPrio);      // the renderer ends its block and comes to its commit
+        const int64_t t=x.t;int64_t last=t;int v[kCounters];bool quiet=false;
+        for(int k=0;k<kCounters;++k)v[k]=x.v0[k];
+        for(int64_t u=now_us();u-t<30000;u=now_us()) {
+            for(int k=0;k<kCounters;++k){const int r=raw(e.cnt[k].hw);if(r!=v[k]){v[k]=r;last=u;}}
+            portENTER_CRITICAL(&lock);
+            const bool q=!core.chain.live && core.chain.restore<0 && core.chain.quiet(u);
+            portEXIT_CRITICAL(&lock);
+            if(q){quiet=true;break;}
+        }
+        x.last=last;x.quiet=quiet;
+        vTaskPrioritySet(nullptr,kAbovePrio);
+        x.state.store(3);
+    }
+    x.gone.store(true);
+    vTaskDelete(nullptr);
 }
 
 void test_open(const Command& c) {
@@ -625,10 +794,27 @@ void test_run(const Command& c) {
     const Sum s0=sum();
     if(!test_begin(c.a[1],int(c.a[2]))){finish("ENG:RUN ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
     of=c.a[0];
+    // The load beside the stream (build 20). The settings write is made by this task (core 1,
+    // low priority) through the same calls every writer of the firmware uses.
+    const uint32_t load=c.a[3];
+    nvs_handle_t store=0;
+    const bool nvs=(load&kLoadNvs) && nvs_open("r14eng",NVS_READWRITE,&store)==ESP_OK;
+    uint32_t asked=0,written=0,refused=0,nvs_max=0,nvs_long=0,lines=0;
+    if(load&kLoadBypass)gate.bypass.store(true);
     const int64_t t0=now_us(),end=t0+int64_t(c.a[0])*1000000;
+    int64_t nvs_next=t0+100000;
     bool aborted=false;
     while(now_us()<end) {
         vTaskDelay(pdMS_TO_TICKS(50));
+        if(nvs && now_us()>=nvs_next) {
+            nvs_next+=100000;
+            const int64_t a=now_us();
+            if(nvs_set_u32(store,"n",++asked)==ESP_OK && nvs_commit(store)==ESP_OK)++written;else ++refused;
+            const uint32_t took=uint32_t(now_us()-a);
+            if(took>nvs_max)nvs_max=took;
+            if(took>=10000u)++nvs_long;
+        }
+        if(load&kLoadConsole)say("ENG:LOAD line %lu of the console load beside the stream, about eighty characters",(unsigned long)++lines);
         done=uint32_t((now_us()-t0)/1000000);
         if(stop.load()) {
             portENTER_CRITICAL(&lock);hard_stop_locked(0);portEXIT_CRITICAL(&lock);
@@ -638,6 +824,8 @@ void test_run(const Command& c) {
         if(core.fault)break;
     }
     const int64_t ran=now_us()-t0;
+    gate.bypass.store(false);
+    if(nvs)nvs_close(store);
     portENTER_CRITICAL(&lock);e.pat.land();portEXIT_CRITICAL(&lock);
     bool landed=false;
     for(int i=0;i<2000 && !landed && !core.fault && !aborted;++i){landed=sum().landed;if(!landed)vTaskDelay(1);}
@@ -647,31 +835,53 @@ void test_run(const Command& c) {
     const bool same=exact(s);
     const uint32_t dwells=s.dwells-s0.dwells,under=s.underruns-s0.underruns,bb=s.bracket_bad-s0.bracket_bad,db=s.dwell_bad-s0.dwell_bad,ab=s.addr_bad-s0.addr_bad;
     const bool udf=(s.dma&kUdf)!=0,dscr=(s.dma&kDscr)!=0;
-    const bool ok=!aborted && !s.fault && !s.dead && quiet && landed && same && dwells>0 && !under && !bb && !db && !ab && !udf && !dscr;
-    more("RUN",s);                     // read behind the drain: every block of the run is in it
+    // Build 20: no block took kRenderLimitUs or more (design S1.8, the bound unchanged), and
+    // the settings writes went as the gate says (run_load_ok).
+    const bool load_ok=run_load_ok(load,nvs,asked,written,refused);
+    const bool ok=!aborted && !s.fault && !s.dead && quiet && landed && same && dwells>0 && !under && !bb && !db && !ab && !udf && !dscr && !s.r_over && load_ok;
+    char extra[120];
+    snprintf(extra,sizeof(extra)," load=%lu nvs=%lu,%lu,%lu,%lu,%lu lines=%lu load_ok=%d",(unsigned long)load,(unsigned long)asked,(unsigned long)written,(unsigned long)refused,
+        (unsigned long)nvs_max,(unsigned long)nvs_long,(unsigned long)lines,load_ok?1:0);
+    more("RUN",s,extra);               // read behind the drain: every block of the run is in it
     char p[160],l[160],n[80];
     list(p,sizeof(p),s.pulses,kAxes);list(l,sizeof(l),s.linked,kAxes);list(n,sizeof(n),s.cnt,kCounters);
     finish("ENG:RUN ok=%d set=%d core=%d mode=%lu ms=%lld blocks=%llu pulses=%s L=%s cnt=%s exact=%d dwells=%lu rests=%llu brackets=%llu bracket_bad=%lu dwell_bad=%lu addr=%lu addr_bad=%lu underruns=%lu missed=%lu dropped=%lu"
-        " fault=%d bad=%d,%lld,%lld,%lld r_max=%lu r_avg=%lu svc_max=%lu dma=0x%lx udf=%d dscr=%d lcd=0x%lx landed=%d quiet=%d stopped=%d dead=%d",
+        " fault=%d bad=%d,%lld,%lld,%lld r_max=%lu r_avg=%lu svc_max=%lu dma=0x%lx udf=%d dscr=%d lcd=0x%lx landed=%d quiet=%d stopped=%d dead=%d r_over=%lu",
         ok?1:0,e.set,e.where,(unsigned long)c.a[2],(long long)(ran/1000),(unsigned long long)(s.rendered-s0.rendered),p,l,n,same?1:0,
         (unsigned long)dwells,(unsigned long long)(s.rests-s0.rests),(unsigned long long)(s.brackets-s0.brackets),(unsigned long)bb,(unsigned long)db,
         (unsigned long)(s.addr_n-s0.addr_n),(unsigned long)ab,(unsigned long)under,(unsigned long)(s.missed-s0.missed),(unsigned long)(s.dropped-s0.dropped),
         s.fault,s.bad_axis,(long long)s.bad_count,(long long)s.bad_lo,(long long)s.bad_hi,
         (unsigned long)us_of(s.r_max),(unsigned long)(s.r_n?us_of(uint32_t(s.r_sum/s.r_n)):0),(unsigned long)us_of(s.svc_max),
-        (unsigned long)s.dma,udf?1:0,dscr?1:0,(unsigned long)s.lcd,landed?1:0,quiet?1:0,aborted?1:0,s.dead?1:0);
+        (unsigned long)s.dma,udf?1:0,dscr?1:0,(unsigned long)s.lcd,landed?1:0,quiet?1:0,aborted?1:0,s.dead?1:0,(unsigned long)s.r_over);
 }
 // Stops at random phase from this task (core 1) while the service feeds six axes at the
 // cap. Hard: the counters are read at the stop; when all is quiet they must read the revised
 // L and must not have moved by more than the doubt. Ordered: when all is quiet they must
 // read L and L must be the plan. A stop that lands between a render and its link must have
 // thrown exactly that block away (between, drop_bad).
+// Build 20: [from] 1 or 2 makes the stop from another context (Shot); the test then passes
+// only if at least one stop fell between a render and its link (stops_from_ok). after_pulses_max
+// is in pulses (the most a counter moved after a hard stop, to be at most the doubt); the
+// time of the last pulse after the request is in ENG:SHOT, measured with from 1 and 2 only.
 void test_stops(const Command& c) {
     Rng rng(c.a[1]^0x5709u);
+    const uint32_t from=c.a[3];
     if(!test_begin(c.a[1],0)){finish("ENG:STOPS ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
     portENTER_CRITICAL(&lock);core.halt();portEXIT_CRITICAL(&lock);
     uint32_t n=0,hard=0,ordered=0,between=0,bad=0,over=0,drop_bad=0,plan_bad=0,not_quiet=0,refused=0,after_max=0,doubt_max=0,cleared_max=0,live_n=0;
+    uint32_t no_shot=0,last_hard=0,last_ordered=0,watch_bad=0;int from_core=-1;
+    if(from) {
+        shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.timer=nullptr;
+        if(xTaskCreatePinnedToCore(shot_loop,"r14engstop",4096,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;++no_shot;}
+        if(!no_shot) {
+            esp_timer_create_args_t args={};args.name="r14engstop";
+            if(from==kFromIsr){args.callback=shot_isr;args.dispatch_method=ESP_TIMER_ISR;}
+            else {args.callback=shot_kick;args.dispatch_method=ESP_TIMER_TASK;}
+            if(esp_timer_create(&args,&shot.timer)!=ESP_OK){shot.timer=nullptr;++no_shot;}
+        }
+    }
     of=c.a[0];
-    for(uint32_t rep=0;rep<c.a[0] && !stop.load();++rep) {
+    for(uint32_t rep=0;rep<c.a[0] && !stop.load() && !no_shot;++rep) {
         if(!wait_quiet(200)){++not_quiet;break;}
         portENTER_CRITICAL(&lock);const bool on=core.resume(now_us());portEXIT_CRITICAL(&lock);
         if(!on){++refused;break;}
@@ -679,15 +889,31 @@ void test_stops(const Command& c) {
         const bool is_hard=c.a[2]==0 || (c.a[2]==2 && (rng.next()&1u));
         esp_rom_delay_us(rng.next()%1000u);       // any phase of the block and of the service
         int64_t at[kCounters];uint32_t doubt[kAxes];
-        portENTER_CRITICAL(&lock);
-        const bool in_render=e.rendering,live=core.chain.live;
-        const uint32_t dropped=core.dropped;
-        counters_poll();
-        for(int k=0;k<kCounters;++k)at[k]=e.cnt[k].total;
-        int cleared=0;
-        if(is_hard)cleared=hard_stop_locked(0);else core.halt();
-        for(int a=0;a<kAxes;++a)doubt[a]=core.doubt[a];
-        portEXIT_CRITICAL(&lock);
+        bool in_render=false,live=false;uint32_t dropped=0;int cleared=0;
+        if(from) {
+            shot.hard=is_hard;shot.delay=rng.next()%500u;
+            shot.state.store(from==kFromCore1?1:0);
+            if(esp_timer_start_once(shot.timer,60+rng.next()%500u)!=ESP_OK){++no_shot;break;}
+            int ticks=0;
+            while(shot.state.load()!=3 && ticks<500){vTaskDelay(1);++ticks;}
+            if(shot.state.load()!=3){++no_shot;break;}      // the stop never came: nothing more is asked of it
+            in_render=shot.in_render;live=shot.live;dropped=shot.dropped;cleared=shot.cleared;from_core=shot.from;
+            for(int k=0;k<kCounters;++k)at[k]=shot.at[k];
+            for(int a=0;a<kAxes;++a)doubt[a]=shot.doubt[a];
+            const uint32_t us=uint32_t(shot.last-shot.t);
+            if(is_hard){if(us>last_hard)last_hard=us;}
+            else if(us>last_ordered)last_ordered=us;
+            if(!shot.quiet)++watch_bad;
+        } else {
+            portENTER_CRITICAL(&lock);
+            in_render=e.rendering;live=core.chain.live;
+            dropped=core.dropped;
+            counters_poll();
+            for(int k=0;k<kCounters;++k)at[k]=e.cnt[k].total;
+            if(is_hard)cleared=hard_stop_locked(0);else core.halt();
+            for(int a=0;a<kAxes;++a)doubt[a]=core.doubt[a];
+            portEXIT_CRITICAL(&lock);
+        }
         vTaskDelay(2);                            // the service passes its commit
         if(!wait_quiet(200))++not_quiet;
         const Sum s=sum();
@@ -714,24 +940,33 @@ void test_stops(const Command& c) {
     }
     portENTER_CRITICAL(&lock);if(!e.dead)core.halt();portEXIT_CRITICAL(&lock);
     wait_quiet(200);
+    if(shot.timer){esp_timer_stop(shot.timer);esp_timer_delete(shot.timer);shot.timer=nullptr;}
+    if(shot.task) {
+        shot.quit.store(true);xTaskNotifyGive(shot.task);
+        while(!shot.gone.load())vTaskDelay(1);
+        shot.task=nullptr;
+    }
     const Sum s=sum();
     const bool ok=n==c.a[0] && !bad && !over && !drop_bad && !not_quiet && !refused && !s.fault && !s.dead && !s.first_bad && exact(s) && !(s.dma&kUdf) && !(s.dma&kDscr) &&
-        us_of(s.fill_max)<=uint32_t(r14stream::kStopFillUs);
+        us_of(s.fill_max)<=uint32_t(r14stream::kStopFillUs) && stops_from_ok(from,no_shot,between) && !watch_bad;
     more("STOPS",s);
+    say("ENG:SHOT test=STOPS from=%lu from_core=%d no_shot=%lu between=%lu last_us_hard_max=%lu last_us_ordered_max=%lu watch_bad=%lu measured=%d",
+        (unsigned long)from,from_core,(unsigned long)no_shot,(unsigned long)between,(unsigned long)last_hard,(unsigned long)last_ordered,(unsigned long)watch_bad,from?1:0);
     char l[160],k[80];
     list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
-    finish("ENG:STOPS ok=%d set=%d core=%d n=%lu hard=%lu ordered=%lu live=%lu between=%lu drop_bad=%lu bad=%lu plan_bad=%lu over=%lu after_max=%lu doubt_max=%lu cleared_max=%lu fill_us_max=%lu first_bad=%lu"
-        " not_quiet=%lu refused=%lu L=%s cnt=%s fault=%d bad_at=%d,%lld,%lld,%lld underruns=%lu dropped=%lu dma=0x%lx stopped=%d dead=%d",
+    finish("ENG:STOPS ok=%d set=%d core=%d n=%lu hard=%lu ordered=%lu live=%lu between=%lu drop_bad=%lu bad=%lu plan_bad=%lu over=%lu after_pulses_max=%lu doubt_max=%lu cleared_max=%lu fill_us_max=%lu first_bad=%lu"
+        " not_quiet=%lu refused=%lu L=%s cnt=%s fault=%d bad_at=%d,%lld,%lld,%lld underruns=%lu dropped=%lu dma=0x%lx stopped=%d dead=%d from=%lu",
         ok?1:0,e.set,e.where,(unsigned long)n,(unsigned long)hard,(unsigned long)ordered,(unsigned long)live_n,(unsigned long)between,(unsigned long)drop_bad,(unsigned long)bad,
         (unsigned long)plan_bad,(unsigned long)over,(unsigned long)after_max,(unsigned long)doubt_max,(unsigned long)cleared_max,(unsigned long)us_of(s.fill_max),(unsigned long)s.first_bad,
         (unsigned long)not_quiet,(unsigned long)refused,l,k,s.fault,s.bad_axis,(long long)s.bad_count,(long long)s.bad_lo,(long long)s.bad_hi,
-        (unsigned long)s.underruns,(unsigned long)s.dropped,(unsigned long)s.dma,stop.load()?1:0,s.dead?1:0);
+        (unsigned long)s.underruns,(unsigned long)s.dropped,(unsigned long)s.dma,stop.load()?1:0,s.dead?1:0,(unsigned long)from);
 }
 // The renderer is held for 0.5..20 ms after a render, n times (from 0.5 ms: a hold shorter
 // than the lead of the chain, 2 to 3.5 ms, is the absorbed case). The chain either absorbs it
 // (the stall was shorter than its lead) or runs out: an underrun is a fault, the staged
 // blocks are thrown away, the counters must read L when all is quiet, and feeding is
-// refused until the fault is cleared.
+// refused until the fault is cleared. Build 20: the test passes only if both cases came up
+// (underruns>0 and absorbed>0).
 void test_stall(const Command& c) {
     Rng rng(c.a[1]^0x57a1u);
     if(!test_begin(c.a[1],0)){finish("ENG:STALL ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
@@ -775,7 +1010,7 @@ void test_stall(const Command& c) {
     portEXIT_CRITICAL(&lock);
     wait_quiet(200);
     const Sum s=sum();
-    const bool ok=n==c.a[0] && !bad && !resume_bad && !not_quiet && !refused && !other && !not_taken && !s.fault && !s.dead && exact(s) && under>0;
+    const bool ok=n==c.a[0] && !bad && !resume_bad && !not_quiet && !refused && !other && !not_taken && !s.fault && !s.dead && exact(s) && under>0 && absorbed>0;
     more("STALL",s);
     char l[160],k[80];
     list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
@@ -858,6 +1093,40 @@ void task(void*) {
 }
 
 bool r14_stream_engine_open(){return e.open;}
+bool r14_stream_settings_hold(bool on) {
+    if(!on){gate.release(2);return true;}
+    gate.hold(2);
+    for(int i=0;i<500 && !gate.idle();++i)vTaskDelay(1);
+    if(!gate.idle()){gate.release(2);return false;}
+    return true;
+}
+void r14_stream_settings_bypass(bool on){gate.bypass.store(on);}
+uint32_t r14_stream_settings_refused(){return gate.refused.load();}
+extern "C" void IRAM_ATTR r14_stream_engine_flash_op(void){if(e.open)e.flash_ops=e.flash_ops+1;}
+
+// The settings store behind the gate: every call of the store that writes, of any caller
+// in the image (the linker wraps them, main/CMakeLists.txt). Refused while a stream has
+// the LCD: ESP_ERR_INVALID_STATE, nothing written, the store untouched.
+#define R14_NVS_GATE(name,params,args) \
+    extern "C" esp_err_t __real_##name params; \
+    extern "C" esp_err_t __wrap_##name params { \
+        if(!gate.enter())return ESP_ERR_INVALID_STATE; \
+        const esp_err_t r=__real_##name args;gate.leave();return r; \
+    }
+R14_NVS_GATE(nvs_set_i8,(nvs_handle_t h,const char* k,int8_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_u8,(nvs_handle_t h,const char* k,uint8_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_i16,(nvs_handle_t h,const char* k,int16_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_u16,(nvs_handle_t h,const char* k,uint16_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_i32,(nvs_handle_t h,const char* k,int32_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_u32,(nvs_handle_t h,const char* k,uint32_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_i64,(nvs_handle_t h,const char* k,int64_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_u64,(nvs_handle_t h,const char* k,uint64_t v),(h,k,v))
+R14_NVS_GATE(nvs_set_str,(nvs_handle_t h,const char* k,const char* v),(h,k,v))
+R14_NVS_GATE(nvs_set_blob,(nvs_handle_t h,const char* k,const void* v,size_t n),(h,k,v,n))
+R14_NVS_GATE(nvs_erase_key,(nvs_handle_t h,const char* k),(h,k))
+R14_NVS_GATE(nvs_erase_all,(nvs_handle_t h),(h))
+R14_NVS_GATE(nvs_commit,(nvs_handle_t h),(h))
+#undef R14_NVS_GATE
 bool r14_stream_engine_dry(){return dry_latch.load();}
 void r14_stream_engine_abort(){stop.store(true);}
 
@@ -883,6 +1152,7 @@ void r14_stream_engine_command(const char* text,const std::atomic<bool>& held,st
         line[sizeof(line)-1]=0;cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),int(std::strlen(line)));return;
     }
     if(c.verb==E_LAST){print_last();return;}
+    if(c.verb==E_TASKS){print_tasks();return;}
     // The dry rule is looked at for every command that opens or feeds; CLOSE and STOP always pass it.
     const bool feeds=c.verb!=E_CLOSE && c.verb!=E_STOP;
     Dry d=Dry();

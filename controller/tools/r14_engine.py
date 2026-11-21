@@ -1,11 +1,13 @@
-"""r14_engine.py --port P STEP ... : drive the stream engine tests (COM:PRB ENG, build 19) on a
+"""r14_engine.py --port P STEP ... : drive the stream engine tests (COM:PRB ENG, build 20) on a
 dry board and print every reply in full with a time stamp.
 
 Steps:
   "COM:..."               send, print the replies of 0.6 s
   "sleep:x"               wait x seconds
   "T:RUN 10 1"            a test: send COM:PRB ENG RUN 10 1, wait until it is done, print its result
-  "D:PANIC 5 100 1 0"     downs: kind (PANIC HANG WDT RESET), n, first seed, counter set, where (as OPEN: 0, 1, 2);
+  "F:RUN 60 1 0 5"        a test that must end in a fault with the counts exact (the control of a load
+                          the stream cannot stand): passes on ok=0, fault not 0, exact=1
+  "D:PANIC 5 100 1 0"     downs: kind (PANIC HANG WDT RESET), n, first seed, counter set, where (as OPEN: 0..3);
                           each one: ENTER, OPEN, the down, wait for the boot, COM:PRB ENG LAST?
 Exit code 1 if a result line has ok=0 or a step got no answer. Spare board or a dry bench only.
 """
@@ -54,22 +56,32 @@ def field(line, key):
     m = re.search(r"(?:^|[ :])" + re.escape(key) + r"=(\S+)", line)
     return m.group(1) if m else None
 
-def test(b, args, limit):
+def result(b, args, limit):
+    """The result line of one test, or None."""
     r = b.send("COM:PRB ENG " + args, 1.0, "ENG:START")
-    if not any(x.startswith("ENG:START") for x in r): return False
+    if not any(x.startswith("ENG:START") for x in r): return None
     end = time.monotonic() + limit; last = 0.0
     while time.monotonic() < end:
         r = b.pump(2.0)
         for x in r:
             if x.startswith("ENG:") and field(x, "ok") is not None and not x.startswith("ENG:hold"):
-                return field(x, "ok") == "1"
+                return x
         if time.monotonic() - last > 30:
             last = time.monotonic()
             st = b.send("COM:PRB ENG?", 0.6, "ENG:hold")
             if any(field(x, "busy") == "0" for x in st if x.startswith("ENG:hold")):
                 r = b.send("COM:PRB ENG RESULT?", 0.6)
-                return any(field(x, "ok") == "1" for x in r)
-    b.out("# no result in time"); return False
+                return next((x for x in r if x.startswith("ENG:") and field(x, "ok") is not None), None)
+    b.out("# no result in time"); return None
+
+def test(b, args, limit):
+    x = result(b, args, limit)
+    return x is not None and field(x, "ok") == "1"
+
+def fault_test(b, args, limit):
+    """The control: the test must end in a fault, and the counts must still be exact."""
+    x = result(b, args, limit)
+    return x is not None and field(x, "ok") == "0" and field(x, "fault") not in (None, "0") and field(x, "exact") == "1"
 
 def downs(b, kind, n, seed, cset, core):
     good = 0
@@ -98,9 +110,12 @@ def main():
     b = Board(a.port); b.pump(0.2); bad = 0
     for st in a.steps:
         if st.startswith("sleep:"): b.pump(float(st[6:]))
-        elif st.startswith("T:"):
+        elif st.startswith("T:") or st.startswith("F:"):
             w = st[2:].split(); secs = float(w[1]) if w[0] == "RUN" else float(w[1]) * 0.35 if w[0] in ("STOPS", "STALL") else 10
-            ok = test(b, st[2:], a.limit or secs + 60); bad += not ok; b.out("# TEST %s ok=%d" % (st[2:], ok))
+            if st[0] == "F":
+                ok = fault_test(b, st[2:], a.limit or secs + 60); bad += not ok; b.out("# FAULT-TEST %s as_expected=%d" % (st[2:], ok))
+            else:
+                ok = test(b, st[2:], a.limit or secs + 60); bad += not ok; b.out("# TEST %s ok=%d" % (st[2:], ok))
         elif st.startswith("D:"):
             w = st[2:].split(); bad += not downs(b, w[0], int(w[1]), int(w[2]), int(w[3]), int(w[4]) if len(w) > 4 else 0)
         else: b.send(st)

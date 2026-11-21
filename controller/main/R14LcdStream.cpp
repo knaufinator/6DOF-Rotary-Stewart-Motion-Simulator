@@ -15,6 +15,17 @@ namespace {
 inline lcd_cam_dev_t* dev(){return LCD_LL_GET_HW(0);}
 constexpr int kFreePads[3]={3,45,46};      // U2 pins 15, 26, 16: each an empty net
 static_assert(LCD_DATA_OUT15_IDX==LCD_DATA_OUT0_IDX+kLines-1,"the LCD data signals are in a row");
+EofFn eof_fn=nullptr;
+bool eof_isr(gdma_channel_handle_t,gdma_event_data_t*,void*){const EofFn fn=eof_fn;return fn && fn();}
+}
+
+bool eof_hook(EofFn fn) {
+    if(!hw.dma)return false;
+    eof_fn=fn;
+    gdma_tx_event_callbacks_t cbs={};cbs.on_trans_eof=eof_isr;
+    const bool ok=gdma_register_tx_event_callbacks(hw.dma,&cbs,nullptr)==ESP_OK;
+    eof_irq(false);
+    return ok;
 }
 
 int open(int words,uint32_t options) {

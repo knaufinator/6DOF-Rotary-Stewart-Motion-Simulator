@@ -549,16 +549,43 @@ static void down_record() {
     d=good_down();d.hooked=0;v=e::judge(d);require(!v.judged,"a record no handler wrote");
     d=good_down();d.magic=0;v=e::judge(d);require(!v.judged,"no record");
 }
+static void settings_gate() {
+    e::Gate g;
+    require(g.idle() && g.enter() && !g.idle(),"no stream: a write is taken");
+    g.hold(1);
+    require(!g.idle() && !g.enter(),"a stream waits for the write under way, and a new one is refused");
+    g.leave();
+    require(g.idle() && !g.enter() && g.idle() && g.refused.load()==2 && g.passed.load()==1,"refused writes leave nothing behind");
+    g.hold(2);g.release(1);
+    require(!g.enter(),"the other holder still has the LCD");
+    g.bypass.store(true);
+    require(g.enter(),"the control passes");
+    g.leave();g.bypass.store(false);
+    g.release(2);
+    require(g.enter() && g.passed.load()==3 && g.refused.load()==3,"released: writes again");
+    g.leave();
+    require(g.idle(),"idle at the end");
+}
 static void grammar() {
     e::Command c;
     require(e::parse("?",c) && c.verb==e::E_STATUS,"ENG?");
     require(e::parse(" RESULT?",c) && c.verb==e::E_RESULT && e::parse(" LAST?",c) && c.verb==e::E_LAST,"reads");
     require(e::parse(" OPEN 1",c) && c.verb==e::E_OPEN && c.a[0]==1 && c.a[1]==0,"OPEN 1");
     require(e::parse(" OPEN 2 1",c) && c.a[0]==2 && c.a[1]==1 && e::parse(" OPEN 1 2",c) && c.a[1]==2,"OPEN 2 1, OPEN 1 2");
-    require(!e::parse(" OPEN",c) && !e::parse(" OPEN 0",c) && !e::parse(" OPEN 3",c) && !e::parse(" OPEN 1 3",c) && !e::parse(" OPEN 1 0 0",c),"OPEN refused");
+    require(!e::parse(" OPEN",c) && !e::parse(" OPEN 0",c) && !e::parse(" OPEN 3",c) && !e::parse(" OPEN 1 4",c) && !e::parse(" OPEN 1 0 0",c),"OPEN refused");
+    require(e::parse(" OPEN 1 3",c) && c.a[1]==3 && e::where_split(2) && e::where_split(3) && !e::where_split(0) && !e::where_split(1),"OPEN 1 3: the render task as build 19 had it");
+    require(e::parse(" TASKS?",c) && c.verb==e::E_TASKS && e::admit(e::E_TASKS,false,false,true,true,false)==e::R_OK,"TASKS? is a read");
     require(e::parse(" RUN 60 7",c) && c.verb==e::E_RUN && c.a[0]==60 && c.a[1]==7 && c.a[2]==0,"RUN");
     require(e::parse(" RUN 900 7 1",c) && c.a[2]==1 && !e::parse(" RUN 0 7",c) && !e::parse(" RUN 60",c) && !e::parse(" RUN 60 0",c) && !e::parse(" RUN 60 7 2",c),"RUN arguments");
     require(e::parse(" STOPS 1000 3",c) && c.verb==e::E_STOPS && c.a[2]==0 && e::parse(" STOPS 1000 3 2",c) && c.a[2]==2 && !e::parse(" STOPS 1000 3 3",c),"STOPS");
+    require(e::parse(" STOPS 1000 3 2",c) && c.a[3]==0 && e::parse(" STOPS 1000 3 2 1",c) && c.a[3]==1 && e::parse(" STOPS 1000 3 0 2",c) && c.a[3]==2 && !e::parse(" STOPS 1000 3 2 3",c) && !e::parse(" STOPS 1000 3 2 1 0",c),"STOPS from");
+    require(e::parse(" RUN 60 7 0",c) && c.a[3]==0 && e::parse(" RUN 60 7 0 3",c) && c.a[3]==3 && e::parse(" RUN 60 7 1 7",c) && c.a[3]==7 && e::parse(" RUN 60 7 0 5",c),"RUN load");
+    require(!e::parse(" RUN 60 7 0 8",c) && !e::parse(" RUN 60 7 0 4",c) && !e::parse(" RUN 60 7 0 6",c) && !e::parse(" RUN 60 7 0 1 1",c),"RUN load refused: past the gate only with writes");
+    // load, store open, asked, written, refused
+    require(e::run_load_ok(0,false,0,0,0) && e::run_load_ok(2,false,0,0,0),"a run without writes asks nothing of them");
+    require(e::run_load_ok(1,true,50,0,50) && !e::run_load_ok(1,true,50,1,49) && !e::run_load_ok(1,true,50,0,49) && !e::run_load_ok(1,true,0,0,0) && !e::run_load_ok(3,false,50,0,50),"through the gate every write is refused, and some were asked");
+    require(e::run_load_ok(5,true,50,50,0) && !e::run_load_ok(5,true,0,0,0),"past the gate the stream alone is judged");
+    require(e::stops_from_ok(0,0,0) && e::stops_from_ok(1,0,3) && !e::stops_from_ok(1,0,0) && !e::stops_from_ok(2,1,3),"a stop from another context must have fallen between a render and its link");
     require(e::parse(" STALL 100 3",c) && c.verb==e::E_STALL && !e::parse(" STALL 100",c),"STALL");
     require(e::parse(" PANIC REBOOT 5",c) && c.verb==e::E_PANIC && c.a[0]==5,"PANIC");
     require(e::parse(" HANG REBOOT 5",c) && c.verb==e::E_HANG && e::parse(" WDT REBOOT 5",c) && c.verb==e::E_WDT && e::parse(" RESET REBOOT 5",c) && c.verb==e::E_RESET,"downs");
@@ -590,6 +617,7 @@ int main(int argc,char** argv) {
         pattern_targets();
         down_record();
         grammar();
+        settings_gate();
         clean_runs(blocks);
         stops_between(blocks);
         control_no_recheck();

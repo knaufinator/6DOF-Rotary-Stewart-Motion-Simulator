@@ -150,6 +150,7 @@ static void __attribute__((noinline)) r14_poll_flash_guard() {
 extern "C" void __real_spi_flash_disable_interrupts_caches_and_other_cpu(void);
 extern "C" void IRAM_ATTR __wrap_spi_flash_disable_interrupts_caches_and_other_cpu(void) {
     if (g_r14PollSelected) r14_poll_flash_guard();   // cache still enabled here
+    r14_stream_engine_flash_op();                    // counted while the stream engine is open
     __real_spi_flash_disable_interrupts_caches_and_other_cpu();
 }
 static RTC_NOINIT_ATTR uint32_t s_panicGatesMagic, s_panicGates;

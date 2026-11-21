@@ -27,6 +27,7 @@
 #include "debug_uart.h"
 #include "driver/gpio.h"
 #include "driver/pulse_cnt.h"
+#include "driver/gptimer.h"
 #include "driver/mcpwm_timer.h"
 #include "driver/mcpwm_oper.h"
 #include "driver/mcpwm_cmpr.h"
@@ -277,11 +278,16 @@ struct Stream {
     //                linked while it was set; drops: blocks rendered and not linked
     r14stream::Handoff hand;
     TaskHandle_t render_task=nullptr;
-    bool awake=false,stopped=false;int64_t wake_at=0,staged_at=0;
+    // Build 20: hooked, the end-of-frame interrupt is installed on core 1; eof_at, when it woke
+    // the task (us, low word, never 0); the wakes by the service and by the interrupt, the
+    // longest from the interrupt to the task running; lead_min, the least the tail was ahead
+    // when the renderer came to look (blocks); r_cut, blocks the load of core 1 ran in.
+    bool hooked=false;volatile uint32_t eof_at=0;uint32_t wake_n=0,ewake_n=0,ewake_max=0,r_cut=0;int32_t lead_min=INT32_MAX;
+    volatile bool awake=false;bool stopped=false;int64_t wake_at=0,staged_at=0;
     uint32_t wake_max=0,drops=0,after_link=0,svc_n=0;uint64_t svc_sum=0;int r_core=-1;
 };
 Stream s;
-std::atomic<bool> render_quit{false},render_gone{false};
+std::atomic<bool> render_quit{false},render_gone{false},render_ready{false};
 WidthHist hist;
 
 inline lcd_cam_dev_t* lcd(){return LCD_LL_GET_HW(0);}
@@ -399,6 +405,11 @@ IRAM_ATTR __attribute__((noinline,flatten)) uint16_t render_ram(uint16_t* b,cons
 __attribute__((noinline,flatten)) uint16_t render_flash(uint16_t* b,const int32_t* n,uint16_t* pos,uint16_t* neg,bool ref) {
     return ref?s.r.render_ref(b,n,pos,neg):s.r.render(b,n,pos,neg);
 }
+// The priority plan of core 1 (build 20; R14StreamEngine.cpp has the same): the highest
+// level for the IPC task of the core and for a test's task that must cut into a render,
+// the next for the render task, above every other task of the core.
+constexpr UBaseType_t kAbovePrio=configMAX_PRIORITIES-1,kRenderPrio=configMAX_PRIORITIES-2,kRenderPrio19=ESP_TASK_TIMER_PRIO;
+volatile uint32_t load_runs=0;         // the load of core 1 (RENDER): the times it ran, written by its task alone
 // One block of the engine tests: chosen under the lock, rendered outside it, linked under
 // the lock if the hand-off still stands (no hard stop, discard or reset since it was chosen,
 // and blocks still asked for). Called by the one context that renders: the service on core 0
@@ -408,6 +419,7 @@ bool render_one(bool task) {
     r14stream::Ops ops;
     portENTER_CRITICAL(&lock);
     const int64_t t=now_us();
+    if(s.open && s.engine && s.feed && !s.frozen && s.e.live){const int32_t lead=int32_t(s.e.ahead(t));if(lead<s.lead_min)s.lead_min=lead;}
     const bool need=s.open && s.engine && s.feed && !s.frozen && (s.e.live?s.e.ahead(t)<s.e.want():s.e.staged<s.e.want());
     const int d=need?free_for(s.e):-1;
     const uint64_t index=s.index;
@@ -421,13 +433,16 @@ bool render_one(bool task) {
     const bool mask=s.r_mask;const uint32_t hold=s.r_hold;
     if(hold)esp_cpu_intr_disable(hold);
     const uint32_t level=mask?portSET_INTERRUPT_MASK_FROM_ISR():0u;
+    const uint32_t runs=load_runs;
     const uint32_t c0=cycles();
     const uint16_t dir=s.r_flash?render_flash(block(d),n,pos,neg,s.ref):render_ram(block(d),n,pos,neg,s.ref);      // the block is free: nothing reads it
     const uint32_t took=cycles()-c0;
+    const bool cut=load_runs!=runs;
     if(mask)portCLEAR_INTERRUPT_MASK_FROM_ISR(level);
     if(hold)esp_cpu_intr_enable(hold);
     if(s.fill_or)gate_write(block(d));
     portENTER_CRITICAL(&lock);
+    if(cut)++s.r_cut;
     const bool stands=s.hand.end(s.feed && !s.frozen);
     if(stands || (s.options&kOptNoRecheck)) {
         const uint16_t before=s.e.dir_planned,bit=ERender::dir_bit(kLane);
@@ -456,14 +471,29 @@ bool render_one(bool task) {
     portEXIT_CRITICAL(&lock);
     return true;
 }
-// The renderer on core 1 (OPEN option 8): sleeps until the service on core 0 finds blocks
-// wanted, renders until none is, sleeps again. It holds the lock to choose and to link only.
+// The renderer on core 1 (OPEN option 8): sleeps until blocks are wanted, renders until none
+// is, sleeps again. It holds the lock to choose and to link only. The service on core 0
+// wakes it when it finds blocks wanted; build 20 wakes it as well from the end-of-frame
+// interrupt of the DMA, taken on core 1 (a block was just played to its end, one more is
+// wanted), unless option 32 asks for the task of build 19. The interrupt is on in the
+// engine tests only, and takes no lock.
+bool eof_wake() {
+    if(!s.engine || s.awake || !s.render_task)return false;
+    if(!s.eof_at)s.eof_at=uint32_t(now_us())|1u;
+    BaseType_t woken=pdFALSE;
+    vTaskNotifyGiveFromISR(s.render_task,&woken);
+    return woken==pdTRUE;
+}
 void render_loop(void*) {
+    s.hooked=!(s.options&kOptRender19) && r14lcd::eof_hook(eof_wake);      // installed on this task's core
+    render_ready.store(true);
     for(;;) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(render_quit.load())break;
         portENTER_CRITICAL(&lock);
-        if(s.wake_at){const uint32_t w=uint32_t(now_us()-s.wake_at);if(w>s.wake_max)s.wake_max=w;s.wake_at=0;}
+        if(s.wake_at){const uint32_t w=uint32_t(now_us()-s.wake_at);if(w>s.wake_max)s.wake_max=w;s.wake_at=0;++s.wake_n;}
+        const uint32_t ea=s.eof_at;
+        if(ea){const uint32_t w=(uint32_t(now_us())|1u)-ea;s.eof_at=0;if(w>s.ewake_max)s.ewake_max=w;++s.ewake_n;}
         s.awake=true;
         portEXIT_CRITICAL(&lock);
         while(render_one(true)){}
@@ -628,17 +658,21 @@ void stream_start() {
     s.r_min=UINT32_MAX;s.r_evn=0;for(int i=0;i<kRenderBins;++i)s.r_hist[i]=0;
     s.svc_at=0;s.gap_max=0;s.gap_long=0;s.gap_write=0;s.ends_fed=0;s.ends_gap=0;s.ends_write=0;
     s.stopped=false;s.wake_at=0;s.staged_at=0;s.wake_max=0;s.drops=0;s.after_link=0;s.svc_n=0;s.svc_sum=0;s.r_core=-1;
+    s.eof_at=0;s.wake_n=0;s.ewake_n=0;s.ewake_max=0;s.r_cut=0;s.lead_min=INT32_MAX;
     portEXIT_CRITICAL(&lock);
 }
 void stream_close() {
     park();
     if(s.timer){esp_timer_stop(s.timer);esp_timer_delete(s.timer);s.timer=nullptr;}
     portENTER_CRITICAL(&lock);s.open=false;s.feed=false;s.watch=false;s.engine=false;portEXIT_CRITICAL(&lock);
+    if(s.hooked)r14lcd::eof_irq(false);
     if(s.render_task) {
         render_quit.store(true);xTaskNotifyGive(s.render_task);
         while(!render_gone.load())vTaskDelay(1);
         s.render_task=nullptr;
     }
+    s.hooked=false;
+    r14_stream_settings_hold(false);   // settings writes again
     r14lcd::halt();
     // Not driven from here on; the pulls are set last (deleting a counter turns them off).
     for(int pad=0;pad<kPads;++pad)gpio_set_direction(gpio_num_t(kPadGpio[pad]),GPIO_MODE_DISABLE);
@@ -649,7 +683,9 @@ void stream_close() {
 // 0: open. Else the step that failed; everything is taken down again.
 int stream_open(uint32_t options,int32_t guard,int words) {
     s.options=options;s.guard=guard;s.words=words;
-    s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.svc_task=nullptr;
+    s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.svc_task=nullptr;s.hooked=false;
+    // No settings write while the stream is open (design 4.7): one under way ends first.
+    if(!r14_stream_settings_hold(true))return 11;
     for(int pad=0;pad<kPads;++pad)pad_drive(kPadGpio[pad]);
     if(!counter_open(s.cnt[0],kPadGpio[0],0,0))return 2;
     if(!counter_open(s.cnt[1],kPadGpio[1],0,1u<<s.cnt[0].hw))return 3;
@@ -658,9 +694,12 @@ int stream_open(uint32_t options,int32_t guard,int words) {
     if(step)return step;
     stream_start();
     if(options&kOptCore1) {
-        // Same priority as the esp_timer task it takes the work from, on the other core.
-        render_quit.store(false);render_gone.store(false);
-        if(xTaskCreatePinnedToCore(render_loop,"r14render",4096,nullptr,ESP_TASK_TIMER_PRIO,&s.render_task,1)!=pdPASS){s.render_task=nullptr;return 10;}
+        // Build 20: above every task of core 1 but its IPC task (kRenderPrio). Option 32: the
+        // priority of the esp_timer task it takes the work from, as build 19 had it.
+        render_quit.store(false);render_gone.store(false);render_ready.store(false);
+        if(xTaskCreatePinnedToCore(render_loop,"r14render",4096,nullptr,(options&kOptRender19)?kRenderPrio19:kRenderPrio,&s.render_task,1)!=pdPASS){s.render_task=nullptr;return 10;}
+        for(int i=0;i<100 && !render_ready.load();++i)vTaskDelay(1);
+        if(!render_ready.load() || (!(options&kOptRender19) && !s.hooked))return 12;
     }
     for(int pad=0;pad<kPads;++pad)r14lcd::route(kPadGpio[pad],pad);
     esp_timer_create_args_t timer={};timer.callback=service;timer.name="r14probe";timer.skip_unhandled_events=true;
@@ -680,8 +719,10 @@ void engine_on(Gen gen,uint32_t seed,bool narrow,bool gate,bool keep_idle) {
     portEXIT_CRITICAL(&lock);
     r14lcd::route(kPadGpio[0],kLane);r14lcd::route(kPadGpio[1],kLanes+kLane);r14lcd::route(kPadGpio[2],12);
     stream_start();
+    if(s.hooked)r14lcd::eof_irq(true);
 }
 void engine_off() {
+    if(s.hooked)r14lcd::eof_irq(false);
     park();
     portENTER_CRITICAL(&lock);
     s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.ref=false;s.r_limit=0;s.six=false;
@@ -736,6 +777,9 @@ void test_close() {
 void test_run(const Command& c) {
     const int64_t t0=now_us();
     stream_start();
+    // Build 20: settings writes are refused while a stream is open. This test is what a
+    // write does to the stream, so its writes pass the gate.
+    if(c.a[2]&1)r14_stream_settings_bypass(true);
     nvs_handle_t store=0;bool nvs=(c.a[2]&1) && nvs_open("r14probe",NVS_READWRITE,&store)==ESP_OK;
     uint32_t pauses=0,bad=0,bad_at=0,writes=0,lines=0;int64_t d0=0,d1=0,df=0;
     uint64_t blocks=0;int64_t load_at=t0,line_at=t0;bool late=false;
@@ -784,6 +828,7 @@ void test_run(const Command& c) {
         if(stop.load())break;
     }
     if(nvs)nvs_close(store);
+    r14_stream_settings_bypass(false);
     // The chain ends (build 16). One entry for every segment is the plan: entries above the
     // pauses are chains that ran out while the renderer was fed, each a silence nobody asked
     // for (the counts stay exact). Reported as unplanned; the verdict takes them only when
@@ -1344,7 +1389,7 @@ void test_stops(const Command& c) {
     int step=0;
     if(by_isr || by_task) {
         shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.wait_us=wait_us;shot.timer=nullptr;
-        if(xTaskCreatePinnedToCore(shot_loop,"r14stop",4096,nullptr,ESP_TASK_TIMER_PRIO+1,&shot.task,1)!=pdPASS){shot.task=nullptr;step=1;}
+        if(xTaskCreatePinnedToCore(shot_loop,"r14stop",4096,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;step=1;}
         if(!step && by_isr) {
             esp_timer_create_args_t args={};args.callback=shot_isr;args.dispatch_method=ESP_TIMER_ISR;args.name="r14stop";
             if(esp_timer_create(&args,&shot.timer)!=ESP_OK){shot.timer=nullptr;step=2;}
@@ -1607,26 +1652,58 @@ void test_under(const Command& c) {
 //            is in the same task as the renderer: it runs between two service calls and
 //            never while a block is rendered, so it cannot lengthen a block, only delay the
 //            service. It does not load core 1 at all.
-//   [load1]  a task of core 1 one priority above the render task, woken every 500 us by a
-//            timer and burning <load1> us each time: it does preempt a block being rendered
+//   [load1]  a task of core 1 above the render task, woken every 500 us by a timer of core 0
+//            and burning <load1> us each time: it does preempt a block being rendered
 //            on core 1. load1=<us>,<times it ran>,<its share of the test in 1/1000, from its
 //            own cycle count>: the load of core 1 as measured, not as asked for.
+// Build 20: [period] and [place] (kLoadAbove0, kLoadBelow, kLoadAbove1, R14ProbeModel.h). In
+// places 1 and 2 the task is woken by a hardware timer whose interrupt is taken on core 1,
+// every period with -32..+31 us at random: not locked to the blocks. In COM:PRB MORE?:
+//   loadp=<period>,<place>,<priority of the task>   cut=<blocks the load ran in while they
+//   were rendered>   wake=<by the service>,<by the end-of-frame interrupt>,<the longest from
+//   that interrupt to the render task running, us>   lead_min=<the least the tail was ahead
+//   when the renderer came to look, blocks>   prio=<of the render task>   hook=<the interrupt
+//   is installed>
 // All figures are read behind the drain, so the last blocks of the test are in them.
 void burn(void* arg){esp_rom_delay_us(uint32_t(uintptr_t(arg)));}
 struct Load {
     TaskHandle_t task=nullptr;esp_timer_handle_t timer=nullptr;std::atomic<bool> quit{false},gone{false};
     uint32_t us=0;volatile uint32_t n=0;volatile uint64_t cyc=0;     // n, cyc: written by the task alone
+    uint32_t period=kLoadPeriodDefault,place=0,rng=1;gptimer_handle_t gpt=nullptr;std::atomic<int> ready{0};
 };
 Load load1;
 void load_tick(void*){if(load1.task)xTaskNotifyGive(load1.task);}
+// Places 1 and 2: the alarm of the hardware timer, on core 1. The next one is a period on,
+// with -32..+31 us at random.
+bool load_alarm(gptimer_handle_t timer,const gptimer_alarm_event_data_t* event,void*) {
+    load1.rng=load1.rng*1664525u+1013904223u;
+    gptimer_alarm_config_t next={};
+    next.alarm_count=event->alarm_value+load1.period-kLoadJitterUs+(load1.rng>>26);
+    gptimer_set_alarm_action(timer,&next);
+    BaseType_t woken=pdFALSE;
+    if(load1.task)vTaskNotifyGiveFromISR(load1.task,&woken);
+    return woken==pdTRUE;
+}
 void load_loop(void*) {
+    if(load1.place!=kLoadAbove0) {
+        // Made here: the interrupt of the timer is installed on the core of this task.
+        gptimer_config_t config={};config.clk_src=GPTIMER_CLK_SRC_DEFAULT;config.direction=GPTIMER_COUNT_UP;config.resolution_hz=1000000;
+        gptimer_event_callbacks_t cbs={};cbs.on_alarm=load_alarm;
+        gptimer_alarm_config_t first={};first.alarm_count=load1.period;
+        bool ok=gptimer_new_timer(&config,&load1.gpt)==ESP_OK;
+        if(!ok)load1.gpt=nullptr;
+        ok=ok && gptimer_register_event_callbacks(load1.gpt,&cbs,nullptr)==ESP_OK && gptimer_set_alarm_action(load1.gpt,&first)==ESP_OK &&
+            gptimer_enable(load1.gpt)==ESP_OK && gptimer_start(load1.gpt)==ESP_OK;
+        load1.ready.store(ok?1:-1);
+    } else load1.ready.store(1);
     for(;;) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(load1.quit.load())break;
         const uint32_t c0=cycles();
         esp_rom_delay_us(load1.us);
-        load1.cyc=load1.cyc+(cycles()-c0);load1.n=load1.n+1;
+        load1.cyc=load1.cyc+(cycles()-c0);load1.n=load1.n+1;load_runs=load_runs+1;
     }
+    if(load1.gpt){gptimer_stop(load1.gpt);gptimer_disable(load1.gpt);gptimer_del_timer(load1.gpt);load1.gpt=nullptr;}
     load1.gone.store(true);
     vTaskDelete(nullptr);
 }
@@ -1638,7 +1715,7 @@ void test_render(const Command& c) {
     s.ref=(c.a[2]&1u)!=0;s.r_limit=kRenderLimitUs*cpu;s.r_bin=kRenderBinUs*cpu;s.r_mask=(c.a[2]&16u)!=0;s.r_flash=(c.a[2]&32u)!=0;
     s.r_hold=hold;
     portEXIT_CRITICAL(&lock);
-    esp_timer_handle_t tick=nullptr;int step=0;
+    esp_timer_handle_t tick=nullptr;int step=0;UBaseType_t load_prio=0;
     if(c.a[1]) {
         esp_timer_create_args_t args={};args.callback=burn;args.arg=reinterpret_cast<void*>(uintptr_t(c.a[1]));args.name="r14tick";args.skip_unhandled_events=true;
         if(esp_timer_create(&args,&tick)!=ESP_OK){tick=nullptr;step=1;}
@@ -1646,10 +1723,18 @@ void test_render(const Command& c) {
     }
     if(c.a[3] && !step) {
         load1.quit.store(false);load1.gone.store(false);load1.us=c.a[3];load1.n=0;load1.cyc=0;load1.timer=nullptr;
+        load1.period=c.a[4];load1.place=c.a[5];load1.rng=c.a[4]*2654435761u+c.a[3];load1.gpt=nullptr;load1.ready.store(0);
+        // Below the render task: one level under whatever that task has.
+        load_prio=c.a[5]==kLoadBelow?(s.render_task?uxTaskPriorityGet(s.render_task):kRenderPrio)-1:kAbovePrio;
         esp_timer_create_args_t args={};args.callback=load_tick;args.name="r14load";args.skip_unhandled_events=true;
-        if(xTaskCreatePinnedToCore(load_loop,"r14load",2048,nullptr,ESP_TASK_TIMER_PRIO+1,&load1.task,1)!=pdPASS){load1.task=nullptr;step=3;}
-        else if(esp_timer_create(&args,&load1.timer)!=ESP_OK){load1.timer=nullptr;step=4;}
-        else if(esp_timer_start_periodic(load1.timer,500)!=ESP_OK)step=5;
+        if(xTaskCreatePinnedToCore(load_loop,"r14load",3072,nullptr,load_prio,&load1.task,1)!=pdPASS){load1.task=nullptr;step=3;}
+        else {
+            for(int i=0;i<100 && !load1.ready.load();++i)vTaskDelay(1);
+            if(load1.ready.load()!=1)step=6;
+            else if(c.a[5]!=kLoadAbove0){}
+            else if(esp_timer_create(&args,&load1.timer)!=ESP_OK){load1.timer=nullptr;step=4;}
+            else if(esp_timer_start_periodic(load1.timer,c.a[4])!=ESP_OK)step=5;
+        }
     }
     const int64_t t0=now_us(),end=t0+int64_t(c.a[0])*1000;
     portENTER_CRITICAL(&lock);s.feed=true;portEXIT_CRITICAL(&lock);
@@ -1676,6 +1761,7 @@ void test_render(const Command& c) {
     for(int i=0;i<kRenderBins;++i)hist[i]=s.r_hist[i];
     for(uint32_t i=0;i<r_evn;++i)ev[i]=s.r_ev[i];
     const uint32_t svc_n=s.svc_n,wake_max=s.wake_max,drops=s.drops;const uint64_t svc_sum=s.svc_sum;const int r_core=s.r_core;
+    const uint32_t wake_n=s.wake_n,ewake_n=s.ewake_n,ewake_max=s.ewake_max,r_cut=s.r_cut;const int32_t lead_min=s.lead_min;
     counters_poll();flags_poll();
     const uint64_t steps=s.cnt[0].total,made=s.made,rises=s.cnt[1].total,exp=s.dir_rises,blocks=s.e.blocks;const uint32_t flags=s.flags,lcd_flags=s.lcd;
     portEXIT_CRITICAL(&lock);
@@ -1683,6 +1769,7 @@ void test_render(const Command& c) {
     // The render task's own stack is held to the same bound as the esp_timer task's.
     const unsigned rstack=s.render_task?unsigned(uxTaskGetStackHighWaterMark(s.render_task)):0u;
     const bool rstack_ok=!s.render_task || rstack>1024;
+    const unsigned rprio=s.render_task?unsigned(uxTaskPriorityGet(s.render_task)):0u;
     engine_off();
     const uint32_t max_us=(r_max+cpu-1)/cpu,avg_us=r_n?uint32_t(r_sum/r_n/cpu):0;
     const bool dscr=dscr_bits(flags)!=0;
@@ -1708,9 +1795,12 @@ void test_render(const Command& c) {
         }
         say("PRB:RLINES var=%lu ints=0x%lx v=%s",(unsigned long)c.a[2],(unsigned long)ints,text);
     }
-    finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu case=%s load1=%lu,%lu,%lu ran_ms=%lld dscr=%d ends=%lu",
+    finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu case=%s load1=%lu,%lu,%lu ran_ms=%lld dscr=%d ends=%lu"
+        " loadp=%lu,%lu,%u cut=%lu wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d",
         (unsigned long)s.options,r_core,rstack,(unsigned long)(svc_n?uint32_t(svc_sum/svc_n/cpu):0u),(unsigned long)svc_n,(unsigned long)wake_max,(unsigned long)drops,
-        render_case_text(render_case(c.a[2])),(unsigned long)c.a[3],(unsigned long)load_n,(unsigned long)load_pm,(long long)(ran/1000),dscr?1:0,(unsigned long)ends);
+        render_case_text(render_case(c.a[2])),(unsigned long)c.a[3],(unsigned long)load_n,(unsigned long)load_pm,(long long)(ran/1000),dscr?1:0,(unsigned long)ends,
+        (unsigned long)(c.a[3]?c.a[4]:0u),(unsigned long)(c.a[3]?c.a[5]:0u),unsigned(c.a[3]?load_prio:0),(unsigned long)r_cut,(unsigned long)wake_n,(unsigned long)ewake_n,(unsigned long)ewake_max,
+        (long)(lead_min==INT32_MAX?-1:lead_min),rprio,s.hooked?1:0);
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
         " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,

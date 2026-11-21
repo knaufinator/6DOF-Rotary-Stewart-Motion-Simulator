@@ -364,7 +364,50 @@ template<class B> struct Published {
 };
 
 // -- Commands after "COM:PRB ENG" -----------------------------------------------------
-enum Verb {E_NONE=0,E_STATUS,E_RESULT,E_LAST,E_OPEN,E_CLOSE,E_STOP,E_RUN,E_STOPS,E_STALL,E_PANIC,E_HANG,E_WDT,E_RESET};
+enum Verb {E_NONE=0,E_STATUS,E_RESULT,E_LAST,E_OPEN,E_CLOSE,E_STOP,E_RUN,E_STOPS,E_STALL,E_PANIC,E_HANG,E_WDT,E_RESET,E_TASKS};
+// Build 20. Where the renderer runs (OPEN): 2 is the render task of core 1 as build 20 has
+// it (above every task of that core but its IPC task, woken by the end-of-frame interrupt
+// of the DMA on its own core and by the service); 3 is the same task as build 19 had it (the
+// priority of the esp_timer task, woken by the service of core 0 alone), kept to compare.
+constexpr uint32_t kWhereSplit=2,kWhereSplit19=3;
+inline bool where_split(uint32_t w){return w==kWhereSplit || w==kWhereSplit19;}
+// RUN, the load beside the stream: +1 a settings-store write every 100 ms from the test
+// task, +2 a console line every 50 ms, +4 the writes pass the gate (control: what a write
+// does to a live stream). STOPS, where the stop comes from: 0 the test task (core 1, low
+// priority), 1 an esp_timer interrupt on core 0, 2 a task of core 1 above the render task.
+constexpr uint32_t kLoadNvs=1,kLoadConsole=2,kLoadBypass=4;
+constexpr uint32_t kFromTask=0,kFromIsr=1,kFromCore1=2;
+// What a RUN with settings writes must show: through the gate none is written and every
+// one is refused; past the gate (control) the verdict is the stream's alone.
+inline bool run_load_ok(uint32_t load,bool store,uint32_t asked,uint32_t written,uint32_t refused) {
+    if(!(load&kLoadNvs))return true;
+    if(!store || !asked)return false;
+    return (load&kLoadBypass)?true:(written==0 && refused==asked);
+}
+// What a STOPS made from another context must show besides the counts: every stop was made,
+// and at least one landed between a render and its link (else the case was not tested).
+inline bool stops_from_ok(uint32_t from,uint32_t no_shot,uint32_t between){return from==kFromTask || (!no_shot && between>0);}
+
+// -- Settings writes against a live stream (design 4.7) -------------------------------
+// A write to the settings store ends in a flash operation that holds both cores (20 ms and
+// more when a sector is erased): the chain runs out. So a write is refused while a stream
+// has the LCD, and a stream is not opened while a write is under way. A writer calls
+// enter() and, if true, leave() behind its write; a stream calls hold() and waits for idle().
+struct Gate {
+    std::atomic<int> writers{0};
+    std::atomic<uint32_t> holds{0},refused{0},passed{0};
+    std::atomic<bool> bypass{false};  // tests only: the control
+    bool enter() {
+        writers.fetch_add(1);
+        if(holds.load() && !bypass.load()){writers.fetch_sub(1);refused.fetch_add(1);return false;}
+        passed.fetch_add(1);
+        return true;
+    }
+    void leave(){writers.fetch_sub(1);}
+    void hold(uint32_t who){holds.fetch_or(who);}
+    void release(uint32_t who){holds.fetch_and(~who);}
+    bool idle() const {return writers.load()==0;}
+};
 struct Command {Verb verb;uint32_t a[4];};
 // text: what follows "COM:PRB ENG" (a '?', or a space and words). False: not a command.
 inline bool parse(const char* text,Command& c) {
@@ -377,20 +420,25 @@ inline bool parse(const char* text,Command& c) {
     Verb v=E_NONE;
     if(word(p,"RESULT?"))v=E_RESULT;
     else if(word(p,"LAST?"))v=E_LAST;
+    else if(word(p,"TASKS?"))v=E_TASKS;      // the tasks of the board and the interrupt lines of core 1, as they stand
     else if(word(p,"OPEN")) {
-        // OPEN <counter set 1 = axes 1 2 3 | 2 = axes 4 5 0> [where the renderer runs: 0 the service in the esp_timer task (core 0) | 1 the whole service in a task of core 1 | 2 the service on core 0, the renderer a task of core 1]
+        // OPEN <counter set 1 = axes 1 2 3 | 2 = axes 4 5 0> [where the renderer runs: 0 the service in the esp_timer task (core 0) | 1 the whole service in a task of core 1 | 2 the service on core 0, the renderer a task of core 1 | 3 as 2, the task as build 19 had it]
         v=E_OPEN;if(!arg(p,c.a[0],1,2))return false;
-        if(*p && !arg(p,c.a[1],0,2))return false;
+        if(*p && !arg(p,c.a[1],0,3))return false;
     } else if(word(p,"CLOSE"))v=E_CLOSE;
     else if(word(p,"STOP"))v=E_STOP;
     else if(word(p,"RUN")) {
         // RUN <seconds> <seed> [mode 0 six axes at 500 kpps with reversals and dwells | 1 every rate band]
+        //     [load: +1 settings writes, +2 console lines, +4 the writes pass the gate (with 1)]
         v=E_RUN;if(!arg(p,c.a[0],1,86400) || !arg(p,c.a[1],1,UINT32_MAX))return false;
         if(*p && !arg(p,c.a[2],0,1))return false;
+        if(*p && (!arg(p,c.a[3],0,7) || ((c.a[3]&kLoadBypass) && !(c.a[3]&kLoadNvs))))return false;
     } else if(word(p,"STOPS")) {
         // STOPS <n> <seed> [kind 0 hard | 1 ordered | 2 both in turn]
+        //       [from 0 the test task | 1 a timer interrupt of core 0 | 2 a task of core 1 above the render task]
         v=E_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],1,UINT32_MAX))return false;
         if(*p && !arg(p,c.a[2],0,2))return false;
+        if(*p && !arg(p,c.a[3],0,2))return false;
     } else if(word(p,"STALL")) {
         // STALL <n> <seed>: the renderer is held for 0.5..20 ms, n times
         v=E_STALL;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],1,UINT32_MAX))return false;
@@ -412,7 +460,7 @@ inline bool parse(const char* text,Command& c) {
 // high, inhibit read back asserted).
 enum Refusal {R_OK=0,R_NO_HOLD,R_BUSY,R_PROBE,R_OPEN,R_NOT_OPEN,R_DRY};
 inline Refusal admit(Verb v,bool hold,bool open,bool busy,bool probe,bool dry) {
-    if(v==E_STATUS || v==E_RESULT || v==E_LAST)return R_OK;
+    if(v==E_STATUS || v==E_RESULT || v==E_LAST || v==E_TASKS)return R_OK;
     if(!hold)return R_NO_HOLD;
     if(v==E_STOP)return R_OK;
     if(busy)return R_BUSY;

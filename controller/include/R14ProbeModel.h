@@ -496,9 +496,10 @@ inline bool parse(const char* text,Command& c) {
             v=V_UNDER;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,1) || !arg(p,c.a[2],1,UINT32_MAX))return false;
         } else if(word(p,"RENDER")) {
             // RENDER <ms> <us a stand-in for the track tick burns every 500 us> [variant: +1 the renderer of build 14, +2 no lane turns, +4 one lane,
-            //        +8 six different counts, +16 interrupts masked around every block, +32 the renderer from flash]; one of 2, 4, 8 at most
+            //        +8 six different counts, +16 interrupts masked around every block, +32 the renderer from flash,
+            //        +64*(L+1) the interrupt line L of the CPU alone held off around every block]; one of 2, 4, 8 at most
             v=V_RENDER;if(!arg(p,c.a[0],10,3600000) || !arg(p,c.a[1],0,300))return false;
-            if(*p && !arg(p,c.a[2],0,63))return false;
+            if(*p && !arg(p,c.a[2],0,63+64*32))return false;
             if(((c.a[2]>>1)&1u)+((c.a[2]>>2)&1u)+((c.a[2]>>3)&1u)>1)return false;
         } else if(word(p,"SKEW")) {
             // SKEW <LCD line on pad 0> <LCD line on pad 1> <readings>

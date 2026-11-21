@@ -48,6 +48,9 @@
 #include "soc/mcpwm_struct.h"
 #include "soc/lcd_cam_struct.h"
 #include "soc/system_struct.h"
+#include "soc/soc.h"
+#include "soc/interrupt_core0_reg.h"
+#include "soc/interrupt_core1_reg.h"
 #include "nvs.h"
 #include <atomic>
 #include <cstring>
@@ -237,7 +240,8 @@ struct Stream {
     // build 15 ran it; r_mask: the interrupts of this core masked around every block (a
     // diagnostic). The least time, the histogram (r_bin cycles a step; 0: not kept) and the
     // first blocks at or above the limit: ms since the stream started, and their cycles.
-    bool r_flash=false,r_mask=false;uint32_t r_min=UINT32_MAX,r_bin=0,r_evn=0,r_hist[kRenderBins]={};
+    bool r_flash=false,r_mask=false;uint32_t r_hold=0;   // r_hold: the interrupt lines of the CPU held off around a block
+    uint32_t r_min=UINT32_MAX,r_bin=0,r_evn=0,r_hist[kRenderBins]={};
     struct Over {uint32_t ms,took;};Over r_ev[kRenderEvents];
     // The service against the clock (build 16): the time of its last call, the longest time
     // from one call to the next, the gaps (kGapLongUs or more) and those of them found while
@@ -390,12 +394,14 @@ void service_engine(int64_t t1,int64_t t2) {
         int32_t n[kLanes];uint16_t pos[kLanes],neg[kLanes];
         generate(index,n);
         const uint16_t dir_was=s.r.dir_word();
-        const bool mask=s.r_mask;
+        const bool mask=s.r_mask;const uint32_t hold=s.r_hold;
+        if(hold)esp_cpu_intr_disable(hold);
         const uint32_t level=mask?portSET_INTERRUPT_MASK_FROM_ISR():0u;
         const uint32_t c0=cycles();
         const uint16_t dir=s.r_flash?render_flash(block(d),n,pos,neg,s.ref):render_ram(block(d),n,pos,neg,s.ref);      // the block is free: nothing reads it
         const uint32_t took=cycles()-c0;
         if(mask)portCLEAR_INTERRUPT_MASK_FROM_ISR(level);
+        if(hold)esp_cpu_intr_enable(hold);
         if(s.fill_or)gate_write(block(d));
         portENTER_CRITICAL(&lock);
         const uint16_t before=s.e.dir_planned,bit=ERender::dir_bit(kLane);
@@ -578,7 +584,7 @@ void engine_on(Gen gen,uint32_t seed,bool narrow,bool gate,bool keep_idle) {
 void engine_off() {
     portENTER_CRITICAL(&lock);
     s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.ref=false;s.r_limit=0;
-    s.r_flash=false;s.r_mask=false;s.r_bin=0;
+    s.r_flash=false;s.r_mask=false;s.r_bin=0;s.r_hold=0;
     portEXIT_CRITICAL(&lock);
     stream_start();
     for(int pad=0;pad<kPads;++pad)r14lcd::route(kPadGpio[pad],pad);
@@ -1330,12 +1336,18 @@ void test_under(const Command& c) {
 //   +16  the interrupts of this core masked around every block (a diagnostic, not a way to
 //        run): what is left above r_min then is not preemption
 //   +32  the renderer from flash, as build 15 ran it; without, from RAM (render_ram)
+//   +64*(L+1)  the interrupt line L of this CPU alone held off around every block (a
+//        diagnostic): the line whose absence takes the long blocks away is the one that
+//        interrupts. ints: the lines enabled on this core; hold: the one held off;
+//        usj: the lines the console (USB serial) is routed to on core 0 and on core 1.
 void burn(void* arg){esp_rom_delay_us(uint32_t(uintptr_t(arg)));}
 void test_render(const Command& c) {
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
+    const uint32_t ints=esp_cpu_intr_get_enabled_mask(),hold=(c.a[2]>>6)?(1u<<((c.a[2]>>6)-1u))&ints:0u;
     engine_on((c.a[2]&8u)?G_MIX:(c.a[2]&4u)?G_DENSE:(c.a[2]&2u)?G_FLAT:G_SIX,1,false,false,false);
     portENTER_CRITICAL(&lock);
     s.ref=(c.a[2]&1u)!=0;s.r_limit=kRenderLimitUs*cpu;s.r_bin=kRenderBinUs*cpu;s.r_mask=(c.a[2]&16u)!=0;s.r_flash=(c.a[2]&32u)!=0;
+    s.r_hold=hold;
     portEXIT_CRITICAL(&lock);
     esp_timer_handle_t tick=nullptr;int step=0;
     if(c.a[1]) {
@@ -1374,12 +1386,13 @@ void test_render(const Command& c) {
         say("PRB:ROVER var=%lu burn=%lu limit_us=%lu r_over=%lu ev=%s",(unsigned long)c.a[2],(unsigned long)c.a[1],(unsigned long)kRenderLimitUs,(unsigned long)r_over,r_evn?text:"none");
     }
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
-        " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu aborted=%d",
+        " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,
         (unsigned long)((svc_max+cpu-1)/cpu),stack,(unsigned long)missed,(unsigned long)entries,(unsigned long long)steps,(unsigned long long)made,
         (unsigned long long)rises,(unsigned long long)exp,(unsigned long)cpu,(unsigned long)flags,(unsigned long)udf_bits(flags),(unsigned long)lcd_flags,
         (unsigned long)c.a[2],quiet?1:0,(unsigned long)r_over,(unsigned long)((turn_max+cpu-1)/cpu),(unsigned long)(turn_n?uint32_t(turn_sum/turn_n/cpu):0u),(unsigned long)turn_n,
-        (unsigned long)((plain_max+cpu-1)/cpu),(unsigned long)(r_n?r_min/cpu:0u),(unsigned long)gap_max,(unsigned long)gap_long,stop.load()?1:0);
+        (unsigned long)((plain_max+cpu-1)/cpu),(unsigned long)(r_n?r_min/cpu:0u),(unsigned long)gap_max,(unsigned long)gap_long,
+        (unsigned long)ints,(unsigned long)hold,(unsigned long)(REG_READ(INTERRUPT_CORE0_USB_DEVICE_INT_MAP_REG)&31u),(unsigned long)(REG_READ(INTERRUPT_CORE1_USB_DEVICE_INT_MAP_REG)&31u),stop.load()?1:0);
 }
 
 // S1.9, the skew between two LCD lines. Line <a> on pad 0, line <b> on pad 1; a block with

@@ -550,7 +550,8 @@ static void build14() {
     require(parse(" STREAM RENDER 2000 0 5",c) && c.verb==V_RENDER && c.a[2]==5 && parse(" STREAM RENDER 2000 150 1",c) && c.a[1]==150 && c.a[2]==1,"render variants");
     // Build 16: +8 six different counts, +16 interrupts masked, +32 the renderer from flash; one stream of 2, 4, 8 at most.
     require(parse(" STREAM RENDER 2000 0 8",c) && c.a[2]==8 && parse(" STREAM RENDER 2000 150 48",c) && c.a[2]==48 && parse(" STREAM RENDER 2000 0 57",c) && c.a[2]==57,"render variants of build 16");
-    require(!parse(" STREAM RENDER 2000 0 10",c) && !parse(" STREAM RENDER 2000 0 12",c) && !parse(" STREAM RENDER 2000 0 64",c),"render variants refused");
+    require(!parse(" STREAM RENDER 2000 0 10",c) && !parse(" STREAM RENDER 2000 0 12",c) && !parse(" STREAM RENDER 2000 0 2112",c),"render variants refused");
+    require(parse(" STREAM RENDER 2000 0 72",c) && c.a[2]==72 && parse(" STREAM RENDER 2000 0 2056",c) && c.a[2]==2056 && !parse(" STREAM RENDER 2000 0 76",c),"render with one interrupt line held off");
     require(kRenderBins==32 && kRenderBinUs==10 && kRenderEvents==16 && kGapLongUs==1000 && kRunTop==8,"render histogram");
     require(parse(" STREAM STOPS 2000 3 7",c) && c.verb==V_STOPS && c.a[1]==3 && parse(" STREAM STOPS 2000 2 7",c) && c.a[1]==2,"stops as build 14 made them (control)");
     require(parse(" STREAM SKEW 1 7 1000",c) && c.verb==V_SKEW && c.a[0]==1 && c.a[1]==7 && c.a[2]==1000,"skew");

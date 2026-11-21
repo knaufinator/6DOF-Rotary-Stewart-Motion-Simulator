@@ -1327,7 +1327,14 @@ void m0_run() {
         if(done || end)break;
     }
     m0_state.store(3);
-    r.quiet=wait_quiet(300);
+    portENTER_CRITICAL(&lock);const bool was_dead=e.dead;portEXIT_CRITICAL(&lock);
+    if(was_dead) {
+        // A hard stop: the service looks at the chain no longer, so the chain does not report its rest.
+        // What the revoke left plays out within the 18 blocks of the chain (9 ms); after 30 ms the pin
+        // counter of axis 0 must stand still, and that is the rest of a stopped stream.
+        vTaskDelay(30);
+        const int a=raw(m0.hw);vTaskDelay(10);r.quiet=raw(m0.hw)==a;
+    } else r.quiet=wait_quiet(300);
     vTaskDelay(2);
     portENTER_CRITICAL(&lock);
     {const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}

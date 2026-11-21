@@ -72,7 +72,7 @@ constexpr uint16_t kGateBit=1u<<12;    // a line the engine leaves low: the gate
 constexpr int kGateWords=8,kGateSlack=4;
 typedef r14stream::Chain<kLanes> EChain;
 typedef r14stream::Renderer<kLanes> ERender;
-enum Gen {G_DENSE=0,G_ONE,G_FLIP,G_SIX,G_FLAT};
+enum Gen {G_DENSE=0,G_ONE,G_FLIP,G_SIX,G_FLAT,G_MIX};
 
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 std::atomic<bool> busy{false},stop{false};
@@ -233,6 +233,18 @@ struct Stream {
     // The render time by the kind of block (build 15): blocks in which a DIR bit changed
     // (turn) apart from the rest, and the blocks at or above the limit of RENDER.
     bool ref=false;uint64_t turn_sum=0;uint32_t turn_max=0,turn_n=0,plain_max=0,r_over=0,r_limit=0;
+    // Where the render time goes (build 16). r_flash: the copy of the renderer in flash, as
+    // build 15 ran it; r_mask: the interrupts of this core masked around every block (a
+    // diagnostic). The least time, the histogram (r_bin cycles a step; 0: not kept) and the
+    // first blocks at or above the limit: ms since the stream started, and their cycles.
+    bool r_flash=false,r_mask=false;uint32_t r_min=UINT32_MAX,r_bin=0,r_evn=0,r_hist[kRenderBins]={};
+    struct Over {uint32_t ms,took;};Over r_ev[kRenderEvents];
+    // The service against the clock (build 16): the time of its last call, the longest time
+    // from one call to the next, the gaps (kGapLongUs or more) and those of them found while
+    // the probe task was in a settings-store write. A chain that ends while it is fed is an
+    // end nobody asked for: ends_fed, of them ends_gap found by the call behind a gap, and
+    // ends_write by the call behind a gap in a write.
+    bool writing=false;int64_t svc_at=0;uint32_t gap_max=0,gap_long=0,gap_write=0,ends_fed=0,ends_gap=0,ends_write=0;
     TaskHandle_t svc_task=nullptr;
 };
 Stream s;
@@ -306,6 +318,8 @@ template<class C> inline int free_for(const C& c){return s.watch?free_other(c,s.
 //            block). 64 or more: the last fall of a block is then under 8 us before its end,
 //            so a turn in the next block lies 8 us or more behind the block start.
 //   G_SIX    every lane 250, all turning every 64 blocks.   G_FLAT  every lane 250 up.
+//   G_MIX    lane a 249-a (six different counts, none a divisor of 1000), all turning
+//            every 64 blocks.
 void generate(uint64_t index,int32_t n[kLanes]) {
     for(int a=0;a<kLanes;++a)n[a]=0;
     if(s.gen==G_DENSE)n[kLane]=r14stream::kCap;
@@ -314,8 +328,8 @@ void generate(uint64_t index,int32_t n[kLanes]) {
         if(index && !(s.rng.next()&3u))s.sign=-s.sign;
         n[kLane]=s.sign*(64+int32_t(s.rng.next()%187u));
     } else {
-        const int32_t sign=(s.gen==G_SIX && ((index>>6)&1))?-1:1;
-        for(int a=0;a<kLanes;++a)n[a]=sign*r14stream::kCap;
+        const int32_t sign=(s.gen!=G_FLAT && ((index>>6)&1))?-1:1;
+        for(int a=0;a<kLanes;++a)n[a]=sign*(s.gen==G_MIX?r14stream::kCap-1-a:r14stream::kCap);
     }
 }
 // The gate line of the UNDER test, written into a rendered block. High where a change of
@@ -342,6 +356,15 @@ void gate_write(uint16_t* b) {
     for(int i=0;i<kGateWords;++i){b[i]|=kGateBit;b[kBlockSamples-1-i]|=kGateBit;}
 }
 
+// The renderer of the engine tests, twice (build 16): from RAM, and from flash as build 15
+// ran it (inside the service then). In RAM no word of it waits for the flash cache; the
+// difference of the two is what the cache costs. ref: Renderer::render_ref.
+IRAM_ATTR __attribute__((noinline,flatten)) uint16_t render_ram(uint16_t* b,const int32_t* n,uint16_t* pos,uint16_t* neg,bool ref) {
+    return ref?s.r.render_ref(b,n,pos,neg):s.r.render(b,n,pos,neg);
+}
+__attribute__((noinline,flatten)) uint16_t render_flash(uint16_t* b,const int32_t* n,uint16_t* pos,uint16_t* neg,bool ref) {
+    return ref?s.r.render_ref(b,n,pos,neg):s.r.render(b,n,pos,neg);
+}
 // The engine's half of the service: entered with the lock held, leaves without it.
 // A staged chain is entered only by a call that rendered nothing (R14StreamModel.h, enter).
 void service_engine(int64_t t1,int64_t t2) {
@@ -367,9 +390,12 @@ void service_engine(int64_t t1,int64_t t2) {
         int32_t n[kLanes];uint16_t pos[kLanes],neg[kLanes];
         generate(index,n);
         const uint16_t dir_was=s.r.dir_word();
+        const bool mask=s.r_mask;
+        const uint32_t level=mask?portSET_INTERRUPT_MASK_FROM_ISR():0u;
         const uint32_t c0=cycles();
-        const uint16_t dir=s.ref?s.r.render_ref(block(d),n,pos,neg):s.r.render(block(d),n,pos,neg);      // the block is free: nothing reads it
+        const uint16_t dir=s.r_flash?render_flash(block(d),n,pos,neg,s.ref):render_ram(block(d),n,pos,neg,s.ref);      // the block is free: nothing reads it
         const uint32_t took=cycles()-c0;
+        if(mask)portCLEAR_INTERRUPT_MASK_FROM_ISR(level);
         if(s.fill_or)gate_write(block(d));
         portENTER_CRITICAL(&lock);
         const uint16_t before=s.e.dir_planned,bit=ERender::dir_bit(kLane);
@@ -383,7 +409,12 @@ void service_engine(int64_t t1,int64_t t2) {
         s.r_sum+=took;++s.r_n;
         if(dir!=dir_was){if(took>s.turn_max)s.turn_max=took;s.turn_sum+=took;++s.turn_n;}
         else if(took>s.plain_max)s.plain_max=took;
-        if(s.r_limit && took>=s.r_limit)++s.r_over;
+        if(took<s.r_min)s.r_min=took;
+        if(s.r_bin){const uint32_t bin=took/s.r_bin;++s.r_hist[bin<uint32_t(kRenderBins)?bin:uint32_t(kRenderBins-1)];}
+        if(s.r_limit && took>=s.r_limit) {
+            if(s.r_evn<uint32_t(kRenderEvents))s.r_ev[s.r_evn++]=Stream::Over{uint32_t((t-s.opened)/1000),took};
+            ++s.r_over;
+        }
         if(s.index>=s.stop_index)s.feed=false;
         portEXIT_CRITICAL(&lock);
         rendered=true;
@@ -439,11 +470,23 @@ void service_body() {
 }
 // svc_max: the longest call, in CPU cycles (what interrupted it included). Only this task
 // writes it; the probe task cannot run while this one does (same core, lower priority).
+// The gaps and the chain ends of build 16 are counted here too: this call against the one
+// before it. A chain end found while the renderer is fed is one nobody asked for (the end
+// of a segment or of a test comes with the feed off).
 void service(void*) {
     const uint32_t c0=cycles();
+    const int64_t at=now_us();
+    const bool fed=s.feed,writing=s.writing;
+    const uint32_t ends=s.engine?s.e.missed:s.chain.missed,gap=s.svc_at?uint32_t(at-s.svc_at):0u;
+    s.svc_at=at;
     service_body();
     const uint32_t took=cycles()-c0;
     if(took>s.svc_max)s.svc_max=took;
+    const bool late=gap>=kGapLongUs;
+    if(gap>s.gap_max)s.gap_max=gap;
+    if(late){++s.gap_long;if(writing)++s.gap_write;}
+    const uint32_t ended=(s.engine?s.e.missed:s.chain.missed)-ends;
+    if(fed && ended<16u){s.ends_fed+=ended;if(late)s.ends_gap+=ended;if(late && writing)s.ends_write+=ended;}
     if(!s.svc_task)s.svc_task=xTaskGetCurrentTaskHandle();
 }
 
@@ -489,6 +532,8 @@ void stream_start() {
     s.flags=0;s.lcd=0;s.live_bad=0;s.manual=false;s.frozen=false;s.opened=t;
     s.dir_rises=0;s.r_sum=0;s.r_max=0;s.r_n=0;s.svc_max=0;
     s.turn_sum=0;s.turn_max=0;s.turn_n=0;s.plain_max=0;s.r_over=0;
+    s.r_min=UINT32_MAX;s.r_evn=0;for(int i=0;i<kRenderBins;++i)s.r_hist[i]=0;
+    s.svc_at=0;s.gap_max=0;s.gap_long=0;s.gap_write=0;s.ends_fed=0;s.ends_gap=0;s.ends_write=0;
     portEXIT_CRITICAL(&lock);
 }
 void stream_close() {
@@ -533,6 +578,7 @@ void engine_on(Gen gen,uint32_t seed,bool narrow,bool gate,bool keep_idle) {
 void engine_off() {
     portENTER_CRITICAL(&lock);
     s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.ref=false;s.r_limit=0;
+    s.r_flash=false;s.r_mask=false;s.r_bin=0;
     portEXIT_CRITICAL(&lock);
     stream_start();
     for(int pad=0;pad<kPads;++pad)r14lcd::route(kPadGpio[pad],pad);
@@ -586,6 +632,9 @@ void test_run(const Command& c) {
     nvs_handle_t store=0;bool nvs=(c.a[2]&1) && nvs_open("r14probe",NVS_READWRITE,&store)==ESP_OK;
     uint32_t pauses=0,bad=0,bad_at=0,writes=0,lines=0;int64_t d0=0,d1=0,df=0;
     uint64_t blocks=0;int64_t load_at=t0,line_at=t0;bool late=false;
+    // The settings-store writes (build 16): how long each took in this task; the longest
+    // kRunTop with their numbers, the longest first.
+    uint32_t w_max=0,w_long=0,top_us[kRunTop]={},top_i[kRunTop]={};uint64_t w_sum=0;
     Snap x=snap();
     portENTER_CRITICAL(&lock);
     s.pattern=RANDOM;s.pad_mask=c.a[3];s.rng=Rng(c.a[0]);s.index=0;s.made=0;s.target=c.pulses;
@@ -601,7 +650,20 @@ void test_run(const Command& c) {
             portENTER_CRITICAL(&lock);const bool on=s.feed;blocks=s.index;portEXIT_CRITICAL(&lock);
             if(!on || stop.load())break;
             const int64_t t=now_us();
-            if(nvs && t-load_at>=500000){load_at=t;nvs_set_u32(store,"n",++writes);nvs_commit(store);}
+            if(nvs && t-load_at>=500000) {
+                load_at=t;
+                portENTER_CRITICAL(&lock);s.writing=true;portEXIT_CRITICAL(&lock);
+                const int64_t w0=now_us();
+                nvs_set_u32(store,"n",++writes);nvs_commit(store);
+                const uint32_t w=uint32_t(now_us()-w0);
+                portENTER_CRITICAL(&lock);s.writing=false;portEXIT_CRITICAL(&lock);
+                w_sum+=w;
+                if(w>w_max)w_max=w;
+                if(w>=kGapLongUs)++w_long;
+                int k=kRunTop;
+                for(;k>0 && top_us[k-1]<w;--k)if(k<kRunTop){top_us[k]=top_us[k-1];top_i[k]=top_i[k-1];}
+                if(k<kRunTop){top_us[k]=w;top_i[k]=writes;}
+            }
             if((c.a[2]&2) && t-line_at>=20000){line_at=t;++lines;say("PRB:LOAD %0200lu",(unsigned long)lines);}
             done=uint32_t(blocks);
             vTaskDelay(pdMS_TO_TICKS(5));
@@ -615,12 +677,29 @@ void test_run(const Command& c) {
         if(stop.load())break;
     }
     if(nvs)nvs_close(store);
-    const bool ok=!bad && !late && !x.live_bad && !stop.load() && x.linked[0]>=c.pulses;
+    // The chain ends (build 16). One entry for every segment is the plan: entries above the
+    // pauses are chains that ran out while the renderer was fed, each a silence nobody asked
+    // for (the counts stay exact). Reported as unplanned; the verdict takes them only when
+    // every one was found by the service call behind a gap in a settings-store write
+    // (in_write; design 4.7: a flash write holds the service, the stream falls into the idle
+    // buffer). So without load 1 any such end fails the run.
+    portENTER_CRITICAL(&lock);
+    const uint32_t gap_max=s.gap_max,gap_long=s.gap_long,gap_write=s.gap_write,ends_fed=s.ends_fed,ends_gap=s.ends_gap,ends_write=s.ends_write;
+    portEXIT_CRITICAL(&lock);
+    const uint32_t unplanned=x.entries>pauses?x.entries-pauses:0u;
+    const bool chain_ok=x.entries>=pauses && unplanned==ends_fed && unplanned==ends_write;
+    char top[160];int at=0;top[0]=0;
+    for(int k=0;k<kRunTop && top_us[k] && at<int(sizeof(top))-24;++k)at+=snprintf(top+at,sizeof(top)-size_t(at),"%s%lu:%lu",k?",":"",(unsigned long)top_i[k],(unsigned long)top_us[k]);
+    say("PRB:RUNX seed=%lu pauses=%lu entries=%lu unplanned=%lu fed_ends=%lu in_gap=%lu in_write=%lu gap_us=%lu gap_max=%lu gaps=%lu gaps_write=%lu nvs=%lu nvs_max=%lu nvs_avg=%lu nvs_long=%lu top=%s",
+        (unsigned long)c.a[0],(unsigned long)pauses,(unsigned long)x.entries,(unsigned long)unplanned,(unsigned long)ends_fed,(unsigned long)ends_gap,(unsigned long)ends_write,
+        (unsigned long)kGapLongUs,(unsigned long)gap_max,(unsigned long)gap_long,(unsigned long)gap_write,(unsigned long)writes,(unsigned long)w_max,
+        (unsigned long)(writes?uint32_t(w_sum/writes):0u),(unsigned long)w_long,at?top:"none");
+    const bool ok=!bad && !late && !x.live_bad && !stop.load() && x.linked[0]>=c.pulses && chain_ok;
     finish("PRB:RUN ok=%d seed=%lu pulses=%llu blocks=%llu lnk0=%llu lnk1=%llu cnt0=%llu cnt1=%llu filt=%llu pauses=%lu bad=%lu bad_at=%lu d0=%lld d1=%lld df=%lld"
-        " entries=%lu missed=%lu live_bad=%lu late=%d dma=0x%lx udf=0x%lx lcd=0x%lx load=%lu nvs=%lu lines=%lu us=%lld aborted=%d",
+        " entries=%lu missed=%lu unplanned=%lu in_write=%lu live_bad=%lu late=%d dma=0x%lx udf=0x%lx lcd=0x%lx load=%lu nvs=%lu lines=%lu us=%lld aborted=%d",
         ok?1:0,(unsigned long)c.a[0],(unsigned long long)c.pulses,(unsigned long long)x.blocks,(unsigned long long)x.linked[0],(unsigned long long)x.linked[1],
         (unsigned long long)x.cnt[0],(unsigned long long)x.cnt[1],(unsigned long long)x.cnt[2],(unsigned long)pauses,(unsigned long)bad,(unsigned long)bad_at,
-        (long long)d0,(long long)d1,(long long)df,(unsigned long)x.entries,(unsigned long)x.missed,(unsigned long)x.live_bad,late?1:0,
+        (long long)d0,(long long)d1,(long long)df,(unsigned long)x.entries,(unsigned long)x.missed,(unsigned long)unplanned,(unsigned long)ends_write,(unsigned long)x.live_bad,late?1:0,
         (unsigned long)x.flags,(unsigned long)udf_bits(x.flags),(unsigned long)x.lcd,(unsigned long)c.a[2],(unsigned long)writes,(unsigned long)lines,(long long)(now_us()-t0),stop.load()?1:0);
 }
 
@@ -1241,11 +1320,23 @@ void test_under(const Command& c) {
 // [variant] (build 15, for the attribution of the time; the verdict is the same):
 //   +1  the renderer as build 14 had it (Renderer::render_ref)
 //   +2  no lane ever turns (G_FLAT)        +4  lane 1 alone, 250 a block (G_DENSE)
+// Build 16, where the time goes. Two more lines before the result:
+//   PRB:RHIST  the blocks by their time, kRenderBins steps of kRenderBinUs (the last: more)
+//   PRB:ROVER  the first kRenderEvents blocks at or above the limit, <ms since the start>:<us>
+// and in the result r_min (the fastest block: the renderer's own work, nothing between) and
+// gap=<max>,<n>: the longest time from one service call to the next, and the gaps of
+// kGapLongUs or more. More variants:
+//   +8   six different counts, 249 down to 244 (G_MIX): no two lanes share their words
+//   +16  the interrupts of this core masked around every block (a diagnostic, not a way to
+//        run): what is left above r_min then is not preemption
+//   +32  the renderer from flash, as build 15 ran it; without, from RAM (render_ram)
 void burn(void* arg){esp_rom_delay_us(uint32_t(uintptr_t(arg)));}
 void test_render(const Command& c) {
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
-    engine_on((c.a[2]&4u)?G_DENSE:(c.a[2]&2u)?G_FLAT:G_SIX,1,false,false,false);
-    portENTER_CRITICAL(&lock);s.ref=(c.a[2]&1u)!=0;s.r_limit=kRenderLimitUs*cpu;portEXIT_CRITICAL(&lock);
+    engine_on((c.a[2]&8u)?G_MIX:(c.a[2]&4u)?G_DENSE:(c.a[2]&2u)?G_FLAT:G_SIX,1,false,false,false);
+    portENTER_CRITICAL(&lock);
+    s.ref=(c.a[2]&1u)!=0;s.r_limit=kRenderLimitUs*cpu;s.r_bin=kRenderBinUs*cpu;s.r_mask=(c.a[2]&16u)!=0;s.r_flash=(c.a[2]&32u)!=0;
+    portEXIT_CRITICAL(&lock);
     esp_timer_handle_t tick=nullptr;int step=0;
     if(c.a[1]) {
         esp_timer_create_args_t args={};args.callback=burn;args.arg=reinterpret_cast<void*>(uintptr_t(c.a[1]));args.name="r14tick";args.skip_unhandled_events=true;
@@ -1259,6 +1350,10 @@ void test_render(const Command& c) {
     portENTER_CRITICAL(&lock);
     const uint32_t missed=s.e.missed,entries=s.e.entries,r_max=s.r_max,r_n=s.r_n,svc_max=s.svc_max;const uint64_t r_sum=s.r_sum;
     const uint32_t turn_max=s.turn_max,turn_n=s.turn_n,plain_max=s.plain_max,r_over=s.r_over;const uint64_t turn_sum=s.turn_sum;
+    const uint32_t r_min=s.r_min,r_evn=s.r_evn,gap_max=s.gap_max,gap_long=s.gap_long;
+    uint32_t hist[kRenderBins];Stream::Over ev[kRenderEvents];
+    for(int i=0;i<kRenderBins;++i)hist[i]=s.r_hist[i];
+    for(uint32_t i=0;i<r_evn;++i)ev[i]=s.r_ev[i];
     portEXIT_CRITICAL(&lock);
     const bool quiet=drain(200);
     if(tick){esp_timer_stop(tick);esp_timer_delete(tick);}
@@ -1270,13 +1365,21 @@ void test_render(const Command& c) {
     engine_off();
     const uint32_t max_us=(r_max+cpu-1)/cpu,avg_us=r_n?uint32_t(r_sum/r_n/cpu):0;
     const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && !udf_bits(flags) && !stop.load();
+    {
+        char text[320];int at=0;
+        for(int i=0;i<kRenderBins;++i)at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu",i?",":"",(unsigned long)hist[i]);
+        say("PRB:RHIST var=%lu burn=%lu bin_us=%lu r_n=%lu v=%s",(unsigned long)c.a[2],(unsigned long)c.a[1],(unsigned long)kRenderBinUs,(unsigned long)r_n,text);
+        at=0;text[0]=0;
+        for(uint32_t i=0;i<r_evn;++i)at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu:%lu",i?",":"",(unsigned long)ev[i].ms,(unsigned long)((ev[i].took+cpu-1)/cpu));
+        say("PRB:ROVER var=%lu burn=%lu limit_us=%lu r_over=%lu ev=%s",(unsigned long)c.a[2],(unsigned long)c.a[1],(unsigned long)kRenderLimitUs,(unsigned long)r_over,r_evn?text:"none");
+    }
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
-        " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu aborted=%d",
+        " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,
         (unsigned long)((svc_max+cpu-1)/cpu),stack,(unsigned long)missed,(unsigned long)entries,(unsigned long long)steps,(unsigned long long)made,
         (unsigned long long)rises,(unsigned long long)exp,(unsigned long)cpu,(unsigned long)flags,(unsigned long)udf_bits(flags),(unsigned long)lcd_flags,
         (unsigned long)c.a[2],quiet?1:0,(unsigned long)r_over,(unsigned long)((turn_max+cpu-1)/cpu),(unsigned long)(turn_n?uint32_t(turn_sum/turn_n/cpu):0u),(unsigned long)turn_n,
-        (unsigned long)((plain_max+cpu-1)/cpu),stop.load()?1:0);
+        (unsigned long)((plain_max+cpu-1)/cpu),(unsigned long)(r_n?r_min/cpu:0u),(unsigned long)gap_max,(unsigned long)gap_long,stop.load()?1:0);
 }
 
 // S1.9, the skew between two LCD lines. Line <a> on pad 0, line <b> on pad 1; a block with

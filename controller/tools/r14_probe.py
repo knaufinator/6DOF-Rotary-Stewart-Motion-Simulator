@@ -134,6 +134,7 @@ BURST_MAX_OLD = 200                  # builds before 12
 BURST_HOLD_MIN_MS, BURST_HOLD_MAX_MS = 2, 2000
 BURST_WALK_MAX = 10000               # one way only: the lead steps and bursts stay inside the window
 EVENTS = ("BURST:FAULT", "COM:HELD", "COM:REJECT kind=8 ", "COM:REJECT kind=3 ")
+EXTRA = ("PRB:RHIST", "PRB:ROVER", "PRB:RUNX")   # build 16: lines a test sends before its result
 LATCHES = (0, 1, 2, 4, 8)            # immediate, TEZ, TEP, TEA, TEB
 STALLS_MS = (1, 3, 10, 300)
 LEADS_US = (450, 400, 350, 300, 250, 200, 150, 100, 75, 50, 40, 30, 20, 15, 10, 5)   # order of full/none/part in PRB:LEAD
@@ -531,6 +532,9 @@ class Runner:
             if name != wanted:
                 raise ProbeError(f"result of another test: {line}")
             step["ok"] = step["result"].get("ok") == "1"
+            extra = [text for t, way, text in self.link.log if way == "rx" and t >= step["t"] and text.startswith(EXTRA)]
+            if extra:
+                step["extra"] = extra     # build 16: the lines a test sends before its result
             why = refuse(name, step["result"])
             if why:
                 step["ok"] = False
@@ -1218,6 +1222,8 @@ def main(argv=None):
     for step in result["steps"]:
         print(("ok   " if step["ok"] else "FAIL ") + step.get("line", step.get("error") or step["command"])
               + (f"   [{step['note']}]" if step.get("note") and "line" in step else ""))
+        for line in step.get("extra", ()):
+            print("     " + line)
     for item, verdict in result.get("s1", {}).get("items", {}).items():
         print(f"{item}: {verdict}")
     for problem in result["release"]:

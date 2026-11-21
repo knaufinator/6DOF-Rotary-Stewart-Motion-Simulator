@@ -17,6 +17,7 @@
 #include "R14ProbeModel.h"
 #include "R14StreamModel.h"
 #include "R14LcdStream.h"
+#include "R14StreamEngine.h"
 #include "CobsTransport.h"
 #include "debug_uart.h"
 #include "driver/gpio.h"
@@ -1592,6 +1593,8 @@ void task(void*) {
 }
 
 void r14_probe_command(const char* text,const std::atomic<bool>& held) {
+    // COM:PRB ENG ...: the stream engine on the twelve pads (R14StreamEngine.h).
+    if(!std::strncmp(text," ENG",4) && (text[4]==0 || text[4]==' ' || text[4]=='?')){r14_stream_engine_command(text+4,held,busy,s.open);return;}
     Command c;
     if(!parse(text,c) || c.verb==V_ENTER || c.verb==V_EXIT){say("COM:ERR invalid command or bounds");return;}
     const bool hold=held.load();
@@ -1630,7 +1633,8 @@ void r14_probe_command(const char* text,const std::atomic<bool>& held) {
             (unsigned long)v[12],(unsigned long)v[13],(unsigned long)v[14],(unsigned long)v[15],(unsigned long)n,(unsigned long)off,(unsigned long)shorts,(unsigned long)torn);
         return;
     }
-    if(c.verb==V_STOP){stop.store(true);say("PRB:STOP requested");return;}
+    if(c.verb==V_STOP){stop.store(true);r14_stream_engine_abort();say("PRB:STOP requested");return;}
+    if(r14_stream_engine_open()){say("COM:ERR probe: the stream engine has the pads");return;}
     // A test: run by the probe task (created at the first one), one at a time. The hold is
     // looked at again with the claim taken: COM:PRB EXIT may have given it back since.
     const Refusal claim=claim_start(busy,held);
@@ -1643,8 +1647,8 @@ void r14_probe_command(const char* text,const std::atomic<bool>& held) {
     if(xQueueSend(jobs,&c,0)!=pdTRUE){test="none";busy.store(false);say("COM:ERR probe: no task");return;}
     say("PRB:START test=%s",name(c.verb));
 }
-bool r14_probe_release(std::atomic<bool>& held){return claim_release(busy,held,[]{return s.open;});}
-void r14_probe_abort(){stop.store(true);}
+bool r14_probe_release(std::atomic<bool>& held){return claim_release(busy,held,[]{return s.open || r14_stream_engine_dry();});}
+void r14_probe_abort(){stop.store(true);r14_stream_engine_abort();}
 // The pad counters as the panic finds them and 12 ms later. ROM and registers only.
 extern "C" void IRAM_ATTR r14_probe_panic_hook(void) {
     if(!armed || last.magic!=kMagic || last.hooked)return;

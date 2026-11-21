@@ -288,6 +288,13 @@ target_include_directories(r14-stream-model PRIVATE ../include)
 add_test(NAME commission_stream_model COMMAND r14-stream-model)
 set_tests_properties(commission_stream_model PROPERTIES TIMEOUT 300)
 
+# Stream engine, stage S2: the service of the engine (R14StreamEngineModel.h) on a model of the
+# DMA and the pins. Stops between a render and its link, underruns, the counters against the books.
+add_executable(r14-stream-engine test_r14_stream_engine.cpp)
+target_include_directories(r14-stream-engine PRIVATE ../include)
+add_test(NAME commission_stream_engine COMMAND r14-stream-engine)
+set_tests_properties(commission_stream_engine PROPERTIES TIMEOUT 300)
+
 # Cue stage of the commissioning profile (rev 11): telemetry frames through the cue engine of
 # stewart-core to pose packets. Unit tests, and the PC replay the host tool calls before motion.
 add_executable(r14-cue-stage test_r14_cue_stage.cpp)

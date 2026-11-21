@@ -120,6 +120,7 @@ bool r13_engine_latch_comp(int set) {
 #include "esp_attr.h"
 #include "soc/mcpwm_struct.h"
 #include "R14Probe.h"
+#include "R14StreamEngine.h"
 // COM:LOOP: period of the core-1 loop task and how often it feeds the task watchdog.
 static volatile uint32_t g_r14LoopMs = 1, g_r14WdtEvery = 1;
 // COM:ENGMODE (poll mode of the step engine: a task that never blocks owns core 1 while the
@@ -159,6 +160,7 @@ static uint32_t r14_panic_gates() { return s_panicGatesMagic == 0x6a7e5a0eu ? s_
 extern "C" void __real_esp_panic_handler(void *info);
 extern "C" void IRAM_ATTR __wrap_esp_panic_handler(void *info) {
     for (int op = 0; op < 3; op++) MCPWM0.operators[op].gen_force.val = (1u << 6) | (1u << 8);
+    r14_stream_engine_panic_hook();  // nothing unless the stream engine has the pads (dry mode)
     if (s_panicGatesMagic != 0x6a7e5a0eu) { s_panicGatesMagic = 0x6a7e5a0eu; s_panicGates = 0; }
     s_panicGates = s_panicGates + 1;
     r14_probe_panic_hook();  // nothing unless a deliberate probe panic/hang test is armed
@@ -2470,6 +2472,11 @@ void controller_profile_run()
         gpio_set_level(GPIO_NUM_47, 1);
         gpio_set_level(GPIO_NUM_48, 0);
     }
+#if defined(R14_AXIS0_COMMISSION)
+    // Stream engine (dry mode): the record of a panic or restart is completed and pads left
+    // on LCD_CAM are taken back. Changes nothing when no pad is found there.
+    r14_stream_engine_boot();
+#endif
 #endif
     // Initialize NVS (Non-Volatile Storage)
     esp_err_t ret = nvs_flash_init();

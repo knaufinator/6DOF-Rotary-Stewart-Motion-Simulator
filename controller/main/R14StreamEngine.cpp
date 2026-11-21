@@ -1,0 +1,862 @@
+// See R14StreamEngine.h. Stage S2 of DESIGN-STREAM-ENGINE.md: the stream engine on the
+// twelve real pads, dry. The service is R14StreamEngineModel.h (Core); this file is the
+// pads, the three pin counters, the lock, the place the service runs in and the tests.
+//   Pads       STEP 0..5 = GPIO 4..9 on LCD lines 0..5, DIR 0..5 = GPIO 10,11,12,13,14,17 on
+//              lines 6..11. Taken at OPEN (their selection is kept and put back at CLOSE).
+//   Counters   three, on the STEP and DIR pads of one set of axes (COM:PRB ENG OPEN 1: axes
+//              1 2 3, OPEN 2: axes 4 5 0). The fourth counter of the chip is the one of
+//              axis 0 of the commissioning code and is left alone.
+//   Service    every 250 us. Where it runs is runner_start() alone: the esp_timer task
+//              (core 0) or a task of core 1 the timer wakes.
+//   Stops      the hard stop writes the inhibit first, then the fill of the nearest block.
+//              The tests make their stops from a task of core 1, at any phase of the service.
+//   Down       panic, hang, watchdog (panic handler) and restart (shutdown handler): inhibit
+//              first, the six STEP pads to plain outputs, low, then the record (kept over
+//              the restart, completed and judged at the next boot).
+#include "R14StreamEngine.h"
+#include "R14StreamEngineModel.h"
+#include "R14LcdStream.h"
+#include "R14Hardware.h"
+#include "CobsTransport.h"
+#include "driver/gpio.h"
+#include "driver/pulse_cnt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "esp_timer.h"
+#include "esp_system.h"
+#include "esp_attr.h"
+#include "esp_cpu.h"
+#include "esp_task_wdt.h"
+#include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+#include "hal/gpio_ll.h"
+#include "hal/lcd_ll.h"
+#include "hal/gdma_ll.h"
+#include "soc/gpio_sig_map.h"
+#include "soc/gpio_struct.h"
+#include "soc/pcnt_struct.h"
+#include "soc/lcd_cam_struct.h"
+#include "soc/system_struct.h"
+#include <atomic>
+#include <cstring>
+#include <cstdio>
+#include <cstdarg>
+#include <cstdlib>
+
+namespace {
+using namespace r14engine;
+constexpr int kStepPad[kAxes]={4,5,6,7,8,9},kDirPad[kAxes]={10,11,12,13,14,17};
+constexpr uint32_t kInhibitBit=1u<<15,kArmBit=1u<<16;      // GPIO47 and GPIO48 in the second pad word
+constexpr uint32_t kEstopBit=1u<<21;                       // GPIO21: 1 = E-stop
+constexpr uint32_t kUdf=GDMA_LL_EVENT_TX_L1_FIFO_UDF|GDMA_LL_EVENT_TX_L3_FIFO_UDF;
+constexpr int64_t kFieldAgeUs=500000;                      // the field supply must have been read this lately
+static_assert(r14stream::kBlockWords==1000 && r14stream::kRing==r14lcd::kRing,"the transport is opened for these");
+static_assert(kAxes==6 && kStepPad[0]==4 && kStepPad[5]==9,"the handlers take GPIO 4..9");
+
+// What Core stores through.
+struct LcdPort {
+    static uint16_t* block(int d){return r14lcd::block(d);}
+    static void describe(int d,int next){r14lcd::describe(d,next);}
+    static void fill(int d,uint16_t word){r14lcd::fill(d,word);}
+    static void link(int d,int next){r14lcd::link(d,next);}
+};
+struct Counter {pcnt_unit_handle_t unit;pcnt_channel_handle_t chan;int hw,last;int64_t total;};
+// The books as the last service call left them, for a handler that finds the lock taken.
+struct Books {
+    int32_t linked[kAxes],retired[kAxes],lo[kAxes],hi[kAxes];uint32_t doubt[kAxes];
+    int32_t total[kCounters],last[kCounters];uint32_t hw[kCounters];
+    uint32_t live,feeding,set,blocks;
+};
+
+portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
+LcdPort port;
+Core<LcdPort> core(&port);
+struct Engine {
+    volatile bool open,dead;           // dead: the dry rule was broken, the STEP pads are given up
+    int set,where;uint32_t mask;
+    bool pads;uint32_t sel[2*kAxes];   // the selection of the twelve pads as found at OPEN
+    uint32_t dir_latch,dir_pins;
+    esp_timer_handle_t timer;TaskHandle_t runner;
+    Counter cnt[kCounters];
+    Pattern pat;
+    uint64_t pulses[kAxes],r_sum;
+    uint32_t dma,lcd,r_max,r_n,svc_max,fill_max;
+    volatile uint32_t stall_us;        // the service waits this long once, after a render
+    volatile bool rendering;           // a block is between next() and commit()
+    volatile int down_req;             // K_PANIC or K_HANG, to be made by the service itself
+    int64_t field_seen;
+} e;
+Books pub[2];
+volatile uint32_t pub_i=0;
+volatile bool hook_on=false;
+volatile uint32_t armed_kind=0;
+RTC_NOINIT_ATTR Down down;
+std::atomic<bool> dry_latch{false},stop{false};
+std::atomic<bool>* claim=nullptr;
+QueueHandle_t jobs=nullptr;
+bool shutdown_set=false;
+char result[504]="ENG:RESULT none";
+const char* volatile test="none";
+volatile uint32_t done=0,of=0;
+
+void say(const char* format,...) {
+    char line[504];va_list args;va_start(args,format);
+    int n=vsnprintf(line,sizeof(line),format,args);va_end(args);
+    if(n>=int(sizeof(line)))n=int(sizeof(line))-1;
+    if(n>0)cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),n);
+}
+void finish(const char* format,...) {
+    char line[504];va_list args;va_start(args,format);
+    int n=vsnprintf(line,sizeof(line),format,args);va_end(args);
+    if(n>=int(sizeof(line)))n=int(sizeof(line))-1;
+    if(n<=0)return;
+    portENTER_CRITICAL(&lock);std::memcpy(result,line,size_t(n)+1);portEXIT_CRITICAL(&lock);
+    cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),n);
+}
+// "a,b,c" of n values.
+const char* list(char* out,size_t size,const int64_t* v,int n) {
+    size_t at=0;out[0]=0;
+    for(int i=0;i<n && at<size;++i)at+=size_t(snprintf(out+at,size-at,i?",%lld":"%lld",(long long)v[i]));
+    return out;
+}
+inline int64_t now_us(){return esp_timer_get_time();}
+inline uint32_t cycles(){return uint32_t(esp_cpu_get_cycle_count());}
+// A counter of the chip as it stands: 16 bits, signed.
+inline __attribute__((always_inline)) int raw(int hw){return int(int16_t(PCNT.cnt_unit[hw].pulse_cnt_un));}
+
+// -- The dry rule ---------------------------------------------------------------------
+inline bool dry_pads() {
+    const uint32_t a=GPIO.in,b=GPIO.in1.val;
+    return (a&kEstopBit) && (b&kInhibitBit) && !(b&kArmBit);
+}
+struct Dry {bool snap,iox,adc,fresh,field,estop,inhibit,arm,ok;};
+// Task context only (the snapshot of the board inputs is behind a mutex).
+Dry dry_read() {
+    Dry d=Dry();
+    r14::BoardInputs board;
+    d.snap=r14_hardware_snapshot(board);
+    const uint64_t now=uint64_t(now_us());
+    d.iox=d.snap && board.expander_ok;d.adc=d.snap && board.adc_ok;
+    d.fresh=d.iox && now>=board.sampled_us && now-board.sampled_us<=uint64_t(kFieldAgeUs);
+    d.field=d.snap && board.field_good;
+    const uint32_t a=GPIO.in,b=GPIO.in1.val;
+    d.estop=(a&kEstopBit)!=0;d.inhibit=(b&kInhibitBit)!=0;d.arm=(b&kArmBit)!=0;
+    d.ok=d.fresh && !d.field && d.estop && d.inhibit && !d.arm;
+    return d;
+}
+
+// -- Pads -----------------------------------------------------------------------------
+inline __attribute__((always_inline)) void step_pads_low() {
+    for(uint32_t g=4;g<10;++g){GPIO.out_w1tc=1u<<g;GPIO.func_out_sel_cfg[g].val=SIG_GPIO_OUT_IDX;}
+}
+inline void hand_pulses(int gpio,int n) {
+    for(int i=0;i<n;++i){GPIO.out_w1ts=1u<<gpio;esp_rom_delay_us(5);GPIO.out_w1tc=1u<<gpio;esp_rom_delay_us(5);}
+}
+inline void pad_level(int gpio,bool high){if(high)GPIO.out_w1ts=1u<<gpio;else GPIO.out_w1tc=1u<<gpio;}
+
+// -- Pin counters ---------------------------------------------------------------------
+void counter_close(Counter& c) {
+    if(c.unit){pcnt_unit_stop(c.unit);pcnt_unit_disable(c.unit);pcnt_unit_remove_watch_point(c.unit,kCountLimit);pcnt_unit_remove_watch_point(c.unit,-kCountLimit);}
+    if(c.chan)pcnt_del_channel(c.chan);
+    if(c.unit)pcnt_del_unit(c.unit);
+    c=Counter();c.hw=-1;
+}
+// STEP of the axis counted by the level of its DIR pad, the sign as the renderer has it
+// (Renderer::dir_level). Both pads are plain outputs here. The hardware unit is found and
+// the sign proven by pulses made by hand: five with this unit stopped must not count on it,
+// five more must (the counter of axis 0 of the commissioning code counts STEP0 as well, so
+// "the unit that moved" alone would not name this one); then five up read +5 and ten down -5.
+// 0: open. Else what failed: 1 the unit, 2 its settings, 3 no or more than one unit found, 4 the sign.
+int counter_open(Counter& c,int axis) {
+    const int step=kStepPad[axis],dir=kDirPad[axis];const bool inv=r14stream::kDirInverted[axis];
+    pcnt_unit_config_t u={};u.high_limit=kCountLimit;u.low_limit=-kCountLimit;
+    if(pcnt_new_unit(&u,&c.unit)!=ESP_OK){c.unit=nullptr;return 1;}
+    pcnt_chan_config_t cfg={};cfg.edge_gpio_num=step;cfg.level_gpio_num=dir;cfg.flags.io_loop_back=1;
+    if(pcnt_new_channel(c.unit,&cfg,&c.chan)!=ESP_OK){c.chan=nullptr;return 1;}
+    // The channel setup pulls both pads up; they are driven outputs.
+    gpio_pullup_dis(gpio_num_t(step));gpio_pullup_dis(gpio_num_t(dir));
+    esp_rom_gpio_connect_out_signal(uint32_t(step),SIG_GPIO_OUT_IDX,false,false);
+    esp_rom_gpio_connect_out_signal(uint32_t(dir),SIG_GPIO_OUT_IDX,false,false);
+    if(pcnt_channel_set_edge_action(c.chan,PCNT_CHANNEL_EDGE_ACTION_INCREASE,PCNT_CHANNEL_EDGE_ACTION_HOLD)!=ESP_OK ||
+       pcnt_channel_set_level_action(c.chan,inv?PCNT_CHANNEL_LEVEL_ACTION_INVERSE:PCNT_CHANNEL_LEVEL_ACTION_KEEP,
+           inv?PCNT_CHANNEL_LEVEL_ACTION_KEEP:PCNT_CHANNEL_LEVEL_ACTION_INVERSE)!=ESP_OK ||
+       pcnt_unit_add_watch_point(c.unit,kCountLimit)!=ESP_OK || pcnt_unit_add_watch_point(c.unit,-kCountLimit)!=ESP_OK ||      // the counter returns to zero at both
+       pcnt_unit_enable(c.unit)!=ESP_OK || pcnt_unit_clear_count(c.unit)!=ESP_OK || pcnt_unit_start(c.unit)!=ESP_OK)return 2;
+    const bool dir_was=((GPIO.out>>dir)&1u)!=0;
+    pad_level(dir,!inv);esp_rom_delay_us(5);      // DIR for a rising count
+    int a[4],b[4],d[4];
+    if(pcnt_unit_stop(c.unit)!=ESP_OK)return 2;
+    for(int i=0;i<4;++i)a[i]=raw(i);
+    hand_pulses(step,5);
+    for(int i=0;i<4;++i)b[i]=raw(i);
+    if(pcnt_unit_start(c.unit)!=ESP_OK)return 2;
+    hand_pulses(step,5);
+    for(int i=0;i<4;++i)d[i]=raw(i);
+    c.hw=-1;int found=0;
+    for(int i=0;i<4;++i)if(b[i]==a[i] && d[i]-b[i]==5){c.hw=i;++found;}
+    if(found!=1){pad_level(dir,dir_was);c.hw=-1;return 3;}
+    pcnt_unit_clear_count(c.unit);
+    bool ok=raw(c.hw)==0;
+    hand_pulses(step,5);ok=ok && raw(c.hw)==5;
+    pad_level(dir,inv);esp_rom_delay_us(5);       // DIR for a falling count
+    hand_pulses(step,10);ok=ok && raw(c.hw)==-5;
+    pad_level(dir,dir_was);esp_rom_delay_us(5);
+    pcnt_unit_clear_count(c.unit);
+    c.last=raw(c.hw);c.total=0;
+    return ok && c.last==0?0:4;
+}
+inline void counters_poll() {
+    for(int k=0;k<kCounters;++k){Counter& c=e.cnt[k];if(c.hw<0)continue;const int v=raw(c.hw);c.total+=fold(v,c.last);c.last=v;}
+}
+
+// -- The books for the handlers -------------------------------------------------------
+// With the lock held. A handler reads pub[pub_i]: the one not being written.
+void publish(int64_t now) {
+    Books& b=pub[1u-pub_i];
+    const Chain& c=core.chain;
+    int64_t lo[kAxes],hi[kAxes];
+    for(int a=0;a<kAxes;++a){lo[a]=hi[a]=c.retired[a];b.doubt[a]=0;}
+    for(int i=0;i<kRing;++i) {
+        const Chain::Block& k=c.block[i];
+        if(!k.used || k.staged)continue;
+        const bool over=c.over(k,now);
+        for(int a=0;a<kAxes;++a) {
+            if(over){lo[a]+=Chain::net(k,a);hi[a]+=Chain::net(k,a);}
+            else {lo[a]-=k.neg[a];hi[a]+=k.pos[a];b.doubt[a]+=uint32_t(k.pos[a])+uint32_t(k.neg[a]);}
+        }
+    }
+    for(int a=0;a<kAxes;++a){b.linked[a]=int32_t(c.linked[a]);b.retired[a]=int32_t(c.retired[a]);b.lo[a]=int32_t(lo[a]);b.hi[a]=int32_t(hi[a]);}
+    for(int k=0;k<kCounters;++k){b.total[k]=int32_t(e.cnt[k].total);b.last[k]=e.cnt[k].last;b.hw[k]=uint32_t(e.cnt[k].hw);}
+    b.live=c.live?1u:0u;b.feeding=core.feed?1u:0u;b.set=uint32_t(e.set);b.blocks=uint32_t(c.blocks);
+    pub_i=1u-pub_i;
+}
+// The record of a handler: the books, the counters now (the STEP pads are low already) and
+// 12 ms later (the whole ring plays in 8 ms). Registers and RAM only.
+void IRAM_ATTR __attribute__((noinline)) down_write(uint32_t kind,uint32_t hooked,uint32_t inhibit,uint32_t step_sel) {
+    const Books& b=pub[pub_i];
+    down.magic=0;down.stage=0;
+    down.kind=kind;down.hooked=hooked;
+    down.live=b.live;down.feeding=b.feeding;down.set=b.set;down.blocks=b.blocks;
+    for(int a=0;a<kAxes;++a){down.linked[a]=b.linked[a];down.retired[a]=b.retired[a];down.lo[a]=b.lo[a];down.hi[a]=b.hi[a];down.doubt[a]=b.doubt[a];}
+    for(int k=0;k<kCounters;++k){down.total[k]=b.total[k];down.last[k]=b.last[k];down.hw[k]=b.hw[k];}
+    down.inhibit=inhibit;down.step_sel=step_sel;
+    down.boot_inhibit=down.boot_clk=down.boot_lcd=down.boot_sel=down.sel_after=down.released=0;
+    for(int i=0;i<4;++i){down.p1[i]=raw(i);down.b1[i]=down.b2[i]=0;}
+    esp_rom_delay_us(12000);
+    for(int i=0;i<4;++i)down.p2[i]=raw(i);
+    down.stage=1;down.magic=kDownMagic;
+}
+inline __attribute__((always_inline)) uint32_t step_plain() {
+    uint32_t v=0;
+    for(uint32_t g=4;g<10;++g)if((GPIO.func_out_sel_cfg[g].val&0x1ffu)==SIG_GPIO_OUT_IDX)v|=1u<<(g-4);
+    return v;
+}
+inline __attribute__((always_inline)) uint32_t inhibit_read() {
+    const uint32_t b=GPIO.in1.val;
+    return ((b&kInhibitBit)?1u:0u)|((b&kArmBit)?2u:0u);
+}
+
+// -- Stops ----------------------------------------------------------------------------
+// With the lock held, from any task or core. The inhibit first; then the one store that
+// has a deadline (kStopFillUs); then the rest of the revoke.
+int hard_stop_locked(int why) {
+    GPIO.out1_w1ts.val=kInhibitBit;GPIO.out1_w1tc.val=kArmBit;
+    const int64_t now=now_us();const uint32_t c0=cycles();
+    uint16_t word=0;
+    const int first=core.chain.nearest(now,&word);
+    if(first>=0) {
+        r14lcd::fill(first,word);
+        const uint32_t took=cycles()-c0;
+        if(took>e.fill_max)e.fill_max=took;
+    }
+    return core.stop(now,first,why);
+}
+// The dry rule is broken: hard stop, and the STEP pads are no longer the stream's.
+void dry_fault_locked() {
+    hard_stop_locked(F_DRY);
+    step_pads_low();
+    e.dead=true;
+}
+
+// -- The service ----------------------------------------------------------------------
+void service_body() {
+    portENTER_CRITICAL(&lock);
+    if(!e.open || e.dead){portEXIT_CRITICAL(&lock);return;}
+    const int64_t t1=now_us();
+    int d=r14lcd::eof_desc();
+    if(d<0)d=r14lcd::eof_desc();       // a torn read
+    if(d<0)d=core.addr;                // nothing read to an end yet
+    counters_poll();
+    e.dma|=r14lcd::dma_events();e.lcd|=r14lcd::lcd_events();
+    const bool dry=dry_pads();
+    const int64_t t2=now_us();
+    int64_t count[kAxes]={};
+    for(int k=0;k<kCounters;++k)count[kCountSet[e.set][k]]=e.cnt[k].total;
+    const bool hard=core.begin(d,t1,t2,count,e.mask);
+    if(!dry){dry_fault_locked();publish(now_us());portEXIT_CRITICAL(&lock);return;}
+    if(hard)hard_stop_locked(0);
+    bool any=false;
+    for(int k=0;k<2;++k) {
+        Ticket t;
+        if(!core.next(now_us(),e.pat,t))break;
+        e.rendering=true;
+        portEXIT_CRITICAL(&lock);
+        const uint32_t c0=cycles();
+        core.render(t);                // the block is free: nothing reads it, no stop writes to it
+        const uint32_t took=cycles()-c0;
+        const uint32_t wait=e.stall_us;
+        if(wait){esp_rom_delay_us(wait);e.stall_us=0;}
+        portENTER_CRITICAL(&lock);
+        e.rendering=false;
+        // A stop may have come since next(): commit() looks again, with the lock held.
+        if(!e.dead && core.commit(now_us(),t)){for(int a=0;a<kAxes;++a)e.pulses[a]+=uint64_t(t.pos[a])+uint64_t(t.neg[a]);any=true;}
+        if(took>e.r_max)e.r_max=took;
+        e.r_sum+=took;++e.r_n;
+        publish(now_us());             // in the same hold of the lock as the link
+    }
+    if(!e.dead)core.finish(now_us(),any);
+    publish(now_us());
+    portEXIT_CRITICAL(&lock);
+}
+void service() {
+    const uint32_t c0=cycles();
+    service_body();
+    const uint32_t took=cycles()-c0;
+    if(took>e.svc_max)e.svc_max=took;
+    const int req=e.down_req;
+    if(req) {
+        // The down tests, made at the end of a service call by the service itself.
+        e.down_req=0;
+        if(req==K_PANIC)abort();
+        portDISABLE_INTERRUPTS();
+        for(;;){}                      // the interrupt watchdog ends it
+    }
+}
+// Where the renderer runs. This is the one place that says so: 0 the esp_timer task
+// (core 0, as build 15), 1 a task of core 1 that the timer wakes.
+void runner_tick(void*) {
+    if(e.where==0)service();
+    else if(e.runner)xTaskNotifyGive(e.runner);
+}
+void runner_task(void*) {
+    for(;;){ulTaskNotifyTake(pdTRUE,portMAX_DELAY);service();}
+}
+bool runner_start() {
+    if(e.where==1 && !e.runner &&
+       xTaskCreatePinnedToCore(runner_task,"r14engsvc",4096,nullptr,configMAX_PRIORITIES-3,&e.runner,1)!=pdPASS){e.runner=nullptr;return false;}
+    esp_timer_create_args_t timer={};timer.callback=runner_tick;timer.name="r14eng";timer.skip_unhandled_events=true;
+    if(esp_timer_create(&timer,&e.timer)!=ESP_OK){e.timer=nullptr;return false;}
+    return esp_timer_start_periodic(e.timer,250)==ESP_OK;
+}
+void runner_stop() {
+    if(e.timer){esp_timer_stop(e.timer);esp_timer_delete(e.timer);e.timer=nullptr;}
+    vTaskDelay(pdMS_TO_TICKS(3));      // a call under way on the other core ends
+}
+
+// -- Restart --------------------------------------------------------------------------
+// esp_restart() from any task: the same as the panic handler does, with the lock.
+void on_shutdown() {
+    if(!e.open)return;
+    portENTER_CRITICAL(&lock);
+    if(!e.dead)hard_stop_locked(0);
+    e.dead=true;
+    step_pads_low();
+    publish(now_us());
+    const uint32_t inhibit=inhibit_read(),sel=step_plain();
+    if(!(down.magic==kDownMagic && down.stage==1))down_write(armed_kind?armed_kind:uint32_t(K_RESET),2,inhibit,sel);
+    portEXIT_CRITICAL(&lock);
+    r14lcd::lcd_stop();
+}
+
+// -- Open and close -------------------------------------------------------------------
+void engine_close() {
+    runner_stop();
+    portENTER_CRITICAL(&lock);e.open=false;portEXIT_CRITICAL(&lock);
+    hook_on=false;
+    if(e.pads) {
+        // The pads back as they were found, STEP first. The DIR pads show their latch again.
+        for(int a=0;a<kAxes;++a){GPIO.out_w1tc=1u<<kStepPad[a];GPIO.func_out_sel_cfg[kStepPad[a]].val=e.sel[a];}
+        for(int a=0;a<kAxes;++a)GPIO.func_out_sel_cfg[kDirPad[a]].val=e.sel[kAxes+a];
+        e.pads=false;
+    }
+    r14lcd::halt();r14lcd::release();
+    for(int k=0;k<kCounters;++k)counter_close(e.cnt[k]);
+}
+// 0: open. Else the step that failed, everything taken down again: 1 the dry rule, 2..4 a
+// counter (the detail in `detail`), 10+ the transport (r14lcd::open), 20 the runner.
+int engine_open(int set,int where,int& detail) {
+    detail=0;
+    if(!dry_read().ok)return 1;
+    dry_latch.store(true);             // from here on only a reboot ends dry mode
+    e.set=set;e.where=where;e.mask=count_mask(set);e.dead=false;
+    e.stall_us=0;e.rendering=false;e.down_req=0;armed_kind=0;
+    for(int k=0;k<kCounters;++k){e.cnt[k]=Counter();e.cnt[k].hw=-1;}
+    // The pads as found; then all twelve plain outputs, STEP low, DIR as its latch stands.
+    uint16_t dir=0;uint32_t pins=0;
+    for(int a=0;a<kAxes;++a) {
+        e.sel[a]=GPIO.func_out_sel_cfg[kStepPad[a]].val;e.sel[kAxes+a]=GPIO.func_out_sel_cfg[kDirPad[a]].val;
+        if((GPIO.out>>kDirPad[a])&1u)dir|=Render::dir_bit(a);
+        if((GPIO.in>>kDirPad[a])&1u)pins|=1u<<a;
+    }
+    e.dir_latch=uint32_t(dir>>kAxes);e.dir_pins=pins;
+    e.pads=true;
+    for(int a=0;a<kAxes;++a) {
+        GPIO.out_w1tc=1u<<kStepPad[a];
+        esp_rom_gpio_connect_out_signal(uint32_t(kStepPad[a]),SIG_GPIO_OUT_IDX,false,false);
+        esp_rom_gpio_connect_out_signal(uint32_t(kDirPad[a]),SIG_GPIO_OUT_IDX,false,false);
+    }
+    for(int k=0;k<kCounters;++k) {
+        detail=counter_open(e.cnt[k],kCountSet[set][k]);
+        if(detail){engine_close();return 2+k;}
+    }
+    const int step=r14lcd::open(r14stream::kBlockWords,r14lcd::kEof);
+    if(step){detail=step;engine_close();return 10+step;}
+    r14lcd::start(dir);                // both idle buffers: STEP low, DIR as the pins stand
+    portENTER_CRITICAL(&lock);
+    const int64_t t=now_us();
+    r14lcd::go();
+    core.start(t,dir,r14lcd::eof_desc());
+    for(int a=0;a<kAxes;++a)e.pulses[a]=0;
+    e.dma=e.lcd=e.r_max=e.r_n=e.svc_max=e.fill_max=0;e.r_sum=0;
+    e.pat=Pattern();e.pat.land();
+    publish(t);
+    portEXIT_CRITICAL(&lock);
+    esp_rom_delay_us(2000);            // the lines stand at the idle word
+    for(int a=0;a<kAxes;++a) {
+        esp_rom_gpio_connect_out_signal(uint32_t(kStepPad[a]),uint32_t(LCD_DATA_OUT0_IDX+a),false,false);
+        esp_rom_gpio_connect_out_signal(uint32_t(kDirPad[a]),uint32_t(LCD_DATA_OUT0_IDX+kAxes+a),false,false);
+    }
+    if(!shutdown_set)shutdown_set=esp_register_shutdown_handler(on_shutdown)==ESP_OK;
+    e.field_seen=now_us();
+    portENTER_CRITICAL(&lock);e.open=true;portEXIT_CRITICAL(&lock);
+    hook_on=true;
+    if(!shutdown_set || !runner_start()){engine_close();return 20;}
+    return 0;
+}
+
+// -- Tests ----------------------------------------------------------------------------
+struct Sum {
+    int64_t cnt[kCounters],linked[kAxes],planned[kAxes],target[kAxes],pulses[kAxes];
+    uint64_t rendered,rests,brackets,blocks,r_sum;
+    uint32_t dropped,underruns,stops,halts,dwells,bracket_bad,dwell_bad,addr_n,addr_one,addr_bad,first_bad,missed,entries;
+    uint32_t dma,lcd,r_max,r_n,svc_max,fill_max;
+    int fault,bad_axis;int64_t bad_count,bad_lo,bad_hi;
+    bool live,feed,quiet,dead,landed;
+};
+Sum sum() {
+    Sum s;
+    portENTER_CRITICAL(&lock);
+    if(e.open)counters_poll();
+    const Chain& c=core.chain;
+    for(int k=0;k<kCounters;++k)s.cnt[k]=e.cnt[k].total;
+    for(int a=0;a<kAxes;++a){s.linked[a]=c.linked[a];s.planned[a]=c.planned[a];s.target[a]=core.target[a];s.pulses[a]=int64_t(e.pulses[a]);}
+    s.rendered=core.rendered;s.rests=core.rests;s.brackets=core.brackets;s.blocks=c.blocks;s.r_sum=e.r_sum;
+    s.dropped=core.dropped;s.underruns=core.underruns;s.stops=core.stops;s.halts=core.halts;s.dwells=core.dwells;
+    s.bracket_bad=core.bracket_bad;s.dwell_bad=core.dwell_bad;s.addr_n=core.addr_n;s.addr_one=core.addr_one;s.addr_bad=core.addr_bad;
+    s.first_bad=core.first_bad;s.missed=c.missed;s.entries=c.entries;
+    s.dma=e.dma;s.lcd=e.lcd;s.r_max=e.r_max;s.r_n=e.r_n;s.svc_max=e.svc_max;s.fill_max=e.fill_max;
+    s.fault=core.fault;s.bad_axis=core.bad_axis;s.bad_count=core.bad_count;s.bad_lo=core.bad_lo;s.bad_hi=core.bad_hi;
+    s.live=c.live;s.feed=core.feed;s.quiet=!c.live && c.restore<0 && c.quiet(now_us());s.dead=e.dead;s.landed=core.landed();
+    portEXIT_CRITICAL(&lock);
+    return s;
+}
+// Every counted axis reads its L.
+bool exact(const Sum& s){for(int k=0;k<kCounters;++k)if(s.cnt[k]!=s.linked[kCountSet[e.set][k]])return false;return true;}
+bool wait_quiet(int ms) {
+    for(int i=0;i<ms;++i){if(sum().quiet)return true;vTaskDelay(1);}
+    return sum().quiet;
+}
+// The field supply, from the task: read lately and off. False: the stop was made.
+bool dry_watch() {
+    if(e.dead)return false;
+    const Dry d=dry_read();
+    const int64_t now=now_us();
+    if(d.fresh && !d.field){e.field_seen=now;return true;}
+    if(!d.field && now-e.field_seen<=kFieldAgeUs)return true;
+    portENTER_CRITICAL(&lock);
+    if(e.open && !e.dead){dry_fault_locked();publish(now_us());}
+    portEXIT_CRITICAL(&lock);
+    return false;
+}
+// A test starts from quiet with no fault standing and its own statistics.
+bool test_begin(uint32_t seed,int mode) {
+    if(!wait_quiet(200))return false;
+    portENTER_CRITICAL(&lock);
+    core.clear();
+    e.pat=Pattern(seed,mode);
+    for(int a=0;a<kAxes;++a)e.pulses[a]=0;
+    e.dma=e.lcd=e.r_max=e.r_n=e.svc_max=e.fill_max=0;e.r_sum=0;
+    const bool on=core.resume(now_us());
+    portEXIT_CRITICAL(&lock);
+    return on;
+}
+inline uint32_t us_of(uint32_t cyc){const uint32_t t=esp_rom_get_cpu_ticks_per_us();return t?cyc/t:0;}
+
+void test_open(const Command& c) {
+    int detail=0;
+    const int step=engine_open(int(c.a[0]),int(c.a[1]),detail);
+    if(step==1) {
+        const Dry d=dry_read();
+        finish("ENG:OPEN ok=0 step=1 dry=0 snap=%d iox=%d adc=%d fresh=%d field_good=%d estop=%d inhibit=%d arm=%d",
+            d.snap?1:0,d.iox?1:0,d.adc?1:0,d.fresh?1:0,d.field?1:0,d.estop?1:0,d.inhibit?1:0,d.arm?1:0);
+        return;
+    }
+    finish("ENG:OPEN ok=%d step=%d detail=%d set=%d axes=%d,%d,%d hw=%d,%d,%d core=%d dir_latch=0x%02lx dir_pins=0x%02lx sel=%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+        step?0:1,step,detail,e.set,kCountSet[e.set][0],kCountSet[e.set][1],kCountSet[e.set][2],e.cnt[0].hw,e.cnt[1].hw,e.cnt[2].hw,e.where,
+        (unsigned long)e.dir_latch,(unsigned long)e.dir_pins,
+        (unsigned long)(e.sel[0]&0x1ffu),(unsigned long)(e.sel[1]&0x1ffu),(unsigned long)(e.sel[2]&0x1ffu),(unsigned long)(e.sel[3]&0x1ffu),
+        (unsigned long)(e.sel[4]&0x1ffu),(unsigned long)(e.sel[5]&0x1ffu),(unsigned long)(e.sel[6]&0x1ffu),(unsigned long)(e.sel[7]&0x1ffu),
+        (unsigned long)(e.sel[8]&0x1ffu),(unsigned long)(e.sel[9]&0x1ffu),(unsigned long)(e.sel[10]&0x1ffu),(unsigned long)(e.sel[11]&0x1ffu));
+}
+void test_close() {
+    portENTER_CRITICAL(&lock);
+    if(e.open && !e.dead)core.halt();
+    portEXIT_CRITICAL(&lock);
+    const bool quiet=!e.open || e.dead || wait_quiet(200);
+    const Sum s=sum();
+    const bool was=e.open,same=!was || exact(s);
+    char a[80],b[160];
+    list(a,sizeof(a),s.cnt,kCounters);list(b,sizeof(b),s.linked,kAxes);
+    engine_close();
+    finish("ENG:CLOSE ok=%d was_open=%d quiet=%d cnt=%s L=%s fault=%d dead=%d",quiet && same?1:0,was?1:0,quiet?1:0,a,b,s.fault,s.dead?1:0);
+}
+// Six axes fed by Pattern for so many seconds; then the plan lands, the chain plays out and
+// the counters must read L.
+void test_run(const Command& c) {
+    const Sum s0=sum();
+    if(!test_begin(c.a[1],int(c.a[2]))){finish("ENG:RUN ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
+    of=c.a[0];
+    const int64_t t0=now_us(),end=t0+int64_t(c.a[0])*1000000;
+    bool aborted=false;
+    while(now_us()<end) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        done=uint32_t((now_us()-t0)/1000000);
+        if(stop.load()) {
+            portENTER_CRITICAL(&lock);hard_stop_locked(0);portEXIT_CRITICAL(&lock);
+            aborted=true;break;
+        }
+        if(!dry_watch())break;
+        if(core.fault)break;
+    }
+    const int64_t ran=now_us()-t0;
+    portENTER_CRITICAL(&lock);e.pat.land();portEXIT_CRITICAL(&lock);
+    bool landed=false;
+    for(int i=0;i<2000 && !landed && !core.fault && !aborted;++i){landed=sum().landed;if(!landed)vTaskDelay(1);}
+    portENTER_CRITICAL(&lock);if(!e.dead)core.halt();portEXIT_CRITICAL(&lock);
+    const bool quiet=wait_quiet(200);
+    const Sum s=sum();
+    const bool same=exact(s);
+    const uint32_t dwells=s.dwells-s0.dwells,under=s.underruns-s0.underruns,bb=s.bracket_bad-s0.bracket_bad,db=s.dwell_bad-s0.dwell_bad,ab=s.addr_bad-s0.addr_bad;
+    const bool ok=!aborted && !s.fault && !s.dead && quiet && landed && same && dwells>0 && !under && !bb && !db && !ab && !(s.dma&kUdf);
+    char p[160],l[160],n[80];
+    list(p,sizeof(p),s.pulses,kAxes);list(l,sizeof(l),s.linked,kAxes);list(n,sizeof(n),s.cnt,kCounters);
+    finish("ENG:RUN ok=%d set=%d core=%d mode=%lu ms=%lld blocks=%llu pulses=%s L=%s cnt=%s exact=%d dwells=%lu rests=%llu brackets=%llu bracket_bad=%lu dwell_bad=%lu addr=%lu addr_bad=%lu underruns=%lu missed=%lu dropped=%lu"
+        " fault=%d bad=%d,%lld,%lld,%lld r_max=%lu r_avg=%lu svc_max=%lu dma=0x%lx lcd=0x%lx landed=%d quiet=%d stopped=%d dead=%d",
+        ok?1:0,e.set,e.where,(unsigned long)c.a[2],(long long)(ran/1000),(unsigned long long)(s.rendered-s0.rendered),p,l,n,same?1:0,
+        (unsigned long)dwells,(unsigned long long)(s.rests-s0.rests),(unsigned long long)(s.brackets-s0.brackets),(unsigned long)bb,(unsigned long)db,
+        (unsigned long)(s.addr_n-s0.addr_n),(unsigned long)ab,(unsigned long)under,(unsigned long)(s.missed-s0.missed),(unsigned long)(s.dropped-s0.dropped),
+        s.fault,s.bad_axis,(long long)s.bad_count,(long long)s.bad_lo,(long long)s.bad_hi,
+        (unsigned long)us_of(s.r_max),(unsigned long)(s.r_n?us_of(uint32_t(s.r_sum/s.r_n)):0),(unsigned long)us_of(s.svc_max),
+        (unsigned long)s.dma,(unsigned long)s.lcd,landed?1:0,quiet?1:0,aborted?1:0,s.dead?1:0);
+}
+// Stops at random phase from this task (core 1) while the service feeds six axes at the
+// cap. Hard: the counters are read at the stop; when all is quiet they must read the revised
+// L and must not have moved by more than the doubt. Ordered: when all is quiet they must
+// read L and L must be the plan. A stop that lands between a render and its link must have
+// thrown exactly that block away (between, drop_bad).
+void test_stops(const Command& c) {
+    Rng rng(c.a[1]^0x5709u);
+    if(!test_begin(c.a[1],0)){finish("ENG:STOPS ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
+    portENTER_CRITICAL(&lock);core.halt();portEXIT_CRITICAL(&lock);
+    uint32_t n=0,hard=0,ordered=0,between=0,bad=0,over=0,drop_bad=0,plan_bad=0,not_quiet=0,refused=0,after_max=0,doubt_max=0,cleared_max=0,live_n=0;
+    of=c.a[0];
+    for(uint32_t rep=0;rep<c.a[0] && !stop.load();++rep) {
+        if(!wait_quiet(200)){++not_quiet;break;}
+        portENTER_CRITICAL(&lock);const bool on=core.resume(now_us());portEXIT_CRITICAL(&lock);
+        if(!on){++refused;break;}
+        vTaskDelay(1+rng.next()%40u);
+        const bool is_hard=c.a[2]==0 || (c.a[2]==2 && (rng.next()&1u));
+        esp_rom_delay_us(rng.next()%1000u);       // any phase of the block and of the service
+        int64_t at[kCounters];uint32_t doubt[kAxes];
+        portENTER_CRITICAL(&lock);
+        const bool in_render=e.rendering,live=core.chain.live;
+        const uint32_t dropped=core.dropped;
+        counters_poll();
+        for(int k=0;k<kCounters;++k)at[k]=e.cnt[k].total;
+        int cleared=0;
+        if(is_hard)cleared=hard_stop_locked(0);else core.halt();
+        for(int a=0;a<kAxes;++a)doubt[a]=core.doubt[a];
+        portEXIT_CRITICAL(&lock);
+        vTaskDelay(2);                            // the service passes its commit
+        if(!wait_quiet(200))++not_quiet;
+        const Sum s=sum();
+        ++n;if(is_hard)++hard;else ++ordered;
+        if(in_render)++between;
+        if(live)++live_n;
+        if(s.dropped-dropped!=(in_render?1u:0u))++drop_bad;
+        bool wrong=false;
+        for(int k=0;k<kCounters;++k) {
+            const int axis=kCountSet[e.set][k];
+            if(s.cnt[k]!=s.linked[axis])wrong=true;
+            if(is_hard) {
+                const uint32_t after=uint32_t(llabs((long long)(s.cnt[k]-at[k])));
+                if(after>doubt[axis])++over;
+                if(after>after_max)after_max=after;
+                if(doubt[axis]>doubt_max)doubt_max=doubt[axis];
+            }
+        }
+        for(int a=0;a<kAxes;++a)if(s.planned[a]!=s.linked[a] || s.target[a]!=s.linked[a])wrong=true,++plan_bad;
+        if(wrong)++bad;
+        if(is_hard && uint32_t(cleared)>cleared_max)cleared_max=uint32_t(cleared);
+        done=rep+1;
+        if(s.fault || s.dead || !dry_watch())break;
+    }
+    portENTER_CRITICAL(&lock);if(!e.dead)core.halt();portEXIT_CRITICAL(&lock);
+    wait_quiet(200);
+    const Sum s=sum();
+    const bool ok=n==c.a[0] && !bad && !over && !drop_bad && !not_quiet && !refused && !s.fault && !s.dead && !s.first_bad && exact(s) && !(s.dma&kUdf) &&
+        us_of(s.fill_max)<=uint32_t(r14stream::kStopFillUs);
+    char l[160],k[80];
+    list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
+    finish("ENG:STOPS ok=%d set=%d core=%d n=%lu hard=%lu ordered=%lu live=%lu between=%lu drop_bad=%lu bad=%lu plan_bad=%lu over=%lu after_max=%lu doubt_max=%lu cleared_max=%lu fill_us_max=%lu first_bad=%lu"
+        " not_quiet=%lu refused=%lu L=%s cnt=%s fault=%d bad_at=%d,%lld,%lld,%lld underruns=%lu dropped=%lu dma=0x%lx stopped=%d dead=%d",
+        ok?1:0,e.set,e.where,(unsigned long)n,(unsigned long)hard,(unsigned long)ordered,(unsigned long)live_n,(unsigned long)between,(unsigned long)drop_bad,(unsigned long)bad,
+        (unsigned long)plan_bad,(unsigned long)over,(unsigned long)after_max,(unsigned long)doubt_max,(unsigned long)cleared_max,(unsigned long)us_of(s.fill_max),(unsigned long)s.first_bad,
+        (unsigned long)not_quiet,(unsigned long)refused,l,k,s.fault,s.bad_axis,(long long)s.bad_count,(long long)s.bad_lo,(long long)s.bad_hi,
+        (unsigned long)s.underruns,(unsigned long)s.dropped,(unsigned long)s.dma,stop.load()?1:0,s.dead?1:0);
+}
+// The renderer is held for 3..20 ms after a render, n times. The chain either absorbs it
+// (the stall was shorter than its lead) or runs out: an underrun is a fault, the staged
+// blocks are thrown away, the counters must read L when all is quiet, and feeding is
+// refused until the fault is cleared.
+void test_stall(const Command& c) {
+    Rng rng(c.a[1]^0x57a1u);
+    if(!test_begin(c.a[1],0)){finish("ENG:STALL ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
+    portENTER_CRITICAL(&lock);core.halt();portEXIT_CRITICAL(&lock);
+    uint32_t n=0,under=0,absorbed=0,bad=0,resume_bad=0,not_quiet=0,refused=0,other=0,not_taken=0,us_min_under=UINT32_MAX,us_max_absorbed=0;
+    of=c.a[0];
+    for(uint32_t rep=0;rep<c.a[0] && !stop.load();++rep) {
+        if(!wait_quiet(200)){++not_quiet;break;}
+        portENTER_CRITICAL(&lock);core.clear();const bool on=core.resume(now_us());portEXIT_CRITICAL(&lock);
+        if(!on){++refused;break;}
+        vTaskDelay(20+rng.next()%30u);
+        const uint32_t us=3000u+rng.next()%17001u;
+        e.stall_us=us;
+        int waited=0;
+        while(e.stall_us && waited<100){vTaskDelay(1);++waited;}
+        if(e.stall_us){e.stall_us=0;++not_taken;}
+        vTaskDelay(12);                           // what was linked has played
+        portENTER_CRITICAL(&lock);
+        const int fault=core.fault;
+        if(!fault)core.halt();
+        portEXIT_CRITICAL(&lock);
+        if(!wait_quiet(200))++not_quiet;
+        const Sum s=sum();
+        ++n;
+        if(!exact(s))++bad;
+        for(int a=0;a<kAxes;++a)if(s.planned[a]!=s.linked[a]){++bad;break;}
+        if(fault==F_UNDERRUN) {
+            ++under;if(us<us_min_under)us_min_under=us;
+            portENTER_CRITICAL(&lock);
+            if(core.resume(now_us())){core.halt();++resume_bad;}       // refused while the fault stands
+            portEXIT_CRITICAL(&lock);
+        } else if(fault){++other;break;}
+        else {++absorbed;if(us>us_max_absorbed)us_max_absorbed=us;}
+        done=rep+1;
+        if(s.dead || !dry_watch())break;
+    }
+    portENTER_CRITICAL(&lock);
+    const int last=core.fault;
+    if(last==F_UNDERRUN)core.clear();
+    if(!e.dead)core.halt();
+    portEXIT_CRITICAL(&lock);
+    wait_quiet(200);
+    const Sum s=sum();
+    const bool ok=n==c.a[0] && !bad && !resume_bad && !not_quiet && !refused && !other && !not_taken && !s.fault && !s.dead && exact(s) && under>0;
+    char l[160],k[80];
+    list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
+    finish("ENG:STALL ok=%d set=%d core=%d n=%lu underruns=%lu absorbed=%lu bad=%lu resume_bad=%lu not_quiet=%lu refused=%lu other=%lu not_taken=%lu us_min_underrun=%lu us_max_absorbed=%lu"
+        " L=%s cnt=%s fault=%d bad_at=%d,%lld,%lld,%lld missed=%lu dropped=%lu dma=0x%lx lcd=0x%lx stopped=%d dead=%d",
+        ok?1:0,e.set,e.where,(unsigned long)n,(unsigned long)under,(unsigned long)absorbed,(unsigned long)bad,(unsigned long)resume_bad,(unsigned long)not_quiet,(unsigned long)refused,
+        (unsigned long)other,(unsigned long)not_taken,(unsigned long)(under?us_min_under:0),(unsigned long)us_max_absorbed,l,k,
+        last && last!=F_UNDERRUN?last:s.fault,s.bad_axis,(long long)s.bad_count,(long long)s.bad_lo,(long long)s.bad_hi,
+        (unsigned long)s.missed,(unsigned long)s.dropped,(unsigned long)s.dma,(unsigned long)s.lcd,stop.load()?1:0,s.dead?1:0);
+}
+const char* kind_text(uint32_t k){return k==K_PANIC?"panic":k==K_HANG?"hang":k==K_WDT?"wdt":k==K_RESET?"reset":k==K_OTHER?"other":"none";}
+// The board goes down with six axes fed at the cap, at a random phase. Even seed: panic and
+// hang are made by the service itself at the end of a call; odd seed: by this task (core 1)
+// at any phase of the service. Watchdog: this task stops feeding the task watchdog.
+void test_down(const Command& c) {
+    const uint32_t kind=c.verb==E_PANIC?K_PANIC:c.verb==E_HANG?K_HANG:c.verb==E_WDT?K_WDT:K_RESET;
+    Rng rng(c.a[0]^0xd0e5u);
+    if(!test_begin(c.a[0],0)){finish("ENG:DOWN ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
+    const bool in_service=!(c.a[0]&1u) && (kind==K_PANIC || kind==K_HANG);
+    vTaskDelay(100+rng.next()%100u);
+    say("ENG:DOWN kind=%s by=%s the board restarts now; COM:PRB ENG LAST? after it",kind_text(kind),in_service?"service":"task");
+    vTaskDelay(100+rng.next()%20u);               // the line leaves the board
+    armed_kind=kind;
+    esp_rom_delay_us(rng.next()%1000u);
+    if(kind==K_RESET)esp_restart();
+    if(kind==K_WDT){esp_task_wdt_add(nullptr);for(;;){}}       // interrupts on: the task watchdog ends it
+    if(in_service){e.down_req=int(kind);vTaskDelay(portMAX_DELAY);}
+    if(kind==K_PANIC)abort();
+    portDISABLE_INTERRUPTS();
+    for(;;){}                                     // the interrupt watchdog ends it
+}
+void print_last() {
+    if(down.magic!=kDownMagic || !down.stage){say("ENG:LAST kind=none");return;}
+    const DownVerdict v=judge(down);
+    int64_t l[kCounters],lo[kCounters],hi[kCounters],cn[kCounters],du[kAxes],p1[4],p2[4],b1[4],b2[4];
+    const int set=down.set>=1 && down.set<=2?int(down.set):1;
+    for(int k=0;k<kCounters;++k){const int a=kCountSet[set][k];l[k]=down.linked[a];lo[k]=down.lo[a];hi[k]=down.hi[a];cn[k]=v.count[k];}
+    for(int a=0;a<kAxes;++a)du[a]=down.doubt[a];
+    for(int i=0;i<4;++i){p1[i]=down.p1[i];p2[i]=down.p2[i];b1[i]=down.b1[i];b2[i]=down.b2[i];}
+    char sl[60],slo[60],shi[60],sc[60],sd[100],s1[60],s2[60],s3[60],s4[60];
+    say("ENG:LAST kind=%s ok=%d judged=%d fresh=%d reason=%d hooked=%lu set=%lu live=%lu feed=%lu blocks=%lu inhibit_first=%d inhibit=%lu boot_inhibit=%lu pads=%d step_sel=0x%lx still=%d inside=%d released=%d"
+        " boot_sel=0x%lx sel_after=0x%lx rel=%lu doubt_reported=%d doubt=%s cnt=%s L=%s lo=%s hi=%s hw=%lu,%lu,%lu p1=%s p2=%s b1=%s b2=%s clk=%lu boot_lcd_start=%lu",
+        kind_text(down.kind),v.ok?1:0,v.judged?1:0,down.stage==2?1:0,int(esp_reset_reason()),(unsigned long)down.hooked,(unsigned long)down.set,(unsigned long)down.live,
+        (unsigned long)down.feeding,(unsigned long)down.blocks,v.inhibit?1:0,(unsigned long)down.inhibit,(unsigned long)down.boot_inhibit,v.pads?1:0,(unsigned long)down.step_sel,
+        v.still?1:0,v.inside?1:0,v.released?1:0,(unsigned long)down.boot_sel,(unsigned long)down.sel_after,(unsigned long)down.released,v.doubt?1:0,
+        list(sd,sizeof(sd),du,kAxes),list(sc,sizeof(sc),cn,kCounters),list(sl,sizeof(sl),l,kCounters),list(slo,sizeof(slo),lo,kCounters),list(shi,sizeof(shi),hi,kCounters),
+        (unsigned long)down.hw[0],(unsigned long)down.hw[1],(unsigned long)down.hw[2],
+        list(s1,sizeof(s1),p1,4),list(s2,sizeof(s2),p2,4),list(s3,sizeof(s3),b1,4),list(s4,sizeof(s4),b2,4),(unsigned long)down.boot_clk,(unsigned long)((down.boot_lcd>>27)&1u));
+}
+const char* name(Verb v) {
+    return v==E_OPEN?"open":v==E_CLOSE?"close":v==E_RUN?"run":v==E_STOPS?"stops":v==E_STALL?"stall":
+           v==E_PANIC?"panic":v==E_HANG?"hang":v==E_WDT?"wdt":v==E_RESET?"reset":"none";
+}
+void task(void*) {
+    Command c;
+    for(;;) {
+        if(xQueueReceive(jobs,&c,pdMS_TO_TICKS(100))!=pdTRUE) {
+            if(e.open && !e.dead)dry_watch();      // the field supply, also between the tests
+            continue;
+        }
+        done=0;of=0;
+        switch(c.verb) {
+        case E_OPEN:test_open(c);break;
+        case E_CLOSE:test_close();break;
+        case E_RUN:test_run(c);break;
+        case E_STOPS:test_stops(c);break;
+        case E_STALL:test_stall(c);break;
+        case E_PANIC:case E_HANG:case E_WDT:case E_RESET:test_down(c);break;
+        default:break;
+        }
+        test="none";
+        if(claim)claim->store(false);
+    }
+}
+}
+
+bool r14_stream_engine_open(){return e.open;}
+bool r14_stream_engine_dry(){return dry_latch.load();}
+void r14_stream_engine_abort(){stop.store(true);}
+
+void r14_stream_engine_command(const char* text,const std::atomic<bool>& held,std::atomic<bool>& busy,bool probe_open) {
+    Command c;
+    if(!parse(text,c)){say("COM:ERR invalid command or bounds");return;}
+    const bool hold=held.load();
+    if(c.verb==E_STATUS) {
+        const Sum s=sum();
+        char l[160],k[80];
+        list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
+        say("ENG:hold=%d open=%d set=%d core=%d dead=%d dry_latch=%d busy=%d test=%s done=%lu of=%lu stop=%d live=%d feed=%d quiet=%d fault=%d blocks=%llu L=%s cnt=%s rests=%llu dwells=%lu underruns=%lu dropped=%lu stops=%lu halts=%lu"
+            " bracket_bad=%lu dwell_bad=%lu addr_bad=%lu missed=%lu entries=%lu dma=0x%lx lcd=0x%lx time_us=%lld",
+            hold?1:0,e.open?1:0,e.set,e.where,s.dead?1:0,dry_latch.load()?1:0,busy.load()?1:0,test,(unsigned long)done,(unsigned long)of,stop.load()?1:0,
+            s.live?1:0,s.feed?1:0,s.quiet?1:0,s.fault,(unsigned long long)s.rendered,l,k,(unsigned long long)s.rests,(unsigned long)s.dwells,(unsigned long)s.underruns,
+            (unsigned long)s.dropped,(unsigned long)s.stops,(unsigned long)s.halts,(unsigned long)s.bracket_bad,(unsigned long)s.dwell_bad,(unsigned long)s.addr_bad,
+            (unsigned long)s.missed,(unsigned long)s.entries,(unsigned long)s.dma,(unsigned long)s.lcd,(long long)now_us());
+        return;
+    }
+    if(c.verb==E_RESULT) {
+        char line[504];
+        portENTER_CRITICAL(&lock);std::memcpy(line,result,sizeof(line));portEXIT_CRITICAL(&lock);
+        line[sizeof(line)-1]=0;cobs_send(COBS_CH_RESP,reinterpret_cast<const uint8_t*>(line),int(std::strlen(line)));return;
+    }
+    if(c.verb==E_LAST){print_last();return;}
+    // The dry rule is looked at for every command that opens or feeds; CLOSE and STOP always pass it.
+    const bool feeds=c.verb!=E_CLOSE && c.verb!=E_STOP;
+    Dry d=Dry();
+    if(feeds)d=dry_read();
+    const Refusal r=admit(c.verb,hold,e.open,busy.load(),probe_open,!feeds || (d.ok && !(e.open && e.dead)));
+    if(r==R_DRY) {
+        say("COM:ERR engine: %s snap=%d iox=%d adc=%d fresh=%d field_good=%d estop=%d inhibit=%d arm=%d dead=%d",refusal_text(r),
+            d.snap?1:0,d.iox?1:0,d.adc?1:0,d.fresh?1:0,d.field?1:0,d.estop?1:0,d.inhibit?1:0,d.arm?1:0,e.dead?1:0);
+        return;
+    }
+    if(r!=R_OK){say("COM:ERR engine: %s",refusal_text(r));return;}
+    if(c.verb==E_STOP){stop.store(true);say("ENG:STOP requested");return;}
+    // A test: run by the engine task (created at the first one), one at a time, of the probe
+    // or of the engine. The hold is looked at again with the claim taken.
+    const r14probe::Refusal taken=r14probe::claim_start(busy,held);
+    if(taken!=r14probe::R_OK){say("COM:ERR engine: %s",r14probe::refusal_text(taken));return;}
+    claim=&busy;
+    if(!jobs) {
+        jobs=xQueueCreate(1,sizeof(Command));
+        if(!jobs || xTaskCreatePinnedToCore(task,"r14eng",8192,nullptr,2,nullptr,1)!=pdPASS){busy.store(false);say("COM:ERR engine: no task");return;}
+    }
+    stop.store(false);test=name(c.verb);
+    if(xQueueSend(jobs,&c,0)!=pdTRUE){test="none";busy.store(false);say("COM:ERR engine: no task");return;}
+    say("ENG:START test=%s",name(c.verb));
+}
+
+// Inhibit first; then the six STEP pads plain outputs, low: from here on nothing the LCD
+// plays reaches a STEP pin. Then the record. ROM, registers and RAM only.
+extern "C" void IRAM_ATTR r14_stream_engine_panic_hook(void) {
+    if(!hook_on)return;
+    GPIO.out1_w1ts.val=kInhibitBit;GPIO.out1_w1tc.val=kArmBit;
+    step_pads_low();
+    const uint32_t sel=step_plain(),inhibit=inhibit_read();
+    if(down.magic==kDownMagic && down.stage==1)return;      // a handler wrote it already
+    down_write(armed_kind?armed_kind:uint32_t(K_OTHER),1,inhibit,sel);
+}
+
+// Before any driver: registers only. With a record of a handler: the inhibit as it reads,
+// the counters (if still clocked) now and 12 ms later, the pads as found; then all twelve
+// pads plain outputs (STEP low) and LCD_CAM reset and unclocked. Without one: only a pad
+// found on an LCD line is taken back, and LCD_CAM with it; a boot that finds none changes
+// nothing.
+extern "C" void r14_stream_engine_boot(void) {
+    const bool rec=down.magic==kDownMagic && down.stage==1;
+    if(down.magic==kDownMagic && down.stage==2)down.stage=3;
+    const bool lcd_clk=SYSTEM.perip_clk_en1.lcd_cam_clk_en!=0,pcnt_clk=SYSTEM.perip_clk_en0.pcnt_clk_en!=0;
+    uint32_t plain=0,on_lcd=0;
+    for(int i=0;i<2*kAxes;++i) {
+        const int g=i<kAxes?kStepPad[i]:kDirPad[i-kAxes];
+        const uint32_t sel=GPIO.func_out_sel_cfg[g].val&0x1ffu;
+        if(sel==SIG_GPIO_OUT_IDX)plain|=1u<<i;
+        if(sel>=uint32_t(LCD_DATA_OUT0_IDX) && sel<uint32_t(LCD_DATA_OUT0_IDX)+16u)on_lcd|=1u<<i;
+    }
+    if(rec) {
+        down.stage=2;
+        down.boot_inhibit=inhibit_read();
+        down.boot_clk=(pcnt_clk?1u:0u)|(lcd_clk?2u:0u);
+        for(int i=0;i<4;++i)down.b1[i]=pcnt_clk?raw(i):0;
+        down.boot_lcd=lcd_clk?LCD_CAM.lcd_user.val:0u;
+        down.boot_sel=plain;
+        esp_rom_delay_us(12000);
+        for(int i=0;i<4;++i)down.b2[i]=pcnt_clk?raw(i):0;
+    }
+    if(!rec && !on_lcd)return;
+    for(int i=0;i<2*kAxes;++i) {
+        if(!rec && !((on_lcd>>i)&1u))continue;
+        const int g=i<kAxes?kStepPad[i]:kDirPad[i-kAxes];
+        if(i<kAxes)GPIO.out_w1tc=1u<<g;
+        GPIO.func_out_sel_cfg[g].val=SIG_GPIO_OUT_IDX;
+    }
+    if(SYSTEM.perip_clk_en1.lcd_cam_clk_en) {
+        lcd_cam_dev_t* lcd=LCD_LL_GET_HW(0);
+        lcd_ll_stop(lcd);lcd_ll_reset(lcd);lcd_ll_fifo_reset(lcd);
+        lcd_ll_enable_clock(lcd,false);
+        SYSTEM.perip_clk_en1.lcd_cam_clk_en=0;     // no driver holds it at this point
+    }
+    if(rec) {
+        uint32_t after=0;
+        for(int i=0;i<2*kAxes;++i) {
+            const int g=i<kAxes?kStepPad[i]:kDirPad[i-kAxes];
+            if((GPIO.func_out_sel_cfg[g].val&0x1ffu)==SIG_GPIO_OUT_IDX)after|=1u<<i;
+        }
+        down.sel_after=after;down.released=1;
+    }
+}

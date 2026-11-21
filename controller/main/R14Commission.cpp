@@ -667,6 +667,10 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     rate_limit.load(callbacks->setting_get);tune.rate=rate_limit.bound(tune.rate);rate_pub=rate_limit;
     ops.store(&booked_ops);ready.store(true);
 }
+bool r14_commission_busy() {
+    if(!ready.load() || !requests)return false;
+    return model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN && uxQueueMessagesWaiting(requests)>0;
+}
 void r14_commission_abort() {
     // Immediate electrical inhibition, regardless of the poll task's scheduling.
     portENTER_CRITICAL(&permission_lock);

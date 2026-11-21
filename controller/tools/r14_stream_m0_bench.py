@@ -80,6 +80,37 @@ SIX_LATCH = ("COM:ARM clocks the one torque latch of ALL SIX drives (R14Hardware
              "drive 0 alone. That needs the word of the owner: --owner-accepts-six-torque-latch")
 
 
+# Build 25: a step of the app as the game-to-motor-0 bridge ("<label> app ..."): the session closes its handle,
+# C:\6dof-soak\game-ai-500k\bench\bench_app_run.py starts the app (its R14 output opens COM10 by name, arms,
+# streams COM:RAW into COM:STREAM LIVE src 1, ends in order, closes COM10), then the session reopens COM10 and
+# makes the checks of every step plus pin_other. The session's own token is handed to the app (it never declares
+# a reference). --padsel 1|2 is sent by the session before the hand-over.
+BENCH_APP = Path(r"C:\6dof-soak\game-ai-500k\bench\bench_app_run.py")
+APP_LIMIT_MAX = 13888                   # the first gate's window for a LIVE run (FW_PATH R3)
+
+
+def app_parser():
+    p = argparse.ArgumentParser(prog="app step", add_help=False)
+    p.add_argument("--relay"); p.add_argument("--live", action="store_true")
+    p.add_argument("--secs", type=float, default=0.0); p.add_argument("--gain", type=int, default=450)
+    p.add_argument("--preset", default="moderate", choices=["off", "gentle", "moderate", "aggressive", "race_pro"])
+    p.add_argument("--limit", type=int, default=10500); p.add_argument("--w100", type=int, default=0)
+    p.add_argument("--max-s", type=int, default=120); p.add_argument("--padsel", type=int, choices=[0, 1, 2], default=0)
+    return p
+
+
+def app_step_args(label, argv):
+    """The parsed arguments of an app step; Refused when not usable unattended."""
+    try: a = app_parser().parse_args(argv)
+    except SystemExit: raise Refused("%s: app step arguments not understood: %s" % (label, " ".join(argv)))
+    if bool(a.relay) == bool(a.live): raise Refused(label + ": an app step takes --relay FILE or --live")
+    if not (1 <= a.limit <= APP_LIMIT_MAX): raise Refused(label + ": --limit above %d" % APP_LIMIT_MAX)
+    if not (0 <= a.gain <= 2000): raise Refused(label + ": --gain out of 0..2000")
+    if not (1 <= a.max_s <= 240) or (a.secs and a.secs > a.max_s): raise Refused(label + ": --max-s / --secs")
+    if a.w100 < 0 or a.w100 > 3800: raise Refused(label + ": --w100")
+    return a
+
+
 class Refused(Exception):
     """Not started: nothing that changes the board was sent."""
 
@@ -98,6 +129,8 @@ def parse_steps(text):
         label, argv = words[0], words[1:]
         if not re.fullmatch(r"[A-Za-z0-9._-]+", label) or label in seen: raise Refused("label not usable or used twice: " + label)
         seen.add(label)
+        if argv and argv[0] == "app":
+            app_step_args(label, argv[1:]); steps.append((label, argv)); continue
         for w in argv:
             if w.startswith("--") and w not in STEP_OPTIONS: raise Refused("%s: %s is not for an unattended session" % (label, w))
         try:
@@ -130,8 +163,32 @@ def parse_steps(text):
 
 
 def step_needs(argv):
-    """What a step of a judged steps file asks of the session: the parsed arguments of r14_stream_m0.py."""
-    return m0.parser().parse_args(["--port", "X", "--out", "X"] + list(argv))
+    """What a step of a judged steps file asks of the session: the parsed arguments of r14_stream_m0.py
+    (an app step: its own, with what the session loop looks at set off)."""
+    if argv and argv[0] == "app":
+        a = app_step_args("app", list(argv[1:]))
+        a.app = True; a.camera = False; a.plateau_ref = None; a.drive_status = False; a.rate_back = 0; a.hold_ms = 0
+        return a
+    a = m0.parser().parse_args(["--port", "X", "--out", "X"] + list(argv)); a.app = False
+    return a
+
+
+def run_app_step(out, label, argv, token):
+    """One app step in a process of its own -> (exit code, its record, its console text)."""
+    a = app_step_args(label, list(argv[1:]))
+    rest = [w for w in argv[1:]]
+    if "--padsel" in rest: k = rest.index("--padsel"); del rest[k:k + 2]
+    cmd = [sys.executable, str(BENCH_APP), label, "--token", str(token), "--out", str(Path(out) / "app")] + rest
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    rec = {}
+    try: rec = json.loads((Path(out) / "app" / label / "run.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+    fin = rec.get("r14_final") or {}
+    srec = {"ok": p.returncode == 0, "why": fin.get("why") or rec.get("error"), "summary": {k: fin.get(k) for k in (
+        "state", "booked", "pin", "diff", "mismatch", "sent_raw", "decimated", "holds", "raw_rejected", "queue_full", "board_feeds",
+        "board_n500", "run_s")}}
+    return p.returncode, srec, (p.stdout + p.stderr).strip()
 
 
 def process_table():
@@ -298,6 +355,7 @@ class Deps:
     def camera(self): return camera_home(self.a.view, self.a.camera_index)
     def busy(self): return pc_busy(getattr(self.a, "quiet_python", False))
     def step(self, port, out, label, argv): return run_step(port, out, label, argv)
+    def app_step(self, out, label, argv, token): return run_app_step(out, label, argv, token)
     def sleep(self, s): time.sleep(s)
     def utc(self): return time.time()
 
@@ -392,9 +450,13 @@ def session(a, d):
             if need.plateau_ref is not None:
                 if far_ends.get(need.plateau_ref) is None: raise Stop("step %s: the calibration step %s left no far end" % (label, need.plateau_ref))
                 argv += ["--plateau-ref-deg", "%.5f" % far_ends[need.plateau_ref]]
+            if need.app and need.padsel:
+                ps = board.ask("COM:PADSEL %d" % need.padsel, "PADSEL:", 1.0); note("  " + ps)
+                if "set=%d" % need.padsel not in ps: raise Stop("step %s: COM:PADSEL %d not taken: %s" % (label, need.padsel, ps))
             board.close(); board = None
             note("step %s: %s" % (label, " ".join(argv)))
-            rc, srec, text = d.step(a.port, out, label, argv)
+            if need.app: rc, srec, text = d.app_step(out, label, argv, token)
+            else: rc, srec, text = d.step(a.port, out, label, argv)
             for line in ((text.splitlines()[-2:] if need.camera else text.splitlines()[-1:]) if text else ["(no output)"]): note("  " + line.strip())
             row = {"label": label, "argv": list(argv), "rc": rc, "ok": bool(srec.get("ok")), "why": srec.get("why"), "summary": srec.get("summary")}
             if need.camera:
@@ -411,6 +473,9 @@ def session(a, d):
             why = after_step_fault(st, drv)
             if why: raise Stop("after step %s: %s" % (label, why))
             if st.get("token") != str(token): raise Stop("after step %s: the reference is not the one of this session" % label)
+            if need.app:
+                tl = m0.row(board.ask("COM:STREAM?", "STREAM:TIMING", 1.0)); row["timing"] = tl
+                if tl.get("pin_other") != "0,0,0,0,0": raise Stop("after step %s: pin_other %s" % (label, tl.get("pin_other")))
             cam = d.camera(); row["camera"] = cam
             why = camera_fault(cam, a.band)
             if why: raise Stop("after step %s: %s" % (label, why))

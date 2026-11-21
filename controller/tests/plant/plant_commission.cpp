@@ -5744,6 +5744,7 @@ int xQueueReceive(QueueHandle_t handle,void* item,unsigned) {
     std::memcpy(item,q->items.front().data(),q->size);q->items.pop_front();return pdTRUE;
 }
 int xQueueReset(QueueHandle_t handle){static_cast<Queue*>(handle)->items.clear();return pdTRUE;}
+unsigned uxQueueMessagesWaiting(QueueHandle_t handle){return unsigned(static_cast<Queue*>(handle)->items.size());}
 int esp_timer_create(const esp_timer_create_args_t* args,esp_timer_handle_t* out){timer_callback=args->callback;*out=&timer_callback;return ESP_OK;}
 int esp_timer_start_periodic(esp_timer_handle_t,uint64_t period) {
     plant::require(period==500,"stage tick period");next_timer=now_us()+period;return ESP_OK;

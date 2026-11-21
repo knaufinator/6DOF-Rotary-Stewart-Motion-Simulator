@@ -57,5 +57,9 @@ struct R14CommissionOps {
 constexpr int kR14CommissionBuild=25;
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
+// Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then
+// passes again after 1 ms, not 5 (one request a pass; 100 COM:RAW a second need more than 5 ms passes
+// give when a frame costs the cue stage up to 1.8 ms, MEASURED on the spare 2026-11-21).
+bool r14_commission_busy();
 bool r14_commission_command(const char*,int);
 void r14_commission_abort();

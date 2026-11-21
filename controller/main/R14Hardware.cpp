@@ -93,8 +93,10 @@ void task(void*) {
         }
 #if defined(R14_AXIS0_COMMISSION)
         r14_commission_tick();
-#endif
+        TickType_t delay = pdMS_TO_TICKS(r14_commission_busy() ? 1 : 5);
+#else
         TickType_t delay = pdMS_TO_TICKS(5);
+#endif
         vTaskDelay(delay ? delay : 1);
     }
 }

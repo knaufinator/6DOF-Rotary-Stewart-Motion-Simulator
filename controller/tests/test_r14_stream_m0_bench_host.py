@@ -377,6 +377,21 @@ class Steps(unittest.TestCase):
         with self.assertRaises(bench.Refused): bench.parse_steps("")
         with self.assertRaises(bench.Refused): bench.parse_steps("a --rate 100000 --n 400 --cycles 1\na --rate 100000 --n 400 --cycles 1")
 
+    def test_app_steps_of_build_25(self):
+        steps = bench.parse_steps("B1 app --relay R2.bin --gain 225 --w100 3800 --max-s 90 --padsel 2\nB4 app --live --secs 180 --max-s 200")
+        self.assertEqual([l for l, _ in steps], ["B1", "B4"])
+        n = bench.step_needs(steps[0][1])
+        self.assertTrue(n.app); self.assertEqual((n.padsel, n.gain, n.w100, n.limit), (2, 225, 3800, 10500))
+        self.assertFalse(n.camera); self.assertIsNone(n.plateau_ref)
+        self.assertFalse(bench.step_needs(["--rate", "100000", "--n", "400", "--cycles", "1"]).app)
+        for bad in ("app --gain 225", "app --relay R2.bin --live", "app --relay R2.bin --limit 13889", "app --relay R2.bin --gain 2001",
+                    "app --relay R2.bin --max-s 241", "app --live --secs 200 --max-s 120", "app --relay R2.bin --w100 3801",
+                    "app --relay R2.bin --padsel 3", "app --relay R2.bin --token 5", "app --relay R2.bin --port COM3"):
+            with self.assertRaises(bench.Refused): bench.parse_steps("a " + bad)
+        text = Path(r"C:\6dof-soak\game-ai-500k\bench\game_m0.steps")
+        if text.exists():
+            self.assertEqual([l for l, _ in bench.parse_steps(text.read_text(encoding="utf-8"))], ["B0", "B1", "B2", "B3", "B4"])
+
     def test_bounds_are_never_wider_than_the_firmware(self):
         import r14_stream_m0 as m0
         self.assertLessEqual(bench.UNATTENDED["n_max"], m0.LIMIT_DEFAULT)

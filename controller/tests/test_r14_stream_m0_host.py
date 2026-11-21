@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Host side of the stream of motor 0 (rev 11 build 21): tools/r14_stream_m0.py. No port is opened. The bounds
+of the script are held against include/R14StreamM0Model.h, its refusal against the rules of the model, and its
+verdict against the lines main/R14Commission.cpp prints: a disagreement between booked count and pin pulse
+counter, a pulse on another axis, or an end away from the start is never a pass."""
+import re
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import r14_stream_m0 as m0  # noqa: E402
+
+HEADER = (ROOT / "include" / "R14StreamM0Model.h").read_text(encoding="utf-8")
+
+
+def constant(name):
+    return int(re.search(r"\b%s=(\d+)" % name, HEADER).group(1))
+
+
+def args(**k):
+    a = m0.parser().parse_args(["--port", "X", "--out", "X", "--rate", "500000", "--n", "2000", "--cycles", "10"])
+    for key, v in k.items(): setattr(a, key, v)
+    return a
+
+
+def result(**k):
+    r = dict(have=1, open_step=0, detail=0, booked=0, pin=0, diff=0, fault=0, dead=0, quiet=1, done=1, halted=0, cycles=10, pulses=40000,
+             blocks=200, underruns=0, refused=0, dropped=0, stops=0, halts=1, bracket_bad=0, addr_bad=0, doubt=0)
+    r.update(k)
+    return {key: str(v) for key, v in r.items()}
+
+
+TIMING = {"pin_other": "0,0,0,0,0", "render_max_us": "40", "r_over": "0"}
+HOME = {"state": "0", "ref": "1", "pos": "0", "pad": "0", "reason": "STREAM_DONE_DISARMED_REFERENCE_KEPT"}
+
+
+class Bounds(unittest.TestCase):
+    def test_constants_are_those_of_the_firmware(self):
+        self.assertEqual(m0.LIMIT_DEFAULT, constant("kLimitDefault"))
+        self.assertEqual(m0.LIMIT_CEILING, constant("kLimitCeiling"))
+        self.assertEqual(m0.COUNTER_MAX, constant("kCounterSafe"))
+        self.assertEqual(m0.RATE_MAX, constant("kRateMax"))
+        self.assertEqual(m0.RATE_MIN, constant("kRateMin"))
+        self.assertEqual(m0.N_MIN, constant("kNMin"))
+        self.assertEqual(m0.RAMP_MAX, constant("kRampMax"))
+        self.assertEqual(m0.CYCLES_MAX, constant("kCyclesMax"))
+        self.assertEqual(m0.LIMIT_DEFAULT, 13888)
+        self.assertEqual(m0.LIMIT_CEILING, 34722)
+        # 60 degrees of the arm (the owner's bound) is 41666 pulses: the ceiling is inside it.
+        self.assertLess(m0.LIMIT_CEILING, 41666)
+
+    def test_refusals(self):
+        self.assertIsNone(m0.refusal(500000, 2000, 10))
+        self.assertIsNone(m0.refusal(500000, 13888, 1))
+        self.assertIsNone(m0.refusal(500000, -13888, 1))
+        self.assertEqual(m0.refusal(500000, 13889, 1), "N_OVER_LIMIT")
+        self.assertEqual(m0.refusal(502000, 2000, 1), "RATE")
+        self.assertEqual(m0.refusal(499000, 2000, 1), "RATE")
+        self.assertEqual(m0.refusal(500000, 199, 1), "N_TOO_SMALL")
+        self.assertEqual(m0.refusal(500000, 2001, 1, centred=True), "N_ODD_CENTRED")
+        self.assertIsNone(m0.refusal(500000, 27776, 1, centred=True))
+        self.assertEqual(m0.refusal(500000, 27778, 1, centred=True), "N_OVER_LIMIT")
+        self.assertEqual(m0.refusal(500000, 2000, 1, limit=34723), "LIMIT_OVER_CEILING")
+        self.assertEqual(m0.refusal(500000, 2000, 1, limit=29001), "LIMIT_OVER_PIN_COUNTER")
+        self.assertIsNone(m0.refusal(500000, 29000, 1, limit=29000))
+        self.assertEqual(m0.refusal(500000, 2000, 0), "CYCLES")
+        self.assertEqual(m0.refusal(500000, 2000, 1, ramp=251), "RAMP")
+
+    def test_pattern_figures(self):
+        self.assertEqual(m0.total_pulses(-2000, 25000), 100000000)
+        self.assertGreater(m0.expected_seconds(500000, 2000, 25000), 200.0)
+
+
+class Verdict(unittest.TestCase):
+    def judge(self, a=None, res=None, tim=None, after=None, refused=None):
+        return m0.verdict(a or args(), result() if res is None else res, TIMING if tim is None else tim, {}, HOME if after is None else after, None, refused)
+
+    def test_clean_run_passes(self):
+        ok, why = self.judge()
+        self.assertTrue(ok, why)
+
+    def test_count_disagreement_fails(self):
+        ok, why = self.judge(res=result(pin=-1, diff=1))
+        self.assertFalse(ok)
+        self.assertIn("DISAGREEMENT between booked count and pin pulse counter", " ".join(why))
+
+    def test_other_axis_fails(self):
+        ok, why = self.judge(tim=dict(TIMING, pin_other="0,0,1,0,0"))
+        self.assertFalse(ok)
+
+    def test_not_home_fails(self):
+        self.assertFalse(self.judge(after=dict(HOME, pos="3", pad="3"))[0])
+        self.assertFalse(self.judge(after=dict(HOME, ref="0"))[0])
+        self.assertFalse(self.judge(after=dict(HOME, state="6"))[0])
+        self.assertFalse(self.judge(res=result(booked=4, pin=4))[0])
+
+    def test_short_pattern_underrun_fault_refused_fail(self):
+        self.assertFalse(self.judge(res=result(pulses=39999))[0])
+        self.assertFalse(self.judge(res=result(underruns=1))[0])
+        self.assertFalse(self.judge(res=result(fault=1))[0])
+        self.assertFalse(self.judge(res=result(refused=1))[0])
+        self.assertFalse(self.judge(res=result(quiet=0))[0])
+        self.assertFalse(self.judge(res=result(open_step=11))[0])
+        self.assertFalse(self.judge(res={})[0])
+
+    def test_ordered_stop(self):
+        a = args(stop="stream")
+        ok, why = self.judge(a=a, res=result(done=0, pulses=1234, booked=234, pin=234))
+        self.assertTrue(ok, why)
+        self.assertFalse(self.judge(a=a, res=result(done=0, pulses=1234, booked=234, pin=233, diff=1))[0])
+
+    def test_hard_stop_is_held_not_home(self):
+        a = args(stop="estop")
+        held = {"state": "9", "ref": "1", "pos": "777", "pad": "777", "reason": "STOP_COUNTS_HELD"}
+        ok, why = self.judge(a=a, res=result(done=0, fault=6, dead=1, booked=777, pin=777, pulses=777), after=held)
+        self.assertTrue(ok, why)
+        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(held, pad="776"))[0])
+        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(held, state="6"))[0])
+
+    def test_refusal_only_passes_when_expected(self):
+        self.assertFalse(self.judge(refused="N_OVER_LIMIT")[0])
+        self.assertTrue(self.judge(a=args(expect="refused"), refused="N_OVER_LIMIT")[0])
+        self.assertFalse(self.judge(a=args(expect="refused"))[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

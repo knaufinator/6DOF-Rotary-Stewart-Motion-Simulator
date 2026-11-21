@@ -27,6 +27,7 @@
 #include "R14Probe.h"
 #include "R14Burst.h"
 #include "R14StreamEngine.h"
+#include "esp_heap_caps.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "debug_uart.h"
@@ -743,8 +744,10 @@ void r14_commission_tick() {
             bool ok=r14_stream_m0_can() && book0.load()==0;
             if(ok && dry) {
                 m0_dry_wanted=true;
-                ok=!model.referenced && (model.phase==Model::OFF || model.phase==Model::FAULT) && r14_stream_m0_dry() &&
-                    now_pos[0]==0 && now_tgt[0]==0 && pcnt_unit_clear_count(counter)==ESP_OK;
+                // A dry board (no field supply, the inhibit asserted) without a reference has no
+                // position to keep: the count a stopped dry stream left is zeroed with the counter.
+                ok=!model.referenced && (model.phase==Model::OFF || model.phase==Model::FAULT) && r14_stream_m0_dry();
+                if(ok){p->stop();p->clear_targets();p->reset_axis0();stop_pos[0]=0;ok=pcnt_unit_clear_count(counter)==ESP_OK;}
                 if(ok)in=inputs(board,now,1);
             }
             ok=ok && (dry?model.stream_dry_start(r.token,r.sp,now,in):model.stream(r.token,r.id,r.sp,now,in));
@@ -1161,9 +1164,10 @@ bool r14_commission_command(const char* command,int source) {
             (unsigned long)m.seq,m.have?1:0,r.open_step,r.detail,(long)r.linked,(long)r.pin,(long)(r.linked-r.pin),r.fault,r.dead?1:0,r.quiet?1:0,r.done?1:0,r.halted?1:0,
             (unsigned long)r.cycles,(unsigned long long)r.pulses,(unsigned long long)r.blocks,(unsigned long)r.underruns,(unsigned long)r.refused,(unsigned long)r.dropped,
             (unsigned long)r.stops,(unsigned long)r.halts,(unsigned long)r.bracket_bad,(unsigned long)r.addr_bad,(unsigned long)r.doubt,(long)r.peak_hi,(long)r.peak_lo,(unsigned long)r.ms);
-        wide_printf("STREAM:TIMING seq=%lu renders=%lu render_max_us=%lu r_over=%lu svc_max_us=%lu svc_gap_us=%lu wake_max_us=%lu lead_min=%ld pad_axes=%d pin_other=%ld,%ld,%ld,%ld,%ld\r\n",
+        wide_printf("STREAM:TIMING seq=%lu renders=%lu render_max_us=%lu r_over=%lu svc_max_us=%lu svc_gap_us=%lu wake_max_us=%lu lead_min=%ld pad_axes=%d pin_other=%ld,%ld,%ld,%ld,%ld heap=%lu,%lu\r\n",
             (unsigned long)m.seq,(unsigned long)r.r_n,(unsigned long)r.r_max_us,(unsigned long)r.r_over,(unsigned long)r.svc_max_us,(unsigned long)r.svc_gap_us,(unsigned long)r.wake_max_us,
-            (long)r.lead_min,m.pad_axes,(long)m.pin_other[1],(long)m.pin_other[2],(long)m.pin_other[3],(long)m.pin_other[4],(long)m.pin_other[5]);
+            (long)r.lead_min,m.pad_axes,(long)m.pin_other[1],(long)m.pin_other[2],(long)m.pin_other[3],(long)m.pin_other[4],(long)m.pin_other[5],
+            (unsigned long)heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL),(unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
         return true;
     }
     if(!std::strncmp(command,"COM:STREAM STOP ",16) || !std::strncmp(command,"COM:STREAM HOME ",16)) {

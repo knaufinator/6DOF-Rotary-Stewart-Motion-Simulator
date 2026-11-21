@@ -1348,7 +1348,7 @@ void m0_task(void*) {
 int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0_state.load()!=0 || e.open || !r14m0::bounds(p))return 1;
     if(m0_counter()<0)return 3;
-    if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",8192,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
+    if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",4096,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
     m0_params=p;m0_dry_way=dry;
     m0_state.store(1);
     xTaskNotifyGive(m0_task_handle);

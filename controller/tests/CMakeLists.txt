@@ -346,6 +346,11 @@ if(Python3_Interpreter_FOUND)
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(commission_probe_host PROPERTIES TIMEOUT 300
         ENVIRONMENT "R14_PROBE_PARSER=$<TARGET_FILE:r14-probe>")
+    # Rev 11 build 21, host layer: tools/r14_stream_m0.py, its bounds against the model and its verdict.
+    add_test(NAME commission_stream_m0_host
+        COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_stream_m0_host
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(commission_stream_m0_host PROPERTIES TIMEOUT 120)
     add_test(NAME engage_scenarios_host_contract
         COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_host_stop_contract
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

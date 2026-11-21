@@ -34,6 +34,7 @@
 #include "driver/pulse_cnt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/task.h"
 #include "esp_rom_gpio.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
@@ -160,6 +161,12 @@ bool pose_on=false,pose_reset=false;
 // Build 25: the pose stage feeds the LIVE run of motor 0 (COM:STREAM LIVE src 1) in place of
 // engine 0: its axis-0 count goes to the mailbox of the stream (r14_stream_m0_live_put).
 bool pose_live=false;
+// In a LIVE run the stream engine's service runs in the esp_timer task every 250 us (runner_tick), the
+// task that also runs track_tick. The pose stage's filters and IK must not run there: on the spare the
+// esp_timer task then held core 0 for 336 ms after the open (no reply, no poll pass; HOST_SILENT). In a
+// LIVE run track_tick only wakes this task, on core 1 below the renderer, which runs pose_tick.
+TaskHandle_t pose_task_h=nullptr;
+std::atomic<bool> pose_live_a{false};
 uint8_t pose_mask=0;
 struct PosePub {
     float u[6]={}; int32_t want[6]={},last[6]={}; int limited=0; uint32_t clamped=0,saturated=0,evals=0; int32_t ik_us=0,ik_max=0;
@@ -293,9 +300,17 @@ void pose_tick(const R14CommissionOps* p) {
     }
     prev=now;
 }
+void pose_task(void*) {
+    for(;;) {
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        auto p=ops.load();
+        if(p && pose_live_a.load())pose_tick(p);
+    }
+}
 void track_tick(void*) {
     auto p=ops.load();if(!p)return;
-    pose_tick(p);
+    if(pose_live_a.load()){if(pose_task_h)xTaskNotifyGive(pose_task_h);}
+    else pose_tick(p);
     portENTER_CRITICAL(&track_lock);
     if(seg.on) {
         const int64_t t=esp_timer_get_time()-seg.t0;
@@ -312,6 +327,7 @@ void track_tick(void*) {
 }
 void track_off() {
     portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;portEXIT_CRITICAL(&track_lock);
+    pose_live_a.store(false);
 }
 // Inhibit first: for a stop the firmware did not choose (COM:STOP, E-stop, lost permission).
 void halt() {
@@ -644,6 +660,7 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     booked_ops.set_target=booked_set_target;booked_ops.reset_axis0=booked_reset_axis0;booked_ops.reset_axis=booked_reset_axis;
     requests=xQueueCreate(8,sizeof(Request));
     if(!requests || !setup_counter())return;
+    if(xTaskCreatePinnedToCore(pose_task,"r14pose",4096,nullptr,3,&pose_task_h,1)!=pdPASS)pose_task_h=nullptr;
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
     // The saved working maximum of the pose rate, read once; the tune stands under it.
@@ -771,6 +788,7 @@ void r14_commission_tick() {
                 if(ok){p->stop();p->clear_targets();p->reset_axis0();stop_pos[0]=0;ok=pcnt_unit_clear_count(counter)==ESP_OK;}
                 if(ok)in=inputs(board,now,1);
             }
+            if(live && r.lp.src==1 && !pose_task_h)ok=false;   // no task for the pose stage: no COM:RAW run
             if(live)ok=ok && (dry?model.stream_live_dry_start(r.token,r.lp,now,in):model.stream_live_start(r.token,r.id,r.lp,now,in));
             else ok=ok && (dry?model.stream_dry_start(r.token,r.sp,now,in):model.stream(r.token,r.id,r.sp,now,in));
             if(ok) {
@@ -794,6 +812,7 @@ void r14_commission_tick() {
                     live_lt_puts.store(0);live_lt_refused.store(0);live_pose_puts.store(0);live_pose_refused.store(0);
                     live_first=r.lp.src==1;
                     portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;portEXIT_CRITICAL(&track_lock);
+                    pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);
                 }
                 portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
                 if(!up){r14_stream_m0_permit(false);model.fault("STREAM_OPEN_FAILED");stopped(true);}
@@ -1241,15 +1260,17 @@ bool r14_commission_command(const char* command,int source) {
         // Build 25, read-only: the LIVE run in hand (its counters now) or the last stream's result.
         portENTER_CRITICAL(&status_lock);const M0Pub m=m0_pub;const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         R14StreamM0Result r=m.r;const bool now_on=r14_stream_m0_live_peek(r);
+        portENTER_CRITICAL(&track_lock);const PosePub pp=pose_pub;portEXIT_CRITICAL(&track_lock);
         wide_printf("LIVE:state=%d phase=%d stage=%d seq=%lu live=%d dry=%d running=%d src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld"
             " feeds=%lu lt=%lu,%lu pose=%lu,%lu end=%s pos=%ld pad=%ld booked=%ld upd=%lu stale_blocks=%lu stales=%lu n500=%lu nfast=%lu"
-            " hit=%lu,%lu,%lu,%lu,%lu clamped_in=%lu err_max=%ld peak=%ld,%ld pulses=%llu underruns=%lu refused=%lu\r\n",
+            " hit=%lu,%lu,%lu,%lu,%lu clamped_in=%lu err_max=%ld peak=%ld,%ld pulses=%llu underruns=%lu refused=%lu ik_us=%ld ik_max=%ld evals=%lu clamped=%lu limited=%d\r\n",
             r14_stream_m0_state(),c.phase,int(model.stream_stage),(unsigned long)m.seq,m.live?1:0,m.dry?1:0,now_on?1:0,(long)m.lp.src,(long)m.lp.limit,(long)m.lp.vmax,
             (long)m.lp.w20,(long)m.lp.acc,(long)m.lp.w100,(long)m.lp.stale_ms,(long)m.lp.max_s,(unsigned long)model.live_feeds,
             (unsigned long)live_lt_puts.load(),(unsigned long)live_lt_refused.load(),(unsigned long)live_pose_puts.load(),(unsigned long)live_pose_refused.load(),
             m.end,(long)c.pos,(long)c.pad,(long)r.linked,(unsigned long)r.updates,(unsigned long)r.stale_blocks,(unsigned long)r.stales,(unsigned long)r.n500,(unsigned long)r.nfast,
             (unsigned long)r.hit_rate,(unsigned long)r.hit_acc,(unsigned long)r.hit_win,(unsigned long)r.hit_w100,(unsigned long)r.hit_clamp,(unsigned long)r.clamped_in,
-            (long)r.err_max,(long)r.peak_hi,(long)r.peak_lo,(unsigned long long)r.pulses,(unsigned long)r.underruns,(unsigned long)r.refused);
+            (long)r.err_max,(long)r.peak_hi,(long)r.peak_lo,(unsigned long long)r.pulses,(unsigned long)r.underruns,(unsigned long)r.refused,
+            (long)pp.ik_us,(long)pp.ik_max,(unsigned long)pp.evals,(unsigned long)pp.clamped,pp.limited);
         return true;
     }
     if(!std::strncmp(command,"COM:STREAM LIVE ",16)) {

@@ -35,6 +35,7 @@
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
 #include <glue_sdk.h>
+#include <freertos/task.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -5719,6 +5720,19 @@ namespace {
 struct Queue {unsigned length,size;std::deque<std::vector<uint8_t>> items;};
 }
 QueueHandle_t xQueueCreate(unsigned length,unsigned size){return new Queue{length,size,{}};}
+// The task of R14Commission.cpp (build 25, the pose stage of a LIVE COM:RAW run): a notification runs
+// its body once, in the caller, up to its next ulTaskNotifyTake (which ends the pass by an exception).
+struct PlantTask {TaskFunction_t fn=nullptr;void* arg=nullptr;int takes=0;uint64_t passes=0;} plant_task;
+struct TaskPassEnd {};
+int xTaskCreatePinnedToCore(TaskFunction_t fn,const char*,uint32_t,void* arg,unsigned,TaskHandle_t* handle,int) {
+    plant_task.fn=fn;plant_task.arg=arg;*handle=&plant_task;return pdPASS;
+}
+void xTaskNotifyGive(TaskHandle_t) {
+    if(!plant_task.fn)return;
+    plant_task.takes=0;++plant_task.passes;
+    try{plant_task.fn(plant_task.arg);}catch(const TaskPassEnd&){}
+}
+uint32_t ulTaskNotifyTake(int,uint32_t){if(plant_task.takes++)throw TaskPassEnd();return 1;}
 int xQueueSend(QueueHandle_t handle,const void* item,unsigned) {
     auto q=static_cast<Queue*>(handle);if(q->items.size()>=q->length)return pdFALSE;
     const auto p=static_cast<const uint8_t*>(item);q->items.emplace_back(p,p+q->size);return pdTRUE;

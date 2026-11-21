@@ -328,6 +328,10 @@ void stopped(bool hard) {
         hard=true;inhibit();
         int32_t linked=0;
         if(r14_stream_m0_stop(linked))book0.store(linked);
+        // Build 22: the gate closed before the revoke, so booked and counted pulses may not have
+        // reached the drive, by a number nothing here can bound. The model has dropped the
+        // reference on every way that leads here; should one have kept it, it goes now.
+        if(model.referenced)model.fault("STREAM_HARD_STOP_REFERENCE_DROPPED");
     }
     if(hard)halt();
     else {
@@ -778,10 +782,6 @@ void r14_commission_tick() {
             const Model::Action a=model.stream_stop(r.token,r.id,now,taken);
             accepted=taken;
             if(taken)apply(a);
-        } else if(r.kind==23) {
-            // COM:STREAM HOME: after a hard stop of a stream and COM:REARM, engine 0 walks the
-            // held count home (20 000 pulses/s).
-            accepted=model.stream_home(r.token,r.id,now,in);
         } else if(r.kind==1) {
             in=inputs(board,now,r.mask);
             // A counted axis outside the mask is not declared home by this reference: its pin
@@ -1173,10 +1173,10 @@ bool r14_commission_command(const char* command,int source) {
             (long)r.lead_min,m.pad_axes,(long)m.pin_other[1],(long)m.pin_other[2],(long)m.pin_other[3],(long)m.pin_other[4],(long)m.pin_other[5],(unsigned long)heap_free,(unsigned long)heap_largest,r14_stream_m0_lent());
         return true;
     }
-    if(!std::strncmp(command,"COM:STREAM STOP ",16) || !std::strncmp(command,"COM:STREAM HOME ",16)) {
+    if(!std::strncmp(command,"COM:STREAM STOP ",16)) {
         // COM:STREAM STOP token arm_id: the ordered end of the stream in hand (kind 22).
-        // COM:STREAM HOME token arm_id: after a hard stop and COM:REARM, the way home (kind 23).
-        const char* q=command+16;Request c;c.kind=command[11]=='S'?22:23;c.rx=esp_timer_get_time();
+        // (COM:STREAM HOME of build 21 is gone: a hard-stopped stream has no reference, build 22.)
+        const char* q=command+16;Request c;c.kind=22;c.rx=esp_timer_get_time();
         if(!(unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && ending(q))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;

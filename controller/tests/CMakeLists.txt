@@ -169,6 +169,15 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
+# Rev 11 build 22: stream_m0_cut_<tail>_<wait ms>: COM:STOP in a stream of motor 0 with <tail> blocks
+# played behind the closed gate (booked, counted on the pin, not at the drive), at times in a leg
+# and about the reversals: always a fault with the reference dropped, never held.
+foreach(tail 0 1 2 4)
+    foreach(wait 60 139 140 141 142 143 278 280)
+        add_test(NAME plant_stream_m0_cut_${tail}_${wait} COMMAND r14-plant-commission stream_m0_cut_${tail}_${wait})
+        set_tests_properties(plant_stream_m0_cut_${tail}_${wait} PROPERTIES TIMEOUT 120)
+    endforeach()
+endforeach()
 # Rev 11 build 13: pad counters on the STEP pins of axes 1-5 (COM:PADSEL; the chip has four
 # counters, so axis 0 plus set 1 = axes 1 2 3 or set 2 = axes 4 5). pads_select: selection,
 # the units, the probes. A name with pads1_ or pads2_ in front runs that scenario with the set

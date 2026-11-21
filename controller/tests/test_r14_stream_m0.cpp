@@ -281,37 +281,54 @@ static void model() {
         Model::Inputs in=run;in.position=in.target=13889;
         require(m.tick(now+=1000,in)==Model::STOP && m.phase==Model::FAULT,"past the limit");
     }
-    // Hard stops: COM:STOP holds the counts; torque lost is a fault.
+    // Build 22. A hard stop of a stream run, at any stage and by any cause, is a FAULT with the
+    // reference dropped: the inhibit closes before the engine is revoked, so booked and counted
+    // pulses may not have reached the drive, and in a pattern that reverses the net change of
+    // the booked count does not bound them. Never HELD, never a reference kept.
     {
-        Model m=armed(now);require(m.stream(77,m.arm_id,p,now,run),"stream");
-        require(m.abort(run)==Model::STOP && m.phase==Model::HELD && m.referenced && m.away,"COM:STOP holds");
-        // Armed again at the held counts, engine 0 walks home.
-        Model::Inputs in=good();in.torque=true;in.position=in.target=in.pad_count=700;
-        require(m.rearm(77,now,in),"rearm");
-        require(m.tick(now+=1000,in)==Model::INHIBIT_RELEASE,"torque");
-        now+=150000;m.keep(77,m.arm_id,now);now+=149000;m.keep(77,m.arm_id,now);
-        require(m.tick(now+=1000,in)==Model::ARM_EDGE,"edge");
-        in.pulse=true;require(m.tick(now+=1000,in)==Model::RESUME && m.phase==Model::ARMED,"armed at held counts");
-        Model::Inputs off=in;off.pad_count=699;
-        require(!m.stream_home(77,m.arm_id,now,off),"a walk home with booked and pin count apart");
-        require(m.stream_home(77,m.arm_id,now,in),"stream home");
-        Model::Action a=Model::NONE;
-        for(int i=0;i<200;++i) {
-            a=m.tick(now+=1000,in);
-            if(a==Model::STEP)in.position=in.target=in.pad_count=m.issued;
-            else if(a==Model::STOP)break;
+        struct Stage {const char* name;int at;};
+        struct Cause {const char* name;int kind;};
+        for(const Stage& st:{Stage{"S_RUN",0},Stage{"S_END",1},Stage{"S_HOME",2},Stage{"S_SETTLE",3}}) {
+            for(const Cause& c:{Cause{"COM:STOP",0},Cause{"the E-stop",1},Cause{"pulse permission lost",2},Cause{"torque lost",3},Cause{"hold()",4}}) {
+                Model m=armed(now);require(m.stream(77,m.arm_id,p,now,run),"stream");
+                Model::Inputs in=run;bool taken=false;
+                if(st.at>=1)require(m.stream_stop(77,m.arm_id,now,taken)==Model::STREAM_HALT,"halt");
+                if(st.at==2){require(m.stream_result(700,700,true,"x",now)==Model::RESUME,"result");in.position=in.target=in.pad_count=700;}
+                if(st.at==3)require(m.stream_result(0,0,true,"x",now)==Model::NONE,"result at 0");
+                require(m.phase==Model::STREAM && int(m.stream_stage)==st.at && m.referenced,"the stage of the stop");
+                Model::Action a=Model::NONE;
+                if(c.kind==0)a=m.abort(in);
+                else if(c.kind==4)a=m.hold("ANY_HOLD",in);
+                else {
+                    if(c.kind==1){in.healthy=false;in.estop=true;in.pulse=false;}
+                    if(c.kind==2)in.pulse=false;
+                    if(c.kind==3)in.torque=false;
+                    a=m.tick(now+=1000,in);
+                }
+                if(!(a==Model::STOP && m.phase==Model::FAULT && !m.referenced && !m.away))
+                    std::printf("hard stop by %s in %s: action %d phase %d ref %d away %d\n",c.name,st.name,int(a),int(m.phase),m.referenced?1:0,m.away?1:0);
+                require(a==Model::STOP,"a hard stop of a stream: no stop");
+                require(m.phase==Model::FAULT,"a hard stop of a stream: not a fault");
+                require(!m.referenced && !m.away,"a hard stop of a stream: the reference was kept");
+                // Nothing brings the reference back: no rearm, no stream, no disarm, no time.
+                Model::Inputs calm=good();calm.torque=true;calm.position=calm.target=calm.pad_count=in.position;
+                require(!m.rearm(77,now,calm),"rearm after the hard stop of a stream");
+                require(!m.stream(77,m.arm_id,p,now,run),"a stream after the hard stop of a stream");
+                require(!m.disarm(77,m.arm_id,calm) && !m.referenced,"disarm after the hard stop of a stream");
+                for(int i=0;i<300;++i)m.tick(now+=1000,calm);
+                require(!m.referenced && m.phase==Model::FAULT,"the fault after the hard stop of a stream did not stand");
+            }
         }
-        require(a==Model::STOP && m.phase==Model::OFF && m.referenced && !m.away,"home, reference kept (counts exact)");
     }
+    // A way home that does not arrive in its time is a fault as well (it was a hold in build 21).
     {
         Model m=armed(now);require(m.stream(77,m.arm_id,p,now,run),"stream");
-        Model::Inputs in=run;in.torque=false;
-        require(m.tick(now+=1000,in)==Model::STOP && m.phase==Model::FAULT && !m.referenced,"torque lost");
-    }
-    {
-        Model m=armed(now);require(m.stream(77,m.arm_id,p,now,run),"stream");
-        Model::Inputs in=run;in.pulse=false;
-        require(m.tick(now+=1000,in)==Model::STOP && m.phase==Model::HELD,"pulse permission lost: held");
+        bool taken=false;require(m.stream_stop(77,m.arm_id,now,taken)==Model::STREAM_HALT,"halt");
+        require(m.stream_result(700,700,true,"x",now)==Model::RESUME,"result");
+        Model::Inputs in=run;in.position=in.target=in.pad_count=700;
+        Model::Action a=Model::NONE;
+        for(int i=0;i<4000 && a!=Model::STOP;++i){a=m.tick(now+=1000,in);if(a==Model::STEP)in.target=m.issued;}   // the engine never moves
+        require(a==Model::STOP && m.phase==Model::FAULT && !m.referenced,"a way home that stands still");
     }
     // The dry way.
     {

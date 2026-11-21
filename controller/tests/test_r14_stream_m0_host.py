@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host side of the stream of motor 0 (rev 11 build 21): tools/r14_stream_m0.py. No port is opened. The bounds
+"""Host side of the stream of motor 0 (rev 11 build 22): tools/r14_stream_m0.py. No port is opened. The bounds
 of the script are held against include/R14StreamM0Model.h, its refusal against the rules of the model, and its
 verdict against the lines main/R14Commission.cpp prints: a disagreement between booked count and pin pulse
 counter, a pulse on another axis, or an end away from the start is never a pass."""
@@ -111,13 +111,30 @@ class Verdict(unittest.TestCase):
         self.assertTrue(ok, why)
         self.assertFalse(self.judge(a=a, res=result(done=0, pulses=1234, booked=234, pin=233, diff=1))[0])
 
-    def test_hard_stop_is_held_not_home(self):
+    def test_hard_stop_of_a_motor_stream_drops_the_reference(self):
+        # Build 22: never held with the reference kept (state 9 ref 1) - that end is a failure of the run.
         a = args(stop="estop")
-        held = {"state": "9", "ref": "1", "pos": "777", "pad": "777", "reason": "STOP_COUNTS_HELD"}
-        ok, why = self.judge(a=a, res=result(done=0, fault=6, dead=1, booked=777, pin=777, pulses=777), after=held)
+        gone = {"state": "6", "ref": "0", "pos": "777", "pad": "777", "reason": "STOP_OR_EXTERNAL_FAULT"}
+        ok, why = self.judge(a=a, res=result(done=0, fault=6, dead=1, booked=777, pin=777, pulses=777), after=gone)
         self.assertTrue(ok, why)
-        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(held, pad="776"))[0])
-        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(held, state="6"))[0])
+        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(gone, pad="776"))[0])
+        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(gone, state="9", ref="1"))[0])
+        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(gone, state="9"))[0])
+        self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(gone, ref="1"))[0])
+
+    def test_hard_stop_on_the_motor_needs_the_owner(self):
+        base = ["--port", "X", "--out", "X", "--rate", "100000", "--n", "400", "--cycles", "1", "--stop", "estop"]
+        with self.assertRaises(SystemExit) as e: m0.main(base)
+        self.assertIn("reference dropped", str(e.exception))
+        self.assertFalse(hasattr(m0.parser().parse_args(base), "home"))
+
+    def test_centred_bare_and_with_value(self):
+        base = ["--port", "X", "--out", "X", "--rate", "100000", "--n", "400", "--cycles", "1"]
+        self.assertEqual(m0.parser().parse_args(base).centred, 0)
+        self.assertEqual(m0.parser().parse_args(base + ["--centred"]).centred, 1)
+        self.assertEqual(m0.parser().parse_args(base + ["--centred", "1"]).centred, 1)
+        self.assertEqual(m0.parser().parse_args(base + ["--centred", "0"]).centred, 0)
+        self.assertEqual(m0.parser().parse_args(base + ["--centred", "--ramp", "2"]).centred, 1)
 
     def test_dry_stop_ends_where_it_stands(self):
         a = args(stop="stream", dry=True)

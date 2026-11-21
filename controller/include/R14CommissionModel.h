@@ -258,8 +258,13 @@ public:
     // (stream_result): booked and pin count must agree exactly; engine 0 has the pads again
     // and walks the booked count home (S_HOME, kStreamHomeStep pulses a tick), and after a
     // rest of kParkSettleUs at 0 with the pin counter at 0 the run ends disarmed with the
-    // reference kept (S_SETTLE). A hard stop (COM:STOP, E-stop, pulse permission lost) holds the
-    // counts (HELD) as a pose run does; from there COM:REARM and stream_home() walk home.
+    // reference kept (S_SETTLE).
+    // Build 22: a hard stop of a stream run (COM:STOP, E-stop, pulse permission lost, at any
+    // stage) is a FAULT and drops the reference. The inhibit closes before the engine is
+    // revoked, so pulses that were booked and counted on the pin may not have reached the drive;
+    // in a pattern that reverses, the net change of the booked count says nothing of how many.
+    // Booked == pin then proves the board, not the motor: home is not known any more, the motor
+    // stays where it stands, and there is no way home by command (COM:STREAM HOME is gone).
     // The dry way (the spare board: no field supply, inhibit asserted, no reference) runs the
     // same stages with the dry rule in place of the drive permissions.
     enum StreamStage { S_RUN, S_END, S_HOME, S_SETTLE };
@@ -315,26 +320,15 @@ public:
         if(linked==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
         stream_stage=S_HOME;return RESUME;
     }
-    // After a hard stop of a stream: armed again at the held counts (COM:REARM), engine 0
-    // walks the booked count home. Booked and pin count must agree exactly.
-    bool stream_home(uint32_t value,uint32_t id,uint64_t now,const Inputs& in) {
-        if(phase!=ARMED || !away || mask!=1 || !referenced || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
-           !in.other_axes_zero || in.moved || in.pad_count!=in.position || in.target!=in.position ||
-           in.position>r14m0::kLimitCeiling || in.position < -r14m0::kLimitCeiling) return false;
-        if(pad_off(in,1,false)) return false;
-        stream_p=r14m0::Params();stream_p.limit=r14m0::kLimitCeiling;stream_dry=false;
-        issued=in.position;stream_stage=S_HOME;stream_end="HOME_AFTER_HELD";
-        stream_deadline=now+uint64_t(issued<0?-issued:issued)*100+2000000;
-        phase=STREAM;last_keep=now;reason="STREAM_HOME_BY_ENGINE0";return true;
-    }
     Action stream_tick(uint64_t now,const Inputs& in) {
         const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
         if(stream_dry) {
             if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
         } else {
-            if(!in.healthy) return in.estop?hold("ESTOP_HELD",in,"INPUT_OR_OTHER_AXIS_FAULT"):fault("INPUT_OR_OTHER_AXIS_FAULT");
+            // Never held: see the head of this part (build 22).
+            if(!in.healthy) return fault(in.estop?"STREAM_ESTOP_REFERENCE_DROPPED":"INPUT_OR_OTHER_AXIS_FAULT");
             if(!in.torque) return fault("HARDWARE_PERMISSION_LOST");
-            if(!in.pulse) return hold("PULSE_LOST_HELD",in,"HARDWARE_PERMISSION_LOST");
+            if(!in.pulse) return fault("STREAM_PULSE_LOST_REFERENCE_DROPPED");
         }
         if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
         if(const int a=pad_off(in,0,false)) return pad_fault(a,PAD_UNMASKED);
@@ -353,7 +347,7 @@ public:
         if(in.target!=issued) return fault("COUNT_OR_TARGET_MISMATCH");
         if(in.pad_error>kTrackPadTolerance) return fault("TRACK_PAD_MISMATCH");
         if(stream_stage==S_HOME) {
-            if(now>stream_deadline) return stream_dry?fault("STREAM_HOME_TIMEOUT"):hold("STREAM_HOME_TIMEOUT",in);
+            if(now>stream_deadline) return fault("STREAM_HOME_TIMEOUT");
             if(in.position==issued) {
                 if(issued==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
                 const int32_t d=issued>0?(issued>kStreamHomeStep?kStreamHomeStep:issued):(issued < -kStreamHomeStep?-kStreamHomeStep:issued);
@@ -366,11 +360,11 @@ public:
             if(in.pad_count!=0) return fault("STREAM_HOME_PAD_RESIDUAL");
             ++stream_runs;
             if(stream_dry) {phase=OFF;reason="STREAM_DRY_DONE";return STOP;}
-            // A walk home from inexact held counts ends near home, not at it (as a park).
-            referenced=!inexact;
-            reason=inexact?"RETURNED_UNVERIFIED_HOME":"STREAM_DONE_DISARMED_REFERENCE_KEPT";
-            phase=OFF;away=false;inexact=false;issued=0;
-            if(!referenced) torque_seen=false;
+            // A stream starts only referenced, exact and at home (stream()), and every hard stop
+            // on its way was a fault: what arrives here was booked, counted and sent in full.
+            if(!referenced || inexact) return fault("STREAM_END_WITHOUT_EXACT_REFERENCE");
+            reason="STREAM_DONE_DISARMED_REFERENCE_KEPT";
+            phase=OFF;away=false;issued=0;
             return STOP;
         }
         return NONE;
@@ -382,8 +376,11 @@ public:
     // Hard stop that keeps the counts and the reference. Granted only from a pose run, a
     // park, or ARMED at the reference or at held counts, and only with I/O, torque and power
     // good and no alarm; anything else is a fault. The caller latches the six stop counts.
+    // Never from a stream run (build 22): its hard stop cannot bound the pulses the closed gate
+    // kept from the drive, so the reference is dropped.
     Action hold(const char* why,const Inputs& in,const char* otherwise=nullptr) {
-        const bool soft=phase==PARKING || phase==HELD || phase==STREAM || (phase==TRACKING && pose_mode) ||
+        if(phase==STREAM) return fault(otherwise?otherwise:"STREAM_HARD_STOP_REFERENCE_DROPPED");
+        const bool soft=phase==PARKING || phase==HELD || (phase==TRACKING && pose_mode) ||
             (phase==ARMED && (away || issued==0));
         if(!soft || !referenced || !in.io_ok || !in.torque || !in.power_ok || in.alarm || !in.other_axes_zero)
             return fault(otherwise?otherwise:why);

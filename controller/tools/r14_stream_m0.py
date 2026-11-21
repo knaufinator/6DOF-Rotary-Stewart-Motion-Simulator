@@ -1,4 +1,4 @@
-"""r14_stream_m0.py: one early-reversal pattern of the stream engine on MOTOR 0 ALONE (rev 11 build 21,
+"""r14_stream_m0.py: one early-reversal pattern of the stream engine on MOTOR 0 ALONE (rev 11 build 22,
 COM:STREAM), with a log of the run.
 
 The pattern is a triangle in position on axis 0: --rate pulses/s on every leg, --n pulses out and --n back
@@ -19,8 +19,12 @@ Stops, for the tests of the stop paths (--stop-after seconds from the accept):
   --stop stream    COM:STREAM STOP: the ordered end; what is linked plays out, engine 0 walks home.
                    Dry: a stopped stream ends where it stands (STREAM_DRY_ENDED_AWAY, booked == pin); the E-stop
                    input of a board without field supply is in and engine 0 walks nothing there.
-  --stop estop     COM:STOP: inhibit first, then the revoke. Motor: the counts are held (state 9); with --home
-                   the script re-arms at the held counts and sends COM:STREAM HOME. Dry: ends in a fault.
+  --stop estop     COM:STOP: inhibit first, then the revoke. Dry: ends in a fault. Motor (build 22): the hard
+                   stop of a stream ends in a FAULT with the REFERENCE DROPPED - pulses that were booked and
+                   counted on the pin may not have reached the drive behind the closed inhibit, so home is not
+                   known any more, the motor stays where it stands and there is no way home by command. It is
+                   refused here unless --home-lost-accepted is given (the owner at the bench, who sets home by
+                   hand afterwards). The same end follows a COM:STOP this script sends when it fails.
   --stop silent    the host stops the heartbeat: the firmware ends the stream in order after 250 ms.
 
 Per run, in --out: <label>.json (build and commit, the parameters, pulses booked, the pin counter of axis 0,
@@ -36,7 +40,7 @@ import argparse, json, re, sys, time
 from pathlib import Path
 
 OFF, ARMED, FAULT, HELD, STREAM = 0, 4, 6, 9, 11
-MIN_BUILD = (11, 21)
+MIN_BUILD = (11, 22)
 LIMIT_DEFAULT, LIMIT_CEILING, COUNTER_MAX = 13888, 34722, 29000
 RATE_MIN, RATE_MAX, BLOCK_RATE, N_MIN, RAMP_MAX, CYCLES_MAX = 2000, 500000, 2000, 200, 250, 20000000
 
@@ -105,7 +109,7 @@ def verdict(a, res, tim, before, after, pads_after, refused):
     # A dry stream that was stopped ends where it stands (STREAM_DRY_ENDED_AWAY): a board without field
     # supply has its E-stop input in, and engine 0 walks nothing there.
     dry_stop = a.dry and a.stop is not None and r["booked"] != 0
-    ordered = (a.stop != "estop" or (a.home and not a.dry)) and not dry_stop
+    ordered = a.stop != "estop" and not dry_stop
     if dry_stop:
         if st.get("pos") != r["booked"]: why.append("after the dry stop pos %s, booked %s" % (st.get("pos"), r["booked"]))
         if a.stop != "estop" and (st.get("state") != OFF or st.get("reason") != "STREAM_DRY_ENDED_AWAY"):
@@ -117,7 +121,9 @@ def verdict(a, res, tim, before, after, pads_after, refused):
         if not a.dry and st.get("ref") != 1: why.append("the reference was not kept")
     else:
         if st.get("pos") != st.get("pad"): why.append("after the hard stop pos %s and pad %s disagree" % (st.get("pos"), st.get("pad")))
-        if not a.dry and st.get("state") != HELD: why.append("state %s reason %s, not held" % (st.get("state"), st.get("reason")))
+        # Build 22: the hard stop of a motor stream is a fault and the reference is gone.
+        if not a.dry and (st.get("state") != FAULT or st.get("ref") != 0):
+            why.append("state %s ref %s reason %s after the hard stop of a stream: a fault with the reference dropped is required" % (st.get("state"), st.get("ref"), st.get("reason")))
     return (not why, why)
 
 
@@ -173,7 +179,7 @@ def run(a):
         build = row(b.ask("COM:BUILD?", "BUILD:"))
         rec["build"] = build
         if (int(build["rev"]), int(build["build"])) < MIN_BUILD:
-            raise RuntimeError("the board is rev %s build %s; COM:STREAM needs build 21" % (build["rev"], build["build"]))
+            raise RuntimeError("the board is rev %s build %s; this script needs build 22" % (build["rev"], build["build"]))
         if a.engmode:
             rec["engmode"] = b.ask("COM:ENGMODE " + a.engmode, "ENGMODE:")
         rec["engmode_now"] = b.ask("COM:ENGMODE?", "ENGMODE:")
@@ -214,7 +220,7 @@ def run(a):
         if "ACCEPT" not in answer[-1] and not refused: refused = answer[-1]
         if not refused:
             arm_id = int(row(answer[-1])["arm_id"])
-            t0 = time.monotonic(); stopped = False; last_keep = 0.0; last_poll = 0.0; silent = False; rearmed = False
+            t0 = time.monotonic(); stopped = False; last_keep = 0.0; last_poll = 0.0; silent = False
             limit = t0 + expected_seconds(a.rate, a.n, a.cycles, a.ramp) * 1.5 + 40 + abs(a.n) / 20000.0
             while True:
                 now = time.monotonic()
@@ -230,23 +236,6 @@ def run(a):
                     last_poll = now
                     s = row(b.ask("COM:STREAM?", "STREAM:state", 0.5))
                     if int(s["state"]) == 0 and int(s["phase"]) in (OFF, FAULT, HELD):
-                        if int(s["phase"]) == HELD and a.home and not a.dry and not rearmed:
-                            # After the hard stop: armed again at the held counts, then the way home by engine 0.
-                            rearmed = True
-                            token2 = token
-                            line = b.ask("COM:REARM %d" % token2, "COM:", 2.0)
-                            if "ACCEPT" not in line: raise RuntimeError("COM:REARM: " + line)
-                            arm_id = int(row(line)["arm_id"]); end = time.monotonic() + 3.0
-                            while True:
-                                b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True)
-                                st = row(b.ask("COM:STATUS", "COM:state", 0.5))
-                                if int(st["state"]) == ARMED: break
-                                if int(st["state"]) in (FAULT, OFF) or time.monotonic() > end: raise RuntimeError("did not re-arm: " + str(st))
-                                time.sleep(0.05)
-                            line = b.ask("COM:STREAM HOME %d %d" % (token, arm_id), "COM:", 1.0)
-                            if "ACCEPT" not in line: raise RuntimeError("COM:STREAM HOME: " + line)
-                            silent = False
-                            continue
                         break
                 if now > limit: raise RuntimeError("the run did not end in time")
             rec["seconds"] = round(time.monotonic() - t0, 3)
@@ -309,7 +298,7 @@ def parser():
     p.add_argument("--n", type=int, required=True, help="pulses of a leg, negative: down first")
     p.add_argument("--cycles", type=int, default=None)
     p.add_argument("--seconds", type=float, default=None, help="in place of --cycles: whole cycles for about this long")
-    p.add_argument("--centred", type=int, default=0, choices=(0, 1))
+    p.add_argument("--centred", type=int, nargs="?", const=1, default=0, choices=(0, 1), help="legs about the start; --centred and --centred 1 are the same")
     p.add_argument("--ramp", type=int, default=0)
     p.add_argument("--limit", type=int, default=LIMIT_DEFAULT)
     p.add_argument("--dry", action="store_true")
@@ -318,13 +307,16 @@ def parser():
     p.add_argument("--pads-set", type=int, default=None, choices=(0, 1, 2), help="COM:PADSEL: count axes 1 2 3 (1) or 4 5 (2) on their STEP pins")
     p.add_argument("--stop", default=None, choices=("stream", "estop", "silent"))
     p.add_argument("--stop-after", type=float, default=0.5)
-    p.add_argument("--home", action="store_true", help="motor, --stop estop: re-arm at the held counts and walk home (COM:STREAM HOME)")
+    p.add_argument("--home-lost-accepted", action="store_true", help="motor, --stop estop: the reference will be dropped and home set by hand afterwards (owner at the bench)")
     p.add_argument("--expect", default="done", choices=("done", "refused"))
     return p
 
 
 def main(argv=None):
     a = parser().parse_args(argv)
+    if a.stop == "estop" and not a.dry and not a.home_lost_accepted:
+        raise SystemExit("--stop estop on the motor ends with the reference dropped and the motor away from home: "
+                         "not for an unattended run (--home-lost-accepted, with the owner at the bench)")
     if a.cycles is None:
         if a.seconds is None: raise SystemExit("--cycles or --seconds")
         a.cycles = max(1, int(a.seconds * a.rate / (2 * abs(a.n))))

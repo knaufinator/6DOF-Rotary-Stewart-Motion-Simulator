@@ -515,6 +515,7 @@ class Runner:
         if self.sequence:
             step["sequence"] = self.sequence
         self.steps.append(step)
+        mark = len(self.link.log)
         try:
             step["start"] = self.link.ask(command, ("PRB:START",), 3.0)
             self.running = step
@@ -532,7 +533,7 @@ class Runner:
             if name != wanted:
                 raise ProbeError(f"result of another test: {line}")
             step["ok"] = step["result"].get("ok") == "1"
-            extra = [text for t, way, text in self.link.log if way == "rx" and t >= step["t"] and text.startswith(EXTRA)]
+            extra = [text for t, way, text in self.link.log[mark:] if way == "rx" and text.startswith(EXTRA)]
             if extra:
                 step["extra"] = extra     # build 16: the lines a test sends before its result
             why = refuse(name, step["result"])

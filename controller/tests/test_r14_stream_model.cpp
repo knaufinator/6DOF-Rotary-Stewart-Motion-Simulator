@@ -305,15 +305,23 @@ static void renderer_random(uint32_t seed,int hold,int setup,int blocks) {
 //   One lane, every case: each state a block can start from (the pin's direction, 0..hold+4
 //   words since the last fall and the long low) with every count -250..250.
 //   Six lanes: random counts as in renderer_random, both renderers fed the same blocks.
-static uint64_t renderer_same(int hold,int setup,uint32_t seed,int blocks) {
-    std::vector<uint16_t> x(kBlockWords),y(kBlockWords);
+// off: the block of render() begins that many words behind a 4-byte boundary (build 16
+// writes two words at once between the boundaries); a word before and one behind the block
+// must stay as they were.
+static uint64_t renderer_same(int hold,int setup,uint32_t seed,int blocks,int off=0) {
+    std::vector<uint32_t> room(kBlockWords/2+2);
+    require((reinterpret_cast<uintptr_t>(room.data())&3u)==0,"the block of the comparison is not on a 4-byte boundary");
+    uint16_t* const edge=reinterpret_cast<uint16_t*>(room.data())+off;       // edge[0], then the block, then edge[kBlockWords+1]
+    uint16_t* const x=edge+1;
+    std::vector<uint16_t> y(kBlockWords);
     uint16_t px[N],nx[N],py[N],ny[N];
     uint64_t compared=0,turns=0;
     const auto same=[&](Renderer<N>& a,Renderer<N>& b,const int32_t n[N]) {
-        std::fill(x.begin(),x.end(),uint16_t(0xA5A5));std::fill(y.begin(),y.end(),uint16_t(0x5A5A));     // every word is written
+        std::fill(edge,edge+kBlockWords+2,uint16_t(0xA5A5));std::fill(y.begin(),y.end(),uint16_t(0x5A5A));     // every word is written
         const uint16_t before=a.dir_word();
-        const uint16_t da=a.render(x.data(),n,px,nx),db=b.render_ref(y.data(),n,py,ny);
-        require(da==db && x==y,"render() differs from render_ref() in a word or in the DIR word");
+        const uint16_t da=a.render(x,n,px,nx),db=b.render_ref(y.data(),n,py,ny);
+        require(da==db && std::equal(y.begin(),y.end(),x),"render() differs from render_ref() in a word or in the DIR word");
+        require(edge[0]==0xA5A5 && edge[kBlockWords+1]==0xA5A5,"render() wrote outside its block");
         for(int i=0;i<N;++i)require(px[i]==py[i] && nx[i]==ny[i] && a.lane[i].sign==b.lane[i].sign && a.lane[i].since_fall==b.lane[i].since_fall,"render() differs from render_ref() in a count or in the state");
         if(da!=before)++turns;
         ++compared;
@@ -324,6 +332,10 @@ static uint64_t renderer_same(int hold,int setup,uint32_t seed,int blocks) {
         for(int i=0;i<N;++i){a.lane[i].sign=b.lane[i].sign=int8_t(sign);a.lane[i].since_fall=b.lane[i].since_fall=fall;}
         int32_t n[N]={};n[0]=c;n[N-1]=-c;
         same(a,b,n);
+        // Lanes that share their words (one group), beside one that does not.
+        Renderer<N> g=a,h=b;
+        for(int i=0;i<N;++i)n[i]=i==2?(c*7)/8:i==3?-c:c;
+        same(g,h,n);
     }
     Rng rng(seed);
     Renderer<N> a,b;a.hold=b.hold=hold;a.setup=b.setup=setup;
@@ -996,6 +1008,7 @@ int main(int argc,char** argv){try{
     {
         uint64_t same=renderer_same(kDirHoldWords,kDirSetupWords,21,60000);
         same+=renderer_same(8,26,22,20000)+renderer_same(100,60,23,20000)+renderer_same(0,2,24,20000)+renderer_same(600,500,25,5000);
+        same+=renderer_same(kDirHoldWords,kDirSetupWords,26,60000,1)+renderer_same(8,26,27,20000,1)+renderer_same(0,2,28,20000,1);     // the block one word off the boundary
         std::printf("r14 stream model: render() word for word as render_ref() in %llu blocks\n",(unsigned long long)same);
     }
     planner();chain_rules();

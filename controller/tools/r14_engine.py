@@ -7,7 +7,7 @@ Steps:
   "T:RUN 10 1"            a test: send COM:PRB ENG RUN 10 1, wait until it is done, print its result
   "F:RUN 60 1 0 5"        a test that must end in a fault with the counts exact (the control of a load
                           the stream cannot stand): passes on ok=0, fault not 0, exact=1
-  "D:PANIC 5 100 1 0"     downs: kind (PANIC HANG WDT RESET), n, first seed, counter set, where (as OPEN: 0..3);
+  "D:PANIC 5 100 1 0"     downs: kind (PANIC HANG WDT RESET), n, first seed, counter set, where (as OPEN: 0..3), [seed step, 1 if not given];
                           each one: ENTER, OPEN, the down, wait for the boot, COM:PRB ENG LAST?
 Exit code 1 if a result line has ok=0 or a step got no answer. Spare board or a dry bench only.
 """
@@ -83,9 +83,10 @@ def fault_test(b, args, limit):
     x = result(b, args, limit)
     return x is not None and field(x, "ok") == "0" and field(x, "fault") not in (None, "0") and field(x, "exact") == "1"
 
-def downs(b, kind, n, seed, cset, core):
-    good = 0
+def downs(b, kind, n, seed, cset, core, step=1):
+    good = 0; seed0 = seed
     for i in range(n):
+        seed = seed0 + i * step - i
         b.send("COM:PRB ENTER", 0.6)
         if not test(b, "OPEN %d %d" % (cset, core), 20): b.out("# open failed"); break
         b.send("COM:PRB ENG %s REBOOT %d" % (kind, seed + i), 1.0, "ENG:DOWN")
@@ -117,7 +118,7 @@ def main():
             else:
                 ok = test(b, st[2:], a.limit or secs + 60); bad += not ok; b.out("# TEST %s ok=%d" % (st[2:], ok))
         elif st.startswith("D:"):
-            w = st[2:].split(); bad += not downs(b, w[0], int(w[1]), int(w[2]), int(w[3]), int(w[4]) if len(w) > 4 else 0)
+            w = st[2:].split(); bad += not downs(b, w[0], int(w[1]), int(w[2]), int(w[3]), int(w[4]) if len(w) > 4 else 0, int(w[5]) if len(w) > 5 else 1)
         else: b.send(st)
     b.out("# END bad=%d" % bad)
     return 1 if bad else 0

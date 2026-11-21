@@ -41,6 +41,7 @@
 #include "esp_cpu.h"
 #include "esp_task_wdt.h"
 #include "esp_ipc.h"
+#include "esp_heap_caps.h"
 #include "nvs.h"
 #include "soc/soc.h"
 #include "soc/interrupt_core1_reg.h"
@@ -792,13 +793,18 @@ void test_close() {
 // the counters must read L.
 void test_run(const Command& c) {
     const Sum s0=sum();
-    if(!test_begin(c.a[1],int(c.a[2]))){finish("ENG:RUN ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
-    of=c.a[0];
     // The load beside the stream (build 20). The settings write is made by this task (core 1,
-    // low priority) through the same calls every writer of the firmware uses.
+    // low priority) through the same calls every writer of the firmware uses. The store of
+    // the test is opened before the test begins and past the gate: the first open of a name
+    // writes it (and is refused with a stream live like any write), and that write is the
+    // test's own setup, not the load. flash_ops counts from test_begin.
     const uint32_t load=c.a[3];
     nvs_handle_t store=0;
+    if(load&kLoadNvs)gate.bypass.store(true);
     const bool nvs=(load&kLoadNvs) && nvs_open("r14eng",NVS_READWRITE,&store)==ESP_OK;
+    gate.bypass.store(false);
+    if(!test_begin(c.a[1],int(c.a[2]))){if(nvs)nvs_close(store);finish("ENG:RUN ok=0 refused=1 fault=%d dead=%d",sum().fault,e.dead?1:0);return;}
+    of=c.a[0];
     uint32_t asked=0,written=0,refused=0,nvs_max=0,nvs_long=0,lines=0;
     if(load&kLoadBypass)gate.bypass.store(true);
     const int64_t t0=now_us(),end=t0+int64_t(c.a[0])*1000000;
@@ -870,14 +876,16 @@ void test_stops(const Command& c) {
     portENTER_CRITICAL(&lock);core.halt();portEXIT_CRITICAL(&lock);
     uint32_t n=0,hard=0,ordered=0,between=0,bad=0,over=0,drop_bad=0,plan_bad=0,not_quiet=0,refused=0,after_max=0,doubt_max=0,cleared_max=0,live_n=0;
     uint32_t no_shot=0,last_hard=0,last_ordered=0,watch_bad=0;int from_core=-1;
+    int shot_step=0,shot_err=0;       // where the other context failed: 1 no task, 2 no timer, 3 not started, 4 never came
     if(from) {
         shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.timer=nullptr;
-        if(xTaskCreatePinnedToCore(shot_loop,"r14engstop",4096,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;++no_shot;}
+        if(xTaskCreatePinnedToCore(shot_loop,"r14engstop",4096,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;++no_shot;shot_step=1;}
         if(!no_shot) {
             esp_timer_create_args_t args={};args.name="r14engstop";
             if(from==kFromIsr){args.callback=shot_isr;args.dispatch_method=ESP_TIMER_ISR;}
             else {args.callback=shot_kick;args.dispatch_method=ESP_TIMER_TASK;}
-            if(esp_timer_create(&args,&shot.timer)!=ESP_OK){shot.timer=nullptr;++no_shot;}
+            shot_err=int(esp_timer_create(&args,&shot.timer));
+            if(shot_err!=ESP_OK){shot.timer=nullptr;++no_shot;shot_step=2;}
         }
     }
     of=c.a[0];
@@ -893,10 +901,11 @@ void test_stops(const Command& c) {
         if(from) {
             shot.hard=is_hard;shot.delay=rng.next()%500u;
             shot.state.store(from==kFromCore1?1:0);
-            if(esp_timer_start_once(shot.timer,60+rng.next()%500u)!=ESP_OK){++no_shot;break;}
+            shot_err=int(esp_timer_start_once(shot.timer,60+rng.next()%500u));
+            if(shot_err!=ESP_OK){++no_shot;shot_step=3;break;}
             int ticks=0;
             while(shot.state.load()!=3 && ticks<500){vTaskDelay(1);++ticks;}
-            if(shot.state.load()!=3){++no_shot;break;}      // the stop never came: nothing more is asked of it
+            if(shot.state.load()!=3){++no_shot;shot_step=4;break;}      // the stop never came: nothing more is asked of it
             in_render=shot.in_render;live=shot.live;dropped=shot.dropped;cleared=shot.cleared;from_core=shot.from;
             for(int k=0;k<kCounters;++k)at[k]=shot.at[k];
             for(int a=0;a<kAxes;++a)doubt[a]=shot.doubt[a];
@@ -950,8 +959,9 @@ void test_stops(const Command& c) {
     const bool ok=n==c.a[0] && !bad && !over && !drop_bad && !not_quiet && !refused && !s.fault && !s.dead && !s.first_bad && exact(s) && !(s.dma&kUdf) && !(s.dma&kDscr) &&
         us_of(s.fill_max)<=uint32_t(r14stream::kStopFillUs) && stops_from_ok(from,no_shot,between) && !watch_bad;
     more("STOPS",s);
-    say("ENG:SHOT test=STOPS from=%lu from_core=%d no_shot=%lu between=%lu last_us_hard_max=%lu last_us_ordered_max=%lu watch_bad=%lu measured=%d",
-        (unsigned long)from,from_core,(unsigned long)no_shot,(unsigned long)between,(unsigned long)last_hard,(unsigned long)last_ordered,(unsigned long)watch_bad,from?1:0);
+    say("ENG:SHOT test=STOPS from=%lu from_core=%d no_shot=%lu between=%lu last_us_hard_max=%lu last_us_ordered_max=%lu watch_bad=%lu measured=%d step=%d err=0x%x heap=%lu,%lu",
+        (unsigned long)from,from_core,(unsigned long)no_shot,(unsigned long)between,(unsigned long)last_hard,(unsigned long)last_ordered,(unsigned long)watch_bad,from?1:0,shot_step,unsigned(shot_err),
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),(unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     char l[160],k[80];
     list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
     finish("ENG:STOPS ok=%d set=%d core=%d n=%lu hard=%lu ordered=%lu live=%lu between=%lu drop_bad=%lu bad=%lu plan_bad=%lu over=%lu after_pulses_max=%lu doubt_max=%lu cleared_max=%lu fill_us_max=%lu first_bad=%lu"
@@ -1127,6 +1137,19 @@ R14_NVS_GATE(nvs_erase_key,(nvs_handle_t h,const char* k),(h,k))
 R14_NVS_GATE(nvs_erase_all,(nvs_handle_t h),(h))
 R14_NVS_GATE(nvs_commit,(nvs_handle_t h),(h))
 #undef R14_NVS_GATE
+// The open of a store for writing writes the name the first time it is used. With a stream
+// live that open is refused; a name that is there already opens as ever (no write is made,
+// and the writes through the handle meet the gate above).
+extern "C" esp_err_t __real_nvs_open(const char* name,nvs_open_mode_t mode,nvs_handle_t* out);
+extern "C" esp_err_t __wrap_nvs_open(const char* name,nvs_open_mode_t mode,nvs_handle_t* out) {
+    if(mode==NVS_READONLY || !gate.holds.load() || gate.bypass.load())return __real_nvs_open(name,mode,out);
+    nvs_handle_t there=0;
+    const esp_err_t r=__real_nvs_open(name,NVS_READONLY,&there);
+    if(r==ESP_ERR_NVS_NOT_FOUND){gate.refused.fetch_add(1);return ESP_ERR_INVALID_STATE;}
+    if(r!=ESP_OK)return r;
+    nvs_close(there);
+    return __real_nvs_open(name,mode,out);
+}
 bool r14_stream_engine_dry(){return dry_latch.load();}
 void r14_stream_engine_abort(){stop.store(true);}
 

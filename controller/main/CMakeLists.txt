@@ -115,7 +115,7 @@ if(R14_AXIS0_COMMISSION)
     # Settings writes are refused while a stream has the LCD (design 4.7, R14StreamEngine.cpp):
     # every writing call of the store, of any caller in the image.
     foreach(r14_nvs_call nvs_set_i8 nvs_set_u8 nvs_set_i16 nvs_set_u16 nvs_set_i32 nvs_set_u32 nvs_set_i64 nvs_set_u64
-            nvs_set_str nvs_set_blob nvs_erase_key nvs_erase_all nvs_commit)
+            nvs_set_str nvs_set_blob nvs_erase_key nvs_erase_all nvs_commit nvs_open)
         target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${r14_nvs_call}")
     endforeach()
 endif()

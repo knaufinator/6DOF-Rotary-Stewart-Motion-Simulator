@@ -436,7 +436,7 @@ void render_loop(void*) {
 // that rendered nothing (R14StreamModel.h, enter). Renderer on core 1: the service wakes it
 // and enters a staged chain kEditLeadUs or more after its first block was complete.
 void service_engine(int64_t t1,int64_t t2) {
-    r14stream::Patch q;r14stream::Ops ops;
+    r14stream::Patch q;r14stream::Ops ops{};
     if(s.gen==G_DENSE || s.gen==G_ONE) {
         // One direction only: the pad counter against the signed bracket of the chain.
         int64_t lo[kLanes],hi[kLanes],unused[kLanes];

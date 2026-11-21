@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Host side of one unattended bench session of the stream of motor 0 (rev 11 build 23):
+tools/r14_stream_m0_bench.py. No port, no camera, no process is touched: the session runs against a board
+that answers as the firmware does where it matters here (main/R14Commission.cpp, include/R14CommissionModel.h):
+COM:REF is refused without a good field, R14:FIELD=0 drops the reference (REFERENCE_LOST_POWER), and a run
+needs the reference. What is held: the ORDER of the commands (the blocker of the build 22 safety gate), that
+there is exactly one reference and only after the camera has confirmed home with the field good, that the
+field goes off last and only after the rest and a status read, and that anything unexpected stops the
+session without a retry."""
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import r14_stream_m0_bench as bench  # noqa: E402
+
+LADDER = """# the first rungs
+s100k --rate 100000 --n 400 --centred 1 --cycles 10
+s500k --rate 500000 --n 2000 --cycles 25 --pads-set 1
+"""
+
+
+class World:
+    """The bench as the session sees it: the board, the camera, the PC, the clock."""
+    def __init__(self):
+        self.events = []            # everything in the order it happened
+        self.field = False; self.field_comes_up = True
+        self.ref = 0; self.token = 0; self.mask = 0; self.state = 0; self.reason = "BOOT"
+        self.pos = 0; self.pad = 0; self.alarms = "0x00"; self.torque = 0; self.estop = 0
+        self.build = 23; self.commit = "abc1234"; self.mode = ("1", "20"); self.exact = 1
+        self.cam = [0.02]           # the readings of the camera, the last one repeats
+        self.busy = [None]          # the answers of the PC check, the last one repeats
+        self.steps = {}             # label -> function(world) run in place of the real step; default: a pass
+        self.clock = 1000000.0; self.uptime = 3000.0; self.open_count = 0; self.is_open = False
+
+    # the board
+    def drive(self):
+        good = 1 if (self.field and self.field_comes_up) else 0
+        return ("R14:iox=1 adc=1 fresh=1 hall_nc=0x00 alarms=%s field_good_local=%d field_fault=0 pulse_enable=0 torque_q_all=%d vcc5_mv=5009 motion_qualified=0"
+                % (self.alarms, good, self.torque))
+
+    def status(self):
+        return ("COM:state=%d ready=1 ref=%d token=%d arm_id=0 pos=%d target=%d pad=%d mask=%d goal=0 span=0 perr=0 raw_estop=%d reason=%s sample_us=1 time_us=%d "
+                "eng=0 g=0 b=0 parked=1 gaps=0 jumps=0 rejoins=0 away=0 exact=%d"
+                % (self.state, self.ref, self.token, self.pos, self.pos, self.pad, self.mask, self.estop, self.reason, int(self.uptime * 1e6), self.exact))
+
+    def command(self, cmd):
+        self.events.append(cmd)
+        if cmd == "COM:BUILD?": return "BUILD:rev=11 build=%d commit=%s" % (self.build, self.commit)
+        if cmd == "COM:ENGMODE?": return "ENGMODE:mode=%s entry=%s" % self.mode
+        if cmd == "R14:STATUS": return self.drive()
+        if cmd == "COM:STATUS": return self.status()
+        if cmd == "R14:FIELD=1": self.field = True; return None
+        if cmd == "R14:FIELD=0":
+            self.field = False
+            if self.ref: self.ref = 0; self.reason = "REFERENCE_LOST_POWER"   # the model at OFF without power
+            return None
+        if cmd == "COM:STOP": self.state = 0 if self.state == 0 else 6; return None
+        if cmd.startswith("COM:REF "):
+            _, token, mask = cmd.split()
+            if not (self.field and self.field_comes_up) or self.state not in (0, 6) or self.alarms != "0x00":
+                return "COM:REJECT cmd=REF"
+            self.ref = 1; self.token = int(token); self.mask = int(mask); self.pos = 0; self.pad = 0; self.state = 0; self.reason = "REFERENCED"
+            return "COM:ACCEPT cmd=REF token=%s" % token
+        raise AssertionError("the session sent a command it has no business with: " + cmd)
+
+    def step(self, port, out, label, argv):
+        assert not self.is_open, "a step ran while the session still held the port"
+        self.events.append("STEP " + label)
+        fn = self.steps.get(label)
+        if fn: return fn(self)
+        if not (self.field and self.ref and self.state == 0): return 1, {"ok": False, "why": ["not disarmed at the untouched reference"]}, "FAIL " + label
+        self.torque = 1; self.reason = "STREAM_DONE_DISARMED_REFERENCE_KEPT"
+        return 0, {"ok": True, "why": [], "summary": {"diff": 0}}, "PASS " + label
+
+
+class FakeBoard:
+    def __init__(self, w):
+        self.w = w; w.open_count += 1; w.is_open = True
+        w.events.append("OPEN")
+    def pump(self, t, want=None): return []
+    def post(self, cmd, quiet=False): self.w.command(cmd)
+    def ask(self, cmd, prefix, t=1.0):
+        line = self.w.command(cmd)
+        if line is None or not line.startswith(prefix): raise RuntimeError("no answer to " + cmd)
+        return line
+    def close(self):
+        self.w.is_open = False; self.w.events.append("CLOSE")
+
+
+class Deps:
+    def __init__(self, w): self.w = w
+    def open(self, port, log): return FakeBoard(self.w)
+    def camera(self):
+        v = self.w.cam.pop(0) if len(self.w.cam) > 1 else self.w.cam[0]
+        self.w.events.append("CAMERA")
+        if isinstance(v, Exception): raise v
+        return {"deg": v, "noise_deg": 0.01, "seen": 1.0 if v is not None else 0.0}
+    def busy(self):
+        self.w.events.append("PCCHECK")
+        return self.w.busy.pop(0) if len(self.w.busy) > 1 else self.w.busy[0]
+    def step(self, port, out, label, argv): return self.w.step(port, out, label, argv)
+    def sleep(self, s):
+        self.w.events.append("SLEEP %.2f" % s); self.w.clock += s; self.w.uptime += s
+    def utc(self): return self.w.clock
+
+
+def engine0(w, **k):
+    r = {"status": "PASS_MOTION_COMPLETE", "axis_mask": 1, "motion_started": True, "pad_residual_counts": 0, "abort_reason": None,
+         "pads": {"pin": [0, 0, 0, 0, None, None], "diff": [0, 0, 0, 0, None, None], "build": [11, 23], "record": None, "mismatch_axes": [], "unread": []},
+         "pad_error_peak": {"bad": "0"}, "camera_after": {"relative_deg": 0.03}, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w.clock - 120))}
+    r.update(k)
+    return r
+
+
+class Session(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.dir = Path(self.tmp.name)
+        self.w = World()
+        (self.dir / "steps.txt").write_text(LADDER, encoding="utf-8")
+        self.e0(engine0(self.w))
+
+    def tearDown(self): self.tmp.cleanup()
+
+    def e0(self, result): (self.dir / "e0.json").write_text(json.dumps(result), encoding="utf-8")
+
+    def go(self, **k):
+        a = SimpleNamespace(out=str(self.dir / "out"), port="COM10", steps=str(self.dir / "steps.txt"), engine0_result=str(self.dir / "e0.json"),
+                            settle=2.0, quiet_wait=10.0, band=0.15, owner_accepts_six_torque_latch=True, view="v", camera_index=1)
+        for key, v in k.items(): setattr(a, key, v)
+        code = bench.session(a, Deps(self.w))
+        self.rec = json.loads((self.dir / "out" / "session.json").read_text(encoding="utf-8"))
+        return code
+
+    def at(self, name, nth=0):
+        hits = [i for i, e in enumerate(self.w.events) if e == name or e.startswith(name + " ")]
+        self.assertGreater(len(hits), nth, "%s is not in %s" % (name, self.w.events))
+        return hits[nth]
+
+    def count(self, name): return len([e for e in self.w.events if e == name or e.startswith(name + " ")])
+
+    def sent_nothing_that_moves(self):
+        for e in self.w.events:
+            self.assertFalse(e.startswith(("COM:REF", "R14:FIELD", "STEP", "COM:STOP")), "%s was sent: %s" % (e, self.w.events))
+
+    def assert_field_off_last_after_rest_and_read(self):
+        ev = self.w.events
+        off = self.at("R14:FIELD=0")
+        self.assertEqual(self.count("R14:FIELD=0"), 1)
+        before = ev[:off]
+        moves = [i for i, e in enumerate(ev) if e.startswith(("STEP", "COM:REF", "COM:STOP", "R14:FIELD=1"))]
+        self.assertLess(max(moves), off, "something was sent after the field went off: %s" % ev)
+        rest = max(i for i, e in enumerate(before) if e.startswith("SLEEP") and float(e.split()[1]) >= 1.0)
+        self.assertGreater(rest, max(moves), "the rest of at least 1 s is not after the last run: %s" % ev)
+        self.assertIn("R14:STATUS", before[rest:], "no R14:STATUS between the rest and the field off: %s" % ev)
+        self.assertIn("COM:STATUS", before[rest:])
+        self.assertFalse(self.w.field)
+        self.assertIn("before_field_off", self.rec); self.assertIn("after_field_off", self.rec)
+
+    # the order of a good session
+    def test_good_session_keeps_the_order(self):
+        self.assertEqual(self.go(), 0)
+        ev = self.w.events
+        cam, on, ref, s1, s2, off = self.at("CAMERA"), self.at("R14:FIELD=1"), self.at("COM:REF"), self.at("STEP s100k"), self.at("STEP s500k"), self.at("R14:FIELD=0")
+        self.assertTrue(cam < on < ref < s1 < s2 < off, ev)
+        self.assertIn("R14:STATUS", ev[on:ref], "the field was not seen good before the reference")
+        self.assertEqual(self.count("COM:REF"), 1)
+        self.assertEqual(self.count("R14:FIELD=1"), 1)
+        self.assertEqual(self.count("COM:STOP"), 0)
+        self.assertNotIn("R14:FIELD=0", ev[:s2 + 1], "the field went off before the last run")
+        self.assert_field_off_last_after_rest_and_read()
+        self.assertFalse((self.dir / "out" / "STOPPED.txt").exists())
+        # What the old plan lost is seen and written: the reference is gone only AFTER the field went off.
+        self.assertEqual(self.rec["before_field_off"]["status"]["ref"], "1")
+        self.assertEqual(self.rec["after_field_off"]["status"]["reason"], "REFERENCE_LOST_POWER")
+        self.assertEqual([s["label"] for s in self.rec["steps"]], ["s100k", "s500k"])
+        # the camera before the reference, after every run and at the end; board and drives after every run
+        self.assertEqual(self.count("CAMERA"), 4)
+        self.assertIn("CAMERA", ev[s1:s2]); self.assertIn("R14:STATUS", ev[s1:s2]); self.assertIn("COM:STATUS", ev[s1:s2])
+        # the port is free while a step runs (World.step asserts it) and the PC is checked before every step
+        self.assertIn("PCCHECK", ev[ref:s1]); self.assertIn("PCCHECK", ev[s1:s2])
+
+    def test_old_plan_defect_is_what_the_board_does(self):
+        # The plan of build 22: reference, field off, then the run. On this board, as on the firmware, the
+        # reference is gone at the field off, so the run has nothing to stand on.
+        w = self.w
+        w.command("R14:FIELD=1"); self.assertIn("ACCEPT", w.command("COM:REF 5 1")); w.command("R14:FIELD=0")
+        self.assertIn("ref=0", w.status()); self.assertIn("REFERENCE_LOST_POWER", w.status())
+        self.assertEqual(w.step("COM10", ".", "x", [])[0], 1)
+
+    # what stops before anything is switched
+    def test_refusals_send_nothing(self):
+        def world(**k):
+            def case():
+                for key, v in k.items(): setattr(self.w, key, v)
+                return self.go()
+            return case
+        def e0(**k):
+            def case():
+                self.e0(engine0(self.w, **k)); return self.go()
+            return case
+        def no_e0():
+            (self.dir / "e0.json").unlink(); return self.go()
+        def steps_limit():
+            (self.dir / "steps.txt").write_text("a --rate 100000 --n 400 --cycles 1 --limit 20000\n", encoding="utf-8"); return self.go()
+        def old():
+            self.e0(engine0(self.w, utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.w.clock - 1900)))); return self.go()
+        cases = {
+            "owner": lambda: self.go(owner_accepts_six_torque_latch=False),
+            "settle": lambda: self.go(settle=0.5),
+            "band": lambda: self.go(band=0.3),
+            "busy": world(busy=["ninja"]),
+            "build": world(build=22),
+            "dirty": world(commit="ab7c07d-dirty"),
+            "engmode": world(mode=("0", "0")),
+            "fault": world(state=6),
+            "held": world(state=9),
+            "away": world(pos=12),
+            "pad": world(pad=1),
+            "doubt": world(exact=0),
+            "unverified": world(reason="RETURNED_UNVERIFIED_HOME"),
+            "alarm": world(alarms="0x01"),
+            "estop": world(estop=1),
+            "camera_off": world(cam=[0.16]),
+            "camera_blind": world(cam=[None]),
+            "no_engine0": no_e0,
+            "engine0_failed": e0(status="ABORTED"),
+            "engine0_residual": e0(pad_residual_counts=1),
+            "engine0_count": e0(pads={"pin": [5, 0, 0, 0, None, None], "diff": [1, 0, 0, 0, None, None], "build": [11, 23]}),
+            "engine0_other_axis": e0(pads={"pin": [0, 0, 3, 0, None, None], "diff": [0, 0, 0, 0, None, None], "build": [11, 23]}),
+            "engine0_mismatch_record": e0(pads={"pin": [0, 0, 0, 0, None, None], "diff": [0, 0, 0, 0, None, None], "build": [11, 23], "mismatch_axes": [0]}),
+            "engine0_build_13": e0(pads={"pin": [0, 0, 0, 0, None, None], "diff": [0, 0, 0, 0, None, None], "build": [11, 13]}),
+            "engine0_no_pin_counters": e0(pads=None),
+            "engine0_stop_record": e0(pad_error_peak={"bad": "1"}),
+            "engine0_no_motion": e0(motion_started=False),
+            "engine0_six": e0(axis_mask=63),
+            "engine0_home": e0(camera_after={"relative_deg": 0.21}),
+            "engine0_old": old,
+            "engine0_before_reset": world(uptime=60.0),
+            "steps_limit": steps_limit,
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.tearDown(); self.setUp()
+                self.assertEqual(case(), 2, name)
+                self.sent_nothing_that_moves()
+                self.assertIn("refused", self.rec)
+                self.assertFalse((self.dir / "out" / "STOPPED.txt").exists())
+
+    def test_a_reference_is_never_declared_at_a_fault(self):
+        # The firmware takes COM:REF in a fault (reference() asks only for not active): the session must not.
+        self.w.state = 6; self.w.reason = "STOP_OR_EXTERNAL_FAULT"
+        self.assertEqual(self.go(), 2)
+        self.assertEqual(self.count("COM:REF"), 0); self.assertEqual(self.count("R14:FIELD=1"), 0)
+
+    # what stops after the field is on
+    def test_field_does_not_come_up(self):
+        self.w.field_comes_up = False
+        self.assertEqual(self.go(), 2)
+        self.assertEqual(self.count("COM:REF"), 0); self.assertEqual(self.count("STEP"), 0)
+        self.assert_field_off_last_after_rest_and_read()
+        self.assertTrue((self.dir / "out" / "STOPPED.txt").exists())
+
+    def stopped(self, code=1):
+        self.assertEqual(code, 1)
+        self.assertEqual(self.count("COM:REF"), 1, "a stop was answered with a new reference")
+        self.assertEqual(self.count("R14:FIELD=1"), 1)
+        self.assertGreaterEqual(self.count("COM:STOP"), 1)
+        self.assertLess(self.at("COM:STOP"), self.at("R14:FIELD=0"))
+        self.assert_field_off_last_after_rest_and_read()
+        self.assertTrue((self.dir / "out" / "STOPPED.txt").exists())
+        self.assertIn("stopped", self.rec)
+
+    def test_failed_step_stops_and_nothing_follows(self):
+        self.w.steps["s100k"] = lambda w: (1, {"ok": False, "why": ["DISAGREEMENT between booked count and pin pulse counter: booked 0 pin -1"]}, "FAIL s100k")
+        self.stopped(self.go())
+        self.assertEqual(self.count("STEP"), 1)
+        self.assertIn("DISAGREEMENT", self.rec["stopped"])
+
+    def test_refused_step_stops(self):
+        self.w.steps["s100k"] = lambda w: (2, {"ok": False, "why": ["refused: RATE"]}, "FAIL s100k")
+        self.stopped(self.go()); self.assertEqual(self.count("STEP"), 1)
+
+    def test_step_that_leaves_a_fault_stops(self):
+        def hard(w): w.state = 6; w.ref = 0; w.reason = "STOP_OR_EXTERNAL_FAULT"; return 0, {"ok": True}, "PASS"
+        self.w.steps["s100k"] = hard
+        self.stopped(self.go()); self.assertEqual(self.count("STEP"), 1)
+
+    def odd_step(self, change):
+        def odd(w):
+            w.torque = 1
+            for k, v in change.items(): setattr(w, k, v)
+            return 0, {"ok": True}, "PASS"
+        return odd
+
+    def test_step_that_loses_the_reference_or_home_stops(self):
+        for change in ({"ref": 0}, {"pos": 2}, {"pad": -1}, {"exact": 0}, {"token": 7}):
+            with self.subTest(change):
+                self.tearDown(); self.setUp()
+                self.w.steps["s100k"] = self.odd_step(change)
+                self.stopped(self.go()); self.assertEqual(self.count("STEP"), 1)
+
+    def test_drive_alarm_or_lost_torque_after_a_step_stops(self):
+        for change in ({"alarms": "0x01"}, {"torque": 0}, {"field_comes_up": False}):
+            with self.subTest(change):
+                self.tearDown(); self.setUp()
+                self.w.steps["s100k"] = self.odd_step(change)
+                self.stopped(self.go()); self.assertEqual(self.count("STEP"), 1)
+
+    def test_camera_out_of_band_after_a_step_stops(self):
+        self.w.cam = [0.02, 0.19, 0.19]
+        self.stopped(self.go()); self.assertEqual(self.count("STEP"), 1)
+        self.assertIn("from home", self.rec["stopped"])
+
+    def test_camera_that_fails_after_a_step_stops(self):
+        self.w.cam = [0.02, RuntimeError("camera gone"), 0.0]
+        self.stopped(self.go()); self.assertEqual(self.count("STEP"), 1)
+
+    def test_stopped_session_is_not_run_again(self):
+        self.w.steps["s100k"] = lambda w: (1, {"ok": False, "why": ["x"]}, "FAIL")
+        self.assertEqual(self.go(), 1)
+        self.w.steps.clear(); self.w.events.clear(); self.w.state = 0
+        self.assertEqual(self.go(), 2)
+        self.assertEqual(self.w.events, [], "a stopped session touched the board again")
+
+    def test_busy_pc_ends_in_order_without_a_fault(self):
+        self.w.busy = [None, None, "ninja"]
+        self.assertEqual(self.go(quiet_wait=10.0), 3)
+        self.assertEqual(self.count("STEP"), 1)
+        self.assertEqual(self.rec["not_run"], ["s500k"])
+        self.assertEqual(self.count("COM:STOP"), 0)
+        self.assert_field_off_last_after_rest_and_read()
+        self.assertFalse((self.dir / "out" / "STOPPED.txt").exists())
+
+    def test_busy_pc_that_clears_goes_on(self):
+        self.w.busy = [None, None, "ctest", None]
+        self.assertEqual(self.go(), 0); self.assertEqual(self.count("STEP"), 2)
+
+
+class Steps(unittest.TestCase):
+    def ok(self, line): return bench.parse_steps("a " + line)
+
+    def bad(self, line):
+        with self.assertRaises(bench.Refused): bench.parse_steps("a " + line)
+
+    def test_the_ladder_of_the_plan_is_inside_the_bounds(self):
+        text = (ROOT / "tools" / "r14_stream_m0_ladder.steps").read_text(encoding="utf-8")
+        steps = bench.parse_steps(text)
+        self.assertEqual(steps[0][1], ["--rate", "100000", "--n", "400", "--centred", "1", "--cycles", "10", "--pads-set", "1"])
+        rates = [int(v[v.index("--rate") + 1]) for _, v in steps]
+        self.assertEqual(sorted(set(rates)), [100000, 200000, 250000, 300000, 400000, 500000])
+        self.assertEqual(rates, sorted(rates), "the ladder goes up only")
+        for _, v in steps:
+            self.assertNotIn("--limit", v); self.assertNotIn("--stop", v); self.assertNotIn("--dry", v)
+
+    def test_bounds_of_an_unattended_run(self):
+        self.ok("--rate 250000 --n 13888 --cycles 1")
+        self.bad("--rate 250000 --n 13890 --cycles 1")
+        self.ok("--rate 252000 --n 2000 --cycles 1"); self.bad("--rate 252000 --n 2002 --cycles 1")
+        self.ok("--rate 500000 --n 4000 --centred 1 --cycles 1"); self.bad("--rate 500000 --n 4002 --centred 1 --cycles 1")
+        self.ok("--rate 500000 --n 2000 --cycles 2000"); self.bad("--rate 500000 --n 2000 --cycles 2400")
+        self.bad("--rate 500000 --n 2000 --seconds 60")
+        self.bad("--rate 502000 --n 2000 --cycles 1"); self.bad("--rate 100000 --n 100 --cycles 1")
+        self.bad("--rate 100000 --n 400")
+
+    def test_what_a_session_never_takes(self):
+        base = "--rate 100000 --n 400 --cycles 1 "
+        for extra in ("--limit 20000", "--dry", "--stop estop", "--stop estop --home-lost-accepted", "--stop silent", "--home-lost-accepted",
+                      "--token 5", "--engmode 0", "--expect refused", "--port COM3", "--out x", "--label y"):
+            self.bad(base + extra)
+        self.ok(base + "--stop stream --stop-after 0.2")
+        with self.assertRaises(bench.Refused): bench.parse_steps("")
+        with self.assertRaises(bench.Refused): bench.parse_steps("a --rate 100000 --n 400 --cycles 1\na --rate 100000 --n 400 --cycles 1")
+
+    def test_bounds_are_never_wider_than_the_firmware(self):
+        import r14_stream_m0 as m0
+        self.assertLessEqual(bench.UNATTENDED["n_max"], m0.LIMIT_DEFAULT)
+        self.assertEqual(bench.UNATTENDED, {"n_max": 13888, "fast_rate": 250000, "fast_n": 2000, "fast_n_centred": 4000, "seconds_max": 20.0})
+        self.assertLessEqual(bench.BAND_DEG, 0.2); self.assertGreaterEqual(bench.SETTLE_MIN_S, 1.0)
+        self.assertEqual(bench.MIN_BUILD, (11, 23))
+        self.assertEqual(bench.BENCH_SERIAL, "10:BD:A3:53:8C:0C")
+
+    def test_engine0_move_is_the_small_motor_0_move(self):
+        a = bench.ENGINE0_ARGS
+        self.assertEqual(a[a.index("--axis-mask") + 1], "1")
+        self.assertEqual(a[a.index("--amp-deg") + 1], "5")
+        self.assertIn("--manual-reference", a)
+
+
+if __name__ == "__main__":
+    unittest.main()

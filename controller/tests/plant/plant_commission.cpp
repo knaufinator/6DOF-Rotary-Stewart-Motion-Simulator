@@ -1054,7 +1054,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==22,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==23,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
     require(l.size()==9,"link query");
@@ -1629,6 +1629,77 @@ void stream_m0_cut(int tail,int wait_ms) {
     require(num(q["result"],"booked")==booked && num(q["result"],"diff")==0 && num(q["result"],"dead")==1,what+": result");
     std::printf("stream_m0_cut: %s: booked=pin=%ld, %llu pulses behind the closed gate, motor off the count by %ld, state=%ld ref=%ld %s\n",
         what.c_str(),booked,(unsigned long long)m0f.cut,off,num(s,"state"),num(s,"ref"),s.at("reason").c_str());
+}
+// Build 23, the blocker of the build 22 safety gate: the field rail and the reference of a bench
+// session. R14:FIELD=0 (StepDirRuntime.cpp) is the abort and the rail off; here both are done by hand.
+// Held: without the field no reference, no arming, no stream; the field off drops a standing
+// reference (REFERENCE_LOST_POWER), so a plan that references and then switches the field off has
+// nothing to run on; with the field kept on ONE reference carries run after run; a second of rest
+// and a status read, then the field off, ends a session at home with no edge; and a rail lost in
+// the middle of a stream is a fault with the reference dropped.
+void stream_m0_field() {
+    stream_up();
+    const std::string ref="COM:REF "+std::to_string(kToken)+" 1";
+    // The plan of build 22: reference (field on), then the field off, then the run.
+    run_ms(1000);
+    r14_commission_abort();require(board.pin47==1 && !board.pulse,"the field off after the reference: the gate is not closed");board.field=false;
+    run_ms(50);
+    Fields s=status();
+    require(num(s,"state")==Model::OFF && num(s,"ref")==0 && s.at("reason")=="REFERENCE_LOST_POWER","the field off after the reference: state "+s.at("state")+" ref "+s.at("ref")+" "+s.at("reason"));
+    uint64_t edges=edges0();
+    require(!request("COM:ARM "+std::to_string(kToken),2),"armed without the field");
+    require(rejected("COM:STREAM "+ids()+" 100000 400 10 1",20),"a stream without the field and the reference");
+    require(!request(ref,1),"a reference declared without the field");
+    run_ms(300);
+    s=status();
+    require(num(s,"state")==Model::OFF && num(s,"ref")==0 && edges0()==edges && other_edges()==0 && m0f.starts==0,"something happened without the field");
+    // The sequence of the bench tool: field on and good, ONE reference, the runs, the field kept on.
+    board.field=true;
+    run_ms(200);
+    require(request(ref,1),"reference with the field good: "+reason());
+    s=status();
+    require(num(s,"ref")==1 && num(s,"mask")==1 && num(s,"pos")==0 && num(s,"pad")==0,"the reference of the session");
+    arm();
+    stream_start("100000 400 10 1");                                    // the first step of the ladder: centred, 10 cycles
+    stream_wait(Model::OFF,3000);
+    auto q=stream_query();
+    require(num(q["result"],"pulses")==8000 && num(q["result"],"done")==1 && num(q["result"],"peak_hi")==200 && num(q["result"],"peak_lo")==-200,"result of the first step");
+    stream_home_kept("PATTERN_DONE");
+    run_ms(3000);                                                       // the camera and the status reads between two runs
+    s=status();
+    require(num(s,"state")==Model::OFF && num(s,"ref")==1 && num(s,"pos")==0 && num(s,"pad")==0,"the reference did not stand between two runs: "+s.at("reason"));
+    require(rejected("COM:STREAM "+ids()+" 500000 2000 25",20),"a stream while disarmed");
+    arm();
+    stream_start("500000 2000 25");                                     // 500 000 pulses/s on the same reference
+    stream_wait(Model::OFF,3000);
+    q=stream_query();
+    require(num(q["result"],"pulses")==100000 && num(q["result"],"done")==1 && num(q["result"],"peak_hi")==2000,"result of the 500k step");
+    stream_home_kept("PATTERN_DONE");
+    require(m0f.starts==2 && m0f.stops==0,"engine calls of the session");
+    // The end of a session: a second of rest, the status read, then the field off.
+    run_ms(1000);
+    s=status();
+    require(num(s,"state")==Model::OFF && num(s,"ref")==1 && num(s,"pos")==0 && num(s,"pad")==0 && num(s,"exact")==1,"before the field off");
+    edges=edges0();
+    r14_commission_abort();require(board.pin47==1 && !board.pulse,"the field off at the end: the gate is not closed");board.field=false;
+    run_ms(500);
+    s=status();
+    require(num(s,"state")==Model::OFF && num(s,"ref")==0 && s.at("reason")=="REFERENCE_LOST_POWER" && num(s,"pos")==0 && num(s,"pad")==0,"the field off at the end: state "+s.at("state")+" "+s.at("reason"));
+    require(edges0()==edges && other_edges()==0 && plant::axes[0].physical==0 && plant::axes[0].pin_steps==0 && board.pin47==1 && !board.pulse,"the field off at the end moved something");
+    std::printf("stream_m0_field: two runs on one reference with the field on; field off at rest -> state=%ld ref=%ld %s\n",num(s,"state"),num(s,"ref"),s.at("reason").c_str());
+    // The rail lost in the middle of a leg: a fault, the reference dropped.
+    board.field=true;
+    run_ms(200);
+    require(request(ref,1),"reference for the last part: "+reason());
+    arm();
+    stream_start("100000 13888 50");
+    for(int i=0;i<6;++i){keep();run_ms(10);}
+    require(phase()==Model::STREAM,"the stream ended before the rail was lost");
+    board.field=false;
+    run_ms(20);
+    hard_stopped_stream("the field lost in a stream");
+    s=status();
+    std::printf("stream_m0_field: field lost in a stream -> state=%ld ref=%ld pos=%ld %s\n",num(s,"state"),num(s,"ref"),num(s,"pos"),s.at("reason").c_str());
 }
 // The E-stop input in the middle of a leg (build 22): a fault, the reference dropped, booked and pin equal.
 void stream_m0_estop() {
@@ -5622,6 +5693,7 @@ int main(int argc,char** argv) {
         else if(name=="stream_m0_fault")stream_m0_fault(3);
         else if(name=="stream_m0_mismatch")stream_m0_fault(4);
         else if(name=="stream_m0_estop")stream_m0_estop();
+        else if(name=="stream_m0_field")stream_m0_field();
         else if(name=="burst_relead")burst_relead();
         else if(name=="burst_long")burst_long();
         else if(name=="pads_select")pads_select();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host side of the stream of motor 0 (rev 11 build 22): tools/r14_stream_m0.py. No port is opened. The bounds
+"""Host side of the stream of motor 0 (rev 11 build 23): tools/r14_stream_m0.py. No port is opened. The bounds
 of the script are held against include/R14StreamM0Model.h, its refusal against the rules of the model, and its
 verdict against the lines main/R14Commission.cpp prints: a disagreement between booked count and pin pulse
 counter, a pulse on another axis, or an end away from the start is never a pass."""
@@ -34,6 +34,7 @@ def result(**k):
 
 TIMING = {"pin_other": "0,0,0,0,0", "render_max_us": "40", "r_over": "0"}
 HOME = {"state": "0", "ref": "1", "pos": "0", "pad": "0", "reason": "STREAM_DONE_DISARMED_REFERENCE_KEPT"}
+DRIVE = "R14:iox=1 adc=1 fresh=1 hall_nc=0x00 alarms=0x00 field_good_local=1 field_fault=0 pulse_enable=0 torque_q_all=1 vcc5_mv=5009 motion_qualified=0"
 
 
 class Bounds(unittest.TestCase):
@@ -74,11 +75,30 @@ class Bounds(unittest.TestCase):
 
 
 class Verdict(unittest.TestCase):
-    def judge(self, a=None, res=None, tim=None, after=None, refused=None):
-        return m0.verdict(a or args(), result() if res is None else res, TIMING if tim is None else tim, {}, HOME if after is None else after, None, refused)
+    def judge(self, a=None, res=None, tim=None, after=None, refused=None, drive=DRIVE):
+        return m0.verdict(a or args(), result() if res is None else res, TIMING if tim is None else tim, {}, HOME if after is None else after, None, refused, drive)
 
     def test_clean_run_passes(self):
         ok, why = self.judge()
+        self.assertTrue(ok, why)
+
+    def test_build_23_is_required(self):
+        self.assertEqual(m0.MIN_BUILD, (11, 23))
+
+    def test_motor_run_is_judged_by_its_drives(self):
+        # Build 23 (gate note of build 22): an alarm, a lost field or a lost torque latch fails a motor run
+        # whatever the counts say, and a run without the R14:STATUS line is not a pass either.
+        for bad in ("alarms=0x01", "field_good_local=0", "field_fault=1", "torque_q_all=0"):
+            key = bad.split("=")[0]
+            line = re.sub(r"%s=\S+" % key, bad, DRIVE)
+            ok, why = self.judge(drive=line)
+            self.assertFalse(ok, bad)
+        self.assertIn("drive alarm", " ".join(self.judge(drive=DRIVE.replace("alarms=0x00", "alarms=0x20"))[1]))
+        self.assertFalse(self.judge(drive=None)[0])
+        self.assertFalse(self.judge(drive="")[0])
+        # A dry run has no field and no torque: it is judged by its counts alone, as before.
+        away = {"state": "0", "ref": "0", "pos": "0", "pad": "0", "reason": "STREAM_DRY_DONE"}
+        ok, why = self.judge(a=args(dry=True), after=away, drive=DRIVE.replace("field_good_local=1", "field_good_local=0").replace("torque_q_all=1", "torque_q_all=0"))
         self.assertTrue(ok, why)
 
     def test_count_disagreement_fails(self):

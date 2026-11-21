@@ -1,4 +1,4 @@
-"""r14_stream_m0.py: one early-reversal pattern of the stream engine on MOTOR 0 ALONE (rev 11 build 22,
+"""r14_stream_m0.py: one early-reversal pattern of the stream engine on MOTOR 0 ALONE (rev 11 build 23,
 COM:STREAM), with a log of the run.
 
 The pattern is a triangle in position on axis 0: --rate pulses/s on every leg, --n pulses out and --n back
@@ -40,7 +40,7 @@ import argparse, json, re, sys, time
 from pathlib import Path
 
 OFF, ARMED, FAULT, HELD, STREAM = 0, 4, 6, 9, 11
-MIN_BUILD = (11, 22)
+MIN_BUILD = (11, 23)
 LIMIT_DEFAULT, LIMIT_CEILING, COUNTER_MAX = 13888, 34722, 29000
 RATE_MIN, RATE_MAX, BLOCK_RATE, N_MIN, RAMP_MAX, CYCLES_MAX = 2000, 500000, 2000, 200, 250, 20000000
 
@@ -79,7 +79,7 @@ def num(text):
         return text
 
 
-def verdict(a, res, tim, before, after, pads_after, refused):
+def verdict(a, res, tim, before, after, pads_after, refused, drive=None):
     """(ok, reasons). The rules of a run; nothing here is ever loosened to make a run pass."""
     why = []
     if refused:
@@ -119,6 +119,13 @@ def verdict(a, res, tim, before, after, pads_after, refused):
         if st.get("state") != want: why.append("state %s reason %s, not disarmed at the end" % (st.get("state"), st.get("reason")))
         if st.get("pos") != 0 or st.get("pad") != 0: why.append("not home at the end: pos %s pad %s" % (st.get("pos"), st.get("pad")))
         if not a.dry and st.get("ref") != 1: why.append("the reference was not kept")
+        # Build 23: a motor run is judged by its drives too (R14:STATUS after the run): no alarm, the field
+        # good, the torque latch still set. A drive that tripped is a failed run whatever the counts say.
+        if not a.dry:
+            d = row(drive or "")
+            if d.get("alarms") != "0x00": why.append("drive alarm after the run: alarms=%s" % d.get("alarms"))
+            if d.get("field_good_local") != "1" or d.get("field_fault") != "0": why.append("the field rail is not good after the run: good=%s fault=%s" % (d.get("field_good_local"), d.get("field_fault")))
+            if d.get("torque_q_all") != "1": why.append("the torque latch is not set after the run: torque_q_all=%s" % d.get("torque_q_all"))
     else:
         if st.get("pos") != st.get("pad"): why.append("after the hard stop pos %s and pad %s disagree" % (st.get("pos"), st.get("pad")))
         # Build 22: the hard stop of a motor stream is a fault and the reference is gone.
@@ -159,6 +166,9 @@ class Board:
         if not quiet: self.out("> " + cmd)
         self.s.write(self.encode(bytes([2]) + cmd.encode()) + b"\0"); self.s.flush()
 
+    def close(self):
+        self.s.close()
+
     def ask(self, cmd, prefix, t=1.0):
         self.post(cmd)
         got = [l for l in self.pump(t, prefix) if l.startswith(prefix)]
@@ -179,7 +189,7 @@ def run(a):
         build = row(b.ask("COM:BUILD?", "BUILD:"))
         rec["build"] = build
         if (int(build["rev"]), int(build["build"])) < MIN_BUILD:
-            raise RuntimeError("the board is rev %s build %s; this script needs build 22" % (build["rev"], build["build"]))
+            raise RuntimeError("the board is rev %s build %s; this script needs build 23" % (build["rev"], build["build"]))
         if a.engmode:
             rec["engmode"] = b.ask("COM:ENGMODE " + a.engmode, "ENGMODE:")
         rec["engmode_now"] = b.ask("COM:ENGMODE?", "ENGMODE:")
@@ -271,7 +281,7 @@ def run(a):
     rec["stream_end"] = [l for l in b.lines if l.startswith("STREAM:END")]
     rec["held"] = [l for l in b.lines if l.startswith("COM:HELD")]
     if "error" in rec: ok, why = False, [rec["error"]]
-    else: ok, why = verdict(a, res, tim, rec.get("status_before", {}), after, pads_after, refused)
+    else: ok, why = verdict(a, res, tim, rec.get("status_before", {}), after, pads_after, refused, rec.get("drive_after"))
     rec["ok"] = ok; rec["why"] = why
     if res:
         r = {k: num(v) for k, v in res.items()}; t = {k: num(v) for k, v in (tim or {}).items()}

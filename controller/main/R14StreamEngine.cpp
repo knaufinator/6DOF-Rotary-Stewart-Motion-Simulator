@@ -433,7 +433,11 @@ void service_body() {
     publish(now_us());
     portEXIT_CRITICAL(&lock);
 }
+volatile uint32_t svc_gap=0;int64_t svc_last=0;      // the longest time between two calls of the service (us), and the last call
 void service() {
+    const int64_t at=now_us();
+    if(svc_last && at-svc_last>int64_t(svc_gap))svc_gap=uint32_t(at-svc_last);
+    svc_last=at;
     const uint32_t c0=cycles();
     service_body();
     const uint32_t took=cycles()-c0;
@@ -488,7 +492,7 @@ void stats_clear() {
     for(int a=0;a<kAxes;++a)core.made[a]=0;
     e.dma=e.lcd=e.r_max=e.r_n=e.r_over=e.svc_max=e.svc_n=e.fill_max=e.wake_max=0;e.r_sum=e.svc_sum=0;
     e.r_min=UINT32_MAX;e.r_core=-1;e.wake_at=0;
-    e.wake_n=e.ewake_n=e.ewake_max=0;e.eof_at=0;e.lead_min=INT32_MAX;e.flash_ops=0;eof_n=0;eof_busy=0;eof_first=0;
+    e.wake_n=e.ewake_n=e.ewake_max=0;e.eof_at=0;e.lead_min=INT32_MAX;e.flash_ops=0;eof_n=0;eof_busy=0;eof_first=0;svc_gap=0;svc_last=0;
 }
 
 // -- Restart --------------------------------------------------------------------------
@@ -656,13 +660,13 @@ inline uint32_t us_of(uint32_t cyc){const uint32_t t=esp_rom_get_cpu_ticks_per_u
 void more(const char* what,const Sum& s,const char* extra="") {
     const unsigned rstack=e.render?unsigned(uxTaskGetStackHighWaterMark(e.render)):0u;
     say("ENG:MORE test=%s set=%d where=%d rcore=%d r_n=%lu r_min=%lu r_avg=%lu r_max=%lu r_over=%lu limit_us=%lu r_wake=%lu rstack=%u svc_n=%lu svc_avg=%lu svc_max=%lu entries=%lu missed=%lu dropped=%lu underruns=%lu udf=%d dscr=%d dma=0x%lx lcd=0x%lx"
-        " wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d flash_ops=%lu eof=%lu,%lu,%lu%s",
+        " wake=%lu,%lu,%lu lead_min=%ld prio=%u hook=%d flash_ops=%lu eof=%lu,%lu,%lu svc_gap=%lu%s",
         what,e.set,e.where,s.r_core,(unsigned long)s.r_n,(unsigned long)(s.r_n?us_of(s.r_min):0),(unsigned long)(s.r_n?us_of(uint32_t(s.r_sum/s.r_n)):0),(unsigned long)us_of(s.r_max),
         (unsigned long)s.r_over,(unsigned long)r14probe::kRenderLimitUs,(unsigned long)s.wake_max,rstack,(unsigned long)s.svc_n,(unsigned long)(s.svc_n?us_of(uint32_t(s.svc_sum/s.svc_n)):0),
         (unsigned long)us_of(s.svc_max),(unsigned long)s.entries,(unsigned long)s.missed,(unsigned long)s.dropped,(unsigned long)s.underruns,
         (s.dma&kUdf)?1:0,(s.dma&kDscr)?1:0,(unsigned long)s.dma,(unsigned long)s.lcd,
         (unsigned long)s.wake_n,(unsigned long)s.ewake_n,(unsigned long)s.ewake_max,(long)(s.lead_min==INT32_MAX?-1:s.lead_min),
-        e.render?unsigned(uxTaskPriorityGet(e.render)):0u,e.hooked?1:0,(unsigned long)s.flash_ops,(unsigned long)eof_n,(unsigned long)eof_busy,(unsigned long)eof_first,extra);
+        e.render?unsigned(uxTaskPriorityGet(e.render)):0u,e.hooked?1:0,(unsigned long)s.flash_ops,(unsigned long)eof_n,(unsigned long)eof_busy,(unsigned long)eof_first,(unsigned long)svc_gap,extra);
 }
 // COM:PRB ENG TASKS?: the tasks of the board as the scheduler has them now, name:core:
 // priority:least stack left (core -1: not pinned), and the interrupt lines enabled on each
@@ -714,8 +718,8 @@ void print_tasks() {
 struct Shot {
     std::atomic<int> state{0};        // 1: the task makes the stop; 2: made; 3: watched to the end
     std::atomic<bool> quit{false},gone{false};
-    TaskHandle_t task=nullptr;esp_timer_handle_t timer=nullptr;
-    uint32_t delay=0;bool hard=false;
+    TaskHandle_t task=nullptr,timers=nullptr;esp_timer_handle_t timer=nullptr;
+    uint32_t delay=0,due=0;bool hard=false;
     // written by the stop
     bool in_render=false,live=false;uint32_t dropped=0,doubt[kAxes];int64_t at[kCounters],t=0;int v0[kCounters],cleared=0,from=-1;
     // written by the watch
@@ -735,11 +739,20 @@ void shot_stop() {
     portEXIT_CRITICAL_SAFE(&lock);
     x.from=int(xPortGetCoreID());
 }
+// A callback dispatched from the esp_timer interrupt can take the alarm of the timer task
+// with it: when the interrupt was raised for a task timer and a timer of the interrupt list
+// has come due before the handler looks, the handler runs that one, clears both alarms and
+// does not wake the timer task (esp_timer.c, timer_alarm_handler). The service of the
+// stream is a task timer, and it would never be called again. The test's interrupt wakes
+// the timer task itself, which then looks at its list; due counts the times the service
+// timer was due when the callback began (the case above).
 void shot_isr(void*) {
+    if(svc_last && now_us()-svc_last>=250)shot.due=shot.due+1;      // the service (every 250 us) is due
     shot_stop();
     shot.state.store(2);
     BaseType_t woken=pdFALSE;
     vTaskNotifyGiveFromISR(shot.task,&woken);
+    if(shot.timers)vTaskNotifyGiveFromISR(shot.timers,&woken);
     if(woken)esp_timer_isr_dispatch_need_yield();
 }
 void shot_kick(void*){if(shot.task)xTaskNotifyGive(shot.task);}
@@ -884,7 +897,8 @@ void test_stops(const Command& c) {
     uint32_t no_shot=0,last_hard=0,last_ordered=0,watch_bad=0;int from_core=-1;
     int shot_step=0,shot_err=0;       // where the other context failed: 1 no task, 2 no timer, 3 not started, 4 never came
     if(from) {
-        shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.timer=nullptr;
+        shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.timer=nullptr;shot.due=0;
+        shot.timers=xTaskGetHandle("esp_timer");
         if(xTaskCreatePinnedToCore(shot_loop,"r14engstop",2560,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;++no_shot;shot_step=1;}
         if(!no_shot) {
             esp_timer_create_args_t args={};args.name="r14engstop";
@@ -967,9 +981,9 @@ void test_stops(const Command& c) {
     const bool ok=n==c.a[0] && !bad && !over && !drop_bad && !not_quiet && !refused && !s.fault && !s.dead && !s.first_bad && exact(s) && !(s.dma&kUdf) && !(s.dma&kDscr) &&
         us_of(s.fill_max)<=uint32_t(r14stream::kStopFillUs) && stops_from_ok(from,no_shot,between) && !watch_bad;
     more("STOPS",s);
-    say("ENG:SHOT test=STOPS from=%lu from_core=%d no_shot=%lu between=%lu last_us_hard_max=%lu last_us_ordered_max=%lu watch_bad=%lu measured=%d step=%d err=0x%x heap=%lu,%lu stack=%u",
+    say("ENG:SHOT test=STOPS from=%lu from_core=%d no_shot=%lu between=%lu last_us_hard_max=%lu last_us_ordered_max=%lu watch_bad=%lu measured=%d step=%d err=0x%x heap=%lu,%lu stack=%u due=%lu",
         (unsigned long)from,from_core,(unsigned long)no_shot,(unsigned long)between,(unsigned long)last_hard,(unsigned long)last_ordered,(unsigned long)watch_bad,from?1:0,shot_step,unsigned(shot_err),
-        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),(unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),shot_stack);
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),(unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),shot_stack,(unsigned long)(from?shot.due:0u));
     char l[160],k[80];
     list(l,sizeof(l),s.linked,kAxes);list(k,sizeof(k),s.cnt,kCounters);
     finish("ENG:STOPS ok=%d set=%d core=%d n=%lu hard=%lu ordered=%lu live=%lu between=%lu drop_bad=%lu bad=%lu plan_bad=%lu over=%lu after_pulses_max=%lu doubt_max=%lu cleared_max=%lu fill_us_max=%lu first_bad=%lu"

@@ -1352,11 +1352,16 @@ void shot_stop() {
     portEXIT_CRITICAL_SAFE(&lock);
     x.core=int(xPortGetCoreID());
 }
+// The interrupt wakes the timer task as well (R14StreamEngine.cpp, shot_isr, says why); due:
+// the times the service timer was due when the callback began.
+volatile uint32_t shot_due=0;TaskHandle_t shot_timers=nullptr;
 void shot_isr(void*) {
+    if(s.svc_at && now_us()-s.svc_at>=250)shot_due=shot_due+1;      // the service (every 250 us) is due
     shot_stop();
     shot.state.store(2);
     BaseType_t woken=pdFALSE;
     vTaskNotifyGiveFromISR(shot.task,&woken);
+    if(shot_timers)vTaskNotifyGiveFromISR(shot_timers,&woken);
     if(woken)esp_timer_isr_dispatch_need_yield();
 }
 void shot_loop(void*) {
@@ -1395,6 +1400,7 @@ void test_stops(const Command& c) {
     if(by_isr || by_task) {
         shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.wait_us=wait_us;shot.timer=nullptr;
         if(xTaskCreatePinnedToCore(shot_loop,"r14stop",4096,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;step=1;}
+        shot_due=0;shot_timers=xTaskGetHandle("esp_timer");
         if(!step && by_isr) {
             esp_timer_create_args_t args={};args.callback=shot_isr;args.dispatch_method=ESP_TIMER_ISR;args.name="r14stop";
             if(esp_timer_create(&args,&shot.timer)!=ESP_OK){shot.timer=nullptr;step=2;}
@@ -1534,9 +1540,9 @@ void test_stops(const Command& c) {
     // as the blocks left intact turned it (turns_ok); a descriptor error fails the test.
     const bool turns_ok=!six || rises==turns,dscr=dscr_bits(flags)!=0;
     const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && turns_ok && !dscr && !step && !stop.load();
-    finish_more("PRB:MORE test=STOPS step=%d opt=%lu ctl=%d from=%d rcore=%d drops=%lu after_link=%lu svc_max=%lu r_wake=%lu six=%d net=%lld rises=%llu turns=%llu dscr=%d",
+    finish_more("PRB:MORE test=STOPS step=%d opt=%lu ctl=%d from=%d rcore=%d drops=%lu after_link=%lu svc_max=%lu r_wake=%lu six=%d net=%lld rises=%llu turns=%llu dscr=%d due=%lu",
         step,(unsigned long)s.options,control?1:0,from,r_core,(unsigned long)drops,(unsigned long)after_link,(unsigned long)((svc_max+cpu-1)/cpu),(unsigned long)wake_max,
-        six?1:0,net,(unsigned long long)rises,(unsigned long long)turns,dscr?1:0);
+        six?1:0,net,(unsigned long long)rises,(unsigned long long)turns,dscr?1:0,(unsigned long)shot_due);
     finish("PRB:STOPS ok=%d n=%lu mode=%lu seed=%lu bad=%lu over=%lu late=%lu none=%lu stuck=%lu after_max=%lu limit=%lu doubt_max=%lu cleared=%d,%d crit_us=%lu"
         " lnk=%lld cnt0=%llu filt=%llu narrows=%lu entries=%lu missed=%lu live_bad=%lu%s dma=0x%lx udf=0x%lx design=%lu,%lu wide=%lu hold_us=%lu wait_us=%lu blocks=%llu"
         " first_us=%lu,%lu late_clear=%lu first_bad=%lu lead_min=%ld leaks=%lu mg=%ld,%ld,%ld aborted=%d",
@@ -1767,6 +1773,7 @@ void test_render(const Command& c) {
     for(uint32_t i=0;i<r_evn;++i)ev[i]=s.r_ev[i];
     const uint32_t svc_n=s.svc_n,wake_max=s.wake_max,drops=s.drops;const uint64_t svc_sum=s.svc_sum;const int r_core=s.r_core;
     const uint32_t wake_n=s.wake_n,ewake_n=s.ewake_n,ewake_max=s.ewake_max,r_cut=s.r_cut;const int32_t lead_min=s.lead_min;
+    const uint32_t eofs=eof_n,eofs_busy=eof_busy,eofs_first=eof_first;
     counters_poll();flags_poll();
     const uint64_t steps=s.cnt[0].total,made=s.made,rises=s.cnt[1].total,exp=s.dir_rises,blocks=s.e.blocks;const uint32_t flags=s.flags,lcd_flags=s.lcd;
     portEXIT_CRITICAL(&lock);
@@ -1805,7 +1812,7 @@ void test_render(const Command& c) {
         (unsigned long)s.options,r_core,rstack,(unsigned long)(svc_n?uint32_t(svc_sum/svc_n/cpu):0u),(unsigned long)svc_n,(unsigned long)wake_max,(unsigned long)drops,
         render_case_text(render_case(c.a[2])),(unsigned long)c.a[3],(unsigned long)load_n,(unsigned long)load_pm,(long long)(ran/1000),dscr?1:0,(unsigned long)ends,
         (unsigned long)(c.a[3]?c.a[4]:0u),(unsigned long)(c.a[3]?c.a[5]:0u),unsigned(c.a[3]?load_prio:0),(unsigned long)r_cut,(unsigned long)wake_n,(unsigned long)ewake_n,(unsigned long)ewake_max,
-        (long)(lead_min==INT32_MAX?-1:lead_min),rprio,s.hooked?1:0,(unsigned long)eof_n,(unsigned long)eof_busy,(unsigned long)eof_first);
+        (long)(lead_min==INT32_MAX?-1:lead_min),rprio,s.hooked?1:0,(unsigned long)eofs,(unsigned long)eofs_busy,(unsigned long)eofs_first);
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
         " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,

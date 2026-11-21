@@ -52,10 +52,24 @@ struct R14StreamM0Result {
     uint32_t r_n=0,r_max_us=0,r_over=0,svc_max_us=0,svc_gap_us=0,wake_max_us=0,cycles=0,ms=0;
     int32_t lead_min=0,peak_hi=0,peak_lo=0;
     uint64_t pulses=0,blocks=0;
+    // Build 25, a LIVE run (r14m0::LiveGen): mailbox writes taken, blocks and spells without a
+    // fresh one, blocks at 250 pulses and above 125, blocks each rule bounded, targets clamped
+    // in, the largest |target - P| seen.
+    bool live=false;
+    uint32_t updates=0,stale_blocks=0,stales=0,n500=0,nfast=0,hit_rate=0,hit_acc=0,hit_win=0,hit_w100=0,hit_clamp=0,clamped_in=0;
+    int32_t err_max=0;
 };
 // 0: started (the engine task opens the engine, plays the pattern, closes). Else refused: 1 busy
 // or the S2 engine or the probe has the LCD, 2 no task, 3 the pin counter of axis 0 was not found.
 int r14_stream_m0_start(const r14m0::Params& p,bool dry);
+// Build 25: the LIVE run (r14m0::LiveGen in place of the pattern). Returns as r14_stream_m0_start.
+int r14_stream_m0_start_live(const r14m0::LiveParams& p,bool dry);
+// The mailbox of a LIVE run, written under the engine lock (any context but an interrupt).
+// False: no LIVE run is open and alive (nothing written).
+bool r14_stream_m0_live_put(int32_t target);
+// The counters of the LIVE run in hand as they stand (r.live, updates.., peaks, linked in r.linked).
+// False: no LIVE run is open (r is left alone).
+bool r14_stream_m0_live_peek(R14StreamM0Result& r);
 // 0 idle, 1 opening, 2 the pattern plays, 3 ending (what is linked plays out, the pads go back), 4 done: take the result.
 int r14_stream_m0_state();
 // The engine is free for a stream of motor 0 (idle, the S2 engine closed, the pin counter of axis 0 found).

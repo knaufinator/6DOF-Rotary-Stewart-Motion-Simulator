@@ -250,6 +250,8 @@ struct M0 {
     int hw=-1,last=0;int64_t total=0;  // the pin counter of axis 0 (the commissioning code's unit)
     int32_t limit=0;
     r14m0::Gen gen;
+    bool live=false;                   // build 25: a LIVE run, lg in place of gen
+    r14m0::LiveGen lg;
     uint32_t refused=0;                // blocks refused: a pulse of another axis, or a target past the limit
     uint32_t sel_step=0,sel_dir=0;     // the two pads as found
     bool halted=false;
@@ -257,7 +259,10 @@ struct M0 {
 M0 m0;
 std::atomic<bool> m0_permit{false};
 std::atomic<int> m0_state{0};
-struct M0Stage {void step(int64_t target[kAxes]){m0.gen.step(target,core.chain.planned[0]);}};
+struct M0Stage {void step(int64_t target[kAxes]) {
+    if(m0.live)m0.lg.step(target,core.chain.planned[0],now_us());
+    else m0.gen.step(target,core.chain.planned[0]);
+}};
 M0Stage m0_stage;
 // The motor rule, from the pads: no E-stop, the inhibit reads released, and the caller's permission.
 inline __attribute__((always_inline)) bool m0_rule() {
@@ -1212,6 +1217,7 @@ bool r14_stream_engine_dry(){return dry_latch.load();}
 // -- Motor 0 alone (build 21): open, the run, close ------------------------------------
 namespace {
 r14m0::Params m0_params;bool m0_dry_way=false;
+r14m0::LiveParams m0_lp;bool m0_live_way=false;
 R14StreamM0Result m0_result;
 TaskHandle_t m0_task_handle=nullptr;
 // The hardware unit that counts GPIO4 by the level of GPIO10 (the commissioning code's): the
@@ -1269,6 +1275,7 @@ int m0_open(bool dry,int& detail) {
     r14lcd::start(dir);
     portENTER_CRITICAL(&lock);
     m0.dry=dry;m0.hw=hw;m0.last=raw(hw);m0.total=0;m0.limit=m0_params.limit;m0.refused=0;m0.halted=false;m0.gen=r14m0::Gen();
+    m0.live=m0_live_way;m0.lg.done=true;m0.lg.quit=false;
     m0.on=true;
     const int64_t t=now_us();
     r14lcd::go();
@@ -1303,7 +1310,8 @@ void m0_run() {
         if(on) {
             portENTER_CRITICAL(&lock);
             core.clear();
-            m0.gen=r14m0::Gen(m0_params);
+            if(m0.live)m0.lg.start(m0_lp,now_us());
+            else m0.gen=r14m0::Gen(m0_params);
             stats_clear();
             on=!e.dead && m0_permit.load() && core.resume(now_us());
             portEXIT_CRITICAL(&lock);
@@ -1320,7 +1328,7 @@ void m0_run() {
             if(d.fresh && d.field){portENTER_CRITICAL(&lock);if(!e.dead)m0_fault_locked(F_DRY);portEXIT_CRITICAL(&lock);}
         }
         portENTER_CRITICAL(&lock);
-        const bool done=m0.gen.done && core.landed(),end=e.dead || core.fault!=F_NONE || !core.feed;
+        const bool done=!m0.live && m0.gen.done && core.landed(),end=e.dead || core.fault!=F_NONE || !core.feed;
         if(done && !end)core.halt();   // the pattern is at its end: no further block
         if(done)r.done=true;
         portEXIT_CRITICAL(&lock);
@@ -1344,6 +1352,12 @@ void m0_run() {
     r.bracket_bad=core.bracket_bad;r.addr_bad=core.addr_bad;r.doubt=core.doubt[0];
     r.r_n=e.r_n;r.r_max_us=us_of(e.r_max);r.r_over=e.r_over;r.svc_max_us=us_of(e.svc_max);r.svc_gap_us=svc_gap;r.wake_max_us=e.ewake_max;
     r.cycles=m0.gen.cycles_done();r.lead_min=e.lead_min==INT32_MAX?-1:e.lead_min;r.peak_hi=m0.gen.peak_hi;r.peak_lo=m0.gen.peak_lo;
+    if(m0.live) {
+        const r14m0::LiveGen& g=m0.lg;
+        r.live=true;r.cycles=g.updates;r.peak_hi=g.peak_hi;r.peak_lo=g.peak_lo;r.updates=g.updates;r.stale_blocks=g.stale_blocks;r.stales=g.stales;
+        r.n500=g.n500;r.nfast=g.nfast;r.hit_rate=g.hit_rate;r.hit_acc=g.hit_acc;r.hit_win=g.hit_win;r.hit_w100=g.hit_w100;r.hit_clamp=g.hit_clamp;
+        r.clamped_in=g.clamped_in;r.err_max=g.err_max;
+    }
     r.pulses=core.made[0];r.blocks=core.rendered;
     portEXIT_CRITICAL(&lock);
     m0_close();
@@ -1359,10 +1373,40 @@ int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0_state.load()!=0 || e.open || !r14m0::bounds(p))return 1;
     if(m0_counter()<0)return 3;
     if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",4096,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
-    m0_params=p;m0_dry_way=dry;
+    m0_params=p;m0_dry_way=dry;m0_live_way=false;
     m0_state.store(1);
     xTaskNotifyGive(m0_task_handle);
     return 0;
+}
+int r14_stream_m0_start_live(const r14m0::LiveParams& p,bool dry) {
+    if(m0_state.load()!=0 || e.open || !r14m0::live_bounds(p))return 1;
+    if(m0_counter()<0)return 3;
+    if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",4096,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
+    // The refusal per block (m0_target_ok) bounds the stream at the LIVE limit.
+    m0_params=r14m0::Params();m0_params.limit=p.limit;m0_lp=p;m0_dry_way=dry;m0_live_way=true;
+    m0_state.store(1);
+    xTaskNotifyGive(m0_task_handle);
+    return 0;
+}
+bool r14_stream_m0_live_put(int32_t target) {
+    portENTER_CRITICAL(&lock);
+    const bool ok=m0.on && m0.live && e.open && !e.dead && !m0.lg.done && !m0.lg.quit;
+    if(ok)m0.lg.put(target,now_us());
+    portEXIT_CRITICAL(&lock);
+    return ok;
+}
+bool r14_stream_m0_live_peek(R14StreamM0Result& r) {
+    portENTER_CRITICAL(&lock);
+    const bool on=m0.on && m0.live;
+    if(on) {
+        const r14m0::LiveGen& g=m0.lg;
+        r.live=true;r.linked=int32_t(core.chain.linked[0]);r.peak_hi=g.peak_hi;r.peak_lo=g.peak_lo;r.updates=g.updates;
+        r.stale_blocks=g.stale_blocks;r.stales=g.stales;r.n500=g.n500;r.nfast=g.nfast;r.hit_rate=g.hit_rate;r.hit_acc=g.hit_acc;
+        r.hit_win=g.hit_win;r.hit_w100=g.hit_w100;r.hit_clamp=g.hit_clamp;r.clamped_in=g.clamped_in;r.err_max=g.err_max;
+        r.pulses=core.made[0];r.blocks=core.rendered;r.underruns=core.underruns;r.refused=m0.refused;
+    }
+    portEXIT_CRITICAL(&lock);
+    return on;
 }
 int r14_stream_m0_state(){return m0_state.load();}
 bool r14_stream_m0_can(){return m0_state.load()==0 && !e.open && m0_counter()>=0;}
@@ -1376,7 +1420,7 @@ bool r14_stream_m0_linked(int32_t& v) {
 void r14_stream_m0_permit(bool on){m0_permit.store(on);}
 void r14_stream_m0_halt() {
     portENTER_CRITICAL(&lock);
-    if(m0.on && e.open && !e.dead){m0.gen.land();m0.halted=true;core.halt();}
+    if(m0.on && e.open && !e.dead){m0.gen.land();m0.lg.land();m0.halted=true;core.halt();}
     portEXIT_CRITICAL(&lock);
 }
 bool r14_stream_m0_stop(int32_t& linked) {

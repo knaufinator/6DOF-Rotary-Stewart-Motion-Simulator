@@ -1054,7 +1054,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==24,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==25,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
     require(l.size()==9,"link query");
@@ -1348,6 +1348,7 @@ struct M0Fake {
     int tail=0;uint64_t cut=0;
     bool can=true,dry_ok=false,permit=false,halt=false,dry=false,dir_before=false,ran_with_engine0=false,lent=false;
     r14m0::Params p;r14m0::Gen gen;
+    bool live=false;r14m0::LiveParams lp;r14m0::LiveGen lg;uint64_t puts=0;   // build 25: a LIVE run
     int32_t linked=0;int64_t pin0=0;uint64_t next=0,blocks=0,pulses=0,other_edges=0;
     R14StreamM0Result r;
 } m0f;
@@ -1357,6 +1358,11 @@ void m0_end(int fault,bool dead) {
     f.r.linked=f.linked;f.r.pin=int32_t(plant::axes[0].pin_steps-f.pin0);f.r.fault=fault;f.r.dead=dead;f.r.quiet=true;
     f.r.done=f.gen.done;f.r.halted=f.halt;f.r.pulses=f.pulses;f.r.blocks=f.blocks;f.r.cycles=f.gen.cycles_done();
     f.r.peak_hi=f.gen.peak_hi;f.r.peak_lo=f.gen.peak_lo;f.r.underruns=fault==1?1u:0u;
+    if(f.live) {
+        f.r.live=true;f.r.done=false;f.r.cycles=f.lg.updates;f.r.peak_hi=f.lg.peak_hi;f.r.peak_lo=f.lg.peak_lo;f.r.updates=f.lg.updates;
+        f.r.n500=f.lg.n500;f.r.nfast=f.lg.nfast;f.r.stale_blocks=f.lg.stale_blocks;f.r.stales=f.lg.stales;f.r.hit_clamp=f.lg.hit_clamp;
+        f.r.hit_win=f.lg.hit_win;f.r.hit_acc=f.lg.hit_acc;f.r.hit_rate=f.lg.hit_rate;f.r.err_max=f.lg.err_max;
+    }
     require(other_edges()==f.other_edges,"a pulse on axes 1-5 while the stream of motor 0 had the pads");
     plant::force_dir(0,f.dir_before);        // the DIR pad is the latch of engine 0 again
     f.state=3;f.next=now_us()+1000;
@@ -1364,7 +1370,8 @@ void m0_end(int fault,bool dead) {
 void m0_block() {
     auto& f=m0f;
     int64_t t[6]={};t[0]=f.linked;
-    f.gen.step(t,f.linked);
+    if(f.live)f.lg.step(t,f.linked,int64_t(now_us()));
+    else f.gen.step(t,f.linked);
     require(r14m0::m0_target_ok(t,f.p.limit),"the generator left the limit or wrote another axis");
     const int d=int(t[0]-f.linked);
     require(d<=250 && d>=-250,"more than 250 pulses in a block");
@@ -1381,7 +1388,7 @@ void m0_dead() {
     if(f.tail) {
         require(board.pin47==1,"the stream was revoked before the inhibit was asserted");
         plant::independent_inhibit(true);
-        for(int k=0;k<f.tail && !f.gen.done;++k){const uint64_t was=f.pulses;m0_block();f.cut+=f.pulses-was;}
+        for(int k=0;k<f.tail && (f.live || !f.gen.done);++k){const uint64_t was=f.pulses;m0_block();f.cut+=f.pulses-was;}
     }
     m0_end(6,true);
 }
@@ -1395,7 +1402,8 @@ void m0_advance() {
         require(plant::all_step_low(),"the stream opened on a STEP pin that is high");
         f.pin0=plant::axes[0].pin_steps;f.dir_before=plant::dir_level(0);f.linked=0;f.blocks=f.pulses=0;f.halt=false;
         f.other_edges=other_edges();
-        f.gen=r14m0::Gen(f.p);f.state=2;f.next=now;
+        if(f.live)f.lg.start(f.lp,int64_t(now)); else f.gen=r14m0::Gen(f.p);
+        f.state=2;f.next=now;
     }
     if(f.state==2 && now>=f.next) {
         for(int due=int((now-f.next)/500)+1;due>0 && f.state==2;--due) {
@@ -1409,7 +1417,7 @@ void m0_advance() {
                 if(f.fault_kind==3){m0_end(3,true);break;}                                 // the bracket check saw it
                 f.fault_at=-1;                                                             // kind 4: nobody saw it
             }
-            if(f.gen.done){m0_end(0,false);break;}
+            if(!f.live && f.gen.done){m0_end(0,false);break;}
         }
     }
     if(f.state==3 && now_us()>=f.next)f.state=4;
@@ -1559,6 +1567,129 @@ void hard_stopped_stream(const std::string& what) {
 // the pin standing still through a hold, the ordered ends inside a hold and inside a slow leg
 // back (engine 0 walks home, the reference kept), and COM:STOP inside a hold (a fault, the
 // reference dropped, as any hard stop of a stream since build 22).
+// ---- Build 25: COM:STREAM LIVE (r14m0::LiveGen in place of the pattern) ----
+// The commissioning side of a LIVE run: the grammar and its refusals; the start rules (those of
+// COM:STREAM); COM:LT targets followed, clamped at the limit, held when stale; COM:RAW frames
+// through the cue and pose stages into the stream; a source the run was not opened for is
+// refused; the ordered ends (COM:STREAM STOP, host silence, the time) walk home and keep the
+// reference with booked = pin; COM:STOP drops it.
+Fields live_query(){return query("COM:LIVE?","LIVE:");}
+// A COM:LT the firmware takes (accepted ones are not echoed).
+bool lt(long count) {
+    static uint32_t seq=0;
+    const size_t mark=lines.size();
+    command("COM:LT "+ids()+" "+std::to_string(++seq)+" "+std::to_string(count));run_ms(6);
+    for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("COM:REJECT kind=25 ",0)==0)return false;
+    return true;
+}
+// Until the engine plays (state 2), keeping the lease.
+void live_wait_open() {
+    for(int i=0;i<400 && r14_stream_m0_state()!=2;++i){if(i%40==0)keep();run_ms(1);}
+    require(r14_stream_m0_state()==2,"the LIVE run did not open");
+}
+// The booked count after following COM:LT to count for ms, a target every 10 ms.
+long lt_follow(long count,int ms) {
+    long pos=0;
+    for(int t=0;t<ms;t+=10){require(lt(count),"COM:LT refused");pos=num(status(),"pos");}
+    return pos;
+}
+void stream_m0_live() {
+    stream_up();
+    const std::string lt_run=" 0 13888 500000 3800 3800 0 50 60";
+    // Grammar and bounds: refused before anything is queued, the reason named.
+    struct Bad {const char* tail;const char* why;};
+    for(const Bad& b:{Bad{" 0 29001 500000 3800 3800 0 50 60","LIMIT_OVER_PIN_COUNTER"},Bad{" 0 34723 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},
+                      Bad{" 0 0 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},Bad{" 0 13888 502000 3800 3800 0 50 60","RATE"},
+                      Bad{" 0 13888 499000 3800 3800 0 50 60","RATE"},Bad{" 0 13888 500000 3901 3800 0 50 60","W20"},
+                      Bad{" 0 13888 500000 3800 0 0 50 60","ACC"},Bad{" 0 13888 500000 3800 3800 3901 50 60","W100"},
+                      Bad{" 0 13888 500000 3800 3800 0 9 60","STALE"},Bad{" 0 13888 500000 3800 3800 0 50 241","MAX_S"},
+                      Bad{" 2 13888 500000 3800 3800 0 50 60","SRC"}}) {
+        const size_t mark=lines.size();
+        require(r14_commission_command(("COM:STREAM LIVE "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
+        require(lines.size()==mark+2 && lines[mark].rfind("STREAM:REFUSED reason="+std::string(b.why)+" ",0)==0 && lines[mark+1].rfind("COM:ERR",0)==0,
+                std::string("no refusal ")+b.why+" for"+b.tail);
+        lines.resize(mark);
+    }
+    expect_err("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50");
+    expect_err("COM:STREAM LIVE "+ids()+lt_run+" 1");
+    expect_err("COM:LT "+ids()+" 1");
+    require(rejected("COM:STREAM LIVE "+ids()+lt_run,23),"LIVE while disarmed");
+    require(!lt(100),"COM:LT with no LIVE run");
+    arm();
+    require(rejected("COM:STREAM LIVE "+std::to_string(kToken)+" "+std::to_string(arm_id+1)+lt_run,23),"LIVE with a stale arm");
+    require(rejected("COM:STREAM LIVE DRY "+std::to_string(kToken)+lt_run,24),"a dry LIVE run on a referenced board");
+    require(m0f.starts==0 && edges0()==0 && phase()==Model::ARMED,"a refused LIVE run did something");
+    // 1. COM:LT: a step, a step past the limit (clamped there), stale (held), back, the ordered end.
+    require(request("COM:STREAM LIVE "+ids()+lt_run,23) && phase()==Model::STREAM,"LIVE refused: "+reason());
+    require(rejected("COM:DISARM "+ids(),6) && rejected("COM:STREAM "+ids()+" 100000 2000 1",20),"a request taken during a LIVE run");
+    live_wait_open();
+    require(lt_follow(3000,200)==3000,"COM:LT 3000 not reached");
+    require(lt_follow(-20000,600)==-13888,"COM:LT past the limit is not clamped at it");
+    require(plant::axes[0].pin_steps==-13888,"the pin at the clamp");
+    {
+        // Stale: no target for 120 ms (KEEP keeps the lease): the count stands.
+        const long at=num(status(),"pos");
+        for(int t=0;t<120;t+=10){if(t%50==0)keep();run_ms(10);}
+        require(num(status(),"pos")==at,"moved without a target");
+        const Fields l=live_query();
+        require(num(l,"running")==1 && num(l,"live")==1 && num(l,"src")==0 && num(l,"booked")==at,"COM:LIVE? while running");
+    }
+    require(lt_follow(500,600)==500,"COM:LT after the stale spell");
+    require(rejected("COM:RAW "+ids()+" 10 1 0 0 0 0 0 0",11),"COM:RAW into a COM:LT run");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,3000);
+    stream_home_kept("CONSOLE_STOP");
+    {
+        auto q=stream_query();
+        require(num(q["result"],"cycles")>=100 && num(q["result"],"peak_lo")==-13888 && num(q["result"],"peak_hi")==3000,"LIVE result");
+        const Fields l=live_query();
+        require(num(l,"running")==0 && num(l,"n500")>0 && num(l,"upd")>=100,"COM:LIVE? after the run");
+    }
+    // 2. Host silence: the ordered end, home, the reference kept.
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+lt_run,23),"LIVE refused");
+    live_wait_open();
+    require(lt_follow(2500,100)==2500,"COM:LT 2500");
+    stream_wait(Model::OFF,3000,false);
+    stream_home_kept("HOST_SILENT");
+    // 3. The time of the run: max_s 1.
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50 1",23),"LIVE refused");
+    live_wait_open();
+    lt_follow(-1500,200);
+    stream_wait(Model::OFF,3000);
+    stream_home_kept("TIME_BUDGET");
+    // 4. COM:RAW (src 1): the cue stage, the pose stage, the stream.
+    require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60",23),"LIVE src 1 refused");
+    live_wait_open();
+    require(!lt(100),"COM:LT into a COM:RAW run");
+    long top=0;
+    for(uint32_t n=1;n<=300;++n) {
+        const long heave=long(lroundf(40000.0f*sinf(float(n)*0.0628f)));
+        char text[160];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld 0 0 0",ids().c_str(),(unsigned long)n,heave);
+        command(text);run_ms(10);
+        const long pos=num(status(),"pos");if(std::labs(pos)>std::labs(top))top=pos;
+        require(num(status(),"state")==Model::STREAM,"left the LIVE run: "+reason());
+    }
+    {
+        const Fields l=live_query();
+        require(num(l,"feeds")>=290 && std::stol(l.at("pose").substr(0,l.at("pose").find(',')))>100,"pose stage writes into the stream");
+    }
+    require(top!=0,"COM:RAW did not move the stream");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,5000);
+    stream_home_kept("CONSOLE_STOP");
+    // 5. COM:STOP in a LIVE run: a fault, the reference dropped (build 22).
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+lt_run,23),"LIVE refused");
+    live_wait_open();
+    lt_follow(4000,100);
+    command("COM:STOP");run_ms(50);
+    hard_stopped_stream("COM:STOP in a LIVE run");
+    std::printf("stream_m0_live: LIVE runs fed by COM:LT and COM:RAW, the clamp, stale, the ordered ends and COM:STOP\n");
+}
 void stream_m0_drive() {
     stream_up();
     struct Bad {const char* tail;const char* why;};
@@ -5651,14 +5782,32 @@ int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0f.state!=0 || !r14m0::bounds(p))return 1;
     if(!m0f.can)return 3;
     if(!m0f.lent)return 4;             // the memory of the transport was not given
-    m0f.p=p;m0f.dry=dry;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
+    m0f.p=p;m0f.dry=dry;m0f.live=false;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
     return 0;
+}
+int r14_stream_m0_start_live(const r14m0::LiveParams& lp,bool dry) {
+    if(m0f.state!=0 || !r14m0::live_bounds(lp))return 1;
+    if(!m0f.can)return 3;
+    if(!m0f.lent)return 4;
+    m0f.p=r14m0::Params();m0f.p.limit=lp.limit;m0f.lp=lp;m0f.live=true;m0f.puts=0;
+    m0f.dry=dry;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
+    return 0;
+}
+bool r14_stream_m0_live_put(int32_t target) {
+    m0_advance();
+    if(m0f.state!=2 || !m0f.live || m0f.lg.quit || m0f.lg.done)return false;
+    m0f.lg.put(target,int64_t(now_us()));++m0f.puts;return true;
+}
+bool r14_stream_m0_live_peek(R14StreamM0Result& r) {
+    if(!m0f.live || (m0f.state!=2 && m0f.state!=3))return false;
+    r.live=true;r.linked=m0f.linked;r.updates=m0f.lg.updates;r.n500=m0f.lg.n500;r.peak_hi=m0f.lg.peak_hi;r.peak_lo=m0f.lg.peak_lo;
+    return true;
 }
 int r14_stream_m0_state(){m0_advance();return m0f.state;}
 bool r14_stream_m0_can(){return m0f.can && m0f.state==0;}
 bool r14_stream_m0_linked(int32_t& v){m0_advance();if(m0f.state!=2 && m0f.state!=3)return false;v=m0f.linked;return true;}
 void r14_stream_m0_permit(bool on){m0f.permit=on;}
-void r14_stream_m0_halt(){if(m0f.state==2){m0f.halt=true;m0f.gen.land();}++m0f.halts;}
+void r14_stream_m0_halt(){if(m0f.state==2){m0f.halt=true;m0f.gen.land();m0f.lg.land();}++m0f.halts;}
 bool r14_stream_m0_stop(int32_t& linked) {
     m0f.permit=false;++m0f.stops;
     if(m0f.state==2)m0_dead();
@@ -5793,6 +5942,7 @@ int main(int argc,char** argv) {
         else if(name=="stream_m0_run")stream_m0_run();
         else if(name=="stream_m0_stops")stream_m0_stops();
         else if(name=="stream_m0_drive")stream_m0_drive();
+        else if(name=="stream_m0_live")stream_m0_live();
         else if(name.rfind("stream_m0_cut_",0)==0) {
             int tail=-1,wait=-1;
             require(std::sscanf(name.c_str(),"stream_m0_cut_%d_%d",&tail,&wait)==2 && tail>=0 && tail<=8 && wait>=20 && wait<=1000,"stream_m0_cut_<tail>_<wait ms>");

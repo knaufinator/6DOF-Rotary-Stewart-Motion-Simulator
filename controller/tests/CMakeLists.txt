@@ -169,7 +169,7 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         rate_max_setting rate_max_default status_snapshot pad_peak
         rate_max_boot rate_max_held peak_edges status_whole probe_hold
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
-        stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive)
+        stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -317,6 +317,13 @@ add_executable(r14-stream-m0 test_r14_stream_m0.cpp)
 target_include_directories(r14-stream-m0 PRIVATE ../include)
 add_test(NAME commission_stream_m0 COMMAND r14-stream-m0)
 set_tests_properties(commission_stream_m0 PROPERTIES TIMEOUT 300)
+# Build 25: the LIVE generator of the stream of motor 0 (R14StreamM0Model.h LiveGen) on the
+# renderer and a model of the pins, against a reference of its rules (GAME_MAP.md sim.py), and
+# the model's LIVE start, feed and ends.
+add_executable(r14-stream-m0-live test_r14_stream_m0_live.cpp)
+target_include_directories(r14-stream-m0-live PRIVATE ../include)
+add_test(NAME commission_stream_m0_live COMMAND r14-stream-m0-live)
+set_tests_properties(commission_stream_m0_live PROPERTIES TIMEOUT 300)
 
 # Cue stage of the commissioning profile (rev 11): telemetry frames through the cue engine of
 # stewart-core to pose packets. Unit tests, and the PC replay the host tool calls before motion.

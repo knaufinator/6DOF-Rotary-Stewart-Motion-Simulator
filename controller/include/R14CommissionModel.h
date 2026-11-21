@@ -273,6 +273,12 @@ public:
     r14m0::Params stream_p;
     StreamStage stream_stage=S_RUN;
     bool stream_dry=false;
+    // Build 25: a LIVE run (r14m0::LiveGen in place of the pattern): stream_p.limit is its
+    // limit, stream_lp the rest. Every rule of a stream run stands as it is; a LIVE run ends
+    // only by an ordered end (COM:STREAM STOP, host silence, its time) or a hard stop.
+    bool stream_live=false;
+    r14m0::LiveParams stream_lp;
+    uint32_t live_feeds=0;
     int32_t stream_linked=0, stream_pin=0;
     uint32_t stream_runs=0;
     const char* stream_end="NONE";
@@ -295,11 +301,34 @@ public:
         mask=1; issued=goal=track_goal=0; away=inexact=false; pose_mode=false; pad_axis=-1;
         stream_begin(p,true,now); return true;
     }
-    // COM:STREAM STOP: the ordered end.
-    Action stream_stop(uint32_t value,uint32_t id,uint64_t now,bool& taken) {
+    // Build 25: COM:STREAM LIVE, from where stream() starts (the same rules) or the dry way.
+    bool stream_live_start(uint32_t value,uint32_t id,const r14m0::LiveParams& lp,uint64_t now,const Inputs& in) {
+        if(phase!=ARMED || away || mask!=1 || !referenced || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
+           !in.other_axes_zero || issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
+        if(pad_off(in,0,false) || !r14m0::live_bounds(lp)) return false;
+        live_begin(lp,false,now); return true;
+    }
+    bool stream_live_dry_start(uint32_t value,const r14m0::LiveParams& lp,uint64_t now,const Inputs& in) {
+        if((phase!=OFF && phase!=FAULT) || referenced || !value || !in.dry || in.pulse || !in.other_axes_zero ||
+           in.position!=0 || in.target!=0 || in.pad_count!=0) return false;
+        if(pad_off(in,0,false) || !r14m0::live_bounds(lp)) return false;
+        token=value; ++arm_id; if(!arm_id) ++arm_id;
+        mask=1; issued=goal=track_goal=0; away=inexact=false; pose_mode=false; pad_axis=-1;
+        live_begin(lp,true,now); return true;
+    }
+    // A live target (COM:LT, src 0) or a telemetry frame (COM:RAW, src 1) of the LIVE run in
+    // hand: taken only while it runs (S_RUN) with the token and arm of the run. Each one renews
+    // the lease as COM:KEEP does. No torque or pulse test here: stream_tick() holds the run to
+    // them (or to the dry rule) at every tick, and a lost one is a fault there.
+    bool stream_feed(uint32_t value,uint32_t id,int src,uint64_t now) {
+        if(phase!=STREAM || !stream_live || stream_stage!=S_RUN || value!=token || id!=arm_id || src!=stream_lp.src) return false;
+        last_keep=now; ++live_feeds; return true;
+    }
+    // COM:STREAM STOP: the ordered end. why: the end reported (the firmware's own ends name theirs).
+    Action stream_stop(uint32_t value,uint32_t id,uint64_t now,bool& taken,const char* why="CONSOLE_STOP") {
         taken=phase==STREAM && stream_stage==S_RUN && value==token && id==arm_id;
         if(!taken) return NONE;
-        stream_stage=S_END;stream_t=now;stream_end="CONSOLE_STOP";return STREAM_HALT;
+        stream_stage=S_END;stream_t=now;stream_end=why;return STREAM_HALT;
     }
     // Engine 1 has ended and the pads are engine 0's again. linked: the pulses it booked since
     // OPEN (signed); pin: what the pin counter of axis 0 counted in the same time. engine_ok:
@@ -563,8 +592,15 @@ private:
     uint64_t burst_period=0,burst_start=0,burst_deadline=0,burst_t=0,burst_home=0;
     uint64_t stream_deadline=0,stream_t=0;
     void stream_begin(const r14m0::Params& p,bool dry,uint64_t now) {
-        stream_p=p;stream_dry=dry;stream_stage=S_RUN;stream_end="PATTERN_DONE";stream_linked=stream_pin=0;
+        stream_p=p;stream_dry=dry;stream_stage=S_RUN;stream_end="PATTERN_DONE";stream_linked=stream_pin=0;stream_live=false;
         phase=STREAM;last_keep=now;stream_deadline=now+r14m0::budget_us(p);reason=dry?"STREAM_DRY_AXIS0":"STREAM_AXIS0";
+    }
+    void live_begin(const r14m0::LiveParams& lp,bool dry,uint64_t now) {
+        r14m0::Params p;p.limit=lp.limit;
+        stream_p=p;stream_lp=lp;stream_live=true;live_feeds=0;
+        stream_dry=dry;stream_stage=S_RUN;stream_end="LIVE";stream_linked=stream_pin=0;
+        // The open of the engine (up to about 0.3 s) comes out of the run's own time.
+        phase=STREAM;last_keep=now;stream_deadline=now+uint64_t(lp.max_s)*1000000u;reason=dry?"STREAM_LIVE_DRY_AXIS0":"STREAM_LIVE_AXIS0";
     }
     int direction=1;
     bool burst_first=false;

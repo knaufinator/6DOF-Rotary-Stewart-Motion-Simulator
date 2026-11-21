@@ -56,7 +56,7 @@
 namespace {
 using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
-    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; };
+    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp; };
 std::atomic<const R14CommissionOps*> ops{nullptr};
 // Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
 // (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
@@ -157,6 +157,9 @@ r14::PoseStage stage;
 r14::PoseInput pose_in;
 r14::PoseTune tune,pose_tune;
 bool pose_on=false,pose_reset=false;
+// Build 25: the pose stage feeds the LIVE run of motor 0 (COM:STREAM LIVE src 1) in place of
+// engine 0: its axis-0 count goes to the mailbox of the stream (r14_stream_m0_live_put).
+bool pose_live=false;
 uint8_t pose_mask=0;
 struct PosePub {
     float u[6]={}; int32_t want[6]={},last[6]={}; int limited=0; uint32_t clamped=0,saturated=0,evals=0; int32_t ik_us=0,ik_max=0;
@@ -208,10 +211,14 @@ std::atomic<int64_t> cap_t0{0};
 constexpr int32_t kM0Window=35000;
 static_assert(kM0Window>=r14m0::kLimitCeiling,"engine 0 must reach home from every allowed stream position");
 struct M0Pub {
-    uint32_t seq=0; bool dry=false,have=false; r14m0::Params p; int start=0;
+    uint32_t seq=0; bool dry=false,have=false,live=false; r14m0::Params p; r14m0::LiveParams lp; int start=0;
     R14StreamM0Result r; const char* end="NONE"; int32_t pos_before=0,pin_before=0,pin_other[6]={}; int pad_axes=0;
 } m0_pub;
 bool m0_wide=false,m0_dry_wanted=false;
+// Build 25: the first COM:RAW of a LIVE run starts the cue stage (poll task); mailbox writes
+// by COM:LT and by the pose stage (refused ones too), for COM:LIVE?.
+bool live_first=false;
+std::atomic<uint32_t> live_lt_puts{0},live_lt_refused{0},live_pose_puts{0},live_pose_refused{0};
 
 void inhibit() {
     portENTER_CRITICAL(&permission_lock);
@@ -255,8 +262,13 @@ void pose_tick(const R14CommissionOps* p) {
         cost=int32_t(esp_timer_get_time()-now);if(cost>ik_max)ik_max=cost;++evals;
     }
     int lowest=0;while(lowest<5 && !((mask>>lowest)&1))++lowest;
+    int32_t live_want=0;bool live_put=false;
     portENTER_CRITICAL(&track_lock);
     if(pose_on && !pose_reset) {
+        // LIVE: the stream of motor 0 takes the axis-0 count of each evaluation (it shapes the
+        // rate itself); engine 0 is stopped and gets no target.
+        if(pose_live){if(cost>=0){live_want=stage.want[0];live_put=true;}}
+        else
         for(int i=0;i<6;++i) if((mask>>i)&1) if(!p->set_target(i,stage.step(i,now-prev))) {pose_on=false;track_failed.store(true);break;}
         for(int i=0;i<6;++i){pose_pub.u[i]=stage.u[i];pose_pub.want[i]=stage.want[i];pose_pub.last[i]=stage.last[i];}
         pose_pub.limited=stage.limited;pose_pub.clamped=stage.clamped;pose_pub.saturated=stage.saturated;
@@ -268,6 +280,7 @@ void pose_tick(const R14CommissionOps* p) {
         pose_pub.parked=stage.parked(mask);
     }
     portEXIT_CRITICAL(&track_lock);
+    if(live_put){if(r14_stream_m0_live_put(live_want))live_pose_puts.fetch_add(1); else live_pose_refused.fetch_add(1);}
     const int count=cap_count.load();
     if(cost>=0 && cap_on.load() && count<kCapN && evals%uint32_t(cap_decim.load())==0) {
         if(!count){cap_t0.store(now);cap_prev=now;}
@@ -298,7 +311,7 @@ void track_tick(void*) {
     portEXIT_CRITICAL(&track_lock);
 }
 void track_off() {
-    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;portEXIT_CRITICAL(&track_lock);
+    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;portEXIT_CRITICAL(&track_lock);
 }
 // Inhibit first: for a stop the firmware did not choose (COM:STOP, E-stop, lost permission).
 void halt() {
@@ -672,12 +685,14 @@ void r14_commission_tick() {
             // After a hard stop: the pin counter and the booked count disagree.
             model.fault("STREAM_COUNT_MISMATCH");stopped(true);
         } else if(opened && p) stop_pos[0]=p->position(0);      // the count the engine ended on
+        if(m0r.live){track_off();stream=0;live_first=false;}
         M0Pub m=m0_pub;m.r=m0r;m.have=true;m.end=model.phase==Model::STREAM || model.phase==Model::HELD?model.stream_end:model.reason;
         m.pad_axes=in.pad_axes;for(int i=0;i<6;++i)m.pin_other[i]=pad_pin[i];
         portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
-        wide_printf("STREAM:END seq=%lu dry=%d open_step=%d detail=%d end=%s phase=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d cycles=%lu pulses=%llu underruns=%lu refused=%lu\r\n",
+        wide_printf("STREAM:END seq=%lu dry=%d open_step=%d detail=%d end=%s phase=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d cycles=%lu pulses=%llu underruns=%lu refused=%lu live=%d n500=%lu\r\n",
             (unsigned long)m.seq,m.dry?1:0,m0r.open_step,m0r.detail,m.end,int(model.phase),(long)m0r.linked,(long)m0r.pin,(long)(m0r.linked-m0r.pin),
-            m0r.fault,m0r.dead?1:0,m0r.quiet?1:0,m0r.done?1:0,(unsigned long)m0r.cycles,(unsigned long long)m0r.pulses,(unsigned long)m0r.underruns,(unsigned long)m0r.refused);
+            m0r.fault,m0r.dead?1:0,m0r.quiet?1:0,m0r.done?1:0,(unsigned long)m0r.cycles,(unsigned long long)m0r.pulses,(unsigned long)m0r.underruns,(unsigned long)m0r.refused,
+            m0r.live?1:0,(unsigned long)m0r.n500);
         in=inputs(board,esp_timer_get_time(),model.mask);
     }
     if(doubt_ticks) {
@@ -735,15 +750,18 @@ void r14_commission_tick() {
             accepted=r14_probe_release(probe_hold);
         } else if(probe_hold.load()) {
             // Refused: the probes own the board until COM:PRB EXIT.
-        } else if(r14_stream_m0_state()!=0 && r.kind!=3 && r.kind!=22) {
+        } else if(r14_stream_m0_state()!=0 && r.kind!=3 && r.kind!=22 &&
+                  !(model.phase==Model::STREAM && model.stream_live && (r.kind==11 || r.kind==25))) {
             // Refused: the stream of motor 0 is in hand (or its engine has not given the pads
             // back yet). Only COM:KEEP and COM:STREAM STOP are taken; COM:STOP is no request.
-        } else if(r.kind==20 || r.kind==21) {
+        } else if(r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24) {
+            // Build 25: COM:STREAM LIVE (23) / COM:STREAM LIVE DRY (24): the same way in, with the
+            // LIVE generator (r14m0::LiveGen) in place of the pattern.
             // COM:STREAM / COM:STREAM DRY: the pattern on motor 0 by the stream engine.
             // Motor: Model::stream (armed on axis 0 alone, referenced, at the untouched
             // reference). Dry: Model::stream_dry_start (no reference, the dry rule), with the
             // pin counter of axis 0 zeroed first: on a dry board it has no reference to keep.
-            const bool dry=r.kind==21;
+            const bool dry=r.kind==21 || r.kind==24,live=r.kind==23 || r.kind==24;
             bool ok=r14_stream_m0_can() && (dry || book0.load()==0);  // the dry way zeroes its own count below
             if(ok && dry) {
                 m0_dry_wanted=true;
@@ -753,9 +771,10 @@ void r14_commission_tick() {
                 if(ok){p->stop();p->clear_targets();p->reset_axis0();stop_pos[0]=0;ok=pcnt_unit_clear_count(counter)==ESP_OK;}
                 if(ok)in=inputs(board,now,1);
             }
-            ok=ok && (dry?model.stream_dry_start(r.token,r.sp,now,in):model.stream(r.token,r.id,r.sp,now,in));
+            if(live)ok=ok && (dry?model.stream_live_dry_start(r.token,r.lp,now,in):model.stream_live_start(r.token,r.id,r.lp,now,in));
+            else ok=ok && (dry?model.stream_dry_start(r.token,r.sp,now,in):model.stream(r.token,r.id,r.sp,now,in));
             if(ok) {
-                M0Pub m=m0_pub;++m.seq;m.dry=dry;m.have=false;m.p=r.sp;m.r=R14StreamM0Result();m.end="RUNNING";
+                M0Pub m=m0_pub;++m.seq;m.dry=dry;m.live=live;m.lp=r.lp;m.have=false;m.p=r.sp;m.r=R14StreamM0Result();m.end="RUNNING";
                 m.pos_before=in.position;m.pin_before=in.pad_count;
                 // Engine 0 off the pads: stopped (its gate low, its poll loop parked), then its
                 // soft limit of axis 0 wide enough for the way home.
@@ -768,8 +787,13 @@ void r14_commission_tick() {
                 if(up) {
                     m0_wide=true;
                     r14_stream_m0_permit(true);
-                    m.start=r14_stream_m0_start(r.sp,dry);
+                    m.start=live?r14_stream_m0_start_live(r.lp,dry):r14_stream_m0_start(r.sp,dry);
                     up=m.start==0;
+                }
+                if(up && live) {
+                    live_lt_puts.store(0);live_lt_refused.store(0);live_pose_puts.store(0);live_pose_refused.store(0);
+                    live_first=r.lp.src==1;
+                    portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;portEXIT_CRITICAL(&track_lock);
                 }
                 portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
                 if(!up){r14_stream_m0_permit(false);model.fault("STREAM_OPEN_FAILED");stopped(true);}
@@ -782,6 +806,34 @@ void r14_commission_tick() {
             const Model::Action a=model.stream_stop(r.token,r.id,now,taken);
             accepted=taken;
             if(taken)apply(a);
+        } else if(r.kind==25) {
+            // COM:LT: a count target for the LIVE run in hand (src 0). Test drivers only.
+            accepted=model.stream_feed(r.token,r.id,0,now) && r14_stream_m0_live_put(int32_t(r.count));
+            if(accepted)live_lt_puts.fetch_add(1); else live_lt_refused.fetch_add(1);
+        } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live) {
+            // COM:RAW into the LIVE run in hand (src 1): the cue stage and the pose stage as for
+            // a cued run (kind 11 below); the stage's axis-0 count goes to the stream (pose_tick).
+            // The first frame of the run starts the cue filters and the stage at the start (0).
+            accepted=cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now);
+            if(accepted) {
+                const bool first=live_first;
+                if(first) {
+                    float scale[6];p->axis_scales(scale);
+                    cue.start(cue_tune,scale,tune.gap_ms);stream=11;live_first=false;
+                    portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);
+                }
+                float pct[6],next[6];
+                for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
+                const int64_t t0=esp_timer_get_time();
+                const bool ok=cue.feed(r.n,pct,t0,next);
+                cue_publish(int32_t(esp_timer_get_time()-t0));
+                if(ok) {
+                    if(cue.got==r14::CueStage::FORWARD)cue.forwarded(publish_pose(first,next,r));
+                } else {
+                    accepted=false;
+                    if(first){bool taken=false;const Model::Action a=model.stream_stop(r.token,r.id,now,taken,"CUE_OUTPUT_INVALID");if(taken)apply(a);}
+                }
+            }
         } else if(r.kind==1) {
             in=inputs(board,now,r.mask);
             // A counted axis outside the mask is not declared home by this reference: its pin
@@ -957,7 +1009,7 @@ void r14_commission_tick() {
             serial_printf("PADSEL:set=%d axes=%d\r\n",pad_set,pads_axes());
         }
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
-        if((r.kind!=5 && r.kind!=8 && r.kind!=11) || !accepted)
+        if((r.kind!=5 && r.kind!=8 && r.kind!=11 && r.kind!=25) || !accepted)
         serial_printf("COM:%s kind=%d token=%lu arm_id=%lu\r\n",accepted?"ACCEPT":"REJECT",r.kind,
                       (unsigned long)r.token,(unsigned long)model.arm_id);
     }
@@ -992,6 +1044,17 @@ void r14_commission_tick() {
         portEXIT_CRITICAL(&track_lock);
         if(clip && model.park(model.token,model.arm_id,now,in)) {
             portENTER_CRITICAL(&track_lock);++cue_pub.clip;portEXIT_CRITICAL(&track_lock);
+        }
+    }
+    // The same guard for a cued LIVE run (build 25): engine 0 cannot park while the stream has
+    // the pads, so the run is ended in order (what is linked plays out, engine 0 walks home).
+    if(stream==11 && model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN) {
+        portENTER_CRITICAL(&track_lock);
+        const bool clip=pose_live && pose_on && !pose_reset && (pose_pub.clamped || pose_pub.limited);
+        portEXIT_CRITICAL(&track_lock);
+        if(clip) {
+            bool taken=false;const Model::Action a=model.stream_stop(model.token,model.arm_id,now,taken,"CUE_CLIP");
+            if(taken){apply(a);portENTER_CRITICAL(&track_lock);++cue_pub.clip;portEXIT_CRITICAL(&track_lock);}
         }
     }
     // The stage eases home for as long as the model is parking.
@@ -1172,6 +1235,46 @@ bool r14_commission_command(const char* command,int source) {
         wide_printf("STREAM:TIMING seq=%lu renders=%lu render_max_us=%lu r_over=%lu svc_max_us=%lu svc_gap_us=%lu wake_max_us=%lu lead_min=%ld pad_axes=%d pin_other=%ld,%ld,%ld,%ld,%ld heap=%lu,%lu lent=%d\r\n",
             (unsigned long)m.seq,(unsigned long)r.r_n,(unsigned long)r.r_max_us,(unsigned long)r.r_over,(unsigned long)r.svc_max_us,(unsigned long)r.svc_gap_us,(unsigned long)r.wake_max_us,
             (long)r.lead_min,m.pad_axes,(long)m.pin_other[1],(long)m.pin_other[2],(long)m.pin_other[3],(long)m.pin_other[4],(long)m.pin_other[5],(unsigned long)heap_free,(unsigned long)heap_largest,r14_stream_m0_lent());
+        return true;
+    }
+    if(!std::strcmp(command,"COM:LIVE?")) {
+        // Build 25, read-only: the LIVE run in hand (its counters now) or the last stream's result.
+        portENTER_CRITICAL(&status_lock);const M0Pub m=m0_pub;const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
+        R14StreamM0Result r=m.r;const bool now_on=r14_stream_m0_live_peek(r);
+        wide_printf("LIVE:state=%d phase=%d stage=%d seq=%lu live=%d dry=%d running=%d src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld"
+            " feeds=%lu lt=%lu,%lu pose=%lu,%lu end=%s pos=%ld pad=%ld booked=%ld upd=%lu stale_blocks=%lu stales=%lu n500=%lu nfast=%lu"
+            " hit=%lu,%lu,%lu,%lu,%lu clamped_in=%lu err_max=%ld peak=%ld,%ld pulses=%llu underruns=%lu refused=%lu\r\n",
+            r14_stream_m0_state(),c.phase,int(model.stream_stage),(unsigned long)m.seq,m.live?1:0,m.dry?1:0,now_on?1:0,(long)m.lp.src,(long)m.lp.limit,(long)m.lp.vmax,
+            (long)m.lp.w20,(long)m.lp.acc,(long)m.lp.w100,(long)m.lp.stale_ms,(long)m.lp.max_s,(unsigned long)model.live_feeds,
+            (unsigned long)live_lt_puts.load(),(unsigned long)live_lt_refused.load(),(unsigned long)live_pose_puts.load(),(unsigned long)live_pose_refused.load(),
+            m.end,(long)c.pos,(long)c.pad,(long)r.linked,(unsigned long)r.updates,(unsigned long)r.stale_blocks,(unsigned long)r.stales,(unsigned long)r.n500,(unsigned long)r.nfast,
+            (unsigned long)r.hit_rate,(unsigned long)r.hit_acc,(unsigned long)r.hit_win,(unsigned long)r.hit_w100,(unsigned long)r.hit_clamp,(unsigned long)r.clamped_in,
+            (long)r.err_max,(long)r.peak_hi,(long)r.peak_lo,(unsigned long long)r.pulses,(unsigned long)r.underruns,(unsigned long)r.refused);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:STREAM LIVE ",16)) {
+        // Build 25. COM:STREAM LIVE token arm_id src limit vmax w20 acc w100 stale_ms max_s   motor 0 (kind 23)
+        //           COM:STREAM LIVE DRY token src limit vmax w20 acc w100 stale_ms max_s      the dry board (kind 24)
+        // src 0: COM:LT token arm_id seq count writes the target (test drivers); src 1: COM:RAW
+        // (cue -> pose -> IK on the board). limit: clamp of target and count, pulses (<= 29000);
+        // vmax: pulses/s, 2000..500000 in steps of 2000; w20: net pulses in any 20 ms (1..3900);
+        // acc: |S40_b - S40_(b-20)| (1..7800); w100: net pulses in any 100 ms (0 off, ..3900);
+        // stale_ms: 10..250; max_s: 1..240. r14m0::live_refusal, named in STREAM:REFUSED.
+        const bool dry=!std::strncmp(command+16,"DRY ",4);
+        const char* q=command+(dry?20:16);Request c;c.kind=dry?24:23;c.rx=esp_timer_get_time();
+        int32_t v[8]={};
+        bool ok=unsigned_value(q,c.token) && c.token && (dry || (unsigned_value(q,c.id) && c.id));
+        for(int i=0;i<8 && ok;++i)ok=signed_value(q,v[i],0,1000000);
+        ok=ok && ending(q);
+        if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        c.lp.src=v[0];c.lp.limit=v[1];c.lp.vmax=v[2];c.lp.w20=v[3];c.lp.acc=v[4];c.lp.w100=v[5];c.lp.stale_ms=v[6];c.lp.max_s=v[7];
+        c.sp=r14m0::Params();c.sp.limit=c.lp.limit;
+        if(const char* why=r14m0::live_refusal(c.lp)) {
+            serial_printf("STREAM:REFUSED reason=%s live=1 src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld\r\n",why,
+                (long)c.lp.src,(long)c.lp.limit,(long)c.lp.vmax,(long)c.lp.w20,(long)c.lp.acc,(long)c.lp.w100,(long)c.lp.stale_ms,(long)c.lp.max_s);
+            serial_printf("COM:ERR invalid command or bounds\r\n");return true;
+        }
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
     if(!std::strncmp(command,"COM:STREAM STOP ",16)) {
@@ -1558,6 +1661,7 @@ bool r14_commission_command(const char* command,int source) {
     else if(!std::strncmp(command,"COM:PARK ",9)){r.kind=9;p=command+9;}
     else if(!std::strncmp(command,"COM:REARM ",10)){r.kind=10;p=command+10;}
     else if(!std::strncmp(command,"COM:RAW ",8)){r.kind=11;p=command+8;}
+    else if(!std::strncmp(command,"COM:LT ",7)){r.kind=25;p=command+7;}
     bool valid=p && unsigned_value(p,r.token) && r.token;
     // COM:REARM token: the arm does not exist yet. Every other request from KEEP on names it.
     if(valid && r.kind>=3 && r.kind!=10)valid=unsigned_value(p,r.id) && r.id;
@@ -1583,6 +1687,12 @@ bool r14_commission_command(const char* command,int source) {
         // values in milli-percent, app order surge sway heave roll pitch yaw.
         valid=unsigned_value(p,r.interval) && unsigned_value(p,r.n) && r.n;
         for(int i=0;i<6 && valid;++i)valid=signed_value(p,r.pose[i],-100000,100000);
+    }
+    if(valid && r.kind==25) {
+        // COM:LT token arm_id seq count (build 25): seq is the driver's, count the target of axis 0.
+        int32_t c=0;
+        valid=unsigned_value(p,r.n) && signed_value(p,c,-r14m0::kLimitCeiling,r14m0::kLimitCeiling);
+        r.count=int(c);
     }
     if(valid && r.kind==4) {
         while(*p==' ')++p;

@@ -1054,7 +1054,7 @@ class ExtraLines(unittest.TestCase):
         for step in renders:
             self.assertEqual([line.split()[0] for line in step["extra"]], ["PRB:RHIST", "PRB:ROVER"])
         self.assertTrue(all("extra" not in s for s in doc["steps"] if s.get("test") != "RENDER"))
-        self.assertEqual(probe.EXTRA, ("PRB:RHIST", "PRB:ROVER", "PRB:RUNX"))
+        self.assertEqual(probe.EXTRA, ("PRB:RHIST", "PRB:ROVER", "PRB:RLINES", "PRB:RUNX"))
 
 
 class BoardLink(unittest.TestCase):

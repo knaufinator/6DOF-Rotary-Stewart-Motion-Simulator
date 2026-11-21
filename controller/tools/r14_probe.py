@@ -134,7 +134,7 @@ BURST_MAX_OLD = 200                  # builds before 12
 BURST_HOLD_MIN_MS, BURST_HOLD_MAX_MS = 2, 2000
 BURST_WALK_MAX = 10000               # one way only: the lead steps and bursts stay inside the window
 EVENTS = ("BURST:FAULT", "COM:HELD", "COM:REJECT kind=8 ", "COM:REJECT kind=3 ")
-EXTRA = ("PRB:RHIST", "PRB:ROVER", "PRB:RUNX")   # build 16: lines a test sends before its result
+EXTRA = ("PRB:RHIST", "PRB:ROVER", "PRB:RLINES", "PRB:RUNX")   # build 16: lines a test sends before its result
 LATCHES = (0, 1, 2, 4, 8)            # immediate, TEZ, TEP, TEA, TEB
 STALLS_MS = (1, 3, 10, 300)
 LEADS_US = (450, 400, 350, 300, 250, 200, 150, 100, 75, 50, 40, 30, 20, 15, 10, 5)   # order of full/none/part in PRB:LEAD

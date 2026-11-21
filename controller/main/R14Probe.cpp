@@ -51,6 +51,7 @@
 #include "soc/soc.h"
 #include "soc/interrupt_core0_reg.h"
 #include "soc/interrupt_core1_reg.h"
+#include "soc/interrupts.h"
 #include "nvs.h"
 #include <atomic>
 #include <cstring>
@@ -1340,6 +1341,10 @@ void test_under(const Command& c) {
 //        diagnostic): the line whose absence takes the long blocks away is the one that
 //        interrupts. ints: the lines enabled on this core; hold: the one held off;
 //        usj: the lines the console (USB serial) is routed to on core 0 and on core 1.
+//        With a line held off one more line before the result:
+//   PRB:RLINES  every enabled line of this core with the interrupt sources routed to it,
+//        <line>:<source>+<source> (the numbers of soc/interrupts.h; a line without a source
+//        here is one of the CPU itself)
 void burn(void* arg){esp_rom_delay_us(uint32_t(uintptr_t(arg)));}
 void test_render(const Command& c) {
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
@@ -1384,6 +1389,19 @@ void test_render(const Command& c) {
         at=0;text[0]=0;
         for(uint32_t i=0;i<r_evn;++i)at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu:%lu",i?",":"",(unsigned long)ev[i].ms,(unsigned long)((ev[i].took+cpu-1)/cpu));
         say("PRB:ROVER var=%lu burn=%lu limit_us=%lu r_over=%lu ev=%s",(unsigned long)c.a[2],(unsigned long)c.a[1],(unsigned long)kRenderLimitUs,(unsigned long)r_over,r_evn?text:"none");
+    }
+    if(c.a[2]>>6) {
+        char text[400];int at=0;text[0]=0;
+        for(uint32_t line=0;line<32u;++line) {
+            if(!((ints>>line)&1u) || at>int(sizeof(text))-40)continue;
+            at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu:",at?",":"",(unsigned long)line);
+            bool any=false;
+            for(uint32_t i=0;i<uint32_t(ETS_MAX_INTR_SOURCE) && at<int(sizeof(text))-8;++i) {
+                if((REG_READ(DR_REG_INTERRUPT_CORE0_BASE+4u*i)&31u)!=line)continue;
+                at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu",any?"+":"",(unsigned long)i);any=true;
+            }
+        }
+        say("PRB:RLINES var=%lu ints=0x%lx v=%s",(unsigned long)c.a[2],(unsigned long)ints,text);
     }
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
         " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",

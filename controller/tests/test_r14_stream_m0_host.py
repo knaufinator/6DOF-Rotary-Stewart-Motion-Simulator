@@ -119,6 +119,16 @@ class Verdict(unittest.TestCase):
         self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(held, pad="776"))[0])
         self.assertFalse(self.judge(a=a, res=result(done=0, booked=777, pin=777), after=dict(held, state="6"))[0])
 
+    def test_dry_stop_ends_where_it_stands(self):
+        a = args(stop="stream", dry=True)
+        away = {"state": "0", "ref": "0", "pos": "234", "pad": "234", "reason": "STREAM_DRY_ENDED_AWAY"}
+        res = result(done=0, pulses=1234, booked=234, pin=234)
+        ok, why = self.judge(a=a, res=res, after=away)
+        self.assertTrue(ok, why)
+        self.assertFalse(self.judge(a=a, res=res, after=dict(away, pad="233"))[0])
+        self.assertFalse(self.judge(a=a, res=res, after=dict(away, pos="214", pad="214"))[0])
+        self.assertFalse(self.judge(a=a, res=res, after=dict(away, state="6", reason="COUNT_OR_TARGET_MISMATCH"))[0])
+
     def test_refusal_only_passes_when_expected(self):
         self.assertFalse(self.judge(refused="N_OVER_LIMIT")[0])
         self.assertTrue(self.judge(a=args(expect="refused"), refused="N_OVER_LIMIT")[0])

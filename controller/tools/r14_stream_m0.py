@@ -100,7 +100,14 @@ def verdict(a, res, tim, before, after, pads_after, refused):
         bad = [i for i in range(1, 6) if pads_after["pin"][i] not in (None, 0)]
         if bad: why.append("pin counter not 0 on axes %s" % bad)
     st = {k: num(v) for k, v in after.items()}
-    ordered = a.stop != "estop" or (a.home and not a.dry)
+    # A dry stream that was stopped ends where it stands (STREAM_DRY_ENDED_AWAY): a board without field
+    # supply has its E-stop input in, and engine 0 walks nothing there.
+    dry_stop = a.dry and a.stop is not None and r["booked"] != 0
+    ordered = (a.stop != "estop" or (a.home and not a.dry)) and not dry_stop
+    if dry_stop:
+        if st.get("pos") != r["booked"]: why.append("after the dry stop pos %s, booked %s" % (st.get("pos"), r["booked"]))
+        if a.stop != "estop" and (st.get("state") != OFF or st.get("reason") != "STREAM_DRY_ENDED_AWAY"):
+            why.append("state %s reason %s after the dry stop" % (st.get("state"), st.get("reason")))
     if ordered:
         want = OFF
         if st.get("state") != want: why.append("state %s reason %s, not disarmed at the end" % (st.get("state"), st.get("reason")))

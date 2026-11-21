@@ -306,6 +306,10 @@ public:
         if(!engine_ok) return fault("STREAM_ENGINE_FAULT");
         if(linked!=pin) return fault("STREAM_COUNT_MISMATCH");
         if(linked>stream_p.limit || linked < -stream_p.limit) return fault("STREAM_LIMIT_EXCEEDED");
+        // A dry board has no motor to bring home, and its E-stop input is in: the monitor of that input
+        // stops engine 0 at every pass, so no way home can be walked there. A dry stream that was
+        // stopped ends where it stands, with the booked count and the pin count agreed above.
+        if(stream_dry && linked!=0) {++stream_runs;phase=OFF;reason="STREAM_DRY_ENDED_AWAY";return STOP;}
         issued=linked;
         stream_deadline=now+uint64_t(linked<0?-linked:linked)*100+2000000;
         if(linked==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}

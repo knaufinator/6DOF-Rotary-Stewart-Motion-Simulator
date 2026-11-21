@@ -45,9 +45,11 @@ quick = ran short and was ok, which is no pass of the item).
            (one byte of the word), then lines 1 and 9 and lines 0 and 11 both ways round (one line in
            each byte: the skew across the byte boundary, which the engine has between its six STEP
            lines 0-5 and its DIR lines 6-11).
-  render   S1.8: six lanes at 250 pulses a block rendered in the esp_timer task, alone and beside a
-           stand-in for the track tick (--tick-us, default 150 us every 500 us): the worst block under
-           150 us, more than 1024 bytes of that task's stack never used.
+  render   S1.8: six lanes rendered in the esp_timer task, alone and beside a stand-in for the track
+           tick (--tick-us, default 150 us every 500 us): the worst block under 150 us, more than 1024
+           bytes of that task's stack never used. Two cases, both printed: as the design wrote it
+           (six lanes of 250 pulses a block, item "S1.8-as-written") and the hard case (six different
+           counts, RENDER variant 8), which is the verdict of S1.8.
   under    S1.7: the chain is made to run out again and again with the direction turning at random; a
            gated counter counts DIR edges inside setup or hold of a STEP. The control comes first
            (idle buffers that keep their first word, as the stage-1 probe had: it must count some),
@@ -113,12 +115,20 @@ MIN_BUILD_BURST_LONG = (11, 12)      # n above 200, hold_ms
 MIN_BUILD_PADS = (11, 13)            # COM:PADSEL / COM:PADS? / COM:PADREC?: STEP pin counters of axes 1-5
 MIN_BUILD_S1 = (11, 14)              # WALK ADDR STOPS LIVE UNDER RENDER SKEW, OPEN with a block size
 MIN_BUILD_S7 = (11, 17)              # OPEN options 8 and 16, STOPS modes 4 5 8 9, COM:PRB MORE?
+MIN_BUILD_S19 = (11, 19)             # RENDER with a load of core 1, STOPS mode +16
 S1 = ("walk", "lead", "skew", "render", "under", "stops", "addr", "live")
 # Design stage S7, the renderer on core 1 (OPEN option 8). render1, under1, stops1: the S1 tests of
 # those names with it. xstops0, xstops1: hard stops from a timer interrupt on core 0 and from a task
 # on core 1, renderer on core 0 and on core 1. xctl: the control of both (a block is linked without
 # the look at the hand-off; each test is ok when it shows blocks linked behind a stop).
 S7 = ("render1", "under1", "stops1", "xstops0", "xstops1", "xctl")
+# Build 19. load0, load1: RENDER (both cases) with core 1 loaded, a task above the render task that
+# burns --tick-us every 500 us; renderer on core 0 (the load cannot reach it: the control) and on
+# core 1. The stand-in for the track tick of render and render1 runs in the esp_timer task of core
+# 0: it never interrupts a block rendered there and does not load core 1. sixstops0, sixstops1: hard
+# stops while six lanes of different counts run and turn (STOPS mode +16), in every way to stop.
+S19 = ("load0", "load1", "sixstops0", "sixstops1")
+SIX = 16
 CORE1, NO_RECHECK = 8, 16
 S1_SHORT = S1[:6]                    # what the name s1 stands for
 LIVE_S = 28800
@@ -373,7 +383,8 @@ def sequence_s1(name, quick, swap=False, live_s=LIVE_S, tick_us=TICK_US):
     if name == "render":
         ms = 2000 if quick else 60000
         return [(f"COM:PRB STREAM OPEN {plain} 2000", 10), (f"COM:PRB STREAM RENDER {ms} 0", ms / 1000 + 30),
-                (f"COM:PRB STREAM RENDER {ms} {tick_us}", ms / 1000 + 30), close]
+                (f"COM:PRB STREAM RENDER {ms} {tick_us}", ms / 1000 + 30),
+                (f"COM:PRB STREAM RENDER {ms} 0 8", ms / 1000 + 30), (f"COM:PRB STREAM RENDER {ms} {tick_us} 8", ms / 1000 + 30), close]
     if name == "under":
         control, n = (20, 50) if quick else (200, 10000)
         return [(f"COM:PRB STREAM OPEN {plain} 2000", 10), (f"COM:PRB STREAM UNDER {control} 1 1", control * 0.1 + 60),
@@ -413,6 +424,31 @@ def sequence_s7(name, quick, swap=False, tick_us=TICK_US):
     raise ProbeError(f"unknown sequence {name}")
 
 
+def sequence_s19(name, quick, swap=False, tick_us=TICK_US):
+    """(command, timeout_s) of one sequence of build 19."""
+    plain, eof = (4 if swap else 0), (5 if swap else 1)
+    close = ("COM:PRB STREAM CLOSE", 10)
+    core = CORE1 if name.endswith("1") else 0
+    if name in ("load0", "load1"):
+        ms = 2000 if quick else 60000
+        return [(f"COM:PRB STREAM OPEN {plain | core} 2000", 10), (f"COM:PRB STREAM RENDER {ms} 0 0 {tick_us}", ms / 1000 + 30),
+                (f"COM:PRB STREAM RENDER {ms} 0 8 {tick_us}", ms / 1000 + 30), close]
+    if name in ("sixstops0", "sixstops1"):
+        n = 50 if quick else 5000
+        return ([(f"COM:PRB STREAM OPEN {eof | core} 2000", 10)]
+                + [(f"COM:PRB STREAM STOPS {n} {SIX | mode} {seed}", n * 0.05 + 30) for mode, seed in ((1, 11), (0, 12), (5, 13), (9, 14))] + [close])
+    raise ProbeError(f"unknown sequence {name}")
+
+
+def render_case(command):
+    """Which case of S1.8 a RENDER command is: "written", "hard", "other"; None: not a RENDER."""
+    parts = command.split()
+    if len(parts) < 5 or parts[2] != "RENDER":
+        return None
+    variant = int(parts[5]) if len(parts) > 5 else 0
+    return "written" if variant == 0 else "hard" if variant == 8 else "other"
+
+
 def expand(sequences):
     """The name s1 stands for its short sequences."""
     out = []
@@ -436,6 +472,8 @@ def all_commands(quick=False, load=3):
             out += [c for c, _ in sequence_s1(name, quick, swap, LIVE_S, 0 if quick else 300)]
         for name in S7:
             out += [c for c, _ in sequence_s7(name, quick, swap, 0 if quick else 300)]
+        for name in S19:
+            out += [c for c, _ in sequence_s19(name, quick, swap, 0 if quick else 300)]
     out.append("COM:PRB MORE?")
     return out
 
@@ -481,6 +519,22 @@ def s1_items(sequences, steps, quick, load, live_s, error):
             out[item] = "quick"
         else:
             out[item] = "pass"
+        if name == "render":
+            # Two cases: the hard one is the verdict of S1.8, the one the design wrote is kept beside it.
+            whole, plan = out[item], [c for c, _ in sequence_s1(name, quick, False, live_s, TICK_US)]
+            for key, case in ((item, "hard"), (item + "-as-written", "written")):
+                ran = [step for step in mine if render_case(step["command"]) == case]
+                wanted = sum(1 for c in plan if render_case(c) == case)
+                if whole == "running" or not wanted:
+                    out[key] = whole
+                elif not all(step["ok"] for step in ran):
+                    out[key] = "fail"
+                elif len(ran) < wanted:
+                    out[key] = "fail" if error and whole == "fail" and not ran else "not run"
+                else:
+                    out[key] = "quick" if quick else "pass"
+            if whole == "fail" and "fail" not in (out[item], out[item + "-as-written"]):
+                out[item] = "fail"            # OPEN or CLOSE failed: no case stands
     return out
 
 
@@ -691,13 +745,13 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
             raise ProbeError(f"sequence {name} moves the drives: it runs alone (execute_motion), not with the pad probes")
         if name in DOWN and not reboot_ok:
             raise ProbeError(f"sequence {name} restarts the board: give --reboot-ok")
-        if name not in DOWN and name not in ("stream", "eof", "gate") + S1 + S7:
+        if name not in DOWN and name not in ("stream", "eof", "gate") + S1 + S7 + S19:
             raise ProbeError(f"unknown sequence {name}")
     runner = Runner(link, poll, connect, reboot_wait)
     result = {"tool": "r14_probe", "version": TOOL_VERSION, "sequences": list(sequences), "quick": bool(quick), "load": load,
               "error": None, "release": [], "steps": runner.steps, "pass": False}
     s1 = any(name in S1 for name in sequences)
-    runner.thin = any(name in S7 for name in sequences)
+    runner.thin = any(name in S7 + S19 for name in sequences)
     if s1:
         result["s1"] = {"swap_bytes": bool(swap), "live_s": live_s, "tick_us": tick_us}
         runner.thin = True
@@ -726,6 +780,9 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
             if any(name in S7 for name in sequences) and got < MIN_BUILD_S7:
                 raise ProbeError(f"firmware rev {got[0]} build {got[1]}: the S7 sequences need rev {MIN_BUILD_S7[0]} "
                                  f"build {MIN_BUILD_S7[1]}; nothing was sent to the probe")
+            if any(name in S19 for name in sequences) and got < MIN_BUILD_S19:
+                raise ProbeError(f"firmware rev {got[0]} build {got[1]}: the sequences of build 19 need rev {MIN_BUILD_S19[0]} "
+                                 f"build {MIN_BUILD_S19[1]}; nothing was sent to the probe")
             runner.more = got >= MIN_BUILD_S7
             for name in sequences:
                 if not runner.hold:
@@ -735,6 +792,8 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
                     runner.run(sequence_s1(name, quick, swap, live_s, tick_us))
                 elif name in S7:
                     runner.run(sequence_s7(name, quick, swap, tick_us))
+                elif name in S19:
+                    runner.run(sequence_s19(name, quick, swap, tick_us))
                 elif name == "stream":
                     runner.run(sequence_stream(quick, load))
                 elif name == "eof":
@@ -1144,7 +1203,7 @@ def main(argv=None):
     ap.add_argument("--port", help="USB console of the board, e.g. COM10")
     ap.add_argument("--out", help="result file (JSON)")
     ap.add_argument("--seq", action="append",
-                    choices=["stream", "eof", "gate", "panic", "hang", "reset", "width", "burst", "s1", *S1, *S7],
+                    choices=["stream", "eof", "gate", "panic", "hang", "reset", "width", "burst", "s1", *S1, *S7, *S19],
                     help="sequence to run; may be given more than once (default: stream gate)")
     ap.add_argument("--swap-bytes", action="store_true",
                     help="S1 sequences: open the stream with option 4 (the two bytes of a word swapped on the way out); "
@@ -1208,6 +1267,7 @@ def main(argv=None):
                      else sequence_gate(args.quick) if name == "gate"
                      else sequence_s1(name, args.quick, args.swap_bytes, args.live_s, args.tick_us) if name in S1
                      else sequence_s7(name, args.quick, args.swap_bytes, args.tick_us) if name in S7
+                     else sequence_s19(name, args.quick, args.swap_bytes, args.tick_us) if name in S19
                      else [("COM:PRB STREAM OPEN 0 2000", 10), (DOWN[name], 30)])
             for command, timeout in steps:
                 print(f"{name:7s} {timeout:8.0f} s  {command}")

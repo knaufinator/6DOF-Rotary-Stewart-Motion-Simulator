@@ -13,6 +13,7 @@
 // cleared); a counter that disagrees and an address that fits no bound (must raise the
 // fault); the fold of the counters; the targets of the dry runs; the down record; the grammar.
 #include "R14StreamEngineModel.h"
+#include <thread>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -83,6 +84,7 @@ struct Cfg {
     int stall_us=20000;
     // Controls: faults the run has to catch.
     bool recheck=true;         // false: the service links what it rendered without a second look
+    bool split=false;          // the renderer in a context of its own (a task of core 1): service calls and stops go on while it renders
     int miscount=-1;           // the counter of this axis reads one more than the pin gave, from block 3000 on
     bool addr_wrong=false;     // the address names a block that is not linked, once, at block 3000
 };
@@ -114,6 +116,7 @@ struct Rig {
     enum State {RUN,WAIT_HARD,WAIT_ORDERED,WAIT_UNDERRUN,LANDING,DONE} state=RUN;
     int64_t expect[N]={};uint64_t before[N]={};uint32_t doubt[N]={};
     bool caught=false,addr_done=false;
+    bool awake=false,pending=false;e::Ticket ticket;int64_t done_at=0,stop_at=-1;      // split
     explicit Rig(const Cfg& c):cfg(c),port{this},core(&port),pat(c.seed*3+1,c.mode),pins(rest_word()),rng(c.seed),lead_rng(c.seed+5),buf(size_t(kDescs)*kBlockWords,rest_word()) {
         core.start(0,rest_word(),-1);core.recheck=c.recheck;
         for(int i=0;i<kDescs;++i){desc[i]=core.chain.next[i];wtime[i]=Pins::kNever;}
@@ -178,6 +181,13 @@ struct Rig {
         }
         now=t2;advance(now);fills=0;
         if(core.begin(d,t1,t2,cnt,cfg.mask)){caught=true;hard_stop();return;}
+        if(cfg.split) {
+            // The service of core 0: it wakes the renderer and enters a staged chain.
+            core.finish_split(now);
+            if(core.wants(now))awake=true;
+            for(int i=0;i<kDescs;++i)require(desc[i]==core.chain.next[i],"a link the chain changed without giving it out to be stored");
+            return;
+        }
         bool any=false;
         for(int i=0;i<2;++i) {
             e::Ticket t;
@@ -194,6 +204,28 @@ struct Rig {
         advance(now);fills=0;
         core.finish(now,any);
         for(int i=0;i<kDescs;++i)require(desc[i]==core.chain.next[i],"a link the chain changed without giving it out to be stored");
+    }
+    // Split: the renderer between now and `until`. It takes a block when it is awake, renders
+    // for 20..140 us and links; one render in stop_per has a stop land inside it.
+    void render_until(int64_t until) {
+        for(;;) {
+            if(!pending) {
+                if(!awake)return;
+                if(!core.next(now,pat,ticket)){awake=false;return;}
+                core.render(ticket);pending=true;
+                const int r=20+int(rng.next()%121u);
+                done_at=now+r;
+                stop_at=(cfg.stop_per && state==RUN && rng.next()%uint32_t(cfg.stop_per)==0)?now+int64_t(rng.next()%uint32_t(r+1)):-1;
+            }
+            if(stop_at>=0 && stop_at<until) {
+                if(state==RUN){if(stop_at>now)now=stop_at;some_stop();++st.between;}
+                stop_at=-1;
+            }
+            if(done_at>=until)return;
+            if(done_at>now)now=done_at;
+            advance(now);fills=0;
+            core.commit(now,ticket);pending=false;
+        }
     }
     // The pins themselves against the books, with no help from the engine.
     void oracle() {
@@ -225,7 +257,8 @@ struct Rig {
         }
         if(state==RUN && cfg.call_stop_per && rng.next()%uint32_t(cfg.call_stop_per)==0){now+=int64_t(rng.next()%200u);some_stop();}
         if(state==RUN && core.rendered>=uint64_t(cfg.blocks)){pat.land();state=LANDING;}
-        if(state==LANDING && core.landed() && core.chain.at_rest(now)) {
+        // Landed: the plan is the target, nothing of it is still staged (the pins read L, not P) or in flight.
+        if(state==LANDING && core.landed() && !core.chain.staged && !pending && core.chain.at_rest(now)) {
             for(int a=0;a<N;++a)require(pins.count[a]==core.target[a],"the pins did not land on the target");
             ordered_stop();state=DONE;
         }
@@ -252,6 +285,7 @@ struct Rig {
         // The next call: on the 250 us grid, later when this one ran long, and late now and then.
         int64_t next=(now/250+1)*250+int64_t(rng.next()%20u);
         if(cfg.stall_per && state==RUN && rng.next()%uint32_t(cfg.stall_per)==0)next+=1+int64_t(rng.next()%uint32_t(cfg.stall_us));
+        if(cfg.split)render_until(next);
         now=next;
     }
     void run() {
@@ -263,8 +297,16 @@ struct Rig {
         }
         if(!caught) {
             // The ordered stop of the end plays out; then all is still.
-            while(!still()){service();oracle();now=(now/250+1)*250;require(++guard<cfg.blocks*40+800000,"the end does not come");}
+            while(!still() || pending) {
+                service();oracle();
+                const int64_t next=(now/250+1)*250;
+                if(cfg.split)render_until(next);
+                now=next;require(++guard<cfg.blocks*40+800000,"the end does not come");
+            }
             settle_check("end");
+            // The pulses statistic: with no hard stop it is what the pins gave, a block
+            // thrown away by an underrun or a stop is not in it.
+            if(!st.hard)for(int a=0;a<N;++a)require(core.made[a]==pins.rises[a],"the pulses statistic is not what the pins gave");
         }
         st.blocks=core.rendered;st.dropped=core.dropped;st.rests=core.rests;st.dwells=core.dwells;st.brackets=core.brackets;st.turns=pat.turns;
         for(int a=0;a<N;++a)st.pulses+=pins.rises[a];
@@ -322,6 +364,86 @@ static void control_no_recheck() {
         require(thrown,"control: a block linked after a stop was not caught");
         std::printf("  control no second look (%s): caught: %s\n",kind?"ordered":"hard",why.c_str());
     }
+}
+// The renderer in a context of its own (OPEN 1 2 on the board): the same runs, the same
+// stops inside a render, and the control.
+static void split_runs(long long blocks) {
+    Stats all;
+    for(int mode=0;mode<=1;++mode) {
+        Cfg c;c.seed=90+uint32_t(mode);c.mode=mode;c.blocks=blocks;c.split=true;
+        Rig r(c);r.run();
+        require(!r.caught && r.core.fault==e::F_NONE && r.core.underruns==0 && r.core.dropped==0 && r.core.addr_bad==0,"split: a clean run with a fault or a drop");
+        require(r.core.dwells>0,"split: no dwell was checked");
+        if(mode==0)for(int a=0;a<N;++a)require(r.pins.rises[a]>uint64_t(blocks)*200u,"split: mode 0 is not near 500 kpps on every axis");
+        all.add(r.st);
+    }
+    show("split clean",all);
+    for(int kind=0;kind<=2;++kind) {
+        Cfg c;c.seed=95+uint32_t(kind);c.mode=kind==2?1:0;c.blocks=blocks;c.split=true;c.stop_per=40;c.stop_kind=kind;c.call_stop_per=kind==2?90:0;
+        const Stats s=run(c);
+        require(s.between>uint64_t(blocks/200) && s.dropped>=s.between,"split: no stop landed inside a render");
+        show(kind==0?"split hard between":kind==1?"split ordered between":"split either",s);
+    }
+    Cfg u;u.seed=99;u.blocks=blocks;u.split=true;u.stall_per=150;u.mode=1;u.stop_per=50;u.stop_kind=2;
+    Rig q(u);q.run();
+    require(!q.caught && q.st.underruns>5,"split: underruns with stops");
+    show("split underruns, stops",q.st);
+    for(int kind=0;kind<=1;++kind) {
+        Cfg c;c.seed=101+uint32_t(kind);c.blocks=20000;c.split=true;c.stop_per=40;c.stop_kind=kind;c.recheck=false;
+        bool thrown=false;std::string why;
+        try{run(c);}catch(const std::exception& x){thrown=true;why=x.what();}
+        require(thrown,"split control: a block linked after a stop was not caught");
+        std::printf("  split control no second look (%s): caught: %s\n",kind?"ordered":"hard",why.c_str());
+    }
+}
+static e::Down good_down();
+// The books a handler copies while the service publishes (Published).
+static void published_books() {
+    struct B {uint32_t v[64];};
+    e::Published<B> p;
+    uint32_t n=0;
+    auto publish=[&]{B& b=p.open();++n;for(uint32_t& x:b.v)x=n;p.close();};
+    auto whole=[](const B& b){for(uint32_t x:b.v)if(x!=b.v[0])return false;return true;};
+    publish();
+    B out;
+    require(p.read(out) && whole(out) && out.v[0]==1,"a quiet read");
+    // The handler is half way through its copy when the service publishes k times.
+    for(int k=1;k<=5;++k) {
+        int calls=0;
+        const bool ok=p.read(out,[&](B& o,const B& c){
+            for(int i=0;i<32;++i)o.v[i]=c.v[i];
+            if(calls++==0)for(int j=0;j<k;++j)publish();
+            for(int i=32;i<64;++i)o.v[i]=c.v[i];
+        });
+        require(ok && whole(out),"a read with publications in the middle of the copy");
+        require(k<2 || calls>=2,"two publications in a copy must cost a second try");
+        require(k==1?out.v[0]==n-1:out.v[0]==n,"one publication leaves the copy being read alone; after more the read gives the last one");
+    }
+    // The service never stops publishing: the read says so.
+    const bool never=p.read(out,[&](B& o,const B& c){for(int i=0;i<32;++i)o.v[i]=c.v[i];publish();publish();for(int i=32;i<64;++i)o.v[i]=c.v[i];});
+    require(!never,"a copy torn in every try was given as whole");
+    // A publication is under way (open, not closed): the copy named is the other one, whole.
+    {B& b=p.open();b.v[0]=~0u;B o2;int calls=0;
+     const bool ok=p.read(o2,[&](B& o,const B& c){o=c;++calls;});
+     require(ok && whole(o2) && calls==1,"the copy not being written is whole");
+     for(uint32_t& x:b.v)x=++n;p.close();}
+    publish();
+    // Control: the copy as build 18 made it (no count) is torn by two publications.
+    {const uint32_t i=p.at.load();const B& c=p.copy[i];B o;
+     for(int k=0;k<32;++k)o.v[k]=c.v[k];
+     publish();publish();
+     for(int k=32;k<64;++k)o.v[k]=c.v[k];
+     require(!whole(o),"control: the copy without the count was not torn");}
+    // Two threads: every read that says whole is whole.
+    {e::Published<B> q;std::atomic<bool> go{true};
+     std::thread w([&]{uint32_t m=0;while(go.load()){B& b=q.open();++m;for(uint32_t& x:b.v)x=m;q.close();}});
+     unsigned long good=0,torn=0;
+     for(int i=0;i<200000;++i){B o;if(q.read(o)){require(whole(o),"a torn copy given as whole (two threads)");++good;}else ++torn;}
+     go.store(false);w.join();
+     std::printf("  published books: %lu whole reads, %lu refused, none torn (writer in another thread)\n",good,torn);}
+    e::Down d=good_down();d.torn=1;
+    const e::DownVerdict v=e::judge(d);
+    require(v.judged && !v.whole && !v.ok,"a down record with torn books is not ok");
 }
 static void underruns() {
     Cfg c;c.seed=60;c.blocks=30000;c.stall_per=150;c.stall_us=20000;c.mode=1;
@@ -432,8 +554,8 @@ static void grammar() {
     require(e::parse("?",c) && c.verb==e::E_STATUS,"ENG?");
     require(e::parse(" RESULT?",c) && c.verb==e::E_RESULT && e::parse(" LAST?",c) && c.verb==e::E_LAST,"reads");
     require(e::parse(" OPEN 1",c) && c.verb==e::E_OPEN && c.a[0]==1 && c.a[1]==0,"OPEN 1");
-    require(e::parse(" OPEN 2 1",c) && c.a[0]==2 && c.a[1]==1,"OPEN 2 1");
-    require(!e::parse(" OPEN",c) && !e::parse(" OPEN 0",c) && !e::parse(" OPEN 3",c) && !e::parse(" OPEN 1 2",c) && !e::parse(" OPEN 1 0 0",c),"OPEN refused");
+    require(e::parse(" OPEN 2 1",c) && c.a[0]==2 && c.a[1]==1 && e::parse(" OPEN 1 2",c) && c.a[1]==2,"OPEN 2 1, OPEN 1 2");
+    require(!e::parse(" OPEN",c) && !e::parse(" OPEN 0",c) && !e::parse(" OPEN 3",c) && !e::parse(" OPEN 1 3",c) && !e::parse(" OPEN 1 0 0",c),"OPEN refused");
     require(e::parse(" RUN 60 7",c) && c.verb==e::E_RUN && c.a[0]==60 && c.a[1]==7 && c.a[2]==0,"RUN");
     require(e::parse(" RUN 900 7 1",c) && c.a[2]==1 && !e::parse(" RUN 0 7",c) && !e::parse(" RUN 60",c) && !e::parse(" RUN 60 0",c) && !e::parse(" RUN 60 7 2",c),"RUN arguments");
     require(e::parse(" STOPS 1000 3",c) && c.verb==e::E_STOPS && c.a[2]==0 && e::parse(" STOPS 1000 3 2",c) && c.a[2]==2 && !e::parse(" STOPS 1000 3 3",c),"STOPS");
@@ -472,6 +594,8 @@ int main(int argc,char** argv) {
         stops_between(blocks);
         control_no_recheck();
         underruns();
+        split_runs(blocks);
+        published_books();
         controls_caught();
     } catch(const std::exception& x) {
         std::printf("FAIL: %s\n",x.what());

@@ -1,11 +1,11 @@
-"""r14_engine.py --port P STEP ... : drive the stream engine tests (COM:PRB ENG, build 18) on a
+"""r14_engine.py --port P STEP ... : drive the stream engine tests (COM:PRB ENG, build 19) on a
 dry board and print every reply in full with a time stamp.
 
 Steps:
   "COM:..."               send, print the replies of 0.6 s
   "sleep:x"               wait x seconds
   "T:RUN 10 1"            a test: send COM:PRB ENG RUN 10 1, wait until it is done, print its result
-  "D:PANIC 5 100 1 0"     downs: kind (PANIC HANG WDT RESET), n, first seed, counter set, core;
+  "D:PANIC 5 100 1 0"     downs: kind (PANIC HANG WDT RESET), n, first seed, counter set, where (as OPEN: 0, 1, 2);
                           each one: ENTER, OPEN, the down, wait for the boot, COM:PRB ENG LAST?
 Exit code 1 if a result line has ok=0 or a step got no answer. Spare board or a dry bench only.
 """

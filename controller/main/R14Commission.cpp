@@ -45,6 +45,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdarg>
+#if __has_include("r14_git_commit.h")
+#include "r14_git_commit.h"   // written by the build (main/r14_git_commit.cmake)
+#endif
+#ifndef R14_GIT_COMMIT
+#define R14_GIT_COMMIT "unknown"
+#endif
 
 namespace {
 using Model=r14::CommissionModel;
@@ -912,7 +918,8 @@ bool r14_commission_command(const char* command,int source) {
     }
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
-        serial_printf("BUILD:rev=11 build=%d\r\n",kR14CommissionBuild);
+        // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
+        serial_printf("BUILD:rev=11 build=%d commit=%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT);
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {

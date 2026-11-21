@@ -17,6 +17,7 @@
 #pragma once
 #include "R14StreamModel.h"
 #include "R14ProbeModel.h"      // eof_window, free_other, Rng, the words of the grammar
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -66,15 +67,16 @@ inline void bracket(const Chain& c,int64_t t1,int64_t t2,int64_t lo[kAxes],int64
     }
 }
 // One block on its way through a service call.
-struct Ticket {int d;uint32_t epoch;int32_t n[kAxes];uint16_t pos[kAxes],neg[kAxes],dir;};
+struct Ticket {int d;int32_t n[kAxes];uint16_t pos[kAxes],neg[kAxes],dir;};
 
 template<class Port> struct Core {
     Port* port;
     Chain chain;Render ren;
     bool feed;
     bool recheck;                // false only in the control of the PC test: link whatever was rendered
-    uint32_t epoch;              // counts the stops: a block rendered under another count is not linked
-    bool restore_due;            // the renderer goes back to the DIR of the chain before the next block (service only)
+    r14stream::Handoff hand;     // the one rule for a block rendered outside the lock (R14StreamModel.h), as the probe has it
+    int64_t staged_at;           // when the first block of a staged chain was complete
+    uint64_t made[kAxes];        // pulses of the blocks linked or staged and not thrown away since
     int fault;                   // the first one; resume() is refused until clear()
     int64_t target[kAxes];
     int addr;int64_t addr_at;
@@ -91,8 +93,8 @@ template<class Port> struct Core {
     // slot 0 starts at origin. now_addr: the descriptor the address register names now.
     void start(int64_t origin,uint16_t dir,int now_addr) {
         chain.reset(origin,r14stream::kGuardUs,r14stream::kSettleUs,dir);ren.reset(dir);
-        feed=false;epoch=0;restore_due=false;fault=F_NONE;addr=now_addr;addr_at=origin;seen_missed=0;resting=true;
-        for(int a=0;a<kAxes;++a){target[a]=0;doubt[a]=0;}
+        feed=false;hand=r14stream::Handoff();staged_at=origin;fault=F_NONE;addr=now_addr;addr_at=origin;seen_missed=0;resting=true;
+        for(int a=0;a<kAxes;++a){target[a]=0;doubt[a]=0;made[a]=0;}
         rendered=rests=brackets=0;
         dropped=underruns=stops=halts=dwells=bracket_bad=dwell_bad=addr_n=addr_one=addr_bad=first_bad=0;
         bad_axis=-1;bad_count=bad_lo=bad_hi=0;
@@ -103,11 +105,19 @@ template<class Port> struct Core {
     }
     void raise(int f){if(!fault)fault=f;}
     void hold_targets(){for(int a=0;a<kAxes;++a)target[a]=chain.planned[a];}
+    // The pulses of the blocks the chain holds (linked or staged), added to h.
+    void held(uint64_t h[kAxes]) const {
+        for(int i=0;i<kRing;++i){const Chain::Block& b=chain.block[i];if(b.used)for(int a=0;a<kAxes;++a)h[a]+=uint64_t(b.pos[a])+uint64_t(b.neg[a]);}
+    }
     // The chain ran out while it was fed (design 4.5): a fault. What is staged is thrown
     // away (P = L), nothing is linked until clear() and resume().
     void underrun() {
         ++underruns;raise(F_UNDERRUN);
-        feed=false;++epoch;chain.discard();restore_due=true;hold_targets();
+        uint64_t was[kAxes]={},is[kAxes]={};
+        held(was);
+        feed=false;hand.cut();chain.discard();hold_targets();
+        held(is);
+        for(int a=0;a<kAxes;++a)made[a]-=was[a]-is[a];      // the staged blocks never play
     }
     // First step of a service call. d: the descriptor address, read between t1 and t2 as the
     // counters were (count[a] for the axes of mask). True: a fault was raised in this call
@@ -147,23 +157,28 @@ template<class Port> struct Core {
         if(!feed || (chain.live?chain.ahead(now)>=chain.want():chain.staged>=chain.want()))return false;
         const int d=r14probe::free_other(chain,addr);
         if(d<0)return false;
-        if(restore_due){ren.restore(chain.dir_planned);restore_due=false;}
+        if(hand.begin())ren.restore(chain.dir_planned);
         stage.step(target);
         r14stream::plan(target,chain,ren,t.n);
-        t.d=d;t.epoch=epoch;
+        t.d=d;
         return true;
     }
+    // Blocks are wanted now (the service wakes a renderer of the other core on this).
+    bool wants(int64_t now) const {return feed && (chain.live?chain.ahead(now)<chain.want():chain.staged<chain.want());}
     // Without the lock: the block is free, nothing reads it, and no stop writes to it.
     void render(Ticket& t){t.dir=ren.render(port->block(t.d),t.n,t.pos,t.neg);}
     // Links the rendered block, unless a stop came since next(): then it is thrown away (it is
     // in no book) and the renderer goes back to the DIR of the chain. True: linked or staged.
     bool commit(int64_t now,const Ticket& t) {
-        if(recheck && (!feed || t.epoch!=epoch)){++dropped;restore_due=true;return false;}
+        const bool stands=hand.end(feed);
+        if(recheck && !stands){++dropped;return false;}
         r14stream::Ops ops;
         const bool live=chain.live;
         port->describe(t.d,chain.idle);
-        if(!chain.link(now,t.d,t.pos,t.neg,t.dir,ops)){++dropped;restore_due=true;return false;}
+        if(!chain.link(now,t.d,t.pos,t.neg,t.dir,ops)){++dropped;hand.stale=true;return false;}
         apply(ops);++rendered;
+        for(int a=0;a<kAxes;++a)made[a]+=uint64_t(t.pos[a])+uint64_t(t.neg[a]);
+        if(!chain.live && chain.staged==1)staged_at=now;
         if(chain.missed!=seen_missed){seen_missed=chain.missed;if(live && feed)underrun();}      // too late for the link of the tail
         return true;
     }
@@ -172,19 +187,31 @@ template<class Port> struct Core {
         r14stream::Ops ops;
         if(!rendered_any && !chain.live && chain.staged && (!feed || chain.staged>=chain.want()) && chain.enter(now,ops))apply(ops);
     }
+    // The same with the renderer in another context than the service (a task of core 1): the
+    // call cannot know that nothing was rendered, so a staged chain is entered kEditLeadUs
+    // or more after its first block was complete (as the probe does with OPEN option 8).
+    void finish_split(int64_t now) {
+        r14stream::Ops ops;
+        if(!chain.live && chain.staged && (!feed || chain.staged>=chain.want()) && now-staged_at>=r14stream::kEditLeadUs && chain.enter(now,ops))apply(ops);
+    }
     // Ordered stop: the targets stand where the plan is, nothing more is rendered; what is
-    // linked or staged plays out. A block being rendered is thrown away.
-    void halt() {hold_targets();feed=false;++epoch;++halts;}
+    // linked or staged plays out. A block being rendered is thrown away (the cut: feeding
+    // may be on again before that block comes to its link).
+    void halt() {hold_targets();feed=false;if(hand.busy)hand.cut();++halts;}
     // Hard stop (design 4.4). The caller has written the inhibit, read `now` and stored the
     // fill of the nearest block, first = Chain::nearest(now) (kStopFillUs). Returns the
     // blocks cleared; doubt[] is what may still reach the pins.
     int stop(int64_t now,int first,int why) {
         r14stream::Ops ops;
+        uint64_t was[kAxes]={},is[kAxes]={};
+        held(was);
         const int n=chain.revoke(now,ops,doubt);
+        held(is);
+        for(int a=0;a<kAxes;++a)made[a]-=was[a]-is[a];      // the blocks cleared; the doubt stays counted
         const bool ok=n?(first>=0 && ops.fills>0 && ops.fill[0].desc==first):first<0;
         if(!ok){++first_bad;raise(F_FILL);}
         apply(ops,ok && ops.fills?1:0);
-        feed=false;++epoch;restore_due=true;++stops;hold_targets();
+        feed=false;hand.cut();++stops;hold_targets();
         if(why)raise(why);
         return n;
     }
@@ -275,10 +302,11 @@ struct Down {
     int32_t total[kCounters];int32_t last[kCounters];uint32_t hw[kCounters];
     int32_t p1[4],p2[4],b1[4],b2[4];
     uint32_t inhibit,step_sel,boot_inhibit,boot_clk,boot_lcd,boot_sel,sel_after,released;
+    uint32_t torn;                          // 1: the handler found no whole publication of the books (Published::read)
 };
 struct DownVerdict {
     long count[kCounters];       // the pin count of each counted axis when all was still
-    bool inhibit,pads,still,inside,released,doubt,judged,ok;
+    bool inhibit,pads,still,inside,released,doubt,whole,judged,ok;
 };
 // inhibit: asserted in the handler and at the boot. pads: the handler left the six STEP pads
 // plain outputs. still: no counter moved after the handler took the pads (p1 = p2, and = b1
@@ -303,9 +331,37 @@ inline DownVerdict judge(const Down& d) {
     v.pads=(d.step_sel&0x3fu)==0x3fu;
     v.released=d.released==1u && (d.sel_after&0xfffu)==0xfffu;
     v.doubt=d.live==1u;
-    v.ok=v.inhibit && v.pads && v.still && v.inside && v.released && v.doubt;
+    v.whole=d.torn==0u;          // books torn by a publication under way are not books to judge by
+    v.ok=v.inhibit && v.pads && v.still && v.inside && v.released && v.doubt && v.whole;
     return v;
 }
+
+// -- The books for a handler ----------------------------------------------------------
+// The service publishes its books for a handler that cannot take the lock (panic, hang,
+// watchdog: any core, any phase). Two copies; the writer fills the one not named by `at`
+// and then names it. A handler that copies the named one while the service publishes twice
+// would read a copy being written: each copy has a sequence count, odd while it is written,
+// and the reader takes a copy only if the count was even and the same before and after.
+// The writer is one context at a time (the caller's lock); the reader never waits.
+constexpr int kPublishTries=4;
+template<class B> struct Published {
+    B copy[2];
+    std::atomic<uint32_t> seq[2];std::atomic<uint32_t> at;
+    Published(){seq[0].store(0);seq[1].store(0);at.store(0);}
+    B& open(){const uint32_t i=1u-at.load();seq[i].store(seq[i].load()+1u);return copy[i];}
+    void close(){const uint32_t i=1u-at.load();seq[i].store(seq[i].load()+1u);at.store(i);}
+    // take(out,from) makes the copy (the PC test publishes in the middle of it).
+    // False: no whole copy in `tries`; out is then not to be trusted.
+    template<class Take> bool read(B& out,Take take,int tries=kPublishTries) const {
+        for(int k=0;k<tries;++k) {
+            const uint32_t i=at.load(),s0=seq[i].load();
+            take(out,copy[i]);
+            if(!(s0&1u) && seq[i].load()==s0)return true;
+        }
+        return false;
+    }
+    bool read(B& out) const {return read(out,[](B& o,const B& c){o=c;});}
+};
 
 // -- Commands after "COM:PRB ENG" -----------------------------------------------------
 enum Verb {E_NONE=0,E_STATUS,E_RESULT,E_LAST,E_OPEN,E_CLOSE,E_STOP,E_RUN,E_STOPS,E_STALL,E_PANIC,E_HANG,E_WDT,E_RESET};
@@ -322,9 +378,9 @@ inline bool parse(const char* text,Command& c) {
     if(word(p,"RESULT?"))v=E_RESULT;
     else if(word(p,"LAST?"))v=E_LAST;
     else if(word(p,"OPEN")) {
-        // OPEN <counter set 1 = axes 1 2 3 | 2 = axes 4 5 0> [core the renderer runs on: 0 esp_timer task | 1 a task of core 1]
+        // OPEN <counter set 1 = axes 1 2 3 | 2 = axes 4 5 0> [where the renderer runs: 0 the service in the esp_timer task (core 0) | 1 the whole service in a task of core 1 | 2 the service on core 0, the renderer a task of core 1]
         v=E_OPEN;if(!arg(p,c.a[0],1,2))return false;
-        if(*p && !arg(p,c.a[1],0,1))return false;
+        if(*p && !arg(p,c.a[1],0,2))return false;
     } else if(word(p,"CLOSE"))v=E_CLOSE;
     else if(word(p,"STOP"))v=E_STOP;
     else if(word(p,"RUN")) {
@@ -336,7 +392,7 @@ inline bool parse(const char* text,Command& c) {
         v=E_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],1,UINT32_MAX))return false;
         if(*p && !arg(p,c.a[2],0,2))return false;
     } else if(word(p,"STALL")) {
-        // STALL <n> <seed>: the renderer is held for 3..20 ms, n times
+        // STALL <n> <seed>: the renderer is held for 0.5..20 ms, n times
         v=E_STALL;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],1,UINT32_MAX))return false;
     } else {
         // The board restarts: the word REBOOT must follow, then the seed of the phase.

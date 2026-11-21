@@ -558,6 +558,13 @@ static void build14() {
     require(parse(" STREAM OPEN 8",c) && c.a[0]==kOptCore1 && parse(" STREAM OPEN 25 2000",c) && c.a[0]==(kOptCore1|kOptNoRecheck|1u) && parse(" STREAM OPEN 31",c),"open with the options of build 17");
     for(uint32_t m:{4u,5u,8u,9u}){char line[40];std::snprintf(line,sizeof(line)," STREAM STOPS 5000 %u 3",unsigned(m));require(parse(line,c) && c.verb==V_STOPS && c.a[1]==m,"stops from another context");}
     require(stops_mode_ok(0) && stops_mode_ok(3) && !stops_mode_ok(6) && !stops_mode_ok(7) && !stops_mode_ok(12) && !stops_mode_ok(10),"STOPS modes");
+    // Build 19: six lanes that turn, with every way to stop; the load of core 1 in RENDER.
+    for(uint32_t m:{16u,17u,20u,21u,24u,25u}){char line[40];std::snprintf(line,sizeof(line)," STREAM STOPS 600 %u 3",unsigned(m));require(parse(line,c) && c.verb==V_STOPS && c.a[1]==m,"stops of six lanes");}
+    require(!stops_mode_ok(22) && !stops_mode_ok(28) && !stops_mode_ok(32) && !parse(" STREAM STOPS 600 26 3",c) && !parse(" STREAM STOPS 600 22 3",c),"STOPS modes of six lanes");
+    require(parse(" STREAM RENDER 60000 0 8 150",c) && c.verb==V_RENDER && c.a[2]==8 && c.a[3]==150 && parse(" STREAM RENDER 60000 150 8",c) && c.a[3]==0,"render with core 1 loaded");
+    require(!parse(" STREAM RENDER 60000 0 8 301",c) && !parse(" STREAM RENDER 60000 0 8 150 1",c),"render: the load is 0..300 and the last argument");
+    require(render_case(0)==kRenderWritten && render_case(8)==kRenderHard && render_case(1)==kRenderOther && render_case(24)==kRenderOther && render_case(8+64)==kRenderOther,"the two cases of S1.8");
+    require(kDmaDscr==4u && dscr_bits(0x7u)==4u && !dscr_bits(0xa3u) && !(kDmaDscr&kDmaUdf),"the descriptor-error bit");
     require(parse(" MORE?",c) && c.verb==V_MORE && admit(V_MORE,false,false,true)==R_OK,"the second result line, read at any time");
     require(parse(" STREAM STOPS 2000 3 7",c) && c.verb==V_STOPS && c.a[1]==3 && parse(" STREAM STOPS 2000 2 7",c) && c.a[1]==2,"stops as build 14 made them (control)");
     require(parse(" STREAM SKEW 1 7 1000",c) && c.verb==V_SKEW && c.a[0]==1 && c.a[1]==7 && c.a[2]==1000,"skew");
@@ -565,7 +572,7 @@ static void build14() {
         " STREAM WALK 1 1"," STREAM ADDR"," STREAM ADDR 0 10"," STREAM ADDR 100"," STREAM ADDR 100 0"," STREAM ADDR 4000000000001 10"," STREAM STOPS 0 0 1",
         " STREAM STOPS 10 6 1"," STREAM STOPS 10 7 1"," STREAM STOPS 10 10 1"," STREAM STOPS 10 12 1"," MORE"," MORE? 1"," STREAM STOPS 10 0 0"," STREAM STOPS 10 0"," STREAM STOPS 1000001 0 1"," STREAM LIVE 0 1"," STREAM LIVE 86401 1"," STREAM LIVE 10 0",
         " STREAM LIVE 10"," STREAM UNDER 0 0 1"," STREAM UNDER 10 2 1"," STREAM UNDER 10 0 0"," STREAM UNDER 10 0"," STREAM RENDER 9 0"," STREAM RENDER 100 301",
-        " STREAM RENDER 100"," STREAM RENDER 100 0 6"," STREAM RENDER 100 0 1 1"," STREAM SKEW 16 0 10"," STREAM SKEW 0 16 10"," STREAM SKEW 0 1 0"," STREAM SKEW 0 1"," STREAM SKEW 0 1 10 1"};
+        " STREAM RENDER 100"," STREAM RENDER 100 0 6"," STREAM RENDER 100 0 1 1 1"," STREAM RENDER 100 0 1 301"," STREAM SKEW 16 0 10"," STREAM SKEW 0 16 10"," STREAM SKEW 0 1 0"," STREAM SKEW 0 1"," STREAM SKEW 0 1 10 1"};
     for(const char* r:refused)require(verb(r)==V_NONE,std::string("taken: '")+r+"'");
     // Refusals: the new tests are stream tests; with blocks that are not 1000 words only LEAD runs.
     const Verb tests[]={V_WALK,V_ADDR,V_STOPS,V_LIVE,V_UNDER,V_RENDER,V_SKEW};

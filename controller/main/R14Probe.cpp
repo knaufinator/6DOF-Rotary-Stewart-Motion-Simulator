@@ -248,6 +248,7 @@ struct Stream {
     // probe's. narrow: the address cuts the time bound. keep_idle: the idle buffers are not
     // written (the control of UNDER). fill_or: the gate line, in every word of an idle.
     bool engine=false,narrow=false,keep_idle=false;Gen gen=G_DENSE;uint16_t fill_or=0;int32_t sign=1,gate_low=r14stream::kLongLow;
+    bool six=false;                   // STOPS +16: the count is held against made, the pulses booked without their sign
     EChain e;ERender r;
     uint64_t dir_rises=0,r_sum=0;uint32_t r_max=0,r_n=0,svc_max=0;
     // The render time by the kind of block (build 15): blocks in which a DIR bit changed
@@ -680,7 +681,7 @@ void engine_on(Gen gen,uint32_t seed,bool narrow,bool gate,bool keep_idle) {
 void engine_off() {
     park();
     portENTER_CRITICAL(&lock);
-    s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.ref=false;s.r_limit=0;
+    s.frozen=true;s.feed=false;s.engine=false;s.narrow=false;s.keep_idle=false;s.fill_or=0;s.ref=false;s.r_limit=0;s.six=false;
     s.r_flash=false;s.r_mask=false;s.r_bin=0;s.r_hold=0;
     portEXIT_CRITICAL(&lock);
     stream_start();
@@ -1225,6 +1226,25 @@ void test_live(const Command& c) {
 // modes 2 and 3: modes 0 and 1 with the stop as build 14 made it (the control: mode 3 is
 // expected to fail by bad, late_clear and leaks, each leak with less time left than any
 // stop without).
+// STOPS with six lanes that turn (mode +16). The pad counter counts pulses whichever way
+// the lane goes, so the booked count it is held against is `made`: the pulses of lane
+// kLane of every block linked or staged, less those of the blocks a stop takes back
+// (staged ones thrown away, linked ones cleared). dir_rises follows the same way. All with
+// the lock held; the blocks in use are the same before and behind revoke() but for those.
+inline uint32_t ring_pulses(){uint32_t n=0;for(int i=0;i<r14stream::kRing;++i){const auto& b=s.e.block[i];if(b.used)n+=uint32_t(b.pos[kLane])+uint32_t(b.neg[kLane]);}return n;}
+inline uint32_t ring_rises() {
+    const uint16_t bit=ERender::dir_bit(kLane);uint32_t n=0;
+    for(int i=0;i<r14stream::kRing;++i){const auto& b=s.e.block[i];if(b.used && !(b.dir_in&bit) && (b.dir_out&bit))++n;}
+    return n;
+}
+inline int revoke_booked(int64_t t,r14stream::Ops& ops,uint32_t* doubt) {
+    if(!s.six)return s.e.revoke(t,ops,doubt);
+    const uint32_t p=ring_pulses(),r=ring_rises();
+    const int n=s.e.revoke(t,ops,doubt);
+    s.made-=p-ring_pulses();s.dir_rises-=r-ring_rises();
+    return n;
+}
+inline long long booked(){return s.six?(long long)s.made:(long long)s.e.linked[kLane];}
 struct First {int64_t t=0;int d=-1;uint32_t k0=0,k2=0;};
 IRAM_ATTR __attribute__((noinline,flatten)) void stop_first(First& f) {
     f.t=now_us();f.k0=cycles();
@@ -1271,7 +1291,7 @@ void shot_stop() {
     stop_first(x.f);
     x.lead=x.f.d>=0?int(s.e.start(s.e.block[x.f.d].lo)-x.f.t):-1;
     x.slots=stop_width(s.e,x.f.t,r14stream::kRevokeLeadUs);
-    x.cleared=s.e.revoke(x.f.t,x.ops,x.doubt);
+    x.cleared=revoke_booked(x.f.t,x.ops,x.doubt);
     s.feed=false;s.hand.cut();s.stopped=true;
     x.first_ok=x.cleared?(x.f.d>=0 && x.ops.fills>0 && x.ops.fill[0].desc==x.f.d):x.f.d<0;
     apply(x.ops,x.first_ok && x.ops.fills?1:0);
@@ -1302,8 +1322,8 @@ void shot_loop(void*) {
         portENTER_CRITICAL(&lock);
         counters_poll();
         x.after=s.cnt[0].total-x.c0;
-        x.exact=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
-        x.err=(long long)s.cnt[0].total-(long long)s.e.linked[kLane];
+        x.exact=(long long)s.cnt[0].total==booked() && s.cnt[2].total==s.cnt[0].total;
+        x.err=(long long)s.cnt[0].total-booked();
         portEXIT_CRITICAL(&lock);
         x.last=last;x.rest=rest;
         x.state.store(3);
@@ -1314,6 +1334,7 @@ void shot_loop(void*) {
 void test_stops(const Command& c) {
     const bool narrow=(c.a[1]&kStopNarrow)!=0,old=(c.a[1]&kStopOld)!=0,by_isr=(c.a[1]&kStopIsr)!=0,by_task=(c.a[1]&kStopCore1)!=0,eof=(s.options&r14lcd::kEof)!=0;
     const bool control=(s.options&kOptNoRecheck)!=0;
+    const bool six=(c.a[1]&kStopSix)!=0;
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
     const uint32_t limit=stops_limit(narrow,s.guard,kSettleUs),design=uint32_t(r14stream::kRevokeLeadUs+r14stream::kBlockUs);
     const int64_t wait_us=int64_t(limit)+kSettleUs+r14stream::kBlockUs;
@@ -1326,7 +1347,8 @@ void test_stops(const Command& c) {
             if(esp_timer_create(&args,&shot.timer)!=ESP_OK){shot.timer=nullptr;step=2;}
         }
     }
-    engine_on(G_DENSE,c.a[2],narrow,false,false);
+    engine_on(six?G_MIX:G_DENSE,c.a[2],narrow,false,false);
+    portENTER_CRITICAL(&lock);s.six=six;portEXIT_CRITICAL(&lock);
     if(narrow || eof)watch_on();
     Rng rng(c.a[2]);
     uint32_t n=0,bad=0,over=0,late=0,above=0,none=0,stuck=0,wide=0,after_max=0,doubt_max=0,crit_max=0,hold_max=0;int cl_min=INT32_MAX,cl_max=0;
@@ -1363,7 +1385,7 @@ void test_stops(const Command& c) {
                 // As build 14: the first fill comes behind stop_width() and revoke().
                 f.t=now_us();f.k0=cycles();
                 slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
-                cleared=s.e.revoke(f.t,ops,doubt);
+                cleared=revoke_booked(f.t,ops,doubt);
                 s.feed=false;
                 if(ops.fills){f.d=ops.fill[0].desc;r14lcd::fill(f.d,uint16_t(ops.fill[0].word|s.fill_or));}
                 f.k2=cycles();
@@ -1373,7 +1395,7 @@ void test_stops(const Command& c) {
                 stop_first(f);
                 if(f.d>=0)lead=int(s.e.start(s.e.block[f.d].lo)-f.t);
                 slots=stop_width(s.e,f.t,r14stream::kRevokeLeadUs);
-                cleared=s.e.revoke(f.t,ops,doubt);
+                cleared=revoke_booked(f.t,ops,doubt);
                 s.feed=false;
                 first_ok=cleared?(f.d>=0 && ops.fills>0 && ops.fill[0].desc==f.d):f.d<0;
                 apply(ops,first_ok && ops.fills?1:0);
@@ -1389,8 +1411,8 @@ void test_stops(const Command& c) {
             }
             counters_poll();
             after=s.cnt[0].total-c0;
-            exact=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
-            err=(long long)s.cnt[0].total-(long long)s.e.linked[kLane];
+            exact=(long long)s.cnt[0].total==booked() && s.cnt[2].total==s.cnt[0].total;
+            err=(long long)s.cnt[0].total-booked();
             held=(cycles()-h0)/cpu;
             from=int(xPortGetCoreID());
             portEXIT_CRITICAL(&lock);
@@ -1402,7 +1424,7 @@ void test_stops(const Command& c) {
         portENTER_CRITICAL(&lock);
         counters_poll();
         const uint64_t after2=s.cnt[0].total-c0;
-        const bool exact2=int64_t(s.cnt[0].total)==s.e.linked[kLane] && s.cnt[2].total==s.cnt[0].total;
+        const bool exact2=(long long)s.cnt[0].total==booked() && s.cnt[2].total==s.cnt[0].total;
         portEXIT_CRITICAL(&lock);
         if(!live)++none;
         if(!rest)++stuck;
@@ -1439,7 +1461,8 @@ void test_stops(const Command& c) {
     drain(100);
     portENTER_CRITICAL(&lock);
     counters_poll();flags_poll();
-    const long long lnk=s.e.linked[kLane];const uint64_t cnt0=s.cnt[0].total,filt=s.cnt[2].total,blocks=s.e.blocks;
+    const long long lnk=booked(),net=s.e.linked[kLane];const uint64_t cnt0=s.cnt[0].total,filt=s.cnt[2].total,blocks=s.e.blocks;
+    const uint64_t rises=s.cnt[1].total,turns=s.dir_rises;
     const uint32_t narrows=s.e.narrows,entries=s.e.entries,missed=s.e.missed,live_bad=s.live_bad,flags=s.flags;
     const uint32_t drops=s.drops,after_link=s.after_link,svc_max=s.svc_max,wake_max=s.wake_max;const int r_core=s.r_core;
     portEXIT_CRITICAL(&lock);
@@ -1454,9 +1477,13 @@ void test_stops(const Command& c) {
     v.late_clear=late_clear;v.first_bad=first_bad;v.after_link=after_link;
     v.asked=c.a[0];v.n=n;v.bad=bad;v.over=over;v.late=late;v.none=none;v.stuck=stuck;v.live_bad=live_bad;v.cleared_min=uint32_t(cl_min);v.narrows=narrows;
     v.narrow=narrow;v.eof=eof;v.exact=(long long)cnt0==lnk;v.linked=lnk>0;v.addr_ok=sum.ok;v.udf=udf_bits(flags)!=0;
-    const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && !step && !stop.load();
-    finish_more("PRB:MORE test=STOPS step=%d opt=%lu ctl=%d from=%d rcore=%d drops=%lu after_link=%lu svc_max=%lu r_wake=%lu",
-        step,(unsigned long)s.options,control?1:0,from,r_core,(unsigned long)drops,(unsigned long)after_link,(unsigned long)((svc_max+cpu-1)/cpu),(unsigned long)wake_max);
+    // Six lanes: lnk is the count booked without its sign, and DIR of lane 1 rose as often
+    // as the blocks left intact turned it (turns_ok); a descriptor error fails the test.
+    const bool turns_ok=!six || rises==turns,dscr=dscr_bits(flags)!=0;
+    const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && turns_ok && !dscr && !step && !stop.load();
+    finish_more("PRB:MORE test=STOPS step=%d opt=%lu ctl=%d from=%d rcore=%d drops=%lu after_link=%lu svc_max=%lu r_wake=%lu six=%d net=%lld rises=%llu turns=%llu dscr=%d",
+        step,(unsigned long)s.options,control?1:0,from,r_core,(unsigned long)drops,(unsigned long)after_link,(unsigned long)((svc_max+cpu-1)/cpu),(unsigned long)wake_max,
+        six?1:0,net,(unsigned long long)rises,(unsigned long long)turns,dscr?1:0);
     finish("PRB:STOPS ok=%d n=%lu mode=%lu seed=%lu bad=%lu over=%lu late=%lu none=%lu stuck=%lu after_max=%lu limit=%lu doubt_max=%lu cleared=%d,%d crit_us=%lu"
         " lnk=%lld cnt0=%llu filt=%llu narrows=%lu entries=%lu missed=%lu live_bad=%lu%s dma=0x%lx udf=0x%lx design=%lu,%lu wide=%lu hold_us=%lu wait_us=%lu blocks=%llu"
         " first_us=%lu,%lu late_clear=%lu first_bad=%lu lead_min=%ld leaks=%lu mg=%ld,%ld,%ld aborted=%d",
@@ -1568,7 +1595,38 @@ void test_under(const Command& c) {
 //   PRB:RLINES  every enabled line of this core with the interrupt sources routed to it,
 //        <line>:<source>+<source> (the numbers of soc/interrupts.h; a line without a source
 //        here is one of the CPU itself)
+// Build 19. The two cases of S1.8 are named in the line of COM:PRB MORE?: case=written (no
+// variant: six lanes of 250, as the design wrote it) and case=hard (variant 8 alone: six
+// different counts, all turning). The hard case is the verdict of S1.8; any other variant
+// is for attribution (case=other).
+// What the two loads can and cannot do:
+//   <burn>   runs in the esp_timer task, as the service does. With the renderer on core 0 it
+//            is in the same task as the renderer: it runs between two service calls and
+//            never while a block is rendered, so it cannot lengthen a block, only delay the
+//            service. It does not load core 1 at all.
+//   [load1]  a task of core 1 one priority above the render task, woken every 500 us by a
+//            timer and burning <load1> us each time: it does preempt a block being rendered
+//            on core 1. load1=<us>,<times it ran>,<its share of the test in 1/1000, from its
+//            own cycle count>: the load of core 1 as measured, not as asked for.
+// All figures are read behind the drain, so the last blocks of the test are in them.
 void burn(void* arg){esp_rom_delay_us(uint32_t(uintptr_t(arg)));}
+struct Load {
+    TaskHandle_t task=nullptr;esp_timer_handle_t timer=nullptr;std::atomic<bool> quit{false},gone{false};
+    uint32_t us=0;volatile uint32_t n=0;volatile uint64_t cyc=0;     // n, cyc: written by the task alone
+};
+Load load1;
+void load_tick(void*){if(load1.task)xTaskNotifyGive(load1.task);}
+void load_loop(void*) {
+    for(;;) {
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(load1.quit.load())break;
+        const uint32_t c0=cycles();
+        esp_rom_delay_us(load1.us);
+        load1.cyc=load1.cyc+(cycles()-c0);load1.n=load1.n+1;
+    }
+    load1.gone.store(true);
+    vTaskDelete(nullptr);
+}
 void test_render(const Command& c) {
     const uint32_t cpu=esp_rom_get_cpu_ticks_per_us();
     const uint32_t ints=esp_cpu_intr_get_enabled_mask(),hold=(c.a[2]>>6)?(1u<<((c.a[2]>>6)-1u))&ints:0u;
@@ -1583,10 +1641,28 @@ void test_render(const Command& c) {
         if(esp_timer_create(&args,&tick)!=ESP_OK){tick=nullptr;step=1;}
         else if(esp_timer_start_periodic(tick,500)!=ESP_OK)step=2;
     }
+    if(c.a[3] && !step) {
+        load1.quit.store(false);load1.gone.store(false);load1.us=c.a[3];load1.n=0;load1.cyc=0;load1.timer=nullptr;
+        esp_timer_create_args_t args={};args.callback=load_tick;args.name="r14load";args.skip_unhandled_events=true;
+        if(xTaskCreatePinnedToCore(load_loop,"r14load",2048,nullptr,ESP_TASK_TIMER_PRIO+1,&load1.task,1)!=pdPASS){load1.task=nullptr;step=3;}
+        else if(esp_timer_create(&args,&load1.timer)!=ESP_OK){load1.timer=nullptr;step=4;}
+        else if(esp_timer_start_periodic(load1.timer,500)!=ESP_OK)step=5;
+    }
     const int64_t t0=now_us(),end=t0+int64_t(c.a[0])*1000;
     portENTER_CRITICAL(&lock);s.feed=true;portEXIT_CRITICAL(&lock);
     of=c.a[0];
     while(!step && now_us()<end && !stop.load()){done=uint32_t((now_us()-t0)/1000);vTaskDelay(pdMS_TO_TICKS(10));}
+    const bool quiet=drain(200);
+    park();                            // and no block is being rendered any more
+    const int64_t ran=now_us()-t0;
+    if(tick){esp_timer_stop(tick);esp_timer_delete(tick);}
+    if(load1.timer){esp_timer_stop(load1.timer);esp_timer_delete(load1.timer);load1.timer=nullptr;}
+    if(load1.task) {
+        load1.quit.store(true);xTaskNotifyGive(load1.task);
+        while(!load1.gone.load())vTaskDelay(1);
+        load1.task=nullptr;
+    }
+    const uint32_t load_n=c.a[3]?load1.n:0u,load_pm=c.a[3] && ran>0?uint32_t(load1.cyc/cpu*1000u/uint64_t(ran)):0u;
     portENTER_CRITICAL(&lock);
     const uint32_t missed=s.e.missed,entries=s.e.entries,r_max=s.r_max,r_n=s.r_n,svc_max=s.svc_max;const uint64_t r_sum=s.r_sum;
     const uint32_t turn_max=s.turn_max,turn_n=s.turn_n,plain_max=s.plain_max,r_over=s.r_over;const uint64_t turn_sum=s.turn_sum;
@@ -1595,10 +1671,6 @@ void test_render(const Command& c) {
     for(int i=0;i<kRenderBins;++i)hist[i]=s.r_hist[i];
     for(uint32_t i=0;i<r_evn;++i)ev[i]=s.r_ev[i];
     const uint32_t svc_n=s.svc_n,wake_max=s.wake_max,drops=s.drops;const uint64_t svc_sum=s.svc_sum;const int r_core=s.r_core;
-    portEXIT_CRITICAL(&lock);
-    const bool quiet=drain(200);
-    if(tick){esp_timer_stop(tick);esp_timer_delete(tick);}
-    portENTER_CRITICAL(&lock);
     counters_poll();flags_poll();
     const uint64_t steps=s.cnt[0].total,made=s.made,rises=s.cnt[1].total,exp=s.dir_rises,blocks=s.e.blocks;const uint32_t flags=s.flags,lcd_flags=s.lcd;
     portEXIT_CRITICAL(&lock);
@@ -1608,7 +1680,8 @@ void test_render(const Command& c) {
     const bool rstack_ok=!s.render_task || rstack>1024;
     engine_off();
     const uint32_t max_us=(r_max+cpu-1)/cpu,avg_us=r_n?uint32_t(r_sum/r_n/cpu):0;
-    const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && rstack_ok && !udf_bits(flags) && !stop.load();
+    const bool dscr=dscr_bits(flags)!=0;
+    const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && rstack_ok && !udf_bits(flags) && !dscr && !stop.load();
     {
         char text[320];int at=0;
         for(int i=0;i<kRenderBins;++i)at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu",i?",":"",(unsigned long)hist[i]);
@@ -1630,8 +1703,9 @@ void test_render(const Command& c) {
         }
         say("PRB:RLINES var=%lu ints=0x%lx v=%s",(unsigned long)c.a[2],(unsigned long)ints,text);
     }
-    finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu",
-        (unsigned long)s.options,r_core,rstack,(unsigned long)(svc_n?uint32_t(svc_sum/svc_n/cpu):0u),(unsigned long)svc_n,(unsigned long)wake_max,(unsigned long)drops);
+    finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu case=%s load1=%lu,%lu,%lu ran_ms=%lld dscr=%d",
+        (unsigned long)s.options,r_core,rstack,(unsigned long)(svc_n?uint32_t(svc_sum/svc_n/cpu):0u),(unsigned long)svc_n,(unsigned long)wake_max,(unsigned long)drops,
+        render_case_text(render_case(c.a[2])),(unsigned long)c.a[3],(unsigned long)load_n,(unsigned long)load_pm,(long long)(ran/1000),dscr?1:0);
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
         " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,

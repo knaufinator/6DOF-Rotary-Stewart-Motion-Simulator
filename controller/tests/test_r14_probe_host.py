@@ -525,7 +525,7 @@ class StageS1(unittest.TestCase):
         self.assertEqual(len(opens), want.count("COM:PRB STREAM CLOSE"), "every sequence closes what it opened")
         self.assertEqual(result["s1"], {"swap_bytes": False, "live_s": 28800, "tick_us": 150, "items": {
             "S1.1": "not run", "S1.2": "quick", "S1.3": "not run", "S1.4": "quick", "S1.5": "quick", "S1.6": "not run",
-            "S1.7": "quick", "S1.8": "quick", "S1.9": "quick"}}, "a quick run passes no item of the design")
+            "S1.7": "quick", "S1.8": "quick", "S1.8-as-written": "quick", "S1.9": "quick"}}, "a quick run passes no item of the design")
         self.assertEqual({s["sequence"] for s in result["steps"]}, set(probe.S1_SHORT))
         names = {s["test"] for s in result["steps"]}
         self.assertEqual(names, {"OPEN", "CLOSE", "WALK", "LEAD", "SKEW", "RENDER", "UNDER", "STOPS"})
@@ -553,6 +553,24 @@ class StageS1(unittest.TestCase):
         self.assertEqual(full("under")[1:3], ["COM:PRB STREAM UNDER 200 1 1", "COM:PRB STREAM UNDER 10000 0 2"], "the control first")
         self.assertEqual(full("render")[1:3], ["COM:PRB STREAM RENDER 60000 0", "COM:PRB STREAM RENDER 60000 150"])
         self.assertEqual(full("render", tick_us=200)[2], "COM:PRB STREAM RENDER 60000 200")
+        # Build 19: the hard case (six different counts) follows, and it is the verdict of S1.8.
+        self.assertEqual(full("render")[3:5], ["COM:PRB STREAM RENDER 60000 0 8", "COM:PRB STREAM RENDER 60000 150 8"])
+        self.assertEqual([probe.render_case(c) for c in full("render")], [None, "written", "written", "hard", "hard", None])
+        self.assertEqual(probe.render_case("COM:PRB STREAM RENDER 60000 0 24"), "other")
+        steps = [{"sequence": "render", "command": c, "ok": True} for c in full("render")]
+        steps[4]["ok"] = False
+        items = probe.s1_items(["render"], steps, False, 3, probe.LIVE_S, None)
+        self.assertEqual((items["S1.8"], items["S1.8-as-written"]), ("fail", "pass"), "the hard case fails S1.8 whatever the case as written shows")
+        steps[4]["ok"], steps[1]["ok"] = True, False
+        items = probe.s1_items(["render"], steps, False, 3, probe.LIVE_S, None)
+        self.assertEqual((items["S1.8"], items["S1.8-as-written"]), ("pass", "fail"))
+        self.assertEqual([c for c, _ in probe.sequence_s19("load1", False)],
+                         ["COM:PRB STREAM OPEN 8 2000", "COM:PRB STREAM RENDER 60000 0 0 150", "COM:PRB STREAM RENDER 60000 0 8 150", "COM:PRB STREAM CLOSE"])
+        self.assertEqual([c for c, _ in probe.sequence_s19("sixstops0", False)],
+                         ["COM:PRB STREAM OPEN 1 2000", "COM:PRB STREAM STOPS 5000 17 11", "COM:PRB STREAM STOPS 5000 16 12",
+                          "COM:PRB STREAM STOPS 5000 21 13", "COM:PRB STREAM STOPS 5000 25 14", "COM:PRB STREAM CLOSE"])
+        self.assertEqual(probe.sequence_s19("sixstops1", False)[0][0], "COM:PRB STREAM OPEN 9 2000")
+        self.assertIn("build 19", run(Board(build=18), ["load1"])["error"])
         self.assertEqual(full("skew")[1:-1], [f"COM:PRB STREAM SKEW {a} {b} 1000" for a, b in
                                               ((1, 1), (1, 7), (7, 1), (0, 5), (5, 0), (1, 9), (9, 1), (0, 11), (11, 0))])
         # The engine has its STEP lines in one byte of the word and DIR lines in both: the skew
@@ -685,7 +703,7 @@ class StageS1(unittest.TestCase):
             return probe.execute(probe.Link(board, clock.now, clock.sleep), sequences, quick=False, poll=0.01, **kw)
         result = full(["stream", "s1", "addr", "live"])
         self.assertTrue(result["pass"], result["error"])
-        self.assertEqual(result["s1"]["items"], {f"S1.{i}": "pass" for i in range(1, 10)})
+        self.assertEqual(result["s1"]["items"], dict({f"S1.{i}": "pass" for i in range(1, 10)}, **{"S1.8-as-written": "pass"}))
         # S1.1 is the stream sequence at full length under load 3, nothing less.
         self.assertEqual(full(["s1"])["s1"]["items"]["S1.1"], "not run")
         self.assertEqual(full(["stream", "walk"], load=1)["s1"]["items"]["S1.1"], "quick")
@@ -922,7 +940,9 @@ class StageS1Source(unittest.TestCase):
 
     def test_stops_is_judged_by_the_model_and_bounds_its_wait(self):
         body, model = self.body("stops"), (TOOL.parent.parent / "include" / "R14ProbeModel.h").read_text(encoding="utf-8")
-        self.assertIn("const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && !step && !stop.load();", body)
+        self.assertIn("const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && turns_ok && !dscr && !step && !stop.load();", body)
+        self.assertIn("const bool turns_ok=!six || rises==turns,dscr=dscr_bits(flags)!=0;", body, "build 19: six lanes that turn, and the descriptor error")
+        self.assertIn("inline long long booked(){return s.six?(long long)s.made:(long long)s.e.linked[kLane];}", self.text("R14Probe.cpp"))
         self.assertIn("const bool control=(s.options&kOptNoRecheck)!=0;", body)
         self.assertIn("v.after_link=after_link;", body)
         for field in ("v.none=none;", "v.cleared_min=uint32_t(cl_min);", "v.late=late;", "v.linked=lnk>0;", "v.addr_ok=sum.ok;"):
@@ -949,7 +969,7 @@ class StageS1Source(unittest.TestCase):
         self.assertLess(first.index("f.t=now_us();"), first.index("f.d=s.e.nearest(f.t,&word);"))
         self.assertLess(first.index("f.d=s.e.nearest(f.t,&word);"), first.index("r14lcd::fill(f.d,"))
         self.assertLess(first.index("r14lcd::fill(f.d,"), first.index("f.k2=cycles();"))
-        self.assertLess(body.index("stop_first(f);"), body.index("cleared=s.e.revoke(f.t,ops,doubt);\n                s.feed=false;\n                first_ok="))
+        self.assertLess(body.index("stop_first(f);"), body.index("cleared=revoke_booked(f.t,ops,doubt);\n                s.feed=false;\n                first_ok="))
         self.assertIn("if(first>uint32_t(r14stream::kStopFillUs))++late_clear;", body)
         self.assertIn("v.late_clear=late_clear;v.first_bad=first_bad;", body)
         self.assertIn("if(v.late_clear || v.first_bad || v.after_link)return false;", model)
@@ -1100,7 +1120,7 @@ class ExtraLines(unittest.TestCase):
                 super().finish()
         doc = run(Chatty(build=16), ["render"])
         renders = [s for s in doc["steps"] if s.get("test") == "RENDER"]
-        self.assertEqual(len(renders), 2)
+        self.assertEqual(len(renders), 4)
         for step in renders:
             self.assertEqual([line.split()[0] for line in step["extra"]], ["PRB:RHIST", "PRB:ROVER"])
         self.assertTrue(all("extra" not in s for s in doc["steps"] if s.get("test") != "RENDER"))

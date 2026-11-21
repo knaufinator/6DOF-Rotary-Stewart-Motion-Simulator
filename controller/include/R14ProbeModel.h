@@ -174,6 +174,9 @@ inline bool width_ok(int mode,const WidthHist& h) {
 // The GDMA transmit event bits that mean the FIFO ran empty (gdma_ll.h: L1 and L3 FIFO
 // underflow). The other bits (done, end of frame, total end of frame) are set in normal use.
 constexpr uint32_t kDmaUdf=(1u<<5)|(1u<<7);
+// The bit that means the DMA met a descriptor it could not use (gdma_ll.h: descriptor error).
+constexpr uint32_t kDmaDscr=1u<<2;
+inline uint32_t dscr_bits(uint32_t dma_events){return dma_events&kDmaDscr;}
 inline uint32_t udf_bits(uint32_t dma_events){return dma_events&kDmaUdf;}
 
 // The descriptor chain. Slot s is the 500 us from origin+500*s; whatever plays, a data block
@@ -376,8 +379,20 @@ template<class C> inline int stop_width(const C& c,int64_t now,int32_t lead) {
 // also cut once or more per stop (every stop is on a chain of its own).
 constexpr uint32_t kOptLcd=7,kOptCore1=8,kOptNoRecheck=16;      // OPEN options: the transport's, and the two of build 17
 constexpr uint32_t kStopNarrow=1,kStopOld=2,kStopIsr=4,kStopCore1=8;
+// Build 19: all six lanes run with six different counts and turn every 64 blocks (the
+// pattern of RENDER variant 8) in place of lane 1 alone going one way. The pad counter of
+// lane 1 counts both ways, so it is held against the pulses booked without their sign
+// (what was linked less what the stops took back), and the rises of DIR against the turns
+// booked the same way.
+constexpr uint32_t kStopSix=16;
 // The stop from another context comes as the build makes it now, from one context only.
-inline bool stops_mode_ok(uint32_t m){return m<=3 || m==4 || m==5 || m==8 || m==9;}
+inline bool stops_mode_ok(uint32_t m){const uint32_t b=m&~kStopSix;return m<32 && (b<=3 || b==4 || b==5 || b==8 || b==9);}
+// RENDER: which case of S1.8 a variant is. 1 as the design wrote it (six lanes of 250, all
+// turning); 2 the hard case (six different counts, all turning: no two lanes share their
+// words); 0 a variant for attribution or a diagnostic, no verdict of S1.8.
+constexpr int kRenderOther=0,kRenderWritten=1,kRenderHard=2;
+inline int render_case(uint32_t variant){return variant==0?kRenderWritten:variant==8?kRenderHard:kRenderOther;}
+inline const char* render_case_text(int c){return c==kRenderWritten?"written":c==kRenderHard?"hard":"other";}
 struct StopsSum {
     uint32_t asked=0,n=0,bad=0,over=0,late=0,none=0,stuck=0,live_bad=0,cleared_min=0,narrows=0;
     uint32_t late_clear=0,first_bad=0;     // build 15: the first fill of a stop later than its time, or not the one revoke() names
@@ -496,8 +511,9 @@ inline bool parse(const char* text,Command& c) {
             v=V_ADDR;if(!number(p,c.pulses,1,4000000000000ull) || !arg(p,c.a[1],1,10000000))return false;
         } else if(word(p,"STOPS")) {
             // STOPS <n> <mode 0 time bound|1 bound narrowed by the descriptor address; +2: the stop as build 14 made it (control);
-            //       +4: the stop comes from a timer interrupt on core 0; +8: from a task on core 1 (build 17)> <seed>
-            v=V_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,9) || !stops_mode_ok(c.a[1]) || !arg(p,c.a[2],1,UINT32_MAX))return false;
+            //       +4: the stop comes from a timer interrupt on core 0; +8: from a task on core 1 (build 17);
+            //       +16: six lanes of different counts that turn (build 19)> <seed>
+            v=V_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,25) || !stops_mode_ok(c.a[1]) || !arg(p,c.a[2],1,UINT32_MAX))return false;
         } else if(word(p,"LIVE")) {
             // LIVE <seconds> <seed>
             v=V_LIVE;if(!arg(p,c.a[0],1,86400) || !arg(p,c.a[1],1,UINT32_MAX))return false;
@@ -508,8 +524,10 @@ inline bool parse(const char* text,Command& c) {
             // RENDER <ms> <us a stand-in for the track tick burns every 500 us> [variant: +1 the renderer of build 14, +2 no lane turns, +4 one lane,
             //        +8 six different counts, +16 interrupts masked around every block, +32 the renderer from flash,
             //        +64*(L+1) the interrupt line L of the CPU alone held off around every block]; one of 2, 4, 8 at most
+            //        [us a task of core 1, above the render task, burns every 500 us (build 19)]
             v=V_RENDER;if(!arg(p,c.a[0],10,3600000) || !arg(p,c.a[1],0,300))return false;
             if(*p && !arg(p,c.a[2],0,63+64*32))return false;
+            if(*p && !arg(p,c.a[3],0,300))return false;
             if(((c.a[2]>>1)&1u)+((c.a[2]>>2)&1u)+((c.a[2]>>3)&1u)>1)return false;
         } else if(word(p,"SKEW")) {
             // SKEW <LCD line on pad 0> <LCD line on pad 1> <readings>

@@ -99,6 +99,14 @@ if(R14_AXIS0_COMMISSION)
         message(FATAL_ERROR "Axis-0 commissioning requires r14, explicit Hall mask 0, E-stop present 1")
     endif()
     target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_AXIS0_COMMISSION=1)
+    # COM:BUILD? names the git commit of the image. Looked up at every build, not at configure
+    # time: a build directory outlives a checkout.
+    add_custom_target(r14_git_commit
+        COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/r14_git_commit.h -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/r14_git_commit.cmake
+        BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/r14_git_commit.h)
+    add_dependencies(${COMPONENT_LIB} r14_git_commit)
+    target_include_directories(${COMPONENT_LIB} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     # Panic path forces the STEP gates LOW first (StepDirRuntime.cpp).
     target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
     # Poll mode of the step engine (COM:ENGMODE 1): a flash operation needs the other core,

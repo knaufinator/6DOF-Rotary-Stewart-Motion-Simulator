@@ -191,7 +191,7 @@ template<class Port> struct Core {
     // call cannot know that nothing was rendered, so a staged chain is entered kEditLeadUs
     // or more after its first block was complete (as the probe does with OPEN option 8).
     void finish_split(int64_t now) {
-        r14stream::Ops ops;
+        r14stream::Ops ops{};        // all of it set: the compiler cannot see that enter() fills what apply() reads
         if(!chain.live && chain.staged && (!feed || chain.staged>=chain.want()) && now-staged_at>=r14stream::kEditLeadUs && chain.enter(now,ops))apply(ops);
     }
     // Ordered stop: the targets stand where the plan is, nothing more is rendered; what is

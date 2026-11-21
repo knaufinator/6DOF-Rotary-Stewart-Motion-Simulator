@@ -75,6 +75,12 @@ bool r14_stream_m0_stop(int32_t& linked);
 bool r14_stream_m0_take(R14StreamM0Result& r);
 // The dry rule as it reads now (task context).
 bool r14_stream_m0_dry();
+// Memory of the caller that the transport of the stream of motor 0 stands on while that stream
+// is open (the heap of this firmware is too small for it): internal RAM, at least 2 kB a block.
+// Given once; the caller does not use it while r14_stream_m0_state() is not 0.
+void r14_stream_m0_lend(void* mem,uint32_t bytes);
+// How many blocks of the last open stood in it.
+int r14_stream_m0_lent();
 // The memory the transport is made of (internal, DMA capable): free bytes and the largest block.
 // The transport needs 18 blocks of 2 kB and two task stacks of 4 kB.
 void r14_stream_m0_heap(uint32_t& free_bytes,uint32_t& largest);

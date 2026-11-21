@@ -1343,7 +1343,7 @@ uint64_t edges0(){return plant::axes[0].rising_edges;}
 // the way home.
 struct M0Fake {
     int state=0,open_fail=0,starts=0,stops=0,halts=0,fault_at=-1,fault_kind=0;
-    bool can=true,dry_ok=false,permit=false,halt=false,dry=false,dir_before=false,ran_with_engine0=false;
+    bool can=true,dry_ok=false,permit=false,halt=false,dry=false,dir_before=false,ran_with_engine0=false,lent=false;
     r14m0::Params p;r14m0::Gen gen;
     int32_t linked=0;int64_t pin0=0;uint64_t next=0,blocks=0,pulses=0,other_edges=0;
     R14StreamM0Result r;
@@ -5420,6 +5420,7 @@ void r14_probe_abort(){++probe_aborts;}
 int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0f.state!=0 || !r14m0::bounds(p))return 1;
     if(!m0f.can)return 3;
+    if(!m0f.lent)return 4;             // the memory of the transport was not given
     m0f.p=p;m0f.dry=dry;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
     return 0;
 }
@@ -5437,6 +5438,8 @@ bool r14_stream_m0_stop(int32_t& linked) {
 bool r14_stream_m0_take(R14StreamM0Result& r){if(m0f.state!=4)return false;r=m0f.r;m0f.state=0;return true;}
 bool r14_stream_m0_dry(){return m0f.dry_ok;}
 void r14_stream_m0_heap(uint32_t& free_bytes,uint32_t& largest){free_bytes=54000;largest=31744;}
+int r14_stream_m0_lent(){return m0f.lent?12:0;}
+void r14_stream_m0_lend(void* mem,uint32_t bytes){m0f.lent=mem!=nullptr && bytes>=24000u && !(uintptr_t(mem)&3u);}
 extern "C" {
 void cobs_send(uint8_t channel,const uint8_t* payload,int length) {
     plant::require(channel==COBS_CH_RESP && length>0 && length<=511,"reply frame");

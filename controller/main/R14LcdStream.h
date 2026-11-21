@@ -39,6 +39,12 @@ extern Transport hw;
 // connected). Else the step that failed (1 memory, 5 DMA channel, 6 its connection, 7 its
 // settings); the caller then calls halt() and release().
 int open(int words,uint32_t options);
+// Memory the next open() takes its blocks from before it asks the heap (internal RAM, DMA
+// capable, aligned to 4 bytes, the caller's for as long as the transport is open). A block
+// taken from it is never freed. lend(nullptr,0) ends it. Only while the transport is closed.
+void lend(void* mem,uint32_t bytes);
+// How many blocks of the open transport stand in lent memory.
+int lent_blocks();
 // Descriptors as at rest (every data block to kIdleY, each idle to itself), both idle
 // buffers filled with idle_word, DMA started on kIdleX. The LCD is stopped and reset first
 // and is not started: go() does that, at the time the caller takes as the origin of its slots.

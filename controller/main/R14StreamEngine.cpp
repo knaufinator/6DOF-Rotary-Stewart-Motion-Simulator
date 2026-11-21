@@ -1228,6 +1228,7 @@ int m0_counter() {
 // Give-back: the two pads as they were found. STEP0 is low at the idle word of the LCD and
 // engine 0 stands stopped with its gate forced low: low to low. DIR0 goes back to its latch,
 // which engine 0 wrote last and this file never writes; STEP0 is low while it changes.
+void* m0_lent=nullptr;uint32_t m0_lent_bytes=0;int m0_lent_blocks=0;
 void m0_close() {
     runner_stop();
     portENTER_CRITICAL(&lock);e.open=false;portEXIT_CRITICAL(&lock);
@@ -1235,7 +1236,7 @@ void m0_close() {
     hook_on=false;
     GPIO.func_out_sel_cfg[kStepPad[0]].val=m0.sel_step;
     GPIO.func_out_sel_cfg[kDirPad[0]].val=m0.sel_dir;
-    r14lcd::halt();r14lcd::release();
+    r14lcd::halt();r14lcd::release();r14lcd::lend(nullptr,0);
     portENTER_CRITICAL(&lock);m0.on=false;portEXIT_CRITICAL(&lock);
 }
 // Take-over. 0: open. 1 the rule (dry or motor), 3 the pin counter, 4 STEP0 does not read low,
@@ -1261,8 +1262,10 @@ int m0_open(bool dry,int& detail) {
     }
     e.dir_latch=uint32_t(dir>>kAxes);e.dir_pins=pins;
     m0.sel_step=GPIO.func_out_sel_cfg[kStepPad[0]].val;m0.sel_dir=GPIO.func_out_sel_cfg[kDirPad[0]].val;
+    r14lcd::lend(m0_lent,m0_lent_bytes);
     const int step=r14lcd::open(r14stream::kBlockWords,r14lcd::kEof);
-    if(step){detail=step;gate.release(1);r14lcd::halt();r14lcd::release();return 10+step;}
+    m0_lent_blocks=r14lcd::lent_blocks();
+    if(step){detail=step;gate.release(1);r14lcd::halt();r14lcd::release();r14lcd::lend(nullptr,0);return 10+step;}
     r14lcd::start(dir);
     portENTER_CRITICAL(&lock);
     m0.dry=dry;m0.hw=hw;m0.last=raw(hw);m0.total=0;m0.limit=m0_params.limit;m0.refused=0;m0.halted=false;m0.gen=r14m0::Gen();
@@ -1277,7 +1280,7 @@ int m0_open(bool dry,int& detail) {
     esp_rom_delay_us(2000);            // the lines stand at the idle word
     // Engine 0 is stopped: its gate holds STEP0 low. If the pad reads high, nothing is switched.
     if((GPIO.in>>kStepPad[0])&1u) {
-        gate.release(1);r14lcd::halt();r14lcd::release();
+        gate.release(1);r14lcd::halt();r14lcd::release();r14lcd::lend(nullptr,0);
         portENTER_CRITICAL(&lock);m0.on=false;portEXIT_CRITICAL(&lock);
         return 4;
     }
@@ -1383,6 +1386,8 @@ bool r14_stream_m0_take(R14StreamM0Result& r) {
     r=m0_result;m0_state.store(0);return true;
 }
 bool r14_stream_m0_dry(){return dry_read().ok;}
+int r14_stream_m0_lent(){return m0_lent_blocks;}
+void r14_stream_m0_lend(void* mem,uint32_t bytes){if(m0_state.load()==0){m0_lent=mem;m0_lent_bytes=bytes;}}
 void r14_stream_m0_heap(uint32_t& free_bytes,uint32_t& largest) {
     free_bytes=uint32_t(heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
     largest=uint32_t(heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));

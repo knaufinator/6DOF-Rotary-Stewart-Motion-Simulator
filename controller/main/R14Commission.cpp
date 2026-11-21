@@ -756,6 +756,10 @@ void r14_commission_tick() {
                 // Engine 0 off the pads: stopped (its gate low, its poll loop parked), then its
                 // soft limit of axis 0 wide enough for the way home.
                 p->stop();
+                // The transport of the stream stands on the memory of the pose capture (24 kB:
+                // the heap alone does not hold it). The capture is ended and empty from here.
+                track_off();cap_on.store(false);cap_count.store(0);
+                r14_stream_m0_lend(cap,sizeof(cap));
                 bool up=p->ready() && p->set_limits(0,-kM0Window,kM0Window);
                 if(up) {
                     m0_wide=true;
@@ -1164,9 +1168,9 @@ bool r14_commission_command(const char* command,int source) {
             (unsigned long)r.cycles,(unsigned long long)r.pulses,(unsigned long long)r.blocks,(unsigned long)r.underruns,(unsigned long)r.refused,(unsigned long)r.dropped,
             (unsigned long)r.stops,(unsigned long)r.halts,(unsigned long)r.bracket_bad,(unsigned long)r.addr_bad,(unsigned long)r.doubt,(long)r.peak_hi,(long)r.peak_lo,(unsigned long)r.ms);
         uint32_t heap_free=0,heap_largest=0;r14_stream_m0_heap(heap_free,heap_largest);
-        wide_printf("STREAM:TIMING seq=%lu renders=%lu render_max_us=%lu r_over=%lu svc_max_us=%lu svc_gap_us=%lu wake_max_us=%lu lead_min=%ld pad_axes=%d pin_other=%ld,%ld,%ld,%ld,%ld heap=%lu,%lu\r\n",
+        wide_printf("STREAM:TIMING seq=%lu renders=%lu render_max_us=%lu r_over=%lu svc_max_us=%lu svc_gap_us=%lu wake_max_us=%lu lead_min=%ld pad_axes=%d pin_other=%ld,%ld,%ld,%ld,%ld heap=%lu,%lu lent=%d\r\n",
             (unsigned long)m.seq,(unsigned long)r.r_n,(unsigned long)r.r_max_us,(unsigned long)r.r_over,(unsigned long)r.svc_max_us,(unsigned long)r.svc_gap_us,(unsigned long)r.wake_max_us,
-            (long)r.lead_min,m.pad_axes,(long)m.pin_other[1],(long)m.pin_other[2],(long)m.pin_other[3],(long)m.pin_other[4],(long)m.pin_other[5],(unsigned long)heap_free,(unsigned long)heap_largest);
+            (long)r.lead_min,m.pad_axes,(long)m.pin_other[1],(long)m.pin_other[2],(long)m.pin_other[3],(long)m.pin_other[4],(long)m.pin_other[5],(unsigned long)heap_free,(unsigned long)heap_largest,r14_stream_m0_lent());
         return true;
     }
     if(!std::strncmp(command,"COM:STREAM STOP ",16) || !std::strncmp(command,"COM:STREAM HOME ",16)) {
@@ -1490,6 +1494,7 @@ bool r14_commission_command(const char* command,int source) {
         // COM:CAP decim pose_axis: restart the capture; it fills from the next stage period.
         const char* q=command+8;int32_t decim=0,axis=0;
         if(!signed_value(q,decim,1,1000) || !signed_value(q,axis,0,5) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(r14_stream_m0_state()!=0){serial_printf("COM:ERR the capture memory is lent to the stream of motor 0\r\n");return true;}
         cap_on.store(false);cap_decim.store(decim);cap_axis.store(axis);cap_count.store(0);cap_on.store(true);
         serial_printf("CAP:armed decim=%ld axis=%ld size=%d\r\n",(long)decim,(long)axis,kCapN);
         return true;

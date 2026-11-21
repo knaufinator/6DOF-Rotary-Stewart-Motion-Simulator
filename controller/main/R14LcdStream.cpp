@@ -2,6 +2,8 @@
 // (PLAN-500K.md 1b); what S1 adds is marked.
 #include "R14LcdStream.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
+#include <cstring>
 #include "esp_rom_gpio.h"
 #include "esp_rom_sys.h"
 #include "esp_private/gdma.h"
@@ -28,13 +30,26 @@ bool eof_hook(EofFn fn) {
     return ok;
 }
 
+namespace {
+uint8_t* lent_mem=nullptr;uint32_t lent_bytes=0;
+bool lent_blk[kDescs]={};
+}
+void lend(void* mem,uint32_t bytes) {
+    if(hw.desc)return;                 // open: what it stands on is not changed
+    const bool ok=mem && !(uintptr_t(mem)&3u) && esp_ptr_dma_capable(mem) && esp_ptr_internal(mem);
+    lent_mem=ok?static_cast<uint8_t*>(mem):nullptr;lent_bytes=ok?bytes:0;
+}
+int lent_blocks(){int n=0;for(int d=0;d<kDescs;++d)if(hw.blk[d] && lent_blk[d])++n;return n;}
 int open(int words,uint32_t options) {
     if(words!=500 && words!=1000 && words!=2000)return 1;      // 4000 bytes is the most one descriptor holds here
     hw.words=words;hw.options=options;
     hw.desc=static_cast<dma_descriptor_t*>(heap_caps_calloc(kDescs,sizeof(dma_descriptor_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
     if(!hw.desc)return 1;
     for(int d=0;d<kDescs;++d) {
-        hw.blk[d]=static_cast<uint16_t*>(heap_caps_calloc(size_t(words),sizeof(uint16_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
+        const uint32_t size=uint32_t(words)*sizeof(uint16_t),at=uint32_t(d)*size;
+        lent_blk[d]=lent_mem && at+size<=lent_bytes;
+        if(lent_blk[d]){hw.blk[d]=reinterpret_cast<uint16_t*>(lent_mem+at);std::memset(hw.blk[d],0,size);}
+        else hw.blk[d]=static_cast<uint16_t*>(heap_caps_calloc(size_t(words),sizeof(uint16_t),MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
         if(!hw.blk[d])return 1;
     }
     PERIPH_RCC_ACQUIRE_ATOMIC(PERIPH_LCD_CAM_MODULE,ref){if(ref==0){lcd_ll_enable_bus_clock(0,true);lcd_ll_reset_register(0);}}
@@ -93,7 +108,7 @@ void release() {
         PERIPH_RCC_RELEASE_ATOMIC(PERIPH_LCD_CAM_MODULE,ref){if(ref==0){lcd_ll_enable_bus_clock(0,false);}}
         hw.bus=false;
     }
-    for(int d=0;d<kDescs;++d)if(hw.blk[d]){heap_caps_free(hw.blk[d]);hw.blk[d]=nullptr;}
+    for(int d=0;d<kDescs;++d)if(hw.blk[d]){if(!lent_blk[d])heap_caps_free(hw.blk[d]);hw.blk[d]=nullptr;lent_blk[d]=false;}
     if(hw.desc){heap_caps_free(hw.desc);hw.desc=nullptr;}
 }
 

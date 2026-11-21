@@ -260,17 +260,22 @@ inline __attribute__((always_inline)) uint32_t inhibit_read() {
 // -- Stops ----------------------------------------------------------------------------
 // With the lock held, from any task or core. The inhibit first; then the one store that
 // has a deadline (kStopFillUs); then the rest of the revoke.
-int hard_stop_locked(int why) {
+// The part with the deadline runs from RAM, nothing called from flash (as the probe's
+// stop_first, build 15): the time is from the reading of `now` to the last word of the fill.
+struct First {int64_t now;int d;uint32_t took;};
+IRAM_ATTR __attribute__((noinline,flatten)) void stop_first(First& f) {
     GPIO.out1_w1ts.val=kInhibitBit;GPIO.out1_w1tc.val=kArmBit;
-    const int64_t now=now_us();const uint32_t c0=cycles();
+    f.now=now_us();const uint32_t c0=cycles();
     uint16_t word=0;
-    const int first=core.chain.nearest(now,&word);
-    if(first>=0) {
-        r14lcd::fill(first,word);
-        const uint32_t took=cycles()-c0;
-        if(took>e.fill_max)e.fill_max=took;
-    }
-    return core.stop(now,first,why);
+    f.d=core.chain.nearest(f.now,&word);
+    if(f.d>=0)r14lcd::fill(f.d,word);
+    f.took=cycles()-c0;
+}
+int hard_stop_locked(int why) {
+    First f;
+    stop_first(f);
+    if(f.d>=0 && f.took>e.fill_max)e.fill_max=f.took;
+    return core.stop(f.now,f.d,why);
 }
 // The dry rule is broken: hard stop, and the STEP pads are no longer the stream's.
 void dry_fault_locked() {

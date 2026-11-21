@@ -17,6 +17,8 @@ Two ways:
 
 Stops, for the tests of the stop paths (--stop-after seconds from the accept):
   --stop stream    COM:STREAM STOP: the ordered end; what is linked plays out, engine 0 walks home.
+                   Dry: a stopped stream ends where it stands (STREAM_DRY_ENDED_AWAY, booked == pin); the E-stop
+                   input of a board without field supply is in and engine 0 walks nothing there.
   --stop estop     COM:STOP: inhibit first, then the revoke. Motor: the counts are held (state 9); with --home
                    the script re-arms at the held counts and sends COM:STREAM HOME. Dry: ends in a fault.
   --stop silent    the host stops the heartbeat: the firmware ends the stream in order after 250 ms.
@@ -249,12 +251,16 @@ def run(a):
                 if now > limit: raise RuntimeError("the run did not end in time")
             rec["seconds"] = round(time.monotonic() - t0, 3)
         time.sleep(0.05)
-        got = []
-        b.post("COM:STREAM?"); got = b.pump(0.6, "STREAM:TIMING")
-        for l in got:
-            if l.startswith("STREAM:state"): rec["stream"] = row(l)
-            if l.startswith("STREAM:RESULT"): res = row(l)
-            if l.startswith("STREAM:TIMING"): tim = row(l)
+        # The three lines of one answer: lines of the last poll may still be on the way, so they are read off
+        # first, and an answer counts only with its state, result and timing line in this order.
+        for _ in range(4):
+            b.pump(0.25)
+            b.post("COM:STREAM?"); got = b.pump(0.8, "STREAM:TIMING")
+            kinds = [l.split(" ")[0].split("=")[0] for l in got if l.startswith("STREAM:")]
+            if kinds[-3:] == ["STREAM:state", "STREAM:RESULT", "STREAM:TIMING"]:
+                rows3 = [l for l in got if l.startswith("STREAM:")][-3:]
+                rec["stream"] = row(rows3[0]); res = row(rows3[1]); tim = row(rows3[2])
+                break
         after = row(b.ask("COM:STATUS", "COM:state"))
         rec["status_after"] = after
         rec["pads_after"] = b.ask("COM:PADS?", "PADS:")

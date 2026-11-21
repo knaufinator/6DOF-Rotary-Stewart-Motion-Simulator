@@ -508,6 +508,30 @@ template<int N> struct Renderer {
     }
 };
 
+// The hand-off between the one context that renders and whoever books. A block is rendered
+// outside the caller's lock, from the lane state the renderer keeps and for the chain as it
+// stood when the block was chosen; a hard stop, a discard or a reset may come in between,
+// from any context (the same task, an interrupt, the other core). Every call here is made
+// with the caller's lock held, the lock that guards the chain.
+//   cut()    by whoever calls Chain::revoke, discard or reset, in the same critical section.
+//            The renderer's lanes are not touched there: they belong to the rendering context.
+//   begin()  by the renderer when it chooses a block. True: books were cut since its last
+//            block (or that block was dropped), so Renderer::restore(Chain::dir_planned) comes
+//            first.
+//   end()    by the renderer before the link. feed: blocks are still asked for. False: the
+//            block is dropped, nothing is linked and nothing is booked; the buffer was free
+//            and stays free.
+//   fresh()  behind a reset of chain and renderer together: nothing to restore.
+// busy: a block is being rendered. Buffers and lane state may be given up only while it is
+// false and no block can be chosen (feed off).
+struct Handoff {
+    uint32_t gen=0,seen=0;bool busy=false,stale=false;
+    void cut(){++gen;}
+    void fresh(){seen=gen;stale=false;}
+    bool begin(){const bool back=stale || seen!=gen;seen=gen;stale=false;busy=true;return back;}
+    bool end(bool feed){busy=false;if(feed && seen==gen)return true;stale=true;return false;}
+};
+
 // The planner. n[a] = clamp(target - P, -250..+250), cut to what the renderer can place behind
 // a reversal. P is linked + staged (Chain::planned), never L alone: planning from L would
 // render the pulses of the staged blocks again in every block until the entry.

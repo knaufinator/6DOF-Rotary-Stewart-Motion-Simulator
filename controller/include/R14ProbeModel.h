@@ -367,16 +367,21 @@ template<class C> inline int stop_width(const C& c,int64_t now,int32_t lead) {
 // link count and pulses were linked at all, no FIFO underflow. With the end-of-frame flag
 // the address may not disagree with the time bound (addr_ok); with narrow the bound was
 // also cut once or more per stop (every stop is on a chain of its own).
+constexpr uint32_t kOptLcd=7,kOptCore1=8,kOptNoRecheck=16;      // OPEN options: the transport's, and the two of build 17
+constexpr uint32_t kStopNarrow=1,kStopOld=2,kStopIsr=4,kStopCore1=8;
+// The stop from another context comes as the build makes it now, from one context only.
+inline bool stops_mode_ok(uint32_t m){return m<=3 || m==4 || m==5 || m==8 || m==9;}
 struct StopsSum {
     uint32_t asked=0,n=0,bad=0,over=0,late=0,none=0,stuck=0,live_bad=0,cleared_min=0,narrows=0;
     uint32_t late_clear=0,first_bad=0;     // build 15: the first fill of a stop later than its time, or not the one revoke() names
+    uint32_t after_link=0;                 // build 17: blocks linked between a hard stop and the next order to render
     bool narrow=false,eof=false,exact=false,linked=false,addr_ok=false,udf=false;
 };
 inline bool stops_ok(const StopsSum& v) {
     if(!v.asked || v.n!=v.asked)return false;
     if(v.bad || v.over || v.late || v.none || v.stuck || v.live_bad || !v.cleared_min)return false;
     if(!v.exact || !v.linked || v.udf)return false;
-    if(v.late_clear || v.first_bad)return false;
+    if(v.late_clear || v.first_bad || v.after_link)return false;
     if(v.narrow && (!v.eof || v.narrows<v.n))return false;
     if((v.narrow || v.eof) && !v.addr_ok)return false;
     return true;
@@ -400,7 +405,8 @@ inline bool gate_latch_ok(int latch){return latch==kLatchNow || latch==kLatchTez
 // The command grammar after "COM:PRB". Parsing and admission are the same code on the PC.
 enum Verb {V_NONE=0,V_STATUS,V_ENTER,V_EXIT,V_RESULT,V_LAST,V_HIST,V_OPEN,V_CLOSE,V_RUN,V_WIDTH,
            V_LEAD,V_STALL,V_CYCLE,V_STOP,V_PANIC,V_HANG,V_RESET,V_GATE,
-           V_WALK,V_ADDR,V_STOPS,V_LIVE,V_UNDER,V_RENDER,V_SKEW};      // build 14 (stage S1 of the stream engine)
+           V_WALK,V_ADDR,V_STOPS,V_LIVE,V_UNDER,V_RENDER,V_SKEW,
+           V_MORE};      // build 17: the second result line of a test      // build 14 (stage S1 of the stream engine)
 struct Command {
     Verb verb=V_NONE;
     uint32_t a[8]={};      // arguments in the order of the grammar
@@ -435,6 +441,7 @@ inline bool parse(const char* text,Command& c) {
     else if(word(p,"EXIT"))v=V_EXIT;
     else if(word(p,"RESULT?"))v=V_RESULT;
     else if(word(p,"LAST?"))v=V_LAST;
+    else if(word(p,"MORE?"))v=V_MORE;
     else if(word(p,"HIST?")) {
         // HIST? <0 highs|1 lows> <first bin>
         v=V_HIST;if(!arg(p,c.a[0],0,1) || !arg(p,c.a[1],0,kBins-1))return false;
@@ -447,9 +454,11 @@ inline bool parse(const char* text,Command& c) {
     } else if(word(p,"STREAM")) {
         if(word(p,"OPEN")) {
             // OPEN [options: 1 = end-of-frame flag on every data block, 2 = descriptor write-back,
-            //       4 = the two bytes of a word swapped on the way out] [guard_us] [block words: 500|1000|2000]
+            //       4 = the two bytes of a word swapped on the way out, 8 = the engine tests render
+            //       in a task on core 1 (build 17), 16 = control: a rendered block is linked without
+            //       the look at the hand-off, as build 15 did] [guard_us] [block words: 500|1000|2000]
             v=V_OPEN;c.a[1]=2000;c.a[2]=kBlockSamples;
-            if(*p && !arg(p,c.a[0],0,7))return false;
+            if(*p && !arg(p,c.a[0],0,31))return false;
             if(*p && !arg(p,c.a[1],100,4000))return false;
             if(*p && (!arg(p,c.a[2],500,2000) || (c.a[2]!=500 && c.a[2]!=1000 && c.a[2]!=2000)))return false;
         } else if(word(p,"CLOSE"))v=V_CLOSE;
@@ -479,8 +488,9 @@ inline bool parse(const char* text,Command& c) {
             // ADDR <pulses on pad 0> <blocks between pauses>
             v=V_ADDR;if(!number(p,c.pulses,1,4000000000000ull) || !arg(p,c.a[1],1,10000000))return false;
         } else if(word(p,"STOPS")) {
-            // STOPS <n> <mode 0 time bound|1 bound narrowed by the descriptor address; +2: the stop as build 14 made it (control)> <seed>
-            v=V_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,3) || !arg(p,c.a[2],1,UINT32_MAX))return false;
+            // STOPS <n> <mode 0 time bound|1 bound narrowed by the descriptor address; +2: the stop as build 14 made it (control);
+            //       +4: the stop comes from a timer interrupt on core 0; +8: from a task on core 1 (build 17)> <seed>
+            v=V_STOPS;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,9) || !stops_mode_ok(c.a[1]) || !arg(p,c.a[2],1,UINT32_MAX))return false;
         } else if(word(p,"LIVE")) {
             // LIVE <seconds> <seed>
             v=V_LIVE;if(!arg(p,c.a[0],1,86400) || !arg(p,c.a[1],1,UINT32_MAX))return false;
@@ -514,7 +524,7 @@ inline bool parse(const char* text,Command& c) {
 // odd: the stream is open with blocks that are not 1000 words; only LEAD is made for that.
 enum Refusal {R_OK=0,R_NO_HOLD,R_BUSY,R_NOT_OPEN,R_OPEN,R_BLOCK};
 inline Refusal admit(Verb v,bool hold,bool open,bool busy,bool odd=false) {
-    if(v==V_STATUS || v==V_RESULT || v==V_LAST || v==V_HIST)return R_OK;     // read-only, any time
+    if(v==V_STATUS || v==V_RESULT || v==V_LAST || v==V_HIST || v==V_MORE)return R_OK;     // read-only, any time
     if(!hold)return R_NO_HOLD;
     if(v==V_STOP)return R_OK;
     if(busy)return R_BUSY;

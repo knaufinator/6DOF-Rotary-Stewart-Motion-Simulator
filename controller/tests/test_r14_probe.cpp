@@ -396,7 +396,7 @@ static void grammar() {
     require(verb(" STREAM PANIC REBOOT")==V_PANIC && verb(" STREAM HANG REBOOT")==V_HANG && verb(" STREAM RESET REBOOT")==V_RESET,"restart tests");
     require(parse(" GATE 1 2 1 1000 3 0 4000 250",c) && c.verb==V_GATE && c.a[0]==1 && c.a[1]==2 && c.a[2]==1 && c.a[3]==1000 && c.a[4]==3 && c.a[5]==0 && c.a[6]==4000 && c.a[7]==250,"gate");
     require(parse(" HIST? 1 48",c) && c.verb==V_HIST && c.a[0]==1 && c.a[1]==48,"hist");
-    const char* refused[]={"",""," ","X"," ENTER 1"," ENTERX"," enter"," STREAM"," STREAM OPEN 8"," STREAM OPEN 0 99"," STREAM OPEN 0 4001",
+    const char* refused[]={"",""," ","X"," ENTER 1"," ENTERX"," enter"," STREAM"," STREAM OPEN 32"," STREAM OPEN 0 99"," STREAM OPEN 0 4001",
         " STREAM OPEN 1 1000 2"," STREAM RUN"," STREAM RUN 0 100 10 0"," STREAM RUN 1 0 10 0"," STREAM RUN 1 100 0 0"," STREAM RUN 1 100 10 8",
         " STREAM RUN 1 100 10 0 6"," STREAM RUN 1 100 10 0 8"," STREAM RUN 1 4000000000001 10 0"," STREAM RUN 1 -5 10 0"," STREAM RUN 1 1e9 10 0",
         " STREAM RUN 1 99999999999999999999 10 0"," STREAM WIDTH 3 0 1 100"," STREAM WIDTH 0 3 1 100"," STREAM WIDTH 0 0 1 9"," STREAM LEAD 0",
@@ -536,6 +536,7 @@ static void build14() {
         // run whatever the counts say, and so does a first fill revoke() did not name.
         v=g;v.late_clear=1;require(!stops_ok(v),"STOPS: a first fill later than its time");
         v=g;v.first_bad=1;require(!stops_ok(v),"STOPS: a first fill that is not the first of revoke()");
+        v=g;v.after_link=1;require(!stops_ok(v),"STOPS: a block linked behind a hard stop");
         require(kRenderLimitUs==150,"RENDER limit");
     }
     // Grammar.
@@ -548,11 +549,16 @@ static void build14() {
     require(parse(" STREAM UNDER 10000 0 3",c) && c.verb==V_UNDER && c.a[0]==10000 && c.a[1]==0 && c.a[2]==3,"under");
     require(parse(" STREAM RENDER 60000 150",c) && c.verb==V_RENDER && c.a[0]==60000 && c.a[1]==150 && c.a[2]==0,"render");
     require(parse(" STREAM RENDER 2000 0 5",c) && c.verb==V_RENDER && c.a[2]==5 && parse(" STREAM RENDER 2000 150 1",c) && c.a[1]==150 && c.a[2]==1,"render variants");
+    // Build 17: the renderer on core 1, the control without the hand-off, stops from another context.
+    require(parse(" STREAM OPEN 8",c) && c.a[0]==kOptCore1 && parse(" STREAM OPEN 25 2000",c) && c.a[0]==(kOptCore1|kOptNoRecheck|1u) && parse(" STREAM OPEN 31",c),"open with the options of build 17");
+    for(uint32_t m:{4u,5u,8u,9u}){char line[40];std::snprintf(line,sizeof(line)," STREAM STOPS 5000 %u 3",unsigned(m));require(parse(line,c) && c.verb==V_STOPS && c.a[1]==m,"stops from another context");}
+    require(stops_mode_ok(0) && stops_mode_ok(3) && !stops_mode_ok(6) && !stops_mode_ok(7) && !stops_mode_ok(12) && !stops_mode_ok(10),"STOPS modes");
+    require(parse(" MORE?",c) && c.verb==V_MORE && admit(V_MORE,false,false,true)==R_OK,"the second result line, read at any time");
     require(parse(" STREAM STOPS 2000 3 7",c) && c.verb==V_STOPS && c.a[1]==3 && parse(" STREAM STOPS 2000 2 7",c) && c.a[1]==2,"stops as build 14 made them (control)");
     require(parse(" STREAM SKEW 1 7 1000",c) && c.verb==V_SKEW && c.a[0]==1 && c.a[1]==7 && c.a[2]==1000,"skew");
     const char* refused[]={" STREAM OPEN 0 2000 1001"," STREAM OPEN 0 2000 250"," STREAM OPEN 0 2000 1000 1"," STREAM WALK"," STREAM WALK 0"," STREAM WALK 1001",
         " STREAM WALK 1 1"," STREAM ADDR"," STREAM ADDR 0 10"," STREAM ADDR 100"," STREAM ADDR 100 0"," STREAM ADDR 4000000000001 10"," STREAM STOPS 0 0 1",
-        " STREAM STOPS 10 4 1"," STREAM STOPS 10 0 0"," STREAM STOPS 10 0"," STREAM STOPS 1000001 0 1"," STREAM LIVE 0 1"," STREAM LIVE 86401 1"," STREAM LIVE 10 0",
+        " STREAM STOPS 10 6 1"," STREAM STOPS 10 7 1"," STREAM STOPS 10 10 1"," STREAM STOPS 10 12 1"," MORE"," MORE? 1"," STREAM STOPS 10 0 0"," STREAM STOPS 10 0"," STREAM STOPS 1000001 0 1"," STREAM LIVE 0 1"," STREAM LIVE 86401 1"," STREAM LIVE 10 0",
         " STREAM LIVE 10"," STREAM UNDER 0 0 1"," STREAM UNDER 10 2 1"," STREAM UNDER 10 0 0"," STREAM UNDER 10 0"," STREAM RENDER 9 0"," STREAM RENDER 100 301",
         " STREAM RENDER 100"," STREAM RENDER 100 0 6"," STREAM RENDER 100 0 1 1"," STREAM SKEW 16 0 10"," STREAM SKEW 0 16 10"," STREAM SKEW 0 1 0"," STREAM SKEW 0 1"," STREAM SKEW 0 1 10 1"};
     for(const char* r:refused)require(verb(r)==V_NONE,std::string("taken: '")+r+"'");

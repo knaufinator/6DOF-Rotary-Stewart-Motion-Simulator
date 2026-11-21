@@ -112,7 +112,14 @@ MIN_BUILD_BURST = (11, 10)           # DIR0 read before every burst (builds 5 to
 MIN_BUILD_BURST_LONG = (11, 12)      # n above 200, hold_ms
 MIN_BUILD_PADS = (11, 13)            # COM:PADSEL / COM:PADS? / COM:PADREC?: STEP pin counters of axes 1-5
 MIN_BUILD_S1 = (11, 14)              # WALK ADDR STOPS LIVE UNDER RENDER SKEW, OPEN with a block size
+MIN_BUILD_S7 = (11, 17)              # OPEN options 8 and 16, STOPS modes 4 5 8 9, COM:PRB MORE?
 S1 = ("walk", "lead", "skew", "render", "under", "stops", "addr", "live")
+# Design stage S7, the renderer on core 1 (OPEN option 8). render1, under1, stops1: the S1 tests of
+# those names with it. xstops0, xstops1: hard stops from a timer interrupt on core 0 and from a task
+# on core 1, renderer on core 0 and on core 1. xctl: the control of both (a block is linked without
+# the look at the hand-off; each test is ok when it shows blocks linked behind a stop).
+S7 = ("render1", "under1", "stops1", "xstops0", "xstops1", "xctl")
+CORE1, NO_RECHECK = 8, 16
 S1_SHORT = S1[:6]                    # what the name s1 stands for
 LIVE_S = 28800
 SKEW_PAIRS = ((1, 1), (1, 7), (7, 1), (0, 5), (5, 0), (1, 9), (9, 1), (0, 11), (11, 0))   # from the sixth on: across the byte boundary
@@ -383,6 +390,28 @@ def sequence_s1(name, quick, swap=False, live_s=LIVE_S, tick_us=TICK_US):
     raise ProbeError(f"unknown sequence {name}")
 
 
+def sequence_s7(name, quick, swap=False, tick_us=TICK_US):
+    """(command, timeout_s) of one S7 sequence."""
+    plain, eof = (4 if swap else 0), (5 if swap else 1)
+    close = ("COM:PRB STREAM CLOSE", 10)
+    if name in ("render1", "under1", "stops1"):
+        steps = sequence_s1(name[:-1], quick, swap, LIVE_S, tick_us)
+        options = int(steps[0][0].split()[3]) | CORE1
+        return [(f"COM:PRB STREAM OPEN {options} 2000", 10)] + steps[1:]
+    if name in ("xstops0", "xstops1"):
+        n = 50 if quick else 5000
+        options = eof | (CORE1 if name == "xstops1" else 0)
+        return ([(f"COM:PRB STREAM OPEN {options} 2000", 10)]
+                + [(f"COM:PRB STREAM STOPS {n} {mode} {seed}", n * 0.05 + 30) for mode, seed in ((5, 3), (9, 4), (4, 5), (8, 6))] + [close])
+    if name == "xctl":
+        n = 50 if quick else 2000
+        steps = []
+        for options, mode in ((eof | NO_RECHECK, 5), (eof | NO_RECHECK | CORE1, 5), (eof | NO_RECHECK | CORE1, 9)):
+            steps += [(f"COM:PRB STREAM OPEN {options} 2000", 10), (f"COM:PRB STREAM STOPS {n} {mode} 7", n * 0.05 + 30), close]
+        return steps
+    raise ProbeError(f"unknown sequence {name}")
+
+
 def expand(sequences):
     """The name s1 stands for its short sequences."""
     out = []
@@ -404,6 +433,9 @@ def all_commands(quick=False, load=3):
     for swap in (False, True):
         for name in S1:
             out += [c for c, _ in sequence_s1(name, quick, swap, LIVE_S, 0 if quick else 300)]
+        for name in S7:
+            out += [c for c, _ in sequence_s7(name, quick, swap, 0 if quick else 300)]
+    out.append("COM:PRB MORE?")
     return out
 
 
@@ -462,6 +494,7 @@ class Runner:
         self.thin = False             # S1: the status polls of a long wait are thinned in the log
         self.checkpoint = None        # called after every test and every CHECKPOINT_S of a wait
         self.running = None           # the step a test is waited for, for its last status
+        self.more = False             # build 17: COM:PRB MORE? is asked behind every result
 
     def status(self):
         return fields(self.link.ask("COM:PRB?", ("PRB:hold=",), tries=3))
@@ -527,6 +560,8 @@ class Runner:
             name = line.split(" ", 1)[0][4:]
             step["test"] = name
             step["result"] = fields(line)
+            if self.more:
+                step["more"] = fields(self.link.ask("COM:PRB MORE?", ("PRB:MORE",), 3.0))
             wanted = RESULT_NAME.get(command.split()[2] if command.split()[1] == "STREAM" else command.split()[1])
             if name != wanted:
                 raise ProbeError(f"result of another test: {line}")
@@ -651,12 +686,13 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
             raise ProbeError(f"sequence {name} moves the drives: it runs alone (execute_motion), not with the pad probes")
         if name in DOWN and not reboot_ok:
             raise ProbeError(f"sequence {name} restarts the board: give --reboot-ok")
-        if name not in DOWN and name not in ("stream", "eof", "gate") + S1:
+        if name not in DOWN and name not in ("stream", "eof", "gate") + S1 + S7:
             raise ProbeError(f"unknown sequence {name}")
     runner = Runner(link, poll, connect, reboot_wait)
     result = {"tool": "r14_probe", "version": TOOL_VERSION, "sequences": list(sequences), "quick": bool(quick), "load": load,
               "error": None, "release": [], "steps": runner.steps, "pass": False}
     s1 = any(name in S1 for name in sequences)
+    runner.thin = any(name in S7 for name in sequences)
     if s1:
         result["s1"] = {"swap_bytes": bool(swap), "live_s": live_s, "tick_us": tick_us}
         runner.thin = True
@@ -682,12 +718,18 @@ def execute(link, sequences, quick=False, load=3, reboot_ok=False, connect=None,
             if any(name in S1 for name in sequences) and got < MIN_BUILD_S1:
                 raise ProbeError(f"firmware rev {got[0]} build {got[1]}: the S1 sequences need rev {MIN_BUILD_S1[0]} "
                                  f"build {MIN_BUILD_S1[1]}; nothing was sent to the probe")
+            if any(name in S7 for name in sequences) and got < MIN_BUILD_S7:
+                raise ProbeError(f"firmware rev {got[0]} build {got[1]}: the S7 sequences need rev {MIN_BUILD_S7[0]} "
+                                 f"build {MIN_BUILD_S7[1]}; nothing was sent to the probe")
+            runner.more = got >= MIN_BUILD_S7
             for name in sequences:
                 if not runner.hold:
                     runner.enter()
                 runner.sequence = name
                 if name in S1:
                     runner.run(sequence_s1(name, quick, swap, live_s, tick_us))
+                elif name in S7:
+                    runner.run(sequence_s7(name, quick, swap, tick_us))
                 elif name == "stream":
                     runner.run(sequence_stream(quick, load))
                 elif name == "eof":
@@ -1097,7 +1139,7 @@ def main(argv=None):
     ap.add_argument("--port", help="USB console of the board, e.g. COM10")
     ap.add_argument("--out", help="result file (JSON)")
     ap.add_argument("--seq", action="append",
-                    choices=["stream", "eof", "gate", "panic", "hang", "reset", "width", "burst", "s1", *S1],
+                    choices=["stream", "eof", "gate", "panic", "hang", "reset", "width", "burst", "s1", *S1, *S7],
                     help="sequence to run; may be given more than once (default: stream gate)")
     ap.add_argument("--swap-bytes", action="store_true",
                     help="S1 sequences: open the stream with option 4 (the two bytes of a word swapped on the way out); "
@@ -1160,6 +1202,7 @@ def main(argv=None):
             steps = (sequence_stream(args.quick, args.load) if name == "stream" else sequence_eof(args.quick) if name == "eof"
                      else sequence_gate(args.quick) if name == "gate"
                      else sequence_s1(name, args.quick, args.swap_bytes, args.live_s, args.tick_us) if name in S1
+                     else sequence_s7(name, args.quick, args.swap_bytes, args.tick_us) if name in S7
                      else [("COM:PRB STREAM OPEN 0 2000", 10), (DOWN[name], 30)])
             for command, timeout in steps:
                 print(f"{name:7s} {timeout:8.0f} s  {command}")

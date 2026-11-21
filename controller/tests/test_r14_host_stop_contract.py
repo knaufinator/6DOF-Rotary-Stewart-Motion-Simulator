@@ -1613,7 +1613,11 @@ class FirmwareStopSources(unittest.TestCase):
         # The abort itself: flag, inhibit high, arm line low, under the permission lock; then the stage off.
         body = ("voidr14_commission_abort(){" + glue.split("voidr14_commission_abort(){", 1)[1]).split("voidr14_commission_tick()", 1)[0]
         self.assertIn("portENTER_CRITICAL(&permission_lock);abort_requested.store(true);gpio_set_level(GPIO_NUM_47,1);"
-                      "gpio_set_level(GPIO_NUM_48,0);portEXIT_CRITICAL(&permission_lock);track_off();}", body)
+                      "gpio_set_level(GPIO_NUM_48,0);portEXIT_CRITICAL(&permission_lock);", body)
+        # Build 21: after the inhibit, and before the stage goes off, the stream of motor 0 loses its permission
+        # (its service then makes the hard stop of the stream engine). Nothing else is in the abort.
+        self.assertTrue(body.endswith("portEXIT_CRITICAL(&permission_lock);r14_stream_m0_permit(false);"
+                                      "//thestreamofmotor0:itsservicemakesthehardstopwithin250ustrack_off();}"), body)
         self.figures.update(abort_call_sites=calls, host_commands="ESTOP:FULL,R14:FIELD=0,COM:STOP")
 
 

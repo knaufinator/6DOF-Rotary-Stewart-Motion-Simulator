@@ -1399,7 +1399,7 @@ void test_stops(const Command& c) {
     int step=0;
     if(by_isr || by_task) {
         shot.quit.store(false);shot.gone.store(false);shot.state.store(0);shot.wait_us=wait_us;shot.timer=nullptr;
-        if(xTaskCreatePinnedToCore(shot_loop,"r14stop",4096,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;step=1;}
+        if(xTaskCreatePinnedToCore(shot_loop,"r14stop",2560,nullptr,kAbovePrio,&shot.task,1)!=pdPASS){shot.task=nullptr;step=1;}
         shot_due=0;shot_timers=xTaskGetHandle("esp_timer");
         if(!step && by_isr) {
             esp_timer_create_args_t args={};args.callback=shot_isr;args.dispatch_method=ESP_TIMER_ISR;args.name="r14stop";
@@ -1540,9 +1540,10 @@ void test_stops(const Command& c) {
     // as the blocks left intact turned it (turns_ok); a descriptor error fails the test.
     const bool turns_ok=!six || rises==turns,dscr=dscr_bits(flags)!=0;
     const bool ok=(control?(n==c.a[0] && after_link>0):stops_ok(v)) && turns_ok && !dscr && !step && !stop.load();
-    finish_more("PRB:MORE test=STOPS step=%d opt=%lu ctl=%d from=%d rcore=%d drops=%lu after_link=%lu svc_max=%lu r_wake=%lu six=%d net=%lld rises=%llu turns=%llu dscr=%d due=%lu",
+    finish_more("PRB:MORE test=STOPS step=%d opt=%lu ctl=%d from=%d rcore=%d drops=%lu after_link=%lu svc_max=%lu r_wake=%lu six=%d net=%lld rises=%llu turns=%llu dscr=%d due=%lu heap=%lu,%lu",
         step,(unsigned long)s.options,control?1:0,from,r_core,(unsigned long)drops,(unsigned long)after_link,(unsigned long)((svc_max+cpu-1)/cpu),(unsigned long)wake_max,
-        six?1:0,net,(unsigned long long)rises,(unsigned long long)turns,dscr?1:0,(unsigned long)shot_due);
+        six?1:0,net,(unsigned long long)rises,(unsigned long long)turns,dscr?1:0,(unsigned long)shot_due,
+        (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),(unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     finish("PRB:STOPS ok=%d n=%lu mode=%lu seed=%lu bad=%lu over=%lu late=%lu none=%lu stuck=%lu after_max=%lu limit=%lu doubt_max=%lu cleared=%d,%d crit_us=%lu"
         " lnk=%lld cnt0=%llu filt=%llu narrows=%lu entries=%lu missed=%lu live_bad=%lu%s dma=0x%lx udf=0x%lx design=%lu,%lu wide=%lu hold_us=%lu wait_us=%lu blocks=%llu"
         " first_us=%lu,%lu late_clear=%lu first_bad=%lu lead_min=%ld leaks=%lu mg=%ld,%ld,%ld aborted=%d",

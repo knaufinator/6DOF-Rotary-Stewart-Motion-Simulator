@@ -8,6 +8,12 @@
 // are exactly cycles*2*N, the pattern ends at its start, never passes N (or N/2 centred),
 // no block holds a pulse of axes 1-5 and no pin of axes 1-5 ever moves; the ramped
 // variant; an ordered end in the middle; the model's stages, stops and refusals.
+// Build 24: the legs back at another rate (rate_back) and the hold at the end of every leg
+// (hold_ms): their refusals and the bound in time; no block of a leg above the rate of that
+// leg; every hold is at least its blocks long, not one pulse in it and the pin at the end of
+// the leg; an ordered end inside a hold and inside a slow leg; and the generator of build 23
+// (copied below) against the generator of build 24 for every pattern build 23 could play:
+// the same target, block for block.
 #include "R14StreamModel.h"
 #include "R14StreamM0Model.h"
 #include "R14CommissionModel.h"
@@ -67,11 +73,12 @@ struct Pins {
 };
 static uint16_t rest_word(){Renderer<N> r;for(int a=0;a<N;++a)r.lane[a].sign=1;return r.dir_word();}
 
-struct Run {uint64_t blocks=0,turn_blocks=0;int64_t end=0;int32_t most=0;};
+struct Run {uint64_t blocks=0,turn_blocks=0,holds=0,zero=0;int64_t end=0;int32_t most=0;};
 // stop_at: an ordered end (land) after that many blocks; 0: none.
 static Run play(const r14m0::Params& p,uint64_t stop_at=0) {
     const std::string tag="R="+std::to_string(p.rate)+" N="+std::to_string(p.n)+" cycles="+std::to_string(p.cycles)+
-        " centred="+std::to_string(p.centred)+" ramp="+std::to_string(p.ramp)+": ";
+        " centred="+std::to_string(p.centred)+" ramp="+std::to_string(p.ramp)+
+        " back="+std::to_string(p.rate_back)+" hold="+std::to_string(p.hold_ms)+": ";
     require(r14m0::bounds(p),tag+"bounds");
     Renderer<N> ren;ren.reset(rest_word());
     Chain<N> chain;
@@ -81,24 +88,36 @@ static Run play(const r14m0::Params& p,uint64_t stop_at=0) {
     std::vector<uint16_t> block(kBlockWords);
     int64_t target[N]={};
     Run r;
-    const int32_t q=p.rate/r14m0::kBlockRate;
+    const int32_t q=p.rate/r14m0::kBlockRate,qb=r14m0::back_rate(p)/r14m0::kBlockRate;
+    const uint64_t hold=uint64_t(p.hold_ms)*2u;
+    uint64_t held=0;          // blocks without a pulse at the end of the leg in hand
     const uint64_t most_blocks=r14m0::budget_us(p)/kBlockUs;
     int32_t last=0;uint32_t leg=0;
     for(;;) {
         if(stop_at && r.blocks==stop_at)gen.land();
+        const uint32_t leg_before=gen.leg;const bool done_before=gen.done;
+        const int64_t before=chain.planned[0];
         gen.step(target,chain.planned[0]);
+        // The hold: the generator leaves the end of a leg only after its blocks without a pulse.
+        if(!gen.quit && !done_before) {
+            if(gen.leg!=leg_before || gen.done){require(held>=hold,tag+"a hold shorter than asked for");++r.holds;held=0;}
+            if(before==gen.goal(gen.leg) && target[0]==before && !gen.done)++held;
+        }
         require(r14m0::m0_target_ok(target,p.limit),tag+"a target outside the limit or on another axis");
         int32_t n[N];uint16_t pos[N],neg[N];
         plan<N>(target,chain,ren,n);
         require(r14m0::m0_ticket_ok(n),tag+"a block with a pulse of axes 1-5");
         const int32_t m=n[0]<0?-n[0]:n[0];
-        require(m<=q,tag+"more pulses in a block than the rate");
+        require(m<=((gen.leg&1u)?qb:q),tag+"more pulses in a block than the rate of its leg");
+        if(target[0]==before)require(m==0,tag+"a pulse in a block without a target");
         if(p.ramp && gen.leg==leg)require(m<=last+p.ramp,tag+"the rate rose faster than the ramp");
         leg=gen.leg;last=m;
         if(m>r.most)r.most=m;
         ren.render(block.data(),n,pos,neg);
         for(int a=0;a<N;++a)chain.planned[a]+=n[a];
+        const uint64_t rises=pins.rises[0];
         pins.feed(block.data(),kBlockWords);
+        if(m==0){require(pins.rises[0]==rises,tag+"a pulse on the pin in a block without one");++r.zero;}
         ++r.blocks;
         if((gen.done || gen.quit) && n[0]==0)break;
         require(r.blocks<=most_blocks,tag+"longer than its time budget");
@@ -117,7 +136,12 @@ static Run play(const r14m0::Params& p,uint64_t stop_at=0) {
         require(gen.cycles_done()==p.cycles,tag+"cycles");
         if(p.centred)require(pins.hi0==reach && pins.lo0==-reach,tag+"centred reach");
         else require((p.n>0?pins.hi0:-pins.lo0)==reach && (p.n>0?pins.lo0:pins.hi0)==0,tag+"reach");
-        if(!p.ramp && reach>=q)require(r.most==q,tag+"never at its rate");
+        if(!p.ramp && reach>=q && reach>=qb)require(r.most==(q>qb?q:qb),tag+"never at its rate");
+        // Every leg ends in its hold (the last one at home too); the blocks without a pulse are
+        // the holds and no more than two a turn besides.
+        require(r.holds==gen.legs,tag+"ends of legs");
+        if(hold)require(r.zero>=hold*gen.legs && r.zero<=hold*gen.legs+2u*gen.legs+2u,tag+"blocks without a pulse: "+std::to_string(r.zero));
+        if(r14m0::extended(p))require(r.blocks*kBlockUs<=r14m0::long_us(p)+1000u,tag+"longer than long_us says");
     }
     return r;
 }
@@ -147,6 +171,38 @@ static void bounds() {
     q=p;q.cycles=0;no(q,"CYCLES");
     q=p;q.ramp=251;no(q,"RAMP");
     q=p;q.ramp=-1;no(q,"RAMP");
+    // Build 24.
+    require(!r14m0::extended(p),"a pattern of build 23 is extended");
+    q=p;q.rate_back=500000;require(r14m0::bounds(q) && !r14m0::extended(q),"rate_back as rate");
+    q=p;q.rate_back=100000;require(r14m0::bounds(q) && r14m0::extended(q),"rate_back");
+    q=p;q.rate_back=2000;q.cycles=1;require(r14m0::bounds(q),"the smallest rate_back");
+    q=p;q.rate_back=1000;no(q,"RATE_BACK");
+    q=p;q.rate_back=502000;no(q,"RATE_BACK");
+    q=p;q.rate_back=100500;no(q,"RATE_BACK");
+    q=p;q.rate_back=-2000;no(q,"RATE_BACK");
+    q=p;q.hold_ms=5000;q.cycles=5;require(r14m0::bounds(q) && r14m0::extended(q),"the longest hold");
+    q=p;q.hold_ms=5001;q.cycles=1;no(q,"HOLD");
+    q=p;q.hold_ms=-1;no(q,"HOLD");
+    q=p;q.hold_ms=1000000;q.cycles=1;no(q,"HOLD");
+    q=p;q.hold_ms=1;q.centred=true;no(q,"CENTRED_WITH_BACK_OR_HOLD");
+    q=p;q.rate_back=100000;q.centred=true;no(q,"CENTRED_WITH_BACK_OR_HOLD");
+    q=p;q.hold_ms=1;q.ramp=8;no(q,"RAMP_WITH_BACK_OR_HOLD");
+    q=p;q.rate_back=100000;q.ramp=8;no(q,"RAMP_WITH_BACK_OR_HOLD");
+    q=p;q.rate_back=500000;q.centred=true;q.ramp=8;require(r14m0::bounds(q),"rate_back as rate with centred and ramp");
+    // 60 s: 5 s holds, 2 a cycle, 5 cycles are 50.05 s; 6 are over.
+    q=p;q.hold_ms=5000;q.cycles=6;no(q,"TOO_LONG");
+    q=p;q.hold_ms=1000;q.cycles=29;require(r14m0::bounds(q),"29 cycles of 1 s holds");
+    q=p;q.hold_ms=1000;q.cycles=30;no(q,"TOO_LONG");
+    // 500k out, 100k back, N 2000: 4 + 20 + 2 ms a cycle.
+    q=p;q.rate_back=100000;q.cycles=2307;require(r14m0::bounds(q) && r14m0::long_us(q)==2307u*26000u,"2307 cycles of 26 ms");
+    q=p;q.rate_back=100000;q.cycles=2308;no(q,"TOO_LONG");
+    q=p;q.rate_back=100000;q.cycles=20000000;no(q,"TOO_LONG");
+    q=p;q.rate=2000;q.rate_back=4000;q.n=29000;q.limit=29000;q.cycles=3;no(q,"TOO_LONG");
+    // The time the firmware gives it: the play time, an eighth, 2 s. Never over 69.5 s.
+    q=p;q.rate_back=100000;q.cycles=2307;require(r14m0::budget_us(q)==59982000u+59982000u/8u+2000000u && r14m0::budget_us(q)<69500000u,"budget of the longest");
+    q=p;q.hold_ms=1000;q.cycles=5;require(r14m0::long_us(q)==5u*(4000u+4000u+2000000u+2000u) && r14m0::budget_us(q)>r14m0::long_us(q),"budget of a plateau");
+    // A pattern of build 23 keeps the budget of build 23.
+    q=p;q.rate_back=500000;require(r14m0::budget_us(q)==r14m0::budget_us(p) && r14m0::budget_us(p)==uint64_t(40000u*2u+22000u+10000u+2000000u),"budget of build 23");
     require(r14m0::limit_max()==29000,"the effective ceiling");
     require(r14m0::kLimitCeiling<41666,"the ceiling is inside 60 degrees");
     int32_t bad[N]={0,0,1,0,0,0};require(!r14m0::m0_ticket_ok(bad),"a block with a pulse of axis 2 passes");
@@ -169,6 +225,111 @@ static void patterns() {
         r14m0::Params p;p.rate=500000;p.n=8000;p.cycles=4;
         const Run r=play(p,at);
         require(r.end!=0 || at>=128,"an ordered end left the count at the start");
+    }
+}
+// The generator of build 23, as it was (git 6f706d5, R14StreamM0Model.h), to play against.
+struct Gen23 {
+    r14m0::Params p;int32_t q=0,v=0;uint32_t leg=0,legs=0;bool done=true,quit=false;
+    int32_t peak_hi=0,peak_lo=0;
+    explicit Gen23(const r14m0::Params& params):p(params),q(params.rate/r14m0::kBlockRate),v(0),leg(0),
+        legs(params.centred?params.cycles*2u+1u:params.cycles*2u),done(false),quit(false) {}
+    int32_t goal(uint32_t k) const {
+        if(p.centred) {
+            if(k+1>=legs)return 0;
+            return (k&1u)?-(p.n/2):(p.n/2);
+        }
+        return (k&1u)?0:p.n;
+    }
+    void step(int64_t target[r14m0::kAxes],int64_t P) {
+        if(done || quit){target[0]=P;return;}
+        while(P==goal(leg)) {
+            if(leg+1>=legs){done=true;target[0]=P;return;}
+            ++leg;v=0;
+        }
+        const int64_t g=goal(leg),rem=g>P?g-P:P-g;
+        int32_t want=q;
+        if(p.ramp) {
+            want=v+p.ramp;
+            const int32_t cap=r14m0::isqrt(2*int64_t(p.ramp)*rem)+1;
+            if(want>cap)want=cap;
+            if(want>q)want=q;
+            if(want<1)want=1;
+        }
+        v=want;
+        const int64_t d=rem<want?rem:want;
+        target[0]=g>P?P+d:P-d;
+        if(target[0]>peak_hi)peak_hi=int32_t(target[0]);
+        if(target[0]<peak_lo)peak_lo=int32_t(target[0]);
+    }
+};
+// Every pattern build 23 could play gives, block for block, the target of build 23: on the
+// renderer of the board (which cuts a block at a turn), and with rate_back given as the rate.
+static void as_build23() {
+    const int32_t rates[]={2000,100000,250000,400000,500000};
+    const int32_t ns[]={200,2000,-2000,13888,29000};
+    uint64_t blocks=0;
+    for(int32_t rate:rates) for(int32_t n:ns) for(int centred=0;centred<2;++centred) for(int32_t ramp:{0,1,8,250}) for(int same=0;same<2;++same) {
+        r14m0::Params p;p.rate=rate;p.n=n;p.centred=centred!=0;p.ramp=ramp;p.limit=n==29000?29000:13888;
+        p.cycles=(n==29000 || rate<100000)?2:(n==200?40:5);
+        if(rate==2000 && (n>2000 || n < -2000))continue;
+        r14m0::Params now=p;if(same)now.rate_back=p.rate;
+        require(r14m0::bounds(now) && !r14m0::extended(now),"a pattern of build 23");
+        require(r14m0::budget_us(now)==r14m0::budget_us(p),"budget");
+        Renderer<N> ren;ren.reset(rest_word());
+        Chain<N> chain;for(int a=0;a<N;++a)chain.planned[a]=0;
+        Gen23 old(p);r14m0::Gen gen(now);
+        std::vector<uint16_t> block(kBlockWords);
+        for(uint64_t k=0;;++k) {
+            int64_t a[N]={},b[N]={};
+            old.step(a,chain.planned[0]);gen.step(b,chain.planned[0]);
+            require(a[0]==b[0] && old.done==gen.done && old.leg==gen.leg && old.v==gen.v,"build 24 differs from build 23 at block "+std::to_string(k)+
+                " R="+std::to_string(rate)+" N="+std::to_string(n)+" centred="+std::to_string(centred)+" ramp="+std::to_string(ramp));
+            int32_t m[N];uint16_t pos[N],neg[N];
+            plan<N>(b,chain,ren,m);ren.render(block.data(),m,pos,neg);
+            for(int x=0;x<N;++x)chain.planned[x]+=m[x];
+            ++blocks;
+            if(gen.done && m[0]==0)break;
+            require(k<4000000,"no end");
+        }
+        require(old.peak_hi==gen.peak_hi && old.peak_lo==gen.peak_lo && chain.planned[0]==0,"peaks");
+    }
+    std::printf("as build 23: %llu blocks, the same targets\n",(unsigned long long)blocks);
+}
+// Build 24: legs back at another rate, and holds.
+static void drive_patterns() {
+    const int32_t rates[]={2000,100000,250000,400000,500000};
+    const int32_t ns[]={200,2000,-2000,3000,4000,13888,29000};
+    // Another rate back, every pair.
+    for(int32_t rate:rates) for(int32_t back:rates) for(int32_t n:ns) {
+        if(back==rate)continue;
+        if((rate==2000 || back==2000) && (n>2000 || n < -2000))continue;
+        r14m0::Params p;p.rate=rate;p.rate_back=back;p.n=n;p.limit=n==29000?29000:13888;
+        p.cycles=(n==29000 || rate==2000 || back==2000)?2:(n==200?40:5);
+        const Run r=play(p);
+        if(rate==500000 && back==100000 && n==2000)
+            std::printf("500k out 100k back N=2000 x%u: %llu blocks (%llu us), long_us %llu\n",p.cycles,(unsigned long long)r.blocks,(unsigned long long)(r.blocks*kBlockUs),(unsigned long long)r14m0::long_us(p));
+    }
+    // Holds, with and without another rate back.
+    for(int32_t rate:{100000,250000,400000,500000}) for(int32_t back:{0,100000,500000}) for(int32_t n:ns) for(int32_t hold:{1,2,7,100,1000}) {
+        r14m0::Params p;p.rate=rate;p.rate_back=back;p.n=n;p.hold_ms=hold;p.limit=n==29000?29000:13888;
+        p.cycles=hold>=1000?2:(n==200?12:3);
+        const Run r=play(p);
+        if(rate==500000 && !back && n==2000 && hold==1000)
+            std::printf("500k N=2000 hold 1000 ms x%u: %llu blocks (%llu us), %llu without a pulse\n",p.cycles,(unsigned long long)r.blocks,(unsigned long long)(r.blocks*kBlockUs),(unsigned long long)r.zero);
+    }
+    // The longest hold.
+    {r14m0::Params p;p.rate=500000;p.n=2000;p.hold_ms=5000;p.cycles=1;const Run r=play(p);require(r.zero>=20000,"two holds of 5 s");}
+    // An ordered end inside the hold at the far end, inside the hold at home and inside a slow
+    // leg back: the feed ends where it stands, the pin count is the planned count (play()).
+    {
+        r14m0::Params p;p.rate=500000;p.n=2000;p.hold_ms=100;p.cycles=3;     // 8 blocks out, 200 of hold, 8 back, 200 of hold
+        Run r=play(p,50);require(r.end==2000,"an ordered end in the hold at the far end: "+std::to_string(r.end));
+        r=play(p,300);require(r.end==0,"an ordered end in the hold at home: "+std::to_string(r.end));
+        r=play(p,8);require(r.end==2000,"an ordered end on the first block of the hold: "+std::to_string(r.end));
+        r14m0::Params s;s.rate=500000;s.rate_back=2000;s.n=2000;s.cycles=1;  // back at 1 pulse a block
+        r=play(s,500);require(r.end>1400 && r.end<1600,"an ordered end in a slow leg back: "+std::to_string(r.end));
+        s.rate=2000;s.rate_back=500000;
+        r=play(s,500);require(r.end>400 && r.end<=500,"an ordered end in a slow leg out: "+std::to_string(r.end));
     }
 }
 using Model=r14::CommissionModel;
@@ -352,6 +513,8 @@ int main() {
     try {
         bounds();
         patterns();
+        as_build23();
+        drive_patterns();
         model();
     } catch(const std::exception& x) {
         std::printf("FAIL: %s\n",x.what());return 1;

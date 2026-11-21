@@ -32,6 +32,21 @@ The steps file: one run a line, "<label> <arguments of r14_stream_m0.py>", # for
 --cycles --seconds --centred --ramp --pads-set --stop stream --stop-after are taken, and only inside the
 bounds of an unattended run (UNATTENDED below); the whole file is judged before the board is opened.
 
+Build 24, the proof of what the DRIVE does (r14_stream_m0_driveproof.steps); all of it off unless a step or
+the command asks for it, so the ladder of build 23 runs as it did:
+  --rate-back R, --hold-ms T   in a step: the legs back at R, T ms without a pulse at the end of every leg.
+                    The board must be build 24. Above 250 000 pulses/s (either rate) n stays at most 2000;
+                    a step with holds of 500 ms or more may go to n 3900 (MODEL: the command the drive filter
+                    passes on stays under 80 % of the motor ceiling up to there; logs-b24/model/drive_model.txt).
+  --camera          in a step: the camera reads arm 0 while the step runs (the view and index of the session).
+  --drive-status    in a step: R14:STATUS while armed before the open, at every poll of the stream, at its end.
+  --plateau-ref L   in a step with holds: its far end is judged against the far end the camera read in the
+                    earlier step L (same n, same hold, at most 250 000 pulses/s, with --camera).
+  --quiet-python    on the command: a python process on this PC that is not this session, one of its children
+                    or one of its parents counts as "the PC is busy" too.
+A step that ends with exit 3 has its counts right and a camera reading beyond the band (r14_stream_m0.CAMERA):
+a FINDING. The session stops there as at any stop (inhibit, rest, field off, STOPPED.txt): no new reference.
+
 Exit code 0: every step passed and the field is off. 1: stopped (STOPPED.txt) - STOP THE TESTING, read the
 logs, report. 2: not started (nothing but queries was sent, or the field did not come up). 3: ended in order
 before the last step because the PC was busy (no fault; the remaining steps are named in session.json).
@@ -49,7 +64,11 @@ FIELD_WAIT_S, SETTLE_MIN_S, ENGINE0_MAX_AGE_S = 3.0, 1.0, 1800.0
 BUSY = re.compile(r"ninja|cl\.exe|ctest|cmake|xtensa|msbuild|link\.exe", re.I)
 # The bounds of a run nobody watches (bench plan of build 22/23). Tighter than the firmware, never wider.
 UNATTENDED = {"n_max": 13888, "fast_rate": 250000, "fast_n": 2000, "fast_n_centred": 4000, "seconds_max": 20.0}
-STEP_OPTIONS = ("--rate", "--n", "--cycles", "--seconds", "--centred", "--ramp", "--pads-set", "--stop", "--stop-after")
+# Build 24, a step with holds: the bursts are apart, so above 250000 pulses/s n may go to 3900 (MODEL, see the head).
+PLATEAU = {"hold_ms": 500, "fast_n": 3900}
+STEP_OPTIONS = ("--rate", "--n", "--cycles", "--seconds", "--centred", "--ramp", "--pads-set", "--stop", "--stop-after",
+                "--rate-back", "--hold-ms", "--camera", "--drive-status", "--plateau-ref")
+PYTHON = re.compile(r"^(python[\d.]*w?|py)\.exe$", re.I)
 STOPS = (None, "stream")                # the ordered stop only: no hard stop, no heartbeat loss, in a run nobody watches
 ENGINE0_ARGS = ["--manual-reference", "--axis-mask", "1", "--amp-deg", "5", "--hz", "0.5", "--hold", "8", "--rate", "200000",
                 "--interp", "--interval-ms", "15", "--stream-ms", "10", "--lp-hz", "40", "--lead-ms", "0", "--cam-every", "1",
@@ -71,7 +90,7 @@ class Stop(Exception):
 
 def parse_steps(text):
     """[(label, argv)] of a steps file, every line inside the bounds of an unattended run; Refused otherwise."""
-    steps, seen = [], set()
+    steps, seen, shape = [], set(), {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"): continue
@@ -88,27 +107,74 @@ def parse_steps(text):
         if a.stop not in STOPS: raise Refused("%s: --stop %s is not for an unattended session (a hard stop drops the reference)" % (label, a.stop))
         if a.cycles is None:
             if a.seconds is None: raise Refused(label + ": --cycles or --seconds")
-            a.cycles = max(1, int(a.seconds * a.rate / (2 * abs(a.n))))
-        why = m0.refusal(a.rate, a.n, a.cycles, bool(a.centred), a.ramp, m0.LIMIT_DEFAULT)
+            a.cycles = m0.cycles_for(a.seconds, a.rate, a.n, a.rate_back, a.hold_ms)
+        why = m0.refusal(a.rate, a.n, a.cycles, bool(a.centred), a.ramp, m0.LIMIT_DEFAULT, a.rate_back, a.hold_ms)
         if why: raise Refused("%s: the firmware would refuse it (%s)" % (label, why))
         if abs(a.n) > UNATTENDED["n_max"]: raise Refused(label + ": n above 13888")
-        if a.rate > UNATTENDED["fast_rate"] and abs(a.n) > (UNATTENDED["fast_n_centred"] if a.centred else UNATTENDED["fast_n"]):
-            raise Refused("%s: above 250000 pulses/s the motor does not follow: n at most 2000, centred 4000" % label)
-        seconds = m0.expected_seconds(a.rate, a.n, a.cycles, a.ramp)
+        fast_n = UNATTENDED["fast_n_centred"] if a.centred else UNATTENDED["fast_n"]
+        if a.hold_ms >= PLATEAU["hold_ms"]: fast_n = PLATEAU["fast_n"]
+        if max(a.rate, a.rate_back) > UNATTENDED["fast_rate"] and abs(a.n) > fast_n:
+            raise Refused("%s: above 250000 pulses/s the motor does not follow: n at most 2000, centred 4000, with holds of 500 ms or more 3900" % label)
+        seconds = m0.expected_seconds(a.rate, a.n, a.cycles, a.ramp, a.rate_back, a.hold_ms)
         if seconds > UNATTENDED["seconds_max"]: raise Refused("%s: %.1f s, a run is at most 20 s" % (label, seconds))
+        if a.plateau_ref is not None:
+            ref = shape.get(a.plateau_ref)
+            if not a.camera or a.hold_ms < m0.CAMERA["min_hold_ms"]: raise Refused("%s: --plateau-ref needs --camera and --hold-ms of %d or more" % (label, m0.CAMERA["min_hold_ms"]))
+            if not ref: raise Refused("%s: --plateau-ref %s is not an earlier step" % (label, a.plateau_ref))
+            if not ref["camera"] or (ref["n"], ref["hold_ms"]) != (a.n, a.hold_ms) or ref["fast"] > UNATTENDED["fast_rate"]:
+                raise Refused("%s: the calibration step %s must have --camera, the same n and hold, and no rate above 250000" % (label, a.plateau_ref))
+        shape[label] = {"camera": a.camera, "n": a.n, "hold_ms": a.hold_ms, "fast": max(a.rate, a.rate_back)}
         steps.append((label, argv))
     if not steps: raise Refused("no steps")
     return steps
 
 
-def pc_busy():
-    """The name of a build or test process running on this PC, None when quiet."""
+def step_needs(argv):
+    """What a step of a judged steps file asks of the session: the parsed arguments of r14_stream_m0.py."""
+    return m0.parser().parse_args(["--port", "X", "--out", "X"] + list(argv))
+
+
+def process_table():
+    """[(pid, parent pid, name, command line)] of every process of this PC."""
+    cmd = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=60).stdout
+    rows = json.loads(out)
+    if isinstance(rows, dict): rows = [rows]
+    return [(int(r["ProcessId"]), int(r["ParentProcessId"] or 0), r.get("Name") or "", r.get("CommandLine") or "") for r in rows]
+
+
+def other_python(table, me):
+    """A python process that is not `me`, one of its children (and theirs) or one of its parents (and theirs);
+    None when there is none. A venv python.exe starts the real one as its child: both are family."""
+    parent = {pid: ppid for pid, ppid, _, _ in table}
+    if me not in parent: return "this process (%d) is not in the process list" % me
+    family = {me}; p = me
+    while parent.get(p) and parent[p] not in family: p = parent[p]; family.add(p)
+    kin = {me}; grew = True
+    while grew:
+        grew = False
+        for pid, ppid, _, _ in table:
+            if ppid in kin and pid not in kin and pid not in family: kin.add(pid); grew = True
+    family |= kin
+    for pid, _, name, line in table:
+        if PYTHON.match(name) and pid not in family: return "python process %d: %s" % (pid, " ".join(line.split())[:120])
+    return None
+
+
+def pc_busy(python=False):
+    """The name of a build or test process running on this PC, None when quiet. python: other python processes too."""
     try:
         out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=20).stdout
     except Exception as e:  # noqa: BLE001 - not knowing is busy
         return "tasklist failed: %s" % e
     hit = BUSY.search(out)
-    return hit.group(0) if hit else None
+    if hit: return hit.group(0)
+    if python:
+        import os
+        try: return other_python(process_table(), os.getpid())
+        except Exception as e:  # noqa: BLE001 - not knowing is busy
+            return "the process list failed: %r" % (e,)
+    return None
 
 
 def camera_home(view_path, index=1, frames=60):
@@ -230,7 +296,7 @@ class Deps:
         self.a = a
     def open(self, port, log): return m0.Board(port, log)
     def camera(self): return camera_home(self.a.view, self.a.camera_index)
-    def busy(self): return pc_busy()
+    def busy(self): return pc_busy(getattr(self.a, "quiet_python", False))
     def step(self, port, out, label, argv): return run_step(port, out, label, argv)
     def sleep(self, s): time.sleep(s)
     def utc(self): return time.time()
@@ -259,6 +325,8 @@ def session(a, d):
             if a.band > 0.2: raise Refused("--band above the owner's 0.2 degrees")
             steps = parse_steps(Path(a.steps).read_text(encoding="utf-8"))
             rec["plan"] = [[l, v] for l, v in steps]
+            needs = {l: step_needs(v) for l, v in steps}
+            rec["quiet_python"] = bool(getattr(a, "quiet_python", False)); far_ends = {}
             try: e0 = json.loads(Path(a.engine0_result).read_text(encoding="utf-8"))
             except Exception as e:  # noqa: BLE001
                 raise Refused("no result of the engine-0 move (--engine0-result): %s" % e)
@@ -271,6 +339,9 @@ def session(a, d):
             st, drv = ask_both(board, "before")
             why = board_rest_fault(st, drv, build)
             if why: raise Refused(why)
+            late = [l for l, n in needs.items() if n.rate_back or n.hold_ms]
+            if late and (int(build["rev"]), int(build["build"])) < m0.EXT_BUILD:
+                raise Refused("steps %s need build 24 (--rate-back, --hold-ms): the board is rev %s build %s" % (late, build["rev"], build["build"]))
             mode = m0.row(board.ask("COM:ENGMODE?", "ENGMODE:")); rec["engmode"] = mode
             if (mode.get("mode"), mode.get("entry")) != ("1", "20"): raise Refused("engine 0 is not in poll mode (COM:ENGMODE 1 20): " + str(mode))
             # 3: engine 0 of this boot has moved the motor and come back exact
@@ -316,13 +387,25 @@ def session(a, d):
             if busy:
                 rec["not_run"] = [l for l, _ in steps[i:]]; code = 3
                 note("PC busy (%s): ending in order before %s" % (busy, label)); break
+            need = needs[label]; argv = list(argv)
+            if need.camera: argv += ["--camera-view", str(a.view), "--camera-index", str(a.camera_index)]
+            if need.plateau_ref is not None:
+                if far_ends.get(need.plateau_ref) is None: raise Stop("step %s: the calibration step %s left no far end" % (label, need.plateau_ref))
+                argv += ["--plateau-ref-deg", "%.5f" % far_ends[need.plateau_ref]]
             board.close(); board = None
             note("step %s: %s" % (label, " ".join(argv)))
             rc, srec, text = d.step(a.port, out, label, argv)
-            note("  " + (text.splitlines()[-1] if text else "(no output)"))
+            for line in ((text.splitlines()[-2:] if need.camera else text.splitlines()[-1:]) if text else ["(no output)"]): note("  " + line.strip())
             row = {"label": label, "argv": list(argv), "rc": rc, "ok": bool(srec.get("ok")), "why": srec.get("why"), "summary": srec.get("summary")}
+            if need.camera:
+                c = srec.get("camera") or {}; p = c.get("plateau") or {}
+                row["camera_step"] = {k: c.get(k) for k in ("min_deg", "max_deg", "home_before_deg", "home_after_deg", "drift_deg", "drift_pulses", "drift_pulses_per_cycle", "findings")}
+                row["plateau"] = {k: p.get(k) for k in ("expected_deg", "far_deg", "far_diff_deg", "far_diff_pulses", "ref_deg", "far_vs_ref_deg", "far_vs_ref_pulses", "home_deg", "home_pulses", "far_read", "home_read", "judged")} if p else None
+                far_ends[label] = p.get("far_deg")
+            if need.drive_status: row["drive_stream"] = srec.get("drive_stream"); row["drive_armed"] = srec.get("drive_armed")
             rec["steps"].append(row); save()
             board = d.open(a.port, log); board.pump(0.2)
+            if rc == 3: raise Stop("FINDING in step %s: the counts are right and the camera disagrees: %s" % (label, srec.get("camera_finding")))
             if rc != 0: raise Stop("step %s ended with exit %d: %s" % (label, rc, srec.get("why")))
             st, drv = ask_both(board, "after_" + label); row["status"] = st; row["drive"] = drv
             why = after_step_fault(st, drv)
@@ -376,7 +459,7 @@ def engine0(a):
     if out.exists(): raise SystemExit("%s exists: one engine-0 move, one folder" % out)
     if (Path(a.out) / "STOPPED.txt").exists(): raise SystemExit("STOPPED.txt stands in %s: no retry" % a.out)
     if not a.owner_accepts_six_torque_latch: raise SystemExit(SIX_LATCH)
-    busy = pc_busy()
+    busy = pc_busy(getattr(a, "quiet_python", False))
     if busy: raise SystemExit("the PC is busy (%s): no bench motion" % busy)
     try: port = find_port(a.port)
     except Refused as e: raise SystemExit(str(e))
@@ -434,6 +517,8 @@ def parser():
     r.add_argument("--settle", type=float, default=2.0, help="seconds of rest before R14:FIELD=0 (at least 1)")
     r.add_argument("--quiet-wait", type=float, default=300.0, help="seconds to wait for a busy PC before a step")
     for q in (e, r):
+        q.add_argument("--quiet-python", action="store_true",
+                       help="a python process that is not this one, its children or its parents counts as a busy PC")
         q.add_argument("--owner-accepts-six-torque-latch", action="store_true",
                        help="the owner has said that torque on all six drives, with pulses on motor 0 alone, is accepted for this session")
     return p

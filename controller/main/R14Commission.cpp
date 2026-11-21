@@ -1158,10 +1158,11 @@ bool r14_commission_command(const char* command,int source) {
         portENTER_CRITICAL(&status_lock);const M0Pub m=m0_pub;const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         const R14StreamM0Result& r=m.r;
         wide_printf("STREAM:state=%d phase=%d stage=%d seq=%lu have=%d dry=%d start=%d rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld end=%s runs=%lu pos=%ld pad=%ld"
-            " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld\r\n",
+            " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld\r\n",
             r14_stream_m0_state(),c.phase,int(model.stream_stage),(unsigned long)m.seq,m.have?1:0,m.dry?1:0,m.start,(long)m.p.rate,(long)m.p.n,(unsigned long)m.p.cycles,
             m.p.centred?1:0,(long)m.p.ramp,(long)m.p.limit,m.end,(unsigned long)model.stream_runs,(long)c.pos,(long)c.pad,
-            (long)m.pos_before,(long)m.pin_before,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe);
+            (long)m.pos_before,(long)m.pin_before,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe,
+            (long)m.p.rate_back,(long)m.p.hold_ms);
         wide_printf("STREAM:RESULT seq=%lu have=%d open_step=%d detail=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d halted=%d cycles=%lu pulses=%llu blocks=%llu"
             " underruns=%lu refused=%lu dropped=%lu stops=%lu halts=%lu bracket_bad=%lu addr_bad=%lu doubt=%lu peak_hi=%ld peak_lo=%ld ms=%lu\r\n",
             (unsigned long)m.seq,m.have?1:0,r.open_step,r.detail,(long)r.linked,(long)r.pin,(long)(r.linked-r.pin),r.fault,r.dead?1:0,r.quiet?1:0,r.done?1:0,r.halted?1:0,
@@ -1182,28 +1183,34 @@ bool r14_commission_command(const char* command,int source) {
         return true;
     }
     if(!std::strncmp(command,"COM:STREAM ",11)) {
-        // COM:STREAM token arm_id rate n cycles [centred [ramp [limit]]]   motor 0 (kind 20)
-        // COM:STREAM DRY token rate n cycles [centred [ramp [limit]]]      the dry board (kind 21)
+        // COM:STREAM token arm_id rate n cycles [centred [ramp [limit [rate_back [hold_ms]]]]]   motor 0 (kind 20)
+        // COM:STREAM DRY token rate n cycles [centred [ramp [limit [rate_back [hold_ms]]]]]      the dry board (kind 21)
         // rate: pulses/s of a leg, 2000..500000 in steps of 2000. n: pulses of a leg, signed
         // (negative: down first). cycles: whole cycles out and back. centred 1: legs about the
         // start (n/2 either side). ramp: 0 constant rate, else pulses per block per block
         // (1..250). limit: furthest from the start, pulses; not given, 13888 (20 degrees);
         // never above 34722 (50 degrees) nor above 29000 (the pin counter). Bounds:
+        // Build 24: rate_back, pulses/s of the legs back (0: as rate; else 2000..500000 in steps
+        // of 2000); hold_ms, 0..5000, blocks without a pulse at the end of every leg. Neither
+        // with centred or ramp; such a pattern plays 60 s at most (TOO_LONG).
         // r14m0::refusal, named in STREAM:REFUSED. Answered COM:ACCEPT / COM:REJECT.
         const bool dry=!std::strncmp(command+11,"DRY ",4);
         const char* q=command+(dry?15:11);Request c;c.kind=dry?21:20;c.rx=esp_timer_get_time();
-        uint32_t cycles=0,centred=0;int32_t rate=0,n=0,ramp=0,limit=r14m0::kLimitDefault;
+        uint32_t cycles=0,centred=0;int32_t rate=0,n=0,ramp=0,limit=r14m0::kLimitDefault,rate_back=0,hold_ms=0;
         bool ok=unsigned_value(q,c.token) && c.token && (dry || (unsigned_value(q,c.id) && c.id)) &&
             signed_value(q,rate,0,1000000) && signed_value(q,n,-1000000,1000000) && unsigned_value(q,cycles);
         if(ok && !ending(q))ok=unsigned_value(q,centred) && centred<=1;
         if(ok && !ending(q))ok=signed_value(q,ramp,0,1000000);
         if(ok && !ending(q))ok=signed_value(q,limit,0,1000000);
+        if(ok && !ending(q))ok=signed_value(q,rate_back,0,1000000);
+        if(ok && !ending(q))ok=signed_value(q,hold_ms,0,1000000);
         ok=ok && ending(q);
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
-        c.sp.rate=rate;c.sp.n=n;c.sp.cycles=cycles;c.sp.centred=centred!=0;c.sp.ramp=ramp;c.sp.limit=limit;
+        c.sp.rate=rate;c.sp.n=n;c.sp.cycles=cycles;c.sp.centred=centred!=0;c.sp.ramp=ramp;c.sp.limit=limit;c.sp.rate_back=rate_back;c.sp.hold_ms=hold_ms;
         if(const char* why=r14m0::refusal(c.sp)) {
-            serial_printf("STREAM:REFUSED reason=%s rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld default=%ld ceiling=%ld counter_max=%ld\r\n",why,
-                (long)rate,(long)n,(unsigned long)cycles,centred?1:0,(long)ramp,(long)limit,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe);
+            serial_printf("STREAM:REFUSED reason=%s rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld\r\n",why,
+                (long)rate,(long)n,(unsigned long)cycles,centred?1:0,(long)ramp,(long)limit,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe,
+                (long)rate_back,(long)hold_ms);
             serial_printf("COM:ERR invalid command or bounds\r\n");return true;
         }
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");

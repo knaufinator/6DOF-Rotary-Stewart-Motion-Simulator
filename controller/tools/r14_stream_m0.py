@@ -15,6 +15,35 @@ Two ways:
   --dry            a board without field supply (the spare): COM:STREAM DRY, the dry rule in place of the
                    drive permissions. No reference is needed or allowed.
 
+Build 24, for the proof of what the DRIVE does with the pulses (all off unless asked for; without them the
+command, the run and the record are those of build 23):
+  --rate-back R    the legs back (every second leg) at R pulses/s, the legs out at --rate.
+  --hold-ms T      T ms without a pulse at the end of every leg (the far end, and home); the stream stays open.
+                   Neither goes with --centred or --ramp; such a pattern plays 60 s at most (the firmware
+                   refuses it otherwise: RATE_BACK, HOLD, CENTRED_WITH_BACK_OR_HOLD, RAMP_WITH_BACK_OR_HOLD,
+                   TOO_LONG). They need rev 11 build 24.
+  --drive-status   R14:STATUS (pulse_enable, alarms, torque_q_all, field) is read and written while ARMED just
+                   before the stream opens, at every poll (0.2 s) while the stream runs, and after its end.
+                   The command only copies the readings the board task took (R14Hardware.cpp, every 5 ms; no
+                   bus transaction of its own), as COM:STREAM? copies its own: it cannot delay the engine.
+                   The firmware disarms by itself at the end of a stream, so "after the end, before the
+                   disarm" is the last poll that still shows phase 11: it is in the record with its stage.
+                   Motor: a reading taken while the engine ran that shows no pulse permission, an alarm or
+                   no torque latch fails the run.
+  --camera         arm 0 is read by the camera in a thread of its own while the step runs (--camera-view,
+                   --camera-index): time and degrees from the home of the view, in the record with min and
+                   max. With --hold-ms 700 or more: the plateau of every far end and of every home hold (the
+                   median of the settled part), against n/694.44 degrees and against the home read while armed
+                   before the open. Without holds: home before and after, the drift in degrees and pulses,
+                   and per cycle. While the stream plays, three camera frames in a row outside the envelope of
+                   the pattern (home to the far end, and 0.15 degrees + 8 % of the far end beyond both) end
+                   it in order with COM:STREAM STOP (engine 0 walks the booked count home): a drive that
+                   loses pulses at one of two rates cannot walk the arm away under a pattern that books home.
+                   The camera bands are in the record (CAMERA below). A reading beyond them is
+                   a FINDING: exit code 3 (the counts were right), the session stops that line of test.
+  --plateau-ref-deg D   the far end of the calibration step (same n, 100 000 pulses/s): the far end of this
+                   step is judged against it, which takes the scale error of the view out.
+
 Stops, for the tests of the stop paths (--stop-after seconds from the accept):
   --stop stream    COM:STREAM STOP: the ordered end; what is linked plays out, engine 0 walks home.
                    Dry: a stopped stream ends where it stands (STREAM_DRY_ENDED_AWAY, booked == pin); the E-stop
@@ -35,17 +64,44 @@ after) and <label>.log (every line of the console, time stamped).
 Exit code 0: the run ended as expected with booked == pin, the other axes at 0 and (ordered ends) the
 position and the pin counter back at 0. 1: anything else - STOP THE TESTING and read the log; do not retry.
 2: refused before anything was played (as asked for with --expect refused: 0).
+3: the counts are right and the CAMERA disagrees beyond its band (--camera): a FINDING. Stop that line of test,
+record, do not declare a new reference.
 """
-import argparse, json, re, sys, time
+import argparse, json, re, statistics, sys, time
 from pathlib import Path
 
 OFF, ARMED, FAULT, HELD, STREAM = 0, 4, 6, 9, 11
 MIN_BUILD = (11, 23)
 LIMIT_DEFAULT, LIMIT_CEILING, COUNTER_MAX = 13888, 34722, 29000
 RATE_MIN, RATE_MAX, BLOCK_RATE, N_MIN, RAMP_MAX, CYCLES_MAX = 2000, 500000, 2000, 200, 250, 20000000
+EXT_BUILD = (11, 24)                    # --rate-back and --hold-ms
+HOLD_MAX_MS, LONG_MAX_US = 5000, 60000000
+PULSES_PER_DEG = 694.44                 # command pulses per degree of the arm at drive gear 2/1
+# The bands of the camera, stated before any run and never changed to make one pass.
+#   noise_deg       what the view file's camera resolves at rest (0.02 degrees = 14 pulses): inside it, "agrees"
+#   stop_deg        beyond it a reading is a FINDING (the home band of the bench, 0.15 degrees = 104 pulses)
+#   scale_allow     a far end judged against n/694.44 without a calibration step: the scale of the view is not
+#                   exact (measured on build 12, the + side read 3 to 6 % low), so the allowance grows with the
+#                   angle. A far end judged against its calibration step (--plateau-ref-deg) has stop_deg alone.
+#   skip_s, guard_s the part of a hold that counts as settled: from skip_s after its start to guard_s before its end
+CAMERA = {"noise_deg": 0.02, "stop_deg": 0.15, "scale_allow": 0.08, "skip_s": 0.4, "guard_s": 0.1, "min_hold_ms": 700, "min_frames": 5}
 
 
-def refusal(rate, n, cycles, centred=False, ramp=0, limit=LIMIT_DEFAULT):
+def back_rate(rate, rate_back=0):
+    return rate_back or rate
+
+
+def extended(rate, rate_back=0, hold_ms=0):
+    """The pattern of build 24 (another rate back, or a hold); False: the pattern of build 23."""
+    return bool((rate_back and rate_back != rate) or hold_ms)
+
+
+def long_us(rate, n, cycles, rate_back=0, hold_ms=0):
+    """r14m0::long_us: the most an extended pattern plays, us."""
+    return cycles * (abs(n) * 1000000 // rate + abs(n) * 1000000 // back_rate(rate, rate_back) + 2 * hold_ms * 1000 + 2000)
+
+
+def refusal(rate, n, cycles, centred=False, ramp=0, limit=LIMIT_DEFAULT, rate_back=0, hold_ms=0):
     """The refusal the firmware would give (r14m0::refusal, R14StreamM0Model.h), None when allowed."""
     if rate < RATE_MIN or rate > RATE_MAX or rate % BLOCK_RATE: return "RATE"
     if limit < 1 or limit > LIMIT_CEILING: return "LIMIT_OVER_CEILING"
@@ -55,6 +111,12 @@ def refusal(rate, n, cycles, centred=False, ramp=0, limit=LIMIT_DEFAULT):
     if (abs(n) // 2 if centred else abs(n)) > limit: return "N_OVER_LIMIT"
     if cycles < 1 or cycles > CYCLES_MAX: return "CYCLES"
     if ramp < 0 or ramp > RAMP_MAX: return "RAMP"
+    if rate_back and (rate_back < RATE_MIN or rate_back > RATE_MAX or rate_back % BLOCK_RATE): return "RATE_BACK"
+    if hold_ms < 0 or hold_ms > HOLD_MAX_MS: return "HOLD"
+    if extended(rate, rate_back, hold_ms):
+        if centred: return "CENTRED_WITH_BACK_OR_HOLD"
+        if ramp: return "RAMP_WITH_BACK_OR_HOLD"
+        if long_us(rate, n, cycles, rate_back, hold_ms) > LONG_MAX_US: return "TOO_LONG"
     return None
 
 
@@ -62,8 +124,15 @@ def total_pulses(n, cycles):
     return 2 * abs(n) * cycles
 
 
-def expected_seconds(rate, n, cycles, ramp=0):
+def cycle_seconds(rate, n, rate_back=0, hold_ms=0):
+    """One cycle of a pattern without ramp as the board plays it: the two legs, the two holds, a block a turn."""
+    return abs(n) / rate + abs(n) / back_rate(rate, rate_back) + 2 * hold_ms / 1000.0 + 0.001
+
+
+def expected_seconds(rate, n, cycles, ramp=0, rate_back=0, hold_ms=0):
     """About how long the pattern plays: its pulses at the rate and one block of DIR hold and setup a reversal."""
+    if extended(rate, rate_back, hold_ms):
+        return cycles * cycle_seconds(rate, n, rate_back, hold_ms) + 0.3
     run = total_pulses(n, cycles) / rate
     return (run * 2.5 if ramp else run) + 2 * cycles * 0.0005 + 0.3
 
@@ -77,6 +146,160 @@ def num(text):
         return int(text)
     except (TypeError, ValueError):
         return text
+
+
+def window_median(samples, t0, t1):
+    """(median, count, spread) of the camera samples (t, deg) with t0 <= t < t1; (None, count, None) under min_frames."""
+    v = [d for t, d in samples if t0 <= t < t1]
+    if len(v) < CAMERA["min_frames"]: return None, len(v), None
+    return statistics.median(v), len(v), max(v) - min(v)
+
+
+def camera_report(samples, t_armed, t_cmd, t_open, t_exit, rate, n, cycles, rate_back=0, hold_ms=0, ref_deg=None, frames=0):
+    """What the camera saw of one step. samples: (seconds on the clock of the host, degrees of arm 0 from the home
+    of the view). t_armed..t_cmd: armed and at rest before the stream command (home before); t_open: the accept
+    of the stream; t_exit: the poll that saw the board disarmed again. -> the record, with its findings."""
+    c = CAMERA; out = {"bands": dict(c), "frames": frames, "seen": len(samples), "findings": []}
+    find = out["findings"].append
+    run = [d for t, d in samples if t_open <= t < t_exit]
+    out["min_deg"] = min(run) if run else None; out["max_deg"] = max(run) if run else None
+    out["mean_deg"] = sum(run) / len(run) if run else None
+    out["series"] = [[round(t - t_open, 4), round(d, 4)] for t, d in samples]
+    home, k, _ = window_median(samples, max(t_armed, t_cmd - 0.5), t_cmd)
+    after, k2, _ = window_median(samples, t_exit + 0.5, t_exit + 1.5)
+    out["home_before_deg"] = home; out["home_before_frames"] = k; out["home_after_deg"] = after; out["home_after_frames"] = k2
+    if home is None or after is None:
+        find("the camera did not see arm 0 at rest before or after the run (%d and %d frames)" % (k, k2))
+        return out
+    if abs(home) > c["stop_deg"]: find("armed before the stream, arm 0 is %+.3f deg from the home of the view" % home)
+    drift = after - home
+    out["drift_deg"] = drift; out["drift_pulses"] = drift * PULSES_PER_DEG
+    out["drift_pulses_per_cycle"] = drift * PULSES_PER_DEG / cycles
+    out["drift_inside_noise"] = abs(drift) <= c["noise_deg"]
+    if abs(drift) > c["stop_deg"]: find("home after the run is %+.3f deg (%+.0f pulses) from home before it" % (drift, drift * PULSES_PER_DEG))
+    if not hold_ms:
+        return out
+    # The plateaus. The time table of the pattern from the accept of the stream.
+    p = {"expected_deg": n / PULSES_PER_DEG, "cycles": [], "ref_deg": ref_deg}; out["plateau"] = p
+    if hold_ms < c["min_hold_ms"]:
+        p["not_read"] = "holds under %d ms are not read as plateaus" % c["min_hold_ms"]; return out
+    cyc = cycle_seconds(rate, n, rate_back, hold_ms); hold = hold_ms / 1000.0
+    out_s = abs(n) / rate; back_s = abs(n) / back_rate(rate, rate_back)
+    far, homes = [], []
+    for i in range(cycles):
+        t = t_open + i * cyc
+        f, fk, fs = window_median(samples, t + out_s + c["skip_s"], t + out_s + hold - c["guard_s"])
+        h, hk, hs = window_median(samples, t + out_s + hold + back_s + c["skip_s"], t + cyc - c["guard_s"])
+        row_ = {"cycle": i + 1, "far_frames": fk, "home_frames": hk}
+        if f is not None:
+            f -= home; far.append(f)
+            row_.update(far_deg=f, far_spread_deg=fs, far_diff_deg=f - p["expected_deg"], far_diff_pulses=(f - p["expected_deg"]) * PULSES_PER_DEG)
+            if ref_deg is not None: row_.update(far_vs_ref_deg=f - ref_deg, far_vs_ref_pulses=(f - ref_deg) * PULSES_PER_DEG)
+        if h is not None:
+            h -= home; homes.append(h)
+            row_.update(home_deg=h, home_spread_deg=hs, home_pulses=h * PULSES_PER_DEG)
+            if abs(h) > c["stop_deg"]: find("cycle %d: the home hold is %+.3f deg (%+.0f pulses) from home" % (i + 1, h, h * PULSES_PER_DEG))
+        p["cycles"].append(row_)
+    p["far_read"] = len(far); p["home_read"] = len(homes)
+    if not far or not homes:
+        find("the camera read no plateau (%d far ends, %d home holds of %d)" % (len(far), len(homes), cycles)); return out
+    fo = statistics.median(far); ho = statistics.median(homes)
+    p.update(far_deg=fo, far_min_deg=min(far), far_max_deg=max(far), far_diff_deg=fo - p["expected_deg"],
+             far_diff_pulses=(fo - p["expected_deg"]) * PULSES_PER_DEG, home_deg=ho, home_min_deg=min(homes), home_max_deg=max(homes),
+             home_pulses=ho * PULSES_PER_DEG, home_inside_noise=max(abs(x) for x in homes) <= c["noise_deg"],
+             far_repeat_inside_noise=max(far) - min(far) <= 2 * c["noise_deg"])
+    if max(far) - min(far) > c["stop_deg"]: find("the far ends of the cycles differ by %.3f deg" % (max(far) - min(far)))
+    if ref_deg is not None:
+        d = fo - ref_deg
+        p.update(far_vs_ref_deg=d, far_vs_ref_pulses=d * PULSES_PER_DEG, far_vs_ref_inside_noise=abs(d) <= 2 * c["noise_deg"], judged="against the calibration step, band %.2f deg" % c["stop_deg"])
+        if abs(d) > c["stop_deg"]: find("the far end is %+.3f deg (%+.0f pulses) from the far end of the calibration step" % (d, d * PULSES_PER_DEG))
+    else:
+        band = c["stop_deg"] + c["scale_allow"] * abs(p["expected_deg"])
+        p.update(judged="against n/694.44, band %.3f deg (%.2f and %.0f %% of the angle for the scale of the view)" % (band, c["stop_deg"], 100 * c["scale_allow"]), far_band_deg=band)
+        if abs(fo - p["expected_deg"]) > band: find("the far end is %+.3f deg, n/694.44 is %+.3f: %+.3f beyond the band of %.3f" % (fo, p["expected_deg"], fo - p["expected_deg"], band))
+    return out
+
+
+def camera_envelope(n):
+    """(low, high) degrees from home the arm may be read at while a pattern of legs of n plays: from home to the
+    far end, and the stop band with the scale allowance beyond both."""
+    far = n / PULSES_PER_DEG
+    g = CAMERA["stop_deg"] + CAMERA["scale_allow"] * abs(far)
+    return min(0.0, far) - g, max(0.0, far) + g
+
+
+def camera_outside(last, home, n):
+    """The reading (degrees from the home read before the stream) when the last three camera samples are ALL
+    outside the envelope of the pattern, None otherwise (one odd frame stops nothing)."""
+    if home is None or len(last) < 3: return None
+    lo, hi = camera_envelope(n)
+    v = [d - home for _, d in last[-3:]]
+    if all(x < lo for x in v) or all(x > hi for x in v): return v[-1]
+    return None
+
+
+class CameraSampler:
+    """Arm 0 against the view while a step runs: a thread that reads the camera and notes (time, degrees from the
+    home of the view) of every frame the arm is found in. The time is that of the host when the frame arrived."""
+    def __init__(self, view_path, index):
+        import threading
+        self.view = json.loads(Path(view_path).read_text()); self.index = index
+        self.samples = []; self.frames = 0; self.error = None
+        self.ready = threading.Event(); self.quit = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True); self.thread.start()
+
+    def _run(self):
+        try:
+            import cv2
+            import r14_armcam
+            c = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
+            try:
+                c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")); c.set(cv2.CAP_PROP_FRAME_WIDTH, 1280); c.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+                for _ in range(40): c.read()
+                band = tuple(self.view["band"]); home = self.view["home_raw_deg"]; scale = self.view["scale"]
+                self.ready.set()
+                while not self.quit.is_set():
+                    ok, frame = c.read(); t = time.monotonic()
+                    if not ok: time.sleep(0.005); continue
+                    self.frames += 1
+                    got = r14_armcam.arm_angle(frame, band)
+                    if got: self.samples.append((t, float((got[0] - home) / scale)))
+            finally:
+                c.release()
+        except Exception as e:  # noqa: BLE001 - the run goes on and is judged without the camera: a finding
+            self.error = repr(e); self.ready.set()
+
+    def stop(self):
+        self.quit.set(); self.thread.join(5.0)
+        return list(self.samples)
+
+
+DRIVE_KEYS = ("pulse_enable", "alarms", "torque_q_all", "field_good_local", "field_fault", "fresh")
+
+
+def armed_fault(line):
+    """Why the R14:STATUS read while armed, just before the stream opens, is not as it must be (None when it is)."""
+    d = row(line or "")
+    if not d: return "no R14:STATUS reading while armed before the stream"
+    if d.get("pulse_enable") != "1": return "armed before the stream: no pulse permission (pulse_enable=%s)" % d.get("pulse_enable")
+    if d.get("alarms") != "0x00": return "armed before the stream: drive alarm (alarms=%s)" % d.get("alarms")
+    if d.get("torque_q_all") != "1": return "armed before the stream: the torque latch not set (torque_q_all=%s)" % d.get("torque_q_all")
+    return None
+
+
+def drive_faults(polls, dry=False):
+    """(why, readings): why the drive-side readings taken while the engine ran are not as they must be ([] when
+    they are), and how many there were. A reading counts as taken while the engine ran when the COM:STREAM?
+    asked AFTER it still shows the engine running (and, on the motor, phase 11)."""
+    why = []; n = 0
+    for p in polls:
+        d = p.get("drive")
+        if not d or not p.get("state") or (not dry and p.get("phase") != STREAM): continue
+        n += 1
+        if d.get("pulse_enable") != "1": why.append("t=%.2f s: no pulse permission while the stream ran (pulse_enable=%s)" % (p["t"], d.get("pulse_enable")))
+        if d.get("alarms") != "0x00": why.append("t=%.2f s: drive alarm while the stream ran (alarms=%s)" % (p["t"], d.get("alarms")))
+        if d.get("torque_q_all") != "1": why.append("t=%.2f s: the torque latch not set while the stream ran (torque_q_all=%s)" % (p["t"], d.get("torque_q_all")))
+    return why[:6], n
 
 
 def verdict(a, res, tim, before, after, pads_after, refused, drive=None):
@@ -169,6 +392,12 @@ class Board:
     def close(self):
         self.s.close()
 
+    def peek(self, cmd, prefix, t=0.06):
+        """A query in a running stream: the answer, or None when none came in t (nothing is raised, the heartbeat goes on)."""
+        self.post(cmd, quiet=True)
+        got = [l for l in self.pump(t, prefix) if l.startswith(prefix)]
+        return got[-1] if got else None
+
     def ask(self, cmd, prefix, t=1.0):
         self.post(cmd)
         got = [l for l in self.pump(t, prefix) if l.startswith(prefix)]
@@ -179,10 +408,23 @@ class Board:
 def run(a):
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     log = open(out / (a.label + ".log"), "w", encoding="utf-8")
-    b = Board(a.port, log)
     rec = {"label": a.label, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "dry": a.dry, "rate": a.rate, "n": a.n, "cycles": a.cycles,
            "centred": a.centred, "ramp": a.ramp, "limit": a.limit, "stop": a.stop, "stop_after": a.stop_after,
            "pattern_pulses": total_pulses(a.n, a.cycles)}
+    ext = bool(a.rate_back or a.hold_ms)            # the two values of build 24 go on the wire only when asked for
+    if ext: rec.update(rate_back=a.rate_back, hold_ms=a.hold_ms)
+    track = ext or a.drive_status or a.camera       # the polls of the run are kept in the record
+    polls = []; cam = None; marks = {}
+    if a.camera:
+        # The camera first: when it does not come up nothing is sent to the board.
+        cam = CameraSampler(a.camera_view, a.camera_index)
+        if not cam.ready.wait(20.0) or cam.error:
+            rec["error"] = "camera: %s" % (cam.error or "not ready in 20 s"); rec["ok"] = False; rec["why"] = [rec["error"]]
+            cam.quit.set()
+            json.dump(rec, open(out / (a.label + ".json"), "w", encoding="utf-8"), indent=1)
+            print("FAIL %s %s (nothing was sent to the board)" % (a.label, rec["error"]), flush=True)
+            log.close(); return 1
+    b = Board(a.port, log)
     refused = None; res = tim = None; pads_after = None; after = {}
     try:
         b.pump(0.3)
@@ -190,6 +432,8 @@ def run(a):
         rec["build"] = build
         if (int(build["rev"]), int(build["build"])) < MIN_BUILD:
             raise RuntimeError("the board is rev %s build %s; this script needs build 23" % (build["rev"], build["build"]))
+        if ext and (int(build["rev"]), int(build["build"])) < EXT_BUILD:
+            raise RuntimeError("the board is rev %s build %s; --rate-back and --hold-ms need build 24" % (build["rev"], build["build"]))
         if a.engmode:
             rec["engmode"] = b.ask("COM:ENGMODE " + a.engmode, "ENGMODE:")
         rec["engmode_now"] = b.ask("COM:ENGMODE?", "ENGMODE:")
@@ -201,6 +445,7 @@ def run(a):
             rec["padsel"] = b.ask("COM:PADSEL %d" % a.pads_set, "PADSEL:")
         rec["pads_before"] = b.ask("COM:PADS?", "PADS:")
         tail = "%d %d %d %d %d %d" % (a.rate, a.n, a.cycles, 1 if a.centred else 0, a.ramp, a.limit)
+        if ext: tail += " %d %d" % (a.rate_back, a.hold_ms)
         if a.dry:
             if int(before["ref"]): raise RuntimeError("--dry on a referenced board: refused by this script")
             token = a.token
@@ -220,6 +465,20 @@ def run(a):
                 if int(st["state"]) in (FAULT, OFF) or time.monotonic() > end: raise RuntimeError("did not arm: " + str(st))
                 time.sleep(0.05)
             cmd = "COM:STREAM %d %d %s" % (token, arm_id, tail)
+            marks["armed"] = time.monotonic()
+            if a.camera:
+                # Armed and at rest for half a second: the home the camera reads before the stream. The heartbeat goes on.
+                rest = time.monotonic() + 0.6
+                while time.monotonic() < rest:
+                    b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True); b.pump(0.07)
+                marks["home"] = window_median(list(cam.samples), marks["armed"], time.monotonic())[0]
+        if a.drive_status:
+            # Armed, immediately before the stream opens.
+            if arm_id is not None: b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True)
+            rec["drive_armed"] = b.peek("R14:STATUS", "R14:iox=", 0.5)
+            rec["status_armed"] = row(b.peek("COM:STATUS", "COM:state", 0.5) or "")
+            if arm_id is not None: b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True)
+        marks["cmd"] = time.monotonic()
         b.post(cmd)
         got = b.pump(1.0, "COM:")
         for l in got:
@@ -231,7 +490,8 @@ def run(a):
         if not refused:
             arm_id = int(row(answer[-1])["arm_id"])
             t0 = time.monotonic(); stopped = False; last_keep = 0.0; last_poll = 0.0; silent = False
-            limit = t0 + expected_seconds(a.rate, a.n, a.cycles, a.ramp) * 1.5 + 40 + abs(a.n) / 20000.0
+            marks["open"] = t0
+            limit = t0 + expected_seconds(a.rate, a.n, a.cycles, a.ramp, a.rate_back, a.hold_ms) * 1.5 + 40 + abs(a.n) / 20000.0
             while True:
                 now = time.monotonic()
                 if not silent and now - last_keep >= 0.08:
@@ -241,14 +501,39 @@ def run(a):
                     if a.stop == "stream": b.post("COM:STREAM STOP %d %d" % (token, arm_id))
                     elif a.stop == "estop": b.post("COM:STOP")
                     else: silent = True; b.out("# heartbeat stopped")
+                if cam and not stopped:
+                    # The camera guard: the arm read outside the envelope of the pattern ends the stream in
+                    # order (COM:STREAM STOP: what is linked plays out, engine 0 walks the booked count home).
+                    off = camera_outside(cam.samples[-3:], marks.get("home"), a.n)
+                    if off is not None:
+                        stopped = True; rec["camera_guard"] = {"t": round(now - t0, 3), "deg": off, "envelope_deg": list(camera_envelope(a.n))}
+                        b.out("# camera guard: arm 0 at %+.3f deg, outside the envelope: COM:STREAM STOP" % off)
+                        b.post("COM:STREAM STOP %d %d" % (token, arm_id))
                 b.pump(0.01)
                 if now - last_poll >= 0.2:
                     last_poll = now
+                    drv = b.peek("R14:STATUS", "R14:iox=") if a.drive_status else None
                     s = row(b.ask("COM:STREAM?", "STREAM:state", 0.5))
+                    if track:
+                        p = {"t": round(now - t0, 3), "state": num(s.get("state")), "phase": num(s.get("phase")), "stage": num(s.get("stage")),
+                             "pos": num(s.get("pos")), "pad": num(s.get("pad"))}
+                        if a.drive_status:
+                            d = row(drv or ""); p["drive"] = {k: d.get(k) for k in DRIVE_KEYS} if drv else None
+                        polls.append(p)
                     if int(s["state"]) == 0 and int(s["phase"]) in (OFF, FAULT, HELD):
                         break
                 if now > limit: raise RuntimeError("the run did not end in time")
             rec["seconds"] = round(time.monotonic() - t0, 3)
+            marks["exit"] = time.monotonic()
+            if a.drive_status: rec["drive_end"] = b.peek("R14:STATUS", "R14:iox=", 0.5)
+            if cam: b.pump(1.6)                 # the arm at rest after the run, for the camera
+        if cam:
+            samples = cam.stop()
+            if "open" in marks:
+                rec["camera"] = camera_report(samples, marks.get("armed", marks["cmd"] - 0.5), marks["cmd"], marks["open"], marks["exit"], a.rate, a.n, a.cycles,
+                                              a.rate_back, a.hold_ms, a.plateau_ref_deg, cam.frames)
+                rec["camera"]["view"] = str(a.camera_view); rec["camera"]["plateau_ref"] = a.plateau_ref
+                if cam.error: rec["camera"]["findings"].append("camera: " + cam.error)
         time.sleep(0.05)
         # The three lines of one answer: lines of the last poll may still be on the way, so they are read off
         # first, and an answer counts only with its state, result and timing line in this order.
@@ -277,11 +562,35 @@ def run(a):
             b.post("COM:STOP"); b.pump(0.5)
         except Exception:  # noqa: BLE001
             pass
+    if cam: cam.quit.set()
+    if track:
+        rec["polls"] = polls
+        if a.hold_ms and not a.stop:
+            # The pin counter in the holds: the polls that found the booked count at the far end.
+            at = [p for p in polls if p["state"] and p["pos"] == a.n]
+            rec["hold_polls"] = {"far_end": len(at), "pin_at_far_end": sorted(set(p["pad"] for p in at)),
+                                 "pin_flat": bool(at) and all(p["pad"] == a.n for p in at)}
     rec["result"] = res; rec["timing"] = tim; rec["refused"] = refused
     rec["stream_end"] = [l for l in b.lines if l.startswith("STREAM:END")]
     rec["held"] = [l for l in b.lines if l.startswith("COM:HELD")]
     if "error" in rec: ok, why = False, [rec["error"]]
-    else: ok, why = verdict(a, res, tim, rec.get("status_before", {}), after, pads_after, refused, rec.get("drive_after"))
+    else:
+        if rec.get("camera_guard"): a.stop = "stream"        # judged as the ordered stop it was
+        ok, why = verdict(a, res, tim, rec.get("status_before", {}), after, pads_after, refused, rec.get("drive_after"))
+    if a.drive_status and not refused and "error" not in rec:
+        bad, taken = drive_faults(polls, a.dry)
+        if not a.dry and armed_fault(rec.get("drive_armed")): bad = [armed_fault(rec.get("drive_armed"))] + bad
+        rec["drive_stream"] = {"readings_while_running": taken, "faults": bad,
+                               "last_in_phase_11": next((p for p in reversed(polls) if p.get("phase") == STREAM and p.get("drive")), None),
+                               "unanswered": len([p for p in polls if "drive" in p and not p["drive"]])}
+        if not a.dry and bad: ok = False; why = why + bad
+    finding = (rec.get("camera") or {}).get("findings") or []
+    if a.camera and "camera" not in rec and not refused and "error" not in rec: finding = ["the camera gave no record"]
+    if rec.get("camera_guard"):
+        g = rec["camera_guard"]
+        finding = ["%.2f s into the stream the camera read arm 0 at %+.3f deg, outside %+.3f..%+.3f: the stream was ended in order" % (
+            g["t"], g["deg"], g["envelope_deg"][0], g["envelope_deg"][1])] + list(finding)
+    rec["camera_finding"] = finding
     rec["ok"] = ok; rec["why"] = why
     if res:
         r = {k: num(v) for k, v in res.items()}; t = {k: num(v) for k, v in (tim or {}).items()}
@@ -295,8 +604,16 @@ def run(a):
         "PASS" if ok else "FAIL", a.label, a.rate, a.n, a.cycles, a.centred, a.ramp, a.stop, s.get("pulses"), s.get("booked"), s.get("pin"), s.get("diff"),
         s.get("pin_other"), s.get("underruns"), s.get("fault"), s.get("render_max_us"), s.get("r_over"), s.get("svc_gap_us"), s.get("pos_after"), s.get("pad_after"),
         s.get("state_after"), s.get("reason"), "; ".join(why)), flush=True)
+    if a.camera:
+        c = rec.get("camera") or {}; p = c.get("plateau") or {}
+        f3 = lambda v: "None" if v is None else "%+.3f" % v
+        print("  camera %s: min %s max %s home before %s after %s drift %s deg%s%s" % (
+            a.label, f3(c.get("min_deg")), f3(c.get("max_deg")), f3(c.get("home_before_deg")), f3(c.get("home_after_deg")), f3(c.get("drift_deg")),
+            " | far end %s (n/694.44 %s, ref %s) home holds %s deg, %s of %s cycles read" % (f3(p.get("far_deg")), f3(p.get("expected_deg")), f3(p.get("ref_deg")), f3(p.get("home_deg")), p.get("far_read"), a.cycles) if p else "",
+            " | FINDING: " + "; ".join(finding) if finding else ""), flush=True)
     log.close(); b.s.close()
-    return 0 if ok else (2 if refused else 1)
+    if not ok: return 2 if refused else 1
+    return 3 if finding else 0
 
 
 def parser():
@@ -319,7 +636,21 @@ def parser():
     p.add_argument("--stop-after", type=float, default=0.5)
     p.add_argument("--home-lost-accepted", action="store_true", help="motor, --stop estop: the reference will be dropped and home set by hand afterwards (owner at the bench)")
     p.add_argument("--expect", default="done", choices=("done", "refused"))
+    p.add_argument("--rate-back", type=int, default=0, help="build 24: pulses/s of the legs back (0: as --rate)")
+    p.add_argument("--hold-ms", type=int, default=0, help="build 24: ms without a pulse at the end of every leg (0..5000)")
+    p.add_argument("--drive-status", action="store_true", help="R14:STATUS armed before the open, at every poll of the stream, and at its end")
+    p.add_argument("--camera", action="store_true", help="arm 0 read by the camera while the step runs (needs --camera-view)")
+    p.add_argument("--camera-view", default=None, help="the view file of the camera (views/view-m05.json of the bench notes)")
+    p.add_argument("--camera-index", type=int, default=1)
+    p.add_argument("--plateau-ref", default=None, help="the label of the calibration step this far end is judged against (set by the bench session)")
+    p.add_argument("--plateau-ref-deg", type=float, default=None, help="the far end of that calibration step, degrees")
     return p
+
+
+def cycles_for(seconds, rate, n, rate_back=0, hold_ms=0):
+    """--seconds: whole cycles for about this long."""
+    if extended(rate, rate_back, hold_ms): return max(1, int(seconds / cycle_seconds(rate, n, rate_back, hold_ms)))
+    return max(1, int(seconds * rate / (2 * abs(n))))
 
 
 def main(argv=None):
@@ -329,10 +660,13 @@ def main(argv=None):
                          "not for an unattended run (--home-lost-accepted, with the owner at the bench)")
     if a.cycles is None:
         if a.seconds is None: raise SystemExit("--cycles or --seconds")
-        a.cycles = max(1, int(a.seconds * a.rate / (2 * abs(a.n))))
+        a.cycles = cycles_for(a.seconds, a.rate, a.n, a.rate_back, a.hold_ms)
+    if a.camera and (a.dry or not a.camera_view):
+        raise SystemExit("--camera needs --camera-view, and a motor: not with --dry")
     if a.label is None:
-        a.label = "m0-%s-r%d-n%d-c%d%s%s%s-%s" % ("dry" if a.dry else "motor", a.rate, a.n, a.cycles, "-centred" if a.centred else "",
-                                               "-ramp%d" % a.ramp if a.ramp else "", "-" + a.stop if a.stop else "", time.strftime("%H%M%S"))
+        a.label = "m0-%s-r%d-n%d-c%d%s%s%s%s%s-%s" % ("dry" if a.dry else "motor", a.rate, a.n, a.cycles, "-centred" if a.centred else "",
+                                               "-ramp%d" % a.ramp if a.ramp else "", "-back%d" % a.rate_back if a.rate_back else "",
+                                               "-hold%d" % a.hold_ms if a.hold_ms else "", "-" + a.stop if a.stop else "", time.strftime("%H%M%S"))
     return run(a)
 
 

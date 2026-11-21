@@ -1054,7 +1054,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==23,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==24,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
     require(l.size()==9,"link query");
@@ -1479,7 +1479,7 @@ void stream_m0_run() {
                 std::string("no refusal ")+b.why+" for"+b.tail);
         lines.resize(mark);
     }
-    expect_err("COM:STREAM "+ids()+" 100000 2000");expect_err("COM:STREAM "+ids()+" 100000 2000 1 0 0 13888 1");expect_err("COM:STREAM");
+    expect_err("COM:STREAM "+ids()+" 100000 2000");expect_err("COM:STREAM "+ids()+" 100000 2000 1 0 0 13888 0 0 1");expect_err("COM:STREAM");
     arm();
     require(rejected("COM:STREAM "+std::to_string(kToken+1)+" "+std::to_string(arm_id)+run,20) &&
             rejected("COM:STREAM "+std::to_string(kToken)+" "+std::to_string(arm_id+1)+run,20),"stream with a stale token or arm");
@@ -1553,6 +1553,113 @@ void hard_stopped_stream(const std::string& what) {
     s=status();
     require(num(s,"state")==Model::FAULT && num(s,"ref")==0 && num(s,"pos")==at && edges0()==edges,what+": something moved or the reference came back");
     require(other_edges()==0 && !m0f.ran_with_engine0,what+": other axes, or the stream with engine 0 running");
+}
+// Build 24: the legs back at another rate (rate_back) and the hold at the end of every leg
+// (hold_ms) through the commands: the refusals by name, the two patterns booked and on the pin,
+// the pin standing still through a hold, the ordered ends inside a hold and inside a slow leg
+// back (engine 0 walks home, the reference kept), and COM:STOP inside a hold (a fault, the
+// reference dropped, as any hard stop of a stream since build 22).
+void stream_m0_drive() {
+    stream_up();
+    struct Bad {const char* tail;const char* why;};
+    for(const Bad& b:{Bad{" 500000 2000 1 0 0 13888 1000","RATE_BACK"},Bad{" 500000 2000 1 0 0 13888 502000","RATE_BACK"},Bad{" 500000 2000 1 0 0 13888 100500","RATE_BACK"},
+                      Bad{" 500000 2000 1 0 0 13888 0 5001","HOLD"},Bad{" 500000 2000 1 0 0 13888 0 1000000","HOLD"},
+                      Bad{" 500000 2000 1 1 0 13888 100000","CENTRED_WITH_BACK_OR_HOLD"},Bad{" 500000 2000 1 1 0 13888 0 10","CENTRED_WITH_BACK_OR_HOLD"},
+                      Bad{" 500000 2000 1 0 8 13888 0 10","RAMP_WITH_BACK_OR_HOLD"},Bad{" 500000 2000 1 0 8 13888 100000","RAMP_WITH_BACK_OR_HOLD"},
+                      Bad{" 500000 2000 30 0 0 13888 0 1000","TOO_LONG"},Bad{" 500000 2000 2308 0 0 13888 100000","TOO_LONG"},Bad{" 500000 2000 6 0 0 13888 0 5000","TOO_LONG"},
+                      Bad{" 500000 13889 1 0 0 13888 100000 10","N_OVER_LIMIT"},Bad{" 502000 2000 1 0 0 13888 100000 10","RATE"},
+                      Bad{" 500000 2000 1 0 0 29001 100000 10","LIMIT_OVER_PIN_COUNTER"}}) {
+        const size_t mark=lines.size();
+        require(r14_commission_command(("COM:STREAM "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
+        require(lines.size()==mark+2 && lines[mark].rfind("STREAM:REFUSED reason="+std::string(b.why)+" ",0)==0 && lines[mark+1].rfind("COM:ERR",0)==0,
+                std::string("no refusal ")+b.why+" for"+b.tail);
+        lines.resize(mark);
+    }
+    expect_err("COM:STREAM "+ids()+" 500000 2000 1 0 0 13888 100000 10 1");     // a value too many
+    expect_err("COM:STREAM "+ids()+" 500000 2000 1 0 0 13888 100000 -1");
+    expect_err("COM:STREAM "+ids()+" 500000 2000 1 0 0 13888 -2000");
+    arm();
+    require(m0f.starts==0 && edges0()==0 && phase()==Model::ARMED,"a refused stream did something");
+    // 500 000 pulses/s out, 100 000 back, three cycles.
+    stream_start("500000 2000 3 0 0 13888 100000");
+    long top=stream_wait(Model::OFF,3000);
+    auto q=stream_query();
+    require(num(q["result"],"pulses")==12000 && num(q["result"],"done")==1 && num(q["result"],"cycles")==3 && num(q["result"],"peak_hi")==2000 &&
+            num(q["result"],"peak_lo")==0 && num(q["result"],"booked")==0 && top<=2000,"result of the pattern with another rate back");
+    require(num(q["result"],"blocks")>=3*(8+40) && num(q["result"],"blocks")<=3*(8+40)+8,"blocks of the pattern with another rate back");
+    require(num(q["state"],"rate_back")==100000 && num(q["state"],"hold_ms")==0,"the pattern in COM:STREAM?");
+    require(edges0()==12000,"pulses on the pin");
+    stream_home_kept("PATTERN_DONE");
+    // 500 000 pulses/s, a hold of 200 ms at the far end and at home, two cycles. In the hold the
+    // pin stands at the far end and the stream is the phase.
+    arm();
+    uint64_t edges=edges0();
+    stream_start("500000 2000 2 0 0 13888 0 200");
+    for(int i=0;i<5;++i){keep();run_ms(10);}
+    require(phase()==Model::STREAM && num(status(),"pos")==2000 && plant::axes[0].pin_steps==2000 && edges0()==edges+2000,"not at the far end in the hold");
+    for(int i=0;i<10;++i){keep();run_ms(10);require(phase()==Model::STREAM && edges0()==edges+2000 && plant::axes[0].pin_steps==2000,"a pulse in the hold");}
+    require(num(status(),"pos")==2000 && num(status(),"pad")==2000,"booked and pin count in the hold");
+    top=stream_wait(Model::OFF,3000);
+    q=stream_query();
+    require(num(q["result"],"pulses")==8000 && num(q["result"],"done")==1 && num(q["result"],"cycles")==2 && num(q["result"],"booked")==0,"result of the pattern with holds");
+    require(num(q["result"],"blocks")>=4*400+32 && num(q["result"],"blocks")<=4*400+32+8,"blocks of the pattern with holds");
+    require(num(q["state"],"rate_back")==0 && num(q["state"],"hold_ms")==200,"the pattern in COM:STREAM?");
+    require(edges0()==edges+8000,"pulses on the pin");
+    stream_home_kept("PATTERN_DONE");
+    // Both: 250 000 out, 400 000 back, holds of 50 ms.
+    arm();
+    stream_start("250000 -4000 2 0 0 13888 400000 50");
+    top=stream_wait(Model::OFF,3000);
+    q=stream_query();
+    require(num(q["result"],"pulses")==16000 && num(q["result"],"done")==1 && num(q["result"],"peak_lo")==-4000 && num(q["result"],"peak_hi")==0,"result of both");
+    stream_home_kept("PATTERN_DONE");
+    // COM:STREAM STOP in the hold at the far end: engine 0 walks the 2000 home.
+    arm();
+    stream_start("500000 2000 2 0 0 13888 0 1000");
+    for(int i=0;i<10;++i){keep();run_ms(10);}
+    require(phase()==Model::STREAM && plant::axes[0].pin_steps==2000,"not in the hold");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop refused");
+    top=stream_wait(Model::OFF,8000);
+    q=stream_query();
+    require(num(q["result"],"booked")==2000 && num(q["result"],"pin")==2000 && num(q["result"],"done")==0 && num(q["result"],"halted")==1 && num(q["result"],"pulses")==2000,"the stop in the hold");
+    stream_home_kept("CONSOLE_STOP");
+    // The host falls silent in the hold at the far end.
+    arm();
+    stream_start("500000 2000 2 0 0 13888 0 1000");
+    for(int i=0;i<10;++i){keep();run_ms(10);}
+    top=stream_wait(Model::OFF,8000,false);
+    q=stream_query();
+    require(num(q["result"],"booked")==2000 && num(q["result"],"halted")==1,"host silence in the hold");
+    stream_home_kept("HOST_SILENT");
+    // The host falls silent in a slow leg back (2000 pulses/s: one pulse a block).
+    arm();
+    stream_start("500000 13888 2 0 0 13888 2000");
+    for(int i=0;i<20;++i){keep();run_ms(10);}
+    top=stream_wait(Model::OFF,20000,false);
+    q=stream_query();
+    require(num(q["result"],"booked")>12000 && num(q["result"],"booked")<13800 && num(q["result"],"halted")==1,"host silence in a slow leg back");
+    stream_home_kept("HOST_SILENT");
+    // An underrun of the engine in the hold: silence with exact books, home by engine 0.
+    arm();
+    m0f.fault_at=100;m0f.fault_kind=1;
+    stream_start("500000 2000 2 0 0 13888 0 1000");
+    top=stream_wait(Model::OFF,8000);
+    m0f.fault_at=-1;
+    q=stream_query();
+    require(num(q["result"],"fault")==1 && num(q["result"],"booked")==2000,"the underrun in the hold");
+    stream_home_kept("UNDERRUN");
+    // COM:STOP in the hold at the far end: the inhibit first, a fault, the reference dropped,
+    // the motor left where it stands (2000 from home).
+    arm();
+    stream_start("500000 2000 2 0 0 13888 0 1000");
+    for(int i=0;i<10;++i){keep();run_ms(10);}
+    require(phase()==Model::STREAM && plant::axes[0].pin_steps==2000,"not in the hold");
+    command("COM:STOP");
+    require(board.pin47==1,"COM:STOP did not assert the inhibit at once");
+    run_ms(20);
+    hard_stopped_stream("COM:STOP in a hold");
+    require(num(status(),"pos")==2000,"the count after COM:STOP in a hold");
+    std::printf("stream_m0_drive: another rate back, holds, the ordered ends and the hard stop inside a hold\n");
 }
 // Every ordered end and the hard stop, in the middle of a leg.
 void stream_m0_stops() {
@@ -5685,6 +5792,7 @@ int main(int argc,char** argv) {
         else if(name=="burst_fault")burst_fault();
         else if(name=="stream_m0_run")stream_m0_run();
         else if(name=="stream_m0_stops")stream_m0_stops();
+        else if(name=="stream_m0_drive")stream_m0_drive();
         else if(name.rfind("stream_m0_cut_",0)==0) {
             int tail=-1,wait=-1;
             require(std::sscanf(name.c_str(),"stream_m0_cut_%d_%d",&tail,&wait)==2 && tail>=0 && tail<=8 && wait>=20 && wait<=1000,"stream_m0_cut_<tail>_<wait ms>");

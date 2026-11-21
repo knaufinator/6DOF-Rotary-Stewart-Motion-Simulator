@@ -147,6 +147,8 @@ if(MSVC)
 endif()
 # Rev 11 build 23: stream_m0_field (the field rail and the reference of a bench session: no reference without the field, the field
 # off drops it, one reference carries the runs while the field stays on, a rail lost in a stream is a fault).
+# Rev 11 build 24: stream_m0_drive (COM:STREAM with rate_back and hold_ms: the refusals, the two patterns booked and on the pin,
+# the pin still through a hold, the ordered ends and COM:STOP inside a hold).
 # Rev 11 build 21: stream_m0_run, stream_m0_stops, stream_m0_estop, stream_m0_fault, stream_m0_mismatch (COM:STREAM: the stream engine on
 # motor 0 alone; refusals, booking, every stop, the way home by engine 0, a count that disagrees).
 # Rev 11 build 12: burst_long (COM:BURST to 2000 pulses, hold_ms: counts, edges and timing of a
@@ -167,7 +169,7 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         rate_max_setting rate_max_default status_snapshot pad_peak
         rate_max_boot rate_max_held peak_edges status_whole probe_hold
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
-        stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field)
+        stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -372,6 +374,13 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_stream_m0_bench_host
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(commission_stream_m0_bench_host PROPERTIES TIMEOUT 120)
+    # Rev 11 build 24, host layer of the drive proof: the two new values (rate back, hold) against the model,
+    # the camera record of a step and its bands, R14:STATUS while armed and streaming, the check for other
+    # python processes, and the steps of tools/r14_stream_m0_driveproof.steps.
+    add_test(NAME commission_stream_m0_drive_host
+        COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_stream_m0_drive_host
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(commission_stream_m0_drive_host PROPERTIES TIMEOUT 300)
     add_test(NAME engage_scenarios_host_contract
         COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_host_stop_contract
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

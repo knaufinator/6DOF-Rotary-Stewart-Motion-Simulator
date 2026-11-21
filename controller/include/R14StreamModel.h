@@ -354,6 +354,16 @@ template<int N> struct Chain {
 //             pulse of an axis never moves its DIR.
 //   Time the hardware spends in an idle buffer is not counted here: the low was longer than
 //   the renderer thinks, never shorter.
+// Two words of a block as one: the word at the lower address is the low half (the bytes of
+// a block are little-endian words, and so is every machine this is built for).
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__!=__ORDER_LITTLE_ENDIAN__
+#error "R14StreamModel.h: little-endian only"
+#endif
+#if defined(__GNUC__)
+typedef uint32_t __attribute__((may_alias)) Pair;
+#else
+typedef uint32_t Pair;
+#endif
 template<int N> struct Renderer {
     static_assert(N>=1 && N<=8,"2N bits of a 16-bit word");
     struct Lane {int8_t sign=1;int32_t since_fall=kLongLow;};
@@ -410,10 +420,22 @@ template<int N> struct Renderer {
     //           k*c/65536 of 1/c, and that is under 1/c for k, c <= 250 (250*250 < 65536), so
     //           the whole part is the same floor. render_ref() is the definition; the two
     //           are compared word by word on the PC for every count and start.
+    // Build 16 (build 15 took 122 us with nothing between, measured; 17 cycles a pulse):
+    //   groups  lanes with the same count and first word have their pulses in the same
+    //           words: one pass sets the STEP bits of all of them. Six lanes of 250 are one
+    //           group.
+    //   pairs   two words are written at once where they lie on a 4-byte boundary: the fill,
+    //           and the pulses of a group whose spacing is a whole even number of words.
+    //   first   the first group of a block without a DIR change finds the same word under
+    //           every pulse, the one the fill wrote: its words are stored, not read (two
+    //           words high only, the shape of the highest counts).
+    //   nothing is read from a table and the fall of the last pulse is found in the plan,
+    //           so the two passes over the block are loops of loads and stores alone.
     uint16_t render(uint16_t* block,const int32_t n[N],uint16_t pos[N],uint16_t neg[N]) {
         static_assert(kCap*kCap<65536 && kBlockWords<32768,"16.16 pulse positions");
-        struct Plan {int32_t c,start,high;};
-        Plan plan[N];
+        static_assert(kShapes==3,"the shape by two comparisons");
+        struct Group {uint32_t step,bits;int32_t c,start,high;};
+        Group group[N];int groups=0;
         int32_t change_at[N];uint16_t change_bit[N];int changes=0;
         uint16_t word=dir_word();
         for(int a=0;a<N;++a) {
@@ -423,15 +445,10 @@ template<int N> struct Renderer {
             int c=n[a]<0?(n[a]<-kCap?kCap:-n[a]):(n[a]>kCap?kCap:n[a]);
             const int most=room(a,sign);
             if(c>most)c=most;
-            plan[a].c=c;plan[a].start=0;plan[a].high=0;
             if(!c){l.since_fall=l.since_fall<kLongLow-kBlockWords?l.since_fall+kBlockWords:kLongLow;continue;}
             const int start=first_word(a,sign);
-            int high=kHighWords[kShapes-1];
-            for(int k=0;k<kShapes;++k) {
-                high=kHighWords[k];
-                if((kBlockWords-start)/c>=2*high)break;
-            }
-            plan[a].start=start;plan[a].high=high;
+            const int space=(kBlockWords-start)/c;
+            const int high=space>=2*kHighWords[0]?kHighWords[0]:space>=2*kHighWords[1]?kHighWords[1]:kHighWords[2];
             const int change=dir_change(a,sign);
             if(change>=0) {
                 int k=changes++;
@@ -439,31 +456,58 @@ template<int N> struct Renderer {
                 change_at[k]=change;change_bit[k]=dir_bit(a);
                 l.sign=int8_t(sign);
             }
+            const uint32_t w=uint32_t(kBlockWords-start),step=((w<<16)+uint32_t(c)-1u)/uint32_t(c);
+            l.since_fall=kBlockWords-(start+int32_t((uint32_t(c-1)*step)>>16)+high);
+            int g=0;
+            while(g<groups && (group[g].c!=c || group[g].start!=start))++g;
+            if(g==groups){group[g].step=step;group[g].bits=0;group[g].c=c;group[g].start=start;group[g].high=high;++groups;}
+            group[g].bits|=step_bit(a);
             if(sign>0)pos[a]=uint16_t(c);else neg[a]=uint16_t(c);
         }
         {
             uint16_t* p=block;
             for(int k=0;k<changes;++k) {
-                for(uint16_t* const e=block+change_at[k];p<e;++p)*p=word;
+                p=fill(p,block+change_at[k],word);
                 word=uint16_t(word^change_bit[k]);
             }
-            for(uint16_t* const e=block+kBlockWords;p<e;++p)*p=word;
+            fill(p,block+kBlockWords,word);
         }
-        for(int a=0;a<N;++a) {
-            const int32_t c=plan[a].c;
-            if(!c)continue;
-            const uint16_t bit=step_bit(a);
-            uint16_t* const base=block+plan[a].start;
-            const uint32_t w=uint32_t(kBlockWords-plan[a].start),step=((w<<16)+uint32_t(c)-1u)/uint32_t(c);
+        for(int g=0;g<groups;++g) {
+            const int32_t c=group[g].c,high=group[g].high;
+            const uint32_t bit=group[g].bits,step=group[g].step;
+            uint16_t* const base=block+group[g].start;
+            const bool first=!g && !changes && high==2;
+            if(!(step&0x1ffffu) && !(uintptr_t(base)&2u)) {
+                // Every pulse of the group begins a pair: the spacing is a whole even number of words.
+                Pair* const q=reinterpret_cast<Pair*>(base);
+                const uint32_t both=bit*0x10001u,pairs=step>>17;
+                uint32_t i=0;
+                if(first){const uint32_t v=uint32_t(word)*0x10001u|both;for(int32_t k=0;k<c;++k){q[i]=v;i+=pairs;}}
+                else if(high==2) for(int32_t k=0;k<c;++k){q[i]|=both;i+=pairs;}
+                else if(high==3) for(int32_t k=0;k<c;++k){q[i]|=both;base[2*i+2]=uint16_t(base[2*i+2]|bit);i+=pairs;}
+                else for(int32_t k=0;k<c;++k){const uint32_t x=q[i],y=q[i+1];q[i]=x|both;q[i+1]=y|both;i+=pairs;}
+                continue;
+            }
             uint32_t at=0;
-            if(plan[a].high==2) for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;q[0]=uint16_t(q[0]|bit);q[1]=uint16_t(q[1]|bit);}
-            else if(plan[a].high==3) for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;q[0]=uint16_t(q[0]|bit);q[1]=uint16_t(q[1]|bit);q[2]=uint16_t(q[2]|bit);}
-            else if(plan[a].high==4) for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;q[0]=uint16_t(q[0]|bit);q[1]=uint16_t(q[1]|bit);q[2]=uint16_t(q[2]|bit);q[3]=uint16_t(q[3]|bit);}
-            else for(int32_t k=c;k>0;--k){uint16_t* q=base+(at>>16);at+=step;for(int i=0;i<plan[a].high;++i)q[i]=uint16_t(q[i]|bit);}
-            const int32_t last=plan[a].start+int32_t((uint32_t(c-1)*step)>>16);
-            lane[a].since_fall=kBlockWords-(last+plan[a].high);
+            if(first){const uint16_t v=uint16_t(word|bit);for(int32_t k=0;k<c;++k){uint16_t* const q=base+(at>>16);at+=step;q[0]=v;q[1]=v;}}
+            else if(high==2) for(int32_t k=0;k<c;++k){uint16_t* const q=base+(at>>16);at+=step;const uint32_t x=q[0],y=q[1];q[0]=uint16_t(x|bit);q[1]=uint16_t(y|bit);}
+            else if(high==3) for(int32_t k=0;k<c;++k){uint16_t* const q=base+(at>>16);at+=step;const uint32_t x=q[0],y=q[1],z=q[2];q[0]=uint16_t(x|bit);q[1]=uint16_t(y|bit);q[2]=uint16_t(z|bit);}
+            else for(int32_t k=0;k<c;++k){uint16_t* const q=base+(at>>16);at+=step;const uint32_t x=q[0],y=q[1],z=q[2],v=q[3];q[0]=uint16_t(x|bit);q[1]=uint16_t(y|bit);q[2]=uint16_t(z|bit);q[3]=uint16_t(v|bit);}
         }
         return dir_word();
+    }
+    // The words from p up to e set to one value, two at a time between the 4-byte
+    // boundaries. Returns e.
+    static uint16_t* fill(uint16_t* p,uint16_t* const e,uint16_t word) {
+        if(p<e && (uintptr_t(p)&2u))*p++=word;
+        Pair* q=reinterpret_cast<Pair*>(p);
+        const uint32_t both=uint32_t(word)*0x10001u;
+        int32_t pairs=int32_t(e-p)>>1;
+        for(;pairs>=4;pairs-=4,q+=4){q[0]=both;q[1]=both;q[2]=both;q[3]=both;}
+        for(;pairs>0;--pairs)*q++=both;
+        p=reinterpret_cast<uint16_t*>(q);
+        if(p<e)*p++=word;
+        return e;
     }
     // The definition of render(), as build 14 ran it: one lane after the other, a pass over
     // the rest of the block for a reversal, the pulse positions by an error term. Kept for the

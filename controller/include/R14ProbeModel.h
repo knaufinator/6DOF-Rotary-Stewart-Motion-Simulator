@@ -343,6 +343,13 @@ inline bool addr_covered(uint64_t seen,uint64_t blocks) {
 // (rounded up to blocks) after the first slot of its bound: 2700 at a guard of 2000.
 constexpr int32_t kStopLeadUs=100;      // r14stream::kRevokeLeadUs (checked in R14Probe.cpp)
 constexpr uint32_t kRenderLimitUs=150;  // RENDER: one block, with what interrupted it (design S1.8)
+// RENDER (build 16): the histogram of the time of one block, kRenderBins steps of kRenderBinUs
+// (the last step: that long or longer), and the first blocks at or above the limit that are kept.
+constexpr int kRenderBins=32,kRenderEvents=16;constexpr uint32_t kRenderBinUs=10;
+// A call of the service this long or longer after the one before it is a gap (build 16): the
+// service runs every 250 us and a chain is linked 3.5 ms ahead.
+constexpr uint32_t kGapLongUs=1000;
+constexpr int kRunTop=8;                // RUN: the longest settings-store writes that are kept
 inline uint32_t stops_limit(bool narrow,int32_t guard,int32_t settle) {
     const int32_t wide=narrow?0:(guard+kBlockUs-1)/kBlockUs*kBlockUs;
     return uint32_t(kStopLeadUs+kBlockUs+settle+wide);
@@ -488,9 +495,12 @@ inline bool parse(const char* text,Command& c) {
             // UNDER <n> <mode 0 as designed|1 control: the idle buffers keep their first DIR word> <seed>
             v=V_UNDER;if(!arg(p,c.a[0],1,1000000) || !arg(p,c.a[1],0,1) || !arg(p,c.a[2],1,UINT32_MAX))return false;
         } else if(word(p,"RENDER")) {
-            // RENDER <ms> <us a stand-in for the track tick burns every 500 us> [variant: +1 the renderer of build 14, +2 no lane turns, +4 one lane]
+            // RENDER <ms> <us a stand-in for the track tick burns every 500 us> [variant: +1 the renderer of build 14, +2 no lane turns, +4 one lane,
+            //        +8 six different counts, +16 interrupts masked around every block, +32 the renderer from flash,
+            //        +64*(L+1) the interrupt line L of the CPU alone held off around every block]; one of 2, 4, 8 at most
             v=V_RENDER;if(!arg(p,c.a[0],10,3600000) || !arg(p,c.a[1],0,300))return false;
-            if(*p && !arg(p,c.a[2],0,5))return false;
+            if(*p && !arg(p,c.a[2],0,63+64*32))return false;
+            if(((c.a[2]>>1)&1u)+((c.a[2]>>2)&1u)+((c.a[2]>>3)&1u)>1)return false;
         } else if(word(p,"SKEW")) {
             // SKEW <LCD line on pad 0> <LCD line on pad 1> <readings>
             v=V_SKEW;if(!arg(p,c.a[0],0,kWalkLines-1) || !arg(p,c.a[1],0,kWalkLines-1) || !arg(p,c.a[2],1,1000000))return false;

@@ -1039,6 +1039,24 @@ class LinkBoard(Board):
         return super().command(c)
 
 
+class ExtraLines(unittest.TestCase):
+    def test_lines_before_the_result_are_kept_with_their_test(self):
+        # Build 16: RENDER sends its histogram and its long blocks before the result line.
+        class Chatty(Board):
+            def finish(self):
+                if self.pending and self.pending.startswith("PRB:RENDER"):
+                    self.say("PRB:RHIST var=0 burn=0 bin_us=10 r_n=1 v=1")
+                    self.say("PRB:ROVER var=0 burn=0 limit_us=150 r_over=0 ev=none")
+                super().finish()
+        doc = run(Chatty(build=16), ["render"])
+        renders = [s for s in doc["steps"] if s.get("test") == "RENDER"]
+        self.assertEqual(len(renders), 2)
+        for step in renders:
+            self.assertEqual([line.split()[0] for line in step["extra"]], ["PRB:RHIST", "PRB:ROVER"])
+        self.assertTrue(all("extra" not in s for s in doc["steps"] if s.get("test") != "RENDER"))
+        self.assertEqual(probe.EXTRA, ("PRB:RHIST", "PRB:ROVER", "PRB:RLINES", "PRB:RUNX"))
+
+
 class BoardLink(unittest.TestCase):
     KEYS = {"rule", "rx", "rxbad", "rxovf", "tx", "skip", "flap", "short", "down"}
 

@@ -26,6 +26,7 @@
 #include "R14RateLimit.h"
 #include "R14Probe.h"
 #include "R14Burst.h"
+#include "R14StreamEngine.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "debug_uart.h"
@@ -55,7 +56,7 @@
 namespace {
 using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
-    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; };
+    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; };
 std::atomic<const R14CommissionOps*> ops{nullptr};
 // Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
 // (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
@@ -197,6 +198,21 @@ std::atomic<bool> cap_on{false};
 std::atomic<int> cap_decim{1},cap_axis{2};
 std::atomic<int64_t> cap_t0{0};
 
+// ---- Build 21: the stream engine on motor 0 alone (COM:STREAM; R14StreamEngine.h) ----
+// While that engine has STEP0 and DIR0, engine 0 stands stopped with its own count of axis 0
+// where it was, and the pulses the stream has linked are booked in book0 (as a counted
+// burst is): the booked position is one and the same for both engines and for the reference.
+// kM0Window: the soft limit of engine 0 on axis 0 for the way home from wherever a stream
+// was ended (its own count goes to -book0); the model bounds the stream itself (limit, never
+// above r14m0::kLimitCeiling). It is set back when the run is over (phase OFF or FAULT).
+constexpr int32_t kM0Window=35000;
+static_assert(kM0Window>=r14m0::kLimitCeiling,"engine 0 must reach home from every allowed stream position");
+struct M0Pub {
+    uint32_t seq=0; bool dry=false,have=false; r14m0::Params p; int start=0;
+    R14StreamM0Result r; const char* end="NONE"; int32_t pos_before=0,pin_before=0,pin_other[6]={}; int pad_axes=0;
+} m0_pub;
+bool m0_wide=false,m0_dry_wanted=false;
+
 void inhibit() {
     portENTER_CRITICAL(&permission_lock);
     gpio_set_level(GPIO_NUM_47,1);gpio_set_level(GPIO_NUM_48,0);
@@ -306,6 +322,13 @@ void add_doubt(int i,int64_t steps) {
 // so each count is in doubt by the steps booked since the older snapshot. Latches the stop counts.
 void stopped(bool hard) {
     auto p=ops.load();
+    if(r14_stream_m0_state()!=0) {
+        // The stream of motor 0 is ended by the hard stop of its engine (inhibit first, then
+        // the revoke); what it has linked by then is the booked count.
+        hard=true;inhibit();
+        int32_t linked=0;
+        if(r14_stream_m0_stop(linked))book0.store(linked);
+    }
     if(hard)halt();
     else {
         halt_ordered();
@@ -398,6 +421,7 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
         board.driver_5v_mv>=4750 && board.driver_5v_mv<=5250;
     in.estop=gpio_get_level(GPIO_NUM_21)!=0;
     in.torque=board.torque_q_all;in.pulse=board.pulse_enable;
+    in.dry=m0_dry_wanted && r14_stream_m0_dry();
     in.exact=true;in.moved=!p;bool pads_read=true;
     for(int i=0;i<6;++i)if(unc[i])in.exact=false;
     if(p) {
@@ -510,6 +534,7 @@ void apply(Model::Action action,bool hard=false) {
     case Model::RESUME:ok=p->resume();break;
     case Model::STEP:ok=p->set_axis0(model.issued);break;
     case Model::STOP:stopped(hard);break;
+    case Model::STREAM_HALT:r14_stream_m0_halt();break;
     default:break;
     }
     if(!ok){model.fault("HARDWARE_OPERATION_FAILED");stopped(true);}
@@ -613,12 +638,44 @@ void r14_commission_abort() {
     portENTER_CRITICAL(&permission_lock);
     abort_requested.store(true);gpio_set_level(GPIO_NUM_47,1);gpio_set_level(GPIO_NUM_48,0);
     portEXIT_CRITICAL(&permission_lock);
+    r14_stream_m0_permit(false);       // the stream of motor 0: its service makes the hard stop within 250 us
     track_off();
 }
 void r14_commission_tick() {
     if(!ready.load())return;
     const uint64_t now=esp_timer_get_time();r14::BoardInputs board;
+    // The stream of motor 0: what it has linked is the booked count of axis 0. Its result
+    // (the engine has given the pads back) is taken before the sample of this tick.
+    R14StreamM0Result m0r;bool m0_ended=false;
+    {
+        const int st=r14_stream_m0_state();
+        if(st==4){m0_ended=r14_stream_m0_take(m0r);if(m0_ended && !m0r.open_step)book0.store(m0r.linked);}
+        else if(st) {int32_t l=0;if(r14_stream_m0_linked(l))book0.store(l);}
+    }
+    m0_dry_wanted=model.phase==Model::STREAM && model.stream_dry;
     auto in=inputs(board,now,model.mask);auto p=ops.load();
+    if(m0_ended) {
+        const bool opened=!m0r.open_step;
+        // An underrun is silence with exact books; every other fault of the engine, a block
+        // refused, or a chain that did not come to rest is a fault of the run.
+        const bool ok=!opened || ((m0r.fault==0 || m0r.fault==1) && !m0r.dead && !m0r.refused && m0r.quiet);
+        const char* how=!opened?"OPEN_FAILED":m0r.fault==1?"UNDERRUN":"PATTERN_DONE";
+        if(model.phase==Model::STREAM) {
+            const Model::Action a=model.stream_result(opened?m0r.linked:0,opened?m0r.pin:0,ok,how,now);
+            if(a==Model::RESUME)apply(a);
+            else if(a==Model::STOP)stopped(true);
+        } else if(opened && m0r.linked!=m0r.pin && model.phase!=Model::OFF) {
+            // After a hard stop: the pin counter and the booked count disagree.
+            model.fault("STREAM_COUNT_MISMATCH");stopped(true);
+        } else if(opened && p) stop_pos[0]=p->position(0);      // the count the engine ended on
+        M0Pub m=m0_pub;m.r=m0r;m.have=true;m.end=model.phase==Model::STREAM || model.phase==Model::HELD?model.stream_end:model.reason;
+        m.pad_axes=in.pad_axes;for(int i=0;i<6;++i)m.pin_other[i]=pad_pin[i];
+        portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
+        wide_printf("STREAM:END seq=%lu dry=%d open_step=%d detail=%d end=%s phase=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d cycles=%lu pulses=%llu underruns=%lu refused=%lu\r\n",
+            (unsigned long)m.seq,m.dry?1:0,m0r.open_step,m0r.detail,m.end,int(model.phase),(long)m0r.linked,(long)m0r.pin,(long)(m0r.linked-m0r.pin),
+            m0r.fault,m0r.dead?1:0,m0r.quiet?1:0,m0r.done?1:0,(unsigned long)m0r.cycles,(unsigned long long)m0r.pulses,(unsigned long)m0r.underruns,(unsigned long)m0r.refused);
+        in=inputs(board,esp_timer_get_time(),model.mask);
+    }
     if(doubt_ticks) {
         // The board is read once per tick: a gate that closed on the hardware side while an
         // engine-first stop drained shows only now. Then that stop was a hard one after all.
@@ -674,6 +731,51 @@ void r14_commission_tick() {
             accepted=r14_probe_release(probe_hold);
         } else if(probe_hold.load()) {
             // Refused: the probes own the board until COM:PRB EXIT.
+        } else if(r14_stream_m0_state()!=0 && r.kind!=3 && r.kind!=22) {
+            // Refused: the stream of motor 0 is in hand (or its engine has not given the pads
+            // back yet). Only COM:KEEP and COM:STREAM STOP are taken; COM:STOP is no request.
+        } else if(r.kind==20 || r.kind==21) {
+            // COM:STREAM / COM:STREAM DRY: the pattern on motor 0 by the stream engine.
+            // Motor: Model::stream (armed on axis 0 alone, referenced, at the untouched
+            // reference). Dry: Model::stream_dry_start (no reference, the dry rule), with the
+            // pin counter of axis 0 zeroed first: on a dry board it has no reference to keep.
+            const bool dry=r.kind==21;
+            bool ok=r14_stream_m0_can() && book0.load()==0;
+            if(ok && dry) {
+                m0_dry_wanted=true;
+                ok=!model.referenced && (model.phase==Model::OFF || model.phase==Model::FAULT) && r14_stream_m0_dry() &&
+                    now_pos[0]==0 && now_tgt[0]==0 && pcnt_unit_clear_count(counter)==ESP_OK;
+                if(ok)in=inputs(board,now,1);
+            }
+            ok=ok && (dry?model.stream_dry_start(r.token,r.sp,now,in):model.stream(r.token,r.id,r.sp,now,in));
+            if(ok) {
+                M0Pub m=m0_pub;++m.seq;m.dry=dry;m.have=false;m.p=r.sp;m.r=R14StreamM0Result();m.end="RUNNING";
+                m.pos_before=in.position;m.pin_before=in.pad_count;
+                // Engine 0 off the pads: stopped (its gate low, its poll loop parked), then its
+                // soft limit of axis 0 wide enough for the way home.
+                p->stop();
+                bool up=p->ready() && p->set_limits(0,-kM0Window,kM0Window);
+                if(up) {
+                    m0_wide=true;
+                    r14_stream_m0_permit(true);
+                    m.start=r14_stream_m0_start(r.sp,dry);
+                    up=m.start==0;
+                }
+                portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
+                if(!up){r14_stream_m0_permit(false);model.fault("STREAM_OPEN_FAILED");stopped(true);}
+                accepted=up;
+            }
+            if(!accepted)m0_dry_wanted=model.phase==Model::STREAM && model.stream_dry;
+        } else if(r.kind==22) {
+            // COM:STREAM STOP: the ordered end. What is linked plays out; engine 0 walks home.
+            bool taken=false;
+            const Model::Action a=model.stream_stop(r.token,r.id,now,taken);
+            accepted=taken;
+            if(taken)apply(a);
+        } else if(r.kind==23) {
+            // COM:STREAM HOME: after a hard stop of a stream and COM:REARM, engine 0 walks the
+            // held count home (20 000 pulses/s).
+            accepted=model.stream_home(r.token,r.id,now,in);
         } else if(r.kind==1) {
             in=inputs(board,now,r.mask);
             // A counted axis outside the mask is not declared home by this reference: its pin
@@ -865,6 +967,14 @@ void r14_commission_tick() {
     // A burst run that ended at the reference: the engine is stopped with its own count off by
     // what was booked. Both are zeroed together, so the next arm starts as after a reference.
     if(model.phase==Model::OFF && book0.load()!=0 && p->position(0)==0 && p->target(0)==0)p->reset_axis0();
+    // The stream of motor 0 keeps its permission only while the model is in the stream and
+    // the engine has the pads (S_RUN, S_END).
+    r14_stream_m0_permit(model.phase==Model::STREAM && (model.stream_stage==Model::S_RUN || model.stream_stage==Model::S_END));
+    // The soft limit of axis 0 back to what it was, once the run is over and engine 0 stands stopped.
+    if(m0_wide && r14_stream_m0_state()==0 && (model.phase==Model::OFF || model.phase==Model::FAULT)) {
+        const int32_t w=model.referenced?Model::kTrackWindow:500;
+        if(p->set_limits(0,-w,w))m0_wide=false;
+    }
     // An abort that arrived while this tick ran is taken now, not a tick later.
     if(abort_requested.exchange(false)){in=inputs(board,esp_timer_get_time(),model.mask);aborted(in);}
     // A cued run that reaches the arm window or an IK servo limit is ended by the firmware: it
@@ -1035,6 +1145,61 @@ bool r14_commission_command(const char* command,int source) {
             r14_burst_ready()?1:0,c.phase,c.burst.stage,(long)c.burst.n,(unsigned long)c.burst.sym,(unsigned long)c.burst.reps,
             (unsigned long)c.burst.done,(long)c.burst.last,(unsigned long)c.burst.bad,c.burst.alt?1:0,(long)c.burst.dir,(long)c.burst.book,(unsigned long)c.burst.relead,(unsigned long)c.burst.hold,
             Model::kBurstMax,Model::kBurstRepsMax,Model::kBurstSymMax,Model::kBurstAvgMax,c.reason);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:STREAM?")) {
+        // Read-only, any phase: the stream of motor 0 in hand, or the last one.
+        portENTER_CRITICAL(&status_lock);const M0Pub m=m0_pub;const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
+        const R14StreamM0Result& r=m.r;
+        wide_printf("STREAM:state=%d phase=%d stage=%d seq=%lu have=%d dry=%d start=%d rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld end=%s runs=%lu pos=%ld pad=%ld"
+            " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld\r\n",
+            r14_stream_m0_state(),c.phase,int(model.stream_stage),(unsigned long)m.seq,m.have?1:0,m.dry?1:0,m.start,(long)m.p.rate,(long)m.p.n,(unsigned long)m.p.cycles,
+            m.p.centred?1:0,(long)m.p.ramp,(long)m.p.limit,m.end,(unsigned long)model.stream_runs,(long)c.pos,(long)c.pad,
+            (long)m.pos_before,(long)m.pin_before,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe);
+        wide_printf("STREAM:RESULT seq=%lu have=%d open_step=%d detail=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d halted=%d cycles=%lu pulses=%llu blocks=%llu"
+            " underruns=%lu refused=%lu dropped=%lu stops=%lu halts=%lu bracket_bad=%lu addr_bad=%lu doubt=%lu peak_hi=%ld peak_lo=%ld ms=%lu\r\n",
+            (unsigned long)m.seq,m.have?1:0,r.open_step,r.detail,(long)r.linked,(long)r.pin,(long)(r.linked-r.pin),r.fault,r.dead?1:0,r.quiet?1:0,r.done?1:0,r.halted?1:0,
+            (unsigned long)r.cycles,(unsigned long long)r.pulses,(unsigned long long)r.blocks,(unsigned long)r.underruns,(unsigned long)r.refused,(unsigned long)r.dropped,
+            (unsigned long)r.stops,(unsigned long)r.halts,(unsigned long)r.bracket_bad,(unsigned long)r.addr_bad,(unsigned long)r.doubt,(long)r.peak_hi,(long)r.peak_lo,(unsigned long)r.ms);
+        wide_printf("STREAM:TIMING seq=%lu renders=%lu render_max_us=%lu r_over=%lu svc_max_us=%lu svc_gap_us=%lu wake_max_us=%lu lead_min=%ld pad_axes=%d pin_other=%ld,%ld,%ld,%ld,%ld\r\n",
+            (unsigned long)m.seq,(unsigned long)r.r_n,(unsigned long)r.r_max_us,(unsigned long)r.r_over,(unsigned long)r.svc_max_us,(unsigned long)r.svc_gap_us,(unsigned long)r.wake_max_us,
+            (long)r.lead_min,m.pad_axes,(long)m.pin_other[1],(long)m.pin_other[2],(long)m.pin_other[3],(long)m.pin_other[4],(long)m.pin_other[5]);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:STREAM STOP ",16) || !std::strncmp(command,"COM:STREAM HOME ",16)) {
+        // COM:STREAM STOP token arm_id: the ordered end of the stream in hand (kind 22).
+        // COM:STREAM HOME token arm_id: after a hard stop and COM:REARM, the way home (kind 23).
+        const char* q=command+16;Request c;c.kind=command[11]=='S'?22:23;c.rx=esp_timer_get_time();
+        if(!(unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && ending(q))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strncmp(command,"COM:STREAM ",11)) {
+        // COM:STREAM token arm_id rate n cycles [centred [ramp [limit]]]   motor 0 (kind 20)
+        // COM:STREAM DRY token rate n cycles [centred [ramp [limit]]]      the dry board (kind 21)
+        // rate: pulses/s of a leg, 2000..500000 in steps of 2000. n: pulses of a leg, signed
+        // (negative: down first). cycles: whole cycles out and back. centred 1: legs about the
+        // start (n/2 either side). ramp: 0 constant rate, else pulses per block per block
+        // (1..250). limit: furthest from the start, pulses; not given, 13888 (20 degrees);
+        // never above 34722 (50 degrees) nor above 29000 (the pin counter). Bounds:
+        // r14m0::refusal, named in STREAM:REFUSED. Answered COM:ACCEPT / COM:REJECT.
+        const bool dry=!std::strncmp(command+11,"DRY ",4);
+        const char* q=command+(dry?15:11);Request c;c.kind=dry?21:20;c.rx=esp_timer_get_time();
+        uint32_t cycles=0,centred=0;int32_t rate=0,n=0,ramp=0,limit=r14m0::kLimitDefault;
+        bool ok=unsigned_value(q,c.token) && c.token && (dry || (unsigned_value(q,c.id) && c.id)) &&
+            signed_value(q,rate,0,1000000) && signed_value(q,n,-1000000,1000000) && unsigned_value(q,cycles);
+        if(ok && !ending(q))ok=unsigned_value(q,centred) && centred<=1;
+        if(ok && !ending(q))ok=signed_value(q,ramp,0,1000000);
+        if(ok && !ending(q))ok=signed_value(q,limit,0,1000000);
+        ok=ok && ending(q);
+        if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        c.sp.rate=rate;c.sp.n=n;c.sp.cycles=cycles;c.sp.centred=centred!=0;c.sp.ramp=ramp;c.sp.limit=limit;
+        if(const char* why=r14m0::refusal(c.sp)) {
+            serial_printf("STREAM:REFUSED reason=%s rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld default=%ld ceiling=%ld counter_max=%ld\r\n",why,
+                (long)rate,(long)n,(unsigned long)cycles,centred?1:0,(long)ramp,(long)limit,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe);
+            serial_printf("COM:ERR invalid command or bounds\r\n");return true;
+        }
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
     if(!std::strcmp(command,"COM:BURST OPEN")) {

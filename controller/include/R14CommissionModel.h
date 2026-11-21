@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "R14StreamM0Model.h"
 namespace r14 {
 // Relative commissioning about an operator-declared reference. Never grants normal
 // motion or home. Two motion forms: one finite axis-0 count move per arm (MOVE), and
@@ -11,10 +12,12 @@ namespace r14 {
 // FAULT always means the reference is dropped.
 class CommissionModel {
 public:
-    enum Phase { OFF, TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT, ARMED, MOVING, FAULT, TRACKING, PARKING, HELD, BURST };
+    enum Phase { OFF, TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT, ARMED, MOVING, FAULT, TRACKING, PARKING, HELD, BURST, STREAM };
     // FIRE: the caller sends the burst (burst_n pulses from the burst source, axis 0), reads
     // the pad counter before and after, and reports through burst_result() in the same tick.
-    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE };
+    // STREAM_HALT (build 21): the caller ends the feed of the stream engine in order (what is
+    // linked plays out); the engine reports through stream_result() when it has given the pads back.
+    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE, STREAM_HALT };
     struct Inputs {
         bool healthy=false, torque=false, pulse=false;
         int32_t position=0, target=0, pad_count=0; // axis 0
@@ -30,6 +33,7 @@ public:
         bool parked=false;         // pose stage is PARKED: gains 0, every driven target 0
         bool moved=false;          // any of six positions or targets differs from the latched stop counts
         bool exact=false;          // all six stop-count uncertainties are 0
+        bool dry=false;            // build 21: the dry rule of the stream engine holds (no field supply, E-stop pad high, inhibit asserted)
         // Pad counters of axes 1-5 (rev 11 build 13). pad_axes: bit i set, the STEP pin of axis i
         // is counted. pad_diff: its pin count minus its booked count, one sample. pad_err: its
         // booked count outside two bracketing pad reads, as pad_error is of axis 0.
@@ -248,7 +252,126 @@ public:
         burst_deadline+=uint64_t(burst_hold_ms)*1000-kBurstHoldUs;
         issued+=counted;burst_stage=B_HOLD;burst_t=now;return NONE;
     }
-    bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING || phase==BURST;}
+    // ---- Build 21: the stream engine ("engine 1") on motor 0 alone (R14StreamM0Model.h) ----
+    // S_RUN: engine 1 has STEP0 and DIR0 and plays the pattern; engine 0 is stopped. S_END: an
+    // ordered end was asked (STREAM_HALT), what is linked plays out. Then the engine reports
+    // (stream_result): booked and pin count must agree exactly; engine 0 has the pads again
+    // and walks the booked count home (S_HOME, kStreamHomeStep pulses a tick), and after a
+    // rest of kParkSettleUs at 0 with the pin counter at 0 the run ends disarmed with the
+    // reference kept (S_SETTLE). A hard stop (COM:STOP, E-stop, pulse permission lost) holds the
+    // counts (HELD) as a pose run does; from there COM:REARM and stream_home() walk home.
+    // The dry way (the spare board: no field supply, inhibit asserted, no reference) runs the
+    // same stages with the dry rule in place of the drive permissions.
+    enum StreamStage { S_RUN, S_END, S_HOME, S_SETTLE };
+    static constexpr int kStreamHomeStep=20;           // 20 000 pulses/s at the 1 ms tick
+    static constexpr uint64_t kStreamEndUs=1000000;    // the engine reports within this of a halt
+    r14m0::Params stream_p;
+    StreamStage stream_stage=S_RUN;
+    bool stream_dry=false;
+    int32_t stream_linked=0, stream_pin=0;
+    uint32_t stream_runs=0;
+    const char* stream_end="NONE";
+    // Only from ARMED on axis 0 alone, referenced, at the untouched reference (booked count,
+    // target and pin counter all 0: the position at OPEN is home), at rest, with torque and
+    // pulse permission, and with the pattern inside its bounds (r14m0::refusal).
+    bool stream(uint32_t value,uint32_t id,const r14m0::Params& p,uint64_t now,const Inputs& in) {
+        if(phase!=ARMED || away || mask!=1 || !referenced || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
+           !in.other_axes_zero || issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
+        if(pad_off(in,0,false) || !r14m0::bounds(p)) return false;
+        stream_begin(p,false,now); return true;
+    }
+    // The dry way. Never with a reference standing: a board with drives that were referenced
+    // is not a dry board.
+    bool stream_dry_start(uint32_t value,const r14m0::Params& p,uint64_t now,const Inputs& in) {
+        if((phase!=OFF && phase!=FAULT) || referenced || !value || !in.dry || in.pulse || !in.other_axes_zero ||
+           in.position!=0 || in.target!=0 || in.pad_count!=0) return false;
+        if(pad_off(in,0,false) || !r14m0::bounds(p)) return false;
+        token=value; ++arm_id; if(!arm_id) ++arm_id;
+        mask=1; issued=goal=track_goal=0; away=inexact=false; pose_mode=false; pad_axis=-1;
+        stream_begin(p,true,now); return true;
+    }
+    // COM:STREAM STOP: the ordered end.
+    Action stream_stop(uint32_t value,uint32_t id,uint64_t now,bool& taken) {
+        taken=phase==STREAM && stream_stage==S_RUN && value==token && id==arm_id;
+        if(!taken) return NONE;
+        stream_stage=S_END;stream_t=now;stream_end="CONSOLE_STOP";return STREAM_HALT;
+    }
+    // Engine 1 has ended and the pads are engine 0's again. linked: the pulses it booked since
+    // OPEN (signed); pin: what the pin counter of axis 0 counted in the same time. engine_ok:
+    // no fault of the engine but an underrun (which is silence with exact books).
+    Action stream_result(int32_t linked,int32_t pin,bool engine_ok,const char* how,uint64_t now) {
+        if(phase!=STREAM || (stream_stage!=S_RUN && stream_stage!=S_END)) return NONE;
+        stream_linked=linked;stream_pin=pin;
+        if(stream_stage==S_RUN) stream_end=how;
+        if(!engine_ok) return fault("STREAM_ENGINE_FAULT");
+        if(linked!=pin) return fault("STREAM_COUNT_MISMATCH");
+        if(linked>stream_p.limit || linked < -stream_p.limit) return fault("STREAM_LIMIT_EXCEEDED");
+        issued=linked;
+        stream_deadline=now+uint64_t(linked<0?-linked:linked)*100+2000000;
+        if(linked==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
+        stream_stage=S_HOME;return RESUME;
+    }
+    // After a hard stop of a stream: armed again at the held counts (COM:REARM), engine 0
+    // walks the booked count home. Booked and pin count must agree exactly.
+    bool stream_home(uint32_t value,uint32_t id,uint64_t now,const Inputs& in) {
+        if(phase!=ARMED || !away || mask!=1 || !referenced || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
+           !in.other_axes_zero || in.moved || in.pad_count!=in.position || in.target!=in.position ||
+           in.position>r14m0::kLimitCeiling || in.position < -r14m0::kLimitCeiling) return false;
+        if(pad_off(in,1,false)) return false;
+        stream_p=r14m0::Params();stream_p.limit=r14m0::kLimitCeiling;stream_dry=false;
+        issued=in.position;stream_stage=S_HOME;stream_end="HOME_AFTER_HELD";
+        stream_deadline=now+uint64_t(issued<0?-issued:issued)*100+2000000;
+        phase=STREAM;last_keep=now;reason="STREAM_HOME_BY_ENGINE0";return true;
+    }
+    Action stream_tick(uint64_t now,const Inputs& in) {
+        const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
+        if(stream_dry) {
+            if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
+        } else {
+            if(!in.healthy) return in.estop?hold("ESTOP_HELD",in,"INPUT_OR_OTHER_AXIS_FAULT"):fault("INPUT_OR_OTHER_AXIS_FAULT");
+            if(!in.torque) return fault("HARDWARE_PERMISSION_LOST");
+            if(!in.pulse) return hold("PULSE_LOST_HELD",in,"HARDWARE_PERMISSION_LOST");
+        }
+        if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
+        if(const int a=pad_off(in,0,false)) return pad_fault(a,PAD_UNMASKED);
+        if(in.position>stream_p.limit || in.position < -stream_p.limit) return fault("STREAM_LIMIT_EXCEEDED");
+        if(stream_stage==S_RUN) {
+            if(lost || now>stream_deadline) {
+                stream_stage=S_END;stream_t=now;stream_end=lost?"HOST_SILENT":"TIME_BUDGET";return STREAM_HALT;
+            }
+            return NONE;
+        }
+        if(stream_stage==S_END) {
+            if(now-stream_t>kStreamEndUs) return fault("STREAM_ENGINE_TIMEOUT");
+            return NONE;
+        }
+        // Engine 0 has the pads. The way home goes on without the host (as a park does).
+        if(in.target!=issued) return fault("COUNT_OR_TARGET_MISMATCH");
+        if(in.pad_error>kTrackPadTolerance) return fault("TRACK_PAD_MISMATCH");
+        if(stream_stage==S_HOME) {
+            if(now>stream_deadline) return stream_dry?fault("STREAM_HOME_TIMEOUT"):hold("STREAM_HOME_TIMEOUT",in);
+            if(in.position==issued) {
+                if(issued==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
+                const int32_t d=issued>0?(issued>kStreamHomeStep?kStreamHomeStep:issued):(issued < -kStreamHomeStep?-kStreamHomeStep:issued);
+                issued-=d;return STEP;
+            }
+            return NONE;
+        }
+        if(in.position!=0) return fault("COUNT_OR_TARGET_MISMATCH");
+        if(now-stream_t>=kParkSettleUs) {
+            if(in.pad_count!=0) return fault("STREAM_HOME_PAD_RESIDUAL");
+            ++stream_runs;
+            if(stream_dry) {phase=OFF;reason="STREAM_DRY_DONE";return STOP;}
+            // A walk home from inexact held counts ends near home, not at it (as a park).
+            referenced=!inexact;
+            reason=inexact?"RETURNED_UNVERIFIED_HOME":"STREAM_DONE_DISARMED_REFERENCE_KEPT";
+            phase=OFF;away=false;inexact=false;issued=0;
+            if(!referenced) torque_seen=false;
+            return STOP;
+        }
+        return NONE;
+    }
+    bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING || phase==BURST || phase==STREAM;}
     Action fault(const char* why) {
         phase=FAULT;referenced=false;away=false;torque_seen=false;park_kind=0;reason=why;return STOP;
     }
@@ -256,7 +379,7 @@ public:
     // park, or ARMED at the reference or at held counts, and only with I/O, torque and power
     // good and no alarm; anything else is a fault. The caller latches the six stop counts.
     Action hold(const char* why,const Inputs& in,const char* otherwise=nullptr) {
-        const bool soft=phase==PARKING || phase==HELD || (phase==TRACKING && pose_mode) ||
+        const bool soft=phase==PARKING || phase==HELD || phase==STREAM || (phase==TRACKING && pose_mode) ||
             (phase==ARMED && (away || issued==0));
         if(!soft || !referenced || !in.io_ok || !in.torque || !in.power_ok || in.alarm || !in.other_axes_zero)
             return fault(otherwise?otherwise:why);
@@ -290,6 +413,7 @@ public:
             if(lost) {referenced=false;torque_seen=false;reason=lost;return NONE;}
         }
         if(!active()) return NONE;
+        if(phase==STREAM) return stream_tick(now,in);
         if(!in.healthy) return in.estop?hold("ESTOP_HELD",in,"INPUT_OR_OTHER_AXIS_FAULT"):fault("INPUT_OR_OTHER_AXIS_FAULT");
         if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
         const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
@@ -436,6 +560,11 @@ private:
     }
     uint64_t entered=0,last_keep=0,next_step=0,deadline=0;
     uint64_t burst_period=0,burst_start=0,burst_deadline=0,burst_t=0,burst_home=0;
+    uint64_t stream_deadline=0,stream_t=0;
+    void stream_begin(const r14m0::Params& p,bool dry,uint64_t now) {
+        stream_p=p;stream_dry=dry;stream_stage=S_RUN;stream_end="PATTERN_DONE";stream_linked=stream_pin=0;
+        phase=STREAM;last_keep=now;stream_deadline=now+r14m0::budget_us(p);reason=dry?"STREAM_DRY_AXIS0":"STREAM_AXIS0";
+    }
     int direction=1;
     bool burst_first=false;
     uint32_t burst_try=0;

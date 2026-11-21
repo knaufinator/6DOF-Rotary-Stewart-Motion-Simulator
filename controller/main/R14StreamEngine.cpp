@@ -244,11 +244,31 @@ inline void counters_poll() {
     for(int k=0;k<kCounters;++k){Counter& c=e.cnt[k];if(c.hw<0)continue;const int v=raw(c.hw);c.total+=fold(v,c.last);c.last=v;}
 }
 
+// -- Motor 0 alone (build 21) ---------------------------------------------------------
+struct M0 {
+    bool on=false,dry=false;           // the engine is open in this mode; under the dry rule
+    int hw=-1,last=0;int64_t total=0;  // the pin counter of axis 0 (the commissioning code's unit)
+    int32_t limit=0;
+    r14m0::Gen gen;
+    uint32_t refused=0;                // blocks refused: a pulse of another axis, or a target past the limit
+    uint32_t sel_step=0,sel_dir=0;     // the two pads as found
+    bool halted=false;
+};
+M0 m0;
+std::atomic<bool> m0_permit{false};
+std::atomic<int> m0_state{0};
+struct M0Stage {void step(int64_t target[kAxes]){m0.gen.step(target,core.chain.planned[0]);}};
+M0Stage m0_stage;
+// The motor rule, from the pads: no E-stop, the inhibit reads released, and the caller's permission.
+inline __attribute__((always_inline)) bool m0_rule() {
+    return (GPIO.in&kEstopBit)==0 && (GPIO.in1.val&kInhibitBit)==0 && m0_permit.load(std::memory_order_relaxed);
+}
+
 // -- The books for the handlers -------------------------------------------------------
 // With the lock held. A handler takes a whole copy or none (Published, R14StreamEngineModel.h).
 void publish(int64_t now) {
     Books& b=pub.open();
-    const Chain& c=core.chain;
+    const auto& c=core.chain;
     int64_t lo[kAxes],hi[kAxes];
     for(int a=0;a<kAxes;++a){lo[a]=hi[a]=c.retired[a];b.doubt[a]=0;}
     for(int i=0;i<kRing;++i) {
@@ -319,6 +339,14 @@ void dry_fault_locked() {
     step_pads_low();
     e.dead=true;
 }
+// Motor 0 alone: the rule of the stream is broken, or the caller stops it. The inhibit is
+// written first (hard_stop_locked). The pads of axes 1-5 are not the stream's and are not
+// touched, and STEP0 stays the stream's until the close: the blocks that play at the stop
+// play out to the pin, so the pin counter and the booked count stay equal (the bracket).
+void m0_fault_locked(int why) {
+    hard_stop_locked(why);
+    e.dead=true;
+}
 
 // -- The service ----------------------------------------------------------------------
 // The renderer from RAM: no word of it waits for the flash cache (as the probe's render_ram).
@@ -333,7 +361,12 @@ bool render_one(bool task,bool& any) {
         const int32_t lead=int32_t(core.chain.ahead(now_us()));
         if(lead<e.lead_min)e.lead_min=lead;
     }
-    const bool on=e.open && !e.dead && core.next(now_us(),e.pat,t);
+    bool on=e.open && !e.dead && (m0.on?core.next(now_us(),m0_stage,t):core.next(now_us(),e.pat,t));
+    if(on && m0.on && !(r14m0::m0_ticket_ok(t.n) && r14m0::m0_target_ok(core.target,m0.limit))) {
+        // Refused before a word of it is rendered: a pulse of an axis that is not axis 0, or
+        // a target past the limit of this stream. The stream ends by a hard stop.
+        ++m0.refused;m0_fault_locked(F_FILL);publish(now_us());on=false;
+    }
     if(!on){if(task)e.awake=false;portEXIT_CRITICAL(&lock);return false;}
     e.rendering=true;
     portEXIT_CRITICAL(&lock);
@@ -405,13 +438,15 @@ void service_body() {
     if(d<0)d=r14lcd::eof_desc();       // a torn read
     if(d<0)d=core.addr;                // nothing read to an end yet
     counters_poll();
+    if(m0.on){const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}
     e.dma|=r14lcd::dma_events();e.lcd|=r14lcd::lcd_events();
-    const bool dry=dry_pads();
+    const bool dry=m0.on?(m0.dry?dry_pads() && m0_permit.load(std::memory_order_relaxed):m0_rule()):dry_pads();
     const int64_t t2=now_us();
     int64_t count[kAxes]={};
     for(int k=0;k<kCounters;++k)count[kCountSet[e.set][k]]=e.cnt[k].total;
+    if(m0.on)count[0]=m0.total;        // the mask is axis 0 alone
     const bool hard=core.begin(d,t1,t2,count,e.mask);
-    if(!dry){dry_fault_locked();publish(now_us());portEXIT_CRITICAL(&lock);return;}
+    if(!dry){if(m0.on)m0_fault_locked(F_DRY);else dry_fault_locked();publish(now_us());portEXIT_CRITICAL(&lock);return;}
     if(hard)hard_stop_locked(0);
     if(where_split(uint32_t(e.where))) {
         // The renderer is the task of core 1: wake it, and enter a staged chain.
@@ -597,7 +632,7 @@ Sum sum() {
     Sum s;
     portENTER_CRITICAL(&lock);
     if(e.open)counters_poll();
-    const Chain& c=core.chain;
+    const auto& c=core.chain;
     for(int k=0;k<kCounters;++k)s.cnt[k]=e.cnt[k].total;
     for(int a=0;a<kAxes;++a){s.linked[a]=c.linked[a];s.planned[a]=c.planned[a];s.target[a]=core.target[a];s.pulses[a]=int64_t(core.made[a]);}
     s.rendered=core.rendered;s.rests=core.rests;s.brackets=core.brackets;s.blocks=c.blocks;s.r_sum=e.r_sum;
@@ -1105,7 +1140,7 @@ void task(void*) {
     Command c;
     for(;;) {
         if(xQueueReceive(jobs,&c,pdMS_TO_TICKS(100))!=pdTRUE) {
-            if(e.open && !e.dead)dry_watch();      // the field supply, also between the tests
+            if(e.open && !e.dead && !m0.on)dry_watch();      // the field supply, also between the tests (not the caller's stream of motor 0)
             continue;
         }
         done=0;of=0;
@@ -1173,12 +1208,188 @@ extern "C" esp_err_t __wrap_nvs_open(const char* name,nvs_open_mode_t mode,nvs_h
     return __real_nvs_open(name,mode,out);
 }
 bool r14_stream_engine_dry(){return dry_latch.load();}
+
+// -- Motor 0 alone (build 21): open, the run, close ------------------------------------
+namespace {
+r14m0::Params m0_params;bool m0_dry_way=false;
+R14StreamM0Result m0_result;
+TaskHandle_t m0_task_handle=nullptr;
+// The hardware unit that counts GPIO4 by the level of GPIO10 (the commissioning code's): the
+// one unit whose channel 0 has both inputs so. -1: none, or more than one.
+int m0_counter() {
+    int found=-1,n=0;
+    for(int i=0;i<4;++i) {
+        const auto& sig=GPIO.func_in_sel_cfg[PCNT_SIG_CH0_IN0_IDX+4*i];
+        const auto& ctl=GPIO.func_in_sel_cfg[PCNT_CTRL_CH0_IN0_IDX+4*i];
+        if(sig.sig_in_sel && ctl.sig_in_sel && int(sig.func_sel)==kStepPad[0] && int(ctl.func_sel)==kDirPad[0]){found=i;++n;}
+    }
+    return n==1?found:-1;
+}
+// Give-back: the two pads as they were found. STEP0 is low at the idle word of the LCD and
+// engine 0 stands stopped with its gate forced low: low to low. DIR0 goes back to its latch,
+// which engine 0 wrote last and this file never writes; STEP0 is low while it changes.
+void m0_close() {
+    runner_stop();
+    portENTER_CRITICAL(&lock);e.open=false;portEXIT_CRITICAL(&lock);
+    gate.release(1);
+    hook_on=false;
+    GPIO.func_out_sel_cfg[kStepPad[0]].val=m0.sel_step;
+    GPIO.func_out_sel_cfg[kDirPad[0]].val=m0.sel_dir;
+    r14lcd::halt();r14lcd::release();
+    portENTER_CRITICAL(&lock);m0.on=false;portEXIT_CRITICAL(&lock);
+}
+// Take-over. 0: open. 1 the rule (dry or motor), 3 the pin counter, 4 STEP0 does not read low,
+// 10+ the transport, 20 the runner, 21 a settings write did not end.
+int m0_open(bool dry,int& detail) {
+    detail=0;
+    if(dry?!(dry_read().ok && m0_permit.load()):!m0_rule())return 1;
+    const int hw=m0_counter();
+    if(hw<0)return 3;
+    gate.hold(1);
+    for(int i=0;i<500 && !gate.idle();++i)vTaskDelay(1);
+    if(!gate.idle()){gate.release(1);return 21;}
+    e.hooked=false;
+    e.set=1;e.where=int(kWhereSplit);e.mask=1u;e.dead=false;e.pads=false;
+    e.stall_us=0;e.rendering=false;e.down_req=0;armed_kind=0;e.awake=false;
+    e.r_limit=r14probe::kRenderLimitUs*esp_rom_get_cpu_ticks_per_us();
+    for(int k=0;k<kCounters;++k){e.cnt[k]=Counter();e.cnt[k].hw=-1;}
+    // The idle word: STEP low, every DIR as its latch stands (only that of axis 0 reaches a pad).
+    uint16_t dir=0;uint32_t pins=0;
+    for(int a=0;a<kAxes;++a) {
+        if((GPIO.out>>kDirPad[a])&1u)dir|=Render::dir_bit(a);
+        if((GPIO.in>>kDirPad[a])&1u)pins|=1u<<a;
+    }
+    e.dir_latch=uint32_t(dir>>kAxes);e.dir_pins=pins;
+    m0.sel_step=GPIO.func_out_sel_cfg[kStepPad[0]].val;m0.sel_dir=GPIO.func_out_sel_cfg[kDirPad[0]].val;
+    const int step=r14lcd::open(r14stream::kBlockWords,r14lcd::kEof);
+    if(step){detail=step;gate.release(1);r14lcd::halt();r14lcd::release();return 10+step;}
+    r14lcd::start(dir);
+    portENTER_CRITICAL(&lock);
+    m0.dry=dry;m0.hw=hw;m0.last=raw(hw);m0.total=0;m0.limit=m0_params.limit;m0.refused=0;m0.halted=false;m0.gen=r14m0::Gen();
+    m0.on=true;
+    const int64_t t=now_us();
+    r14lcd::go();
+    core.start(t,dir,r14lcd::eof_desc());
+    stats_clear();
+    e.pat=Pattern();e.pat.land();
+    publish(t);
+    portEXIT_CRITICAL(&lock);
+    esp_rom_delay_us(2000);            // the lines stand at the idle word
+    // Engine 0 is stopped: its gate holds STEP0 low. If the pad reads high, nothing is switched.
+    if((GPIO.in>>kStepPad[0])&1u) {
+        gate.release(1);r14lcd::halt();r14lcd::release();
+        portENTER_CRITICAL(&lock);m0.on=false;portEXIT_CRITICAL(&lock);
+        return 4;
+    }
+    // The two pads of axis 0, and no other.
+    esp_rom_gpio_connect_out_signal(uint32_t(kStepPad[0]),uint32_t(LCD_DATA_OUT0_IDX),false,false);
+    esp_rom_gpio_connect_out_signal(uint32_t(kDirPad[0]),uint32_t(LCD_DATA_OUT0_IDX+kAxes),false,false);
+    if(!shutdown_set)shutdown_set=esp_register_shutdown_handler(on_shutdown)==ESP_OK;
+    e.field_seen=now_us();
+    portENTER_CRITICAL(&lock);e.open=true;portEXIT_CRITICAL(&lock);
+    hook_on=true;
+    if(!shutdown_set || !runner_start()){m0_close();return 20;}
+    return 0;
+}
+void m0_run() {
+    R14StreamM0Result r;
+    const int64_t t0=now_us();
+    r.open_step=m0_open(m0_dry_way,r.detail);
+    if(!r.open_step) {
+        bool on=wait_quiet(200);
+        if(on) {
+            portENTER_CRITICAL(&lock);
+            core.clear();
+            m0.gen=r14m0::Gen(m0_params);
+            stats_clear();
+            on=!e.dead && m0_permit.load() && core.resume(now_us());
+            portEXIT_CRITICAL(&lock);
+        }
+        if(!on){m0_close();r.open_step=40;}
+    }
+    if(r.open_step){m0_result=r;m0_state.store(4);return;}
+    m0_state.store(2);
+    for(;;) {
+        vTaskDelay(1);
+        if(m0.dry) {
+            // The field supply, from the task (the pads are looked at by the service).
+            const Dry d=dry_read();
+            if(d.fresh && d.field){portENTER_CRITICAL(&lock);if(!e.dead)m0_fault_locked(F_DRY);portEXIT_CRITICAL(&lock);}
+        }
+        portENTER_CRITICAL(&lock);
+        const bool done=m0.gen.done && core.landed(),end=e.dead || core.fault!=F_NONE || !core.feed;
+        if(done && !end)core.halt();   // the pattern is at its end: no further block
+        if(done)r.done=true;
+        portEXIT_CRITICAL(&lock);
+        if(done || end)break;
+    }
+    m0_state.store(3);
+    r.quiet=wait_quiet(300);
+    vTaskDelay(2);
+    portENTER_CRITICAL(&lock);
+    {const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}
+    const auto& c=core.chain;
+    r.linked=int32_t(c.linked[0]);r.pin=int32_t(m0.total);r.fault=core.fault;r.dead=e.dead;r.halted=m0.halted;
+    r.underruns=core.underruns;r.refused=m0.refused;r.dropped=core.dropped;r.stops=core.stops;r.halts=core.halts;
+    r.bracket_bad=core.bracket_bad;r.addr_bad=core.addr_bad;r.doubt=core.doubt[0];
+    r.r_n=e.r_n;r.r_max_us=us_of(e.r_max);r.r_over=e.r_over;r.svc_max_us=us_of(e.svc_max);r.svc_gap_us=svc_gap;r.wake_max_us=e.ewake_max;
+    r.cycles=m0.gen.cycles_done();r.lead_min=e.lead_min==INT32_MAX?-1:e.lead_min;r.peak_hi=m0.gen.peak_hi;r.peak_lo=m0.gen.peak_lo;
+    r.pulses=core.made[0];r.blocks=core.rendered;
+    portEXIT_CRITICAL(&lock);
+    m0_close();
+    r.ms=uint32_t((now_us()-t0)/1000);
+    m0_result=r;
+    m0_state.store(4);
+}
+void m0_task(void*) {
+    for(;;){ulTaskNotifyTake(pdTRUE,portMAX_DELAY);m0_run();}
+}
+}
+int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
+    if(m0_state.load()!=0 || e.open || !r14m0::bounds(p))return 1;
+    if(m0_counter()<0)return 3;
+    if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",8192,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
+    m0_params=p;m0_dry_way=dry;
+    m0_state.store(1);
+    xTaskNotifyGive(m0_task_handle);
+    return 0;
+}
+int r14_stream_m0_state(){return m0_state.load();}
+bool r14_stream_m0_can(){return m0_state.load()==0 && !e.open && m0_counter()>=0;}
+bool r14_stream_m0_linked(int32_t& v) {
+    portENTER_CRITICAL(&lock);
+    const bool on=m0.on;
+    if(on)v=int32_t(core.chain.linked[0]);
+    portEXIT_CRITICAL(&lock);
+    return on;
+}
+void r14_stream_m0_permit(bool on){m0_permit.store(on);}
+void r14_stream_m0_halt() {
+    portENTER_CRITICAL(&lock);
+    if(m0.on && e.open && !e.dead){m0.gen.land();m0.halted=true;core.halt();}
+    portEXIT_CRITICAL(&lock);
+}
+bool r14_stream_m0_stop(int32_t& linked) {
+    m0_permit.store(false);
+    portENTER_CRITICAL(&lock);
+    if(m0.on && e.open && !e.dead){m0_fault_locked(0);publish(now_us());}
+    const bool on=m0.on;
+    if(on)linked=int32_t(core.chain.linked[0]);
+    portEXIT_CRITICAL(&lock);
+    return on;
+}
+bool r14_stream_m0_take(R14StreamM0Result& r) {
+    if(m0_state.load()!=4)return false;
+    r=m0_result;m0_state.store(0);return true;
+}
+bool r14_stream_m0_dry(){return dry_read().ok;}
 void r14_stream_engine_abort(){stop.store(true);}
 
 void r14_stream_engine_command(const char* text,const std::atomic<bool>& held,std::atomic<bool>& busy,bool probe_open) {
     Command c;
     if(!parse(text,c)){say("COM:ERR invalid command or bounds");return;}
     const bool hold=held.load();
+    if(m0_state.load()!=0 && c.verb!=E_STATUS){say("COM:ERR engine: the stream of motor 0 has it (COM:STREAM?)");return;}
     if(c.verb==E_STATUS) {
         const Sum s=sum();
         char l[160],k[80];

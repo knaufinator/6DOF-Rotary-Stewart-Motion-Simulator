@@ -295,6 +295,13 @@ target_include_directories(r14-stream-engine PRIVATE ../include)
 add_test(NAME commission_stream_engine COMMAND r14-stream-engine)
 set_tests_properties(commission_stream_engine PROPERTIES TIMEOUT 300)
 
+# Build 21: the stream engine on motor 0 alone: the early-reversal pattern on the renderer and
+# a model of the pins, its bounds, and the STREAM phase of the commissioning model.
+add_executable(r14-stream-m0 test_r14_stream_m0.cpp)
+target_include_directories(r14-stream-m0 PRIVATE ../include)
+add_test(NAME commission_stream_m0 COMMAND r14-stream-m0)
+set_tests_properties(commission_stream_m0 PROPERTIES TIMEOUT 300)
+
 # Cue stage of the commissioning profile (rev 11): telemetry frames through the cue engine of
 # stewart-core to pose packets. Unit tests, and the PC replay the host tool calls before motion.
 add_executable(r14-cue-stage test_r14_cue_stage.cpp)

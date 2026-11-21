@@ -581,8 +581,11 @@ Snap snap() {
     return x;
 }
 // The renderer stops; what is staged is entered and plays out. False: not quiet in time.
+// The chain ends that the stream had counted at the instant its feed was cut: every one of
+// those is unplanned. The drain then adds exactly one, the planned end.
+uint32_t drain_missed=0;
 bool drain(int ms) {
-    portENTER_CRITICAL(&lock);s.feed=false;portEXIT_CRITICAL(&lock);
+    portENTER_CRITICAL(&lock);s.feed=false;drain_missed=s.engine?s.e.missed:s.chain.missed;portEXIT_CRITICAL(&lock);
     for(int i=0;i<ms;++i) {
         portENTER_CRITICAL(&lock);
         const bool quiet=s.engine?(s.e.quiet(now_us()) && s.e.restore<0):(s.chain.quiet(now_us()) && s.chain.restore<0);
@@ -1664,7 +1667,9 @@ void test_render(const Command& c) {
     }
     const uint32_t load_n=c.a[3]?load1.n:0u,load_pm=c.a[3] && ran>0?uint32_t(load1.cyc/cpu*1000u/uint64_t(ran)):0u;
     portENTER_CRITICAL(&lock);
-    const uint32_t missed=s.e.missed,entries=s.e.entries,r_max=s.r_max,r_n=s.r_n,svc_max=s.svc_max;const uint64_t r_sum=s.r_sum;
+    // missed: chain ends before the feed was cut (unplanned). ends: all of them after the drain,
+    // which is the planned end alone when nothing was missed in the last blocks either.
+    const uint32_t missed=drain_missed,ends=s.e.missed,entries=s.e.entries,r_max=s.r_max,r_n=s.r_n,svc_max=s.svc_max;const uint64_t r_sum=s.r_sum;
     const uint32_t turn_max=s.turn_max,turn_n=s.turn_n,plain_max=s.plain_max,r_over=s.r_over;const uint64_t turn_sum=s.turn_sum;
     const uint32_t r_min=s.r_min,r_evn=s.r_evn,gap_max=s.gap_max,gap_long=s.gap_long;
     uint32_t hist[kRenderBins];Stream::Over ev[kRenderEvents];
@@ -1681,7 +1686,7 @@ void test_render(const Command& c) {
     engine_off();
     const uint32_t max_us=(r_max+cpu-1)/cpu,avg_us=r_n?uint32_t(r_sum/r_n/cpu):0;
     const bool dscr=dscr_bits(flags)!=0;
-    const bool ok=!step && quiet && r_n && entries==1 && !missed && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && rstack_ok && !udf_bits(flags) && !dscr && !stop.load();
+    const bool ok=!step && quiet && r_n && entries==1 && !missed && ends==1 && steps==made && rises==exp && max_us<kRenderLimitUs && stack>1024 && rstack_ok && !udf_bits(flags) && !dscr && !stop.load();
     {
         char text[320];int at=0;
         for(int i=0;i<kRenderBins;++i)at+=snprintf(text+at,sizeof(text)-size_t(at),"%s%lu",i?",":"",(unsigned long)hist[i]);
@@ -1703,9 +1708,9 @@ void test_render(const Command& c) {
         }
         say("PRB:RLINES var=%lu ints=0x%lx v=%s",(unsigned long)c.a[2],(unsigned long)ints,text);
     }
-    finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu case=%s load1=%lu,%lu,%lu ran_ms=%lld dscr=%d",
+    finish_more("PRB:MORE test=RENDER opt=%lu rcore=%d rstack=%u svc_avg=%lu svc_n=%lu r_wake=%lu drops=%lu case=%s load1=%lu,%lu,%lu ran_ms=%lld dscr=%d ends=%lu",
         (unsigned long)s.options,r_core,rstack,(unsigned long)(svc_n?uint32_t(svc_sum/svc_n/cpu):0u),(unsigned long)svc_n,(unsigned long)wake_max,(unsigned long)drops,
-        render_case_text(render_case(c.a[2])),(unsigned long)c.a[3],(unsigned long)load_n,(unsigned long)load_pm,(long long)(ran/1000),dscr?1:0);
+        render_case_text(render_case(c.a[2])),(unsigned long)c.a[3],(unsigned long)load_n,(unsigned long)load_pm,(long long)(ran/1000),dscr?1:0,(unsigned long)ends);
     finish("PRB:RENDER ok=%d step=%d ms=%lu burn=%lu blocks=%llu r_n=%lu r_max=%lu r_avg=%lu svc_max=%lu stack=%u missed=%lu entries=%lu steps=%llu made=%llu rises=%llu exp=%llu"
         " cpu=%lu dma=0x%lx udf=0x%lx lcd=0x%lx var=%lu quiet=%d r_over=%lu turn=%lu,%lu,%lu plain=%lu r_min=%lu gap=%lu,%lu ints=0x%lx hold=0x%lx usj=%lu,%lu aborted=%d",
         ok?1:0,step,(unsigned long)c.a[0],(unsigned long)c.a[1],(unsigned long long)blocks,(unsigned long)r_n,(unsigned long)max_us,(unsigned long)avg_us,

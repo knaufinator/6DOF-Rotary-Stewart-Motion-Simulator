@@ -9,6 +9,16 @@ set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig" CACHE FILEPATH "Per-build hardware
 if(PROFILE_MINI)
     set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/profiles/mini/sdkconfig.defaults")
 endif()
+# Build 31 (owner msgs 89/90): the commissioning test image has WiFi and Ethernet off. The defaults of
+# every build plus sdkconfig.defaults.r14test (W5500 SPI Ethernet off, WiFi IRAM options off); WiFi
+# itself is a hidden SoC option in ESP-IDF 5.5, so main/CMakeLists.txt leaves its code out
+# (no ENABLE_WIFI / ENABLE_ETHERNET). -DR14_TEST_NET_OFF=OFF builds it as build 30 did.
+if(R14_AXIS0_COMMISSION AND NOT PROFILE_MINI AND NOT DEFINED R14_TEST_NET_OFF)
+    set(R14_TEST_NET_OFF ON CACHE BOOL "R14 commissioning test image: WiFi and Ethernet off (owner msg 89)")
+endif()
+if(R14_AXIS0_COMMISSION AND R14_TEST_NET_OFF AND NOT PROFILE_MINI)
+    set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults;${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.r14test")
+endif()
 
 # Both ESP32 and ESP32-S3 are supported targets
 set(SUPPORTED_TARGETS esp32 esp32s3)

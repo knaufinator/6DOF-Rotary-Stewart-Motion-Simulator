@@ -352,6 +352,8 @@ void model() {
     require(e.stream_feed(9,e.arm_id,0,now),"dry feed");
 }
 int main() {
+    // Build 31: build 29's bounds are the travel limit at 59.04 degrees (r14limit::kBuild29Milli).
+    r14limit::slot().store(r14limit::kBuild29Milli);
     try {
         bounds();
         steps();

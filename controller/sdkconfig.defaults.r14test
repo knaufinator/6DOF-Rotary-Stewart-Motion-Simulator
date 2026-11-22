@@ -1,0 +1,10 @@
+# Build 31: the R14 commissioning test image (owner msgs 89/90: "Turn off the Wi-Fi ... Ethernet's also
+# not being used. Just disable for the time being, as long as you're just using it for tests").
+# Loaded after sdkconfig.defaults and sdkconfig.defaults.esp32s3 by the top-level CMakeLists.txt when
+# R14_AXIS0_COMMISSION and R14_TEST_NET_OFF are on. WiFi itself (CONFIG_ESP_WIFI_ENABLED) is a hidden
+# SoC option in ESP-IDF 5.5; main/CMakeLists.txt leaves the WiFi and Ethernet code out of the image.
+CONFIG_ETH_USE_SPI_ETHERNET=n
+CONFIG_ETH_SPI_ETHERNET_W5500=n
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_WIFI_EXTRA_IRAM_OPT=n

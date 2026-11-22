@@ -460,6 +460,64 @@ void gear1() {
     // Gear 0 (a drive scale that is neither): the bounds fall back to gear 2's (the smaller), nothing arms.
     {GearAt g(0);require(r14m0::live_max_now()==41000 && std::string(r14gear::arm_refusal())=="GEAR_INVALID","gear 0: smaller bounds, no arm");}
 }
+// Build 31: the arm travel limit (r14limit, COM:LIMIT) in force. The tests run at 59.04 degrees (build 29 /
+// 30 bit for bit); limit60() at the owner's 60 degrees: 41666 at gear 2, 83333 at gear 1. Six lanes to
+// +-83333 (steps past the clamp), sines to 83000, random far targets, the fold every block and with gaps.
+struct LimitAt {int32_t was;explicit LimitAt(int32_t md):was(r14limit::milli()){r14limit::slot().store(md);} ~LimitAt(){r14limit::slot().store(was);}};
+void limit60() {
+    auto why=[](const r14m0::LiveParams& q){const char* w=r14m0::live_refusal(q);return std::string(w?w:"");};
+    require(r14gear::now()==2 && r14limit::milli()==r14limit::kBuild29Milli,"the tests start at gear 2, limit 59.04");
+    {
+        LimitAt l(60000);
+        require(r14m0::live_max_now()==41666 && r14m0::ceiling_now()==41666 && r14m0::counter_now()==41666 && r14m0::default_now()==13888 && r14m0::limit_max()==41666,"gear 2 at 60 degrees");
+        require(why(lp6(41666))=="" && why(lp6(41667))=="LIMIT_OVER_CEILING","gear 2 at 60: 41666 / 41667");
+        require(r14m0::div_default_now()==2000 && r14m0::div_max_now()==21000,"gear 2 at 60: the divergence bounds are not the limit");
+        {
+            StepsSix st;st.at_b={{0,{41666,-41666,41666,-41666,41666,-41666}},{1200,{-41666,41666,-41666,41666,-41666,41666}},{2400,{0,0,0,0,0,0}}};
+            st.every=20;
+            Run r=play6(lp6(41666,500000,3900,7800),st,4000,"gear 2 limit 60 steps");
+            for(int a=0;a<N;++a)require(r.hi[a]==41666 && r.lo[a]==-41666 && r.end[a]==0,"gear 2 limit 60: lane "+std::to_string(a));
+            wrap_check(r,"gear 2 limit 60 steps",61u);
+        }
+    }
+    {
+        GearAt g(1);LimitAt l(60000);
+        require(r14m0::live_max_now()==83333 && r14m0::ceiling_now()==83333 && r14m0::counter_now()==83333 && r14m0::default_now()==27776 && r14m0::limit_max()==83333,"gear 1 at 60 degrees");
+        require(why(lp6(83333,500000,3900,7800))=="" && why(lp6(83334))=="LIMIT_OVER_CEILING","gear 1 at 60: 83333 / 83334");
+        {r14m0::LiveParams q=lp6(83333,500000,3800,3800,0,50,1,63,4000);q.win=83333;require(why(q)=="","gear 1 at 60: win 83333");q.win=83334;require(why(q)!="","gear 1 at 60: win past the limit");}
+        {r14m0::Params q;q.rate=500000;q.n=2000;q.cycles=1;q.limit=83333;require(r14m0::refusal(q)==nullptr,"gear 1 at 60: pattern limit 83333");
+         q.limit=83334;require(std::string(r14m0::refusal(q))=="LIMIT_OVER_CEILING","gear 1 at 60: pattern limit 83334");}
+        {
+            StepsSix st;st.at_b={{0,{90000,-90000,90000,-90000,90000,-90000}},{2000,{-90000,90000,-90000,90000,-90000,90000}},
+                                 {4000,{83000,-83000,30000,-30000,30001,-29999}},{6000,{-83000,83000,-75000,75000,0,0}},{8000,{0,0,0,0,0,0}}};
+            st.every=20;
+            Run r=play6(lp6(83333,500000,3900,7800),st,10000,"gear 1 limit 60 steps");
+            for(int a=0;a<N;++a)require(r.hi[a]==83333 && r.lo[a]==-83333,"gear 1 limit 60 steps: lane "+std::to_string(a)+" reach "+std::to_string(r.hi[a])+" "+std::to_string(r.lo[a]));
+            for(int a=0;a<N;++a)require(r.end[a]==0,"gear 1 limit 60 steps: lane "+std::to_string(a)+" back at 0");
+            wrap_check(r,"gear 1 limit 60 steps",63u);
+        }
+        {
+            SineSix w;const double amp[N]={83000,82000,80000,78000,70000,83000},hz[N]={0.25,0.3,0.35,0.22,0.27,0.32};
+            for(int a=0;a<N;++a){w.amp[a]=amp[a];w.hz[a]=hz[a];w.ph[a]=a*1.3;}
+            Run r=play6(lp6(83333,500000,3900,7800),w,60000,"gear 1 limit 60 sines");
+            int32_t far=0;for(int a=0;a<N;++a){far=std::max(far,std::max(r.hi[a],-r.lo[a]));}
+            require(far>=78000 && far<=83333,"gear 1 limit 60 sines: the lanes went to "+std::to_string(far));
+            wrap_check(r,"gear 1 limit 60 sines",65u);
+        }
+        for(uint32_t seed:{71u,72u}) {
+            rng_state=seed;RandomSix s;s.span=83333;s.every=seed%2?2000:400;
+            Run r=play6(lp6(83333,500000,3900,7800),s,60000,"gear 1 limit 60 random "+std::to_string(seed));
+            wrap_check(r,"gear 1 limit 60 random "+std::to_string(seed),seed,0);
+        }
+    }
+    {
+        LimitAt l(10000);   // 10 degrees: 6944 at gear 2; the 20-degree default comes down to it
+        require(r14m0::live_max_now()==6944 && r14m0::default_now()==6944 && why(lp6(6945))=="LIMIT_OVER_CEILING","gear 2 at 10 degrees");
+        GearAt g(1);
+        require(r14m0::live_max_now()==13888 && r14m0::default_now()==13888,"gear 1 at 10 degrees");
+    }
+    require(r14m0::live_max_now()==41000 && r14m0::default_now()==13888,"limit 59.04 again: build 29");
+}
 // Divergence: one lane far from the others. Above div_max every lane holds from the next block.
 void divergence() {
     StepsSix st;st.at_b={{0,{0,0,0,0,0,0}},{40,{10000,0,0,0,0,0}}};
@@ -649,6 +707,8 @@ void model() {
     }
 }
 int main() {
+    // Build 31: build 29's bounds are the travel limit at 59.04 degrees (r14limit::kBuild29Milli).
+    r14limit::slot().store(r14limit::kBuild29Milli);
     try {
         bounds();
         whole_sets();
@@ -657,6 +717,7 @@ int main() {
         clamp_all();
         wrap_six();
         gear1();
+        limit60();    // build 31: the travel limit at 60 degrees, both gears
         wrap_six();   // build 30: and once more after gear 1 and back (gear 2 bit for bit)
         reference();
         twins();

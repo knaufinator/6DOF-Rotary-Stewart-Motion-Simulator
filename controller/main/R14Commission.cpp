@@ -211,7 +211,10 @@ int doubt_ticks=0;
 std::atomic<int32_t> pub_pos[6],pub_tgt[6],pub_stop[6],pub_unc[6];
 std::atomic<bool> away{false},exact{false};
 // Capture of the lowest driven axis at the stage rate, for the host's timing analysis.
-struct CapSample { int32_t raw; int16_t want,last,pos; uint16_t us; };
+// Build 31: want, last and pos are int32 (int16 wrapped at 32767 pulses: 23.6 degrees at gear 1, 47.2 at
+// gear 2). COM:CAP? sends them as 8 hex digits each (w=32 in the reply). 2048 x 20 bytes = 40 kB, lent
+// as before to the stream transport (more of its blocks stand on it, fewer on the heap).
+struct CapSample { int32_t raw; int32_t want,last,pos; uint16_t us; };
 constexpr int kCapN=2048;
 CapSample cap[kCapN];
 std::atomic<int> cap_count{0};
@@ -230,6 +233,27 @@ constexpr int32_t kM0Window=41000;   // build 29 (as build 27): the ceiling, 59.
 static_assert(kM0Window>=r14m0::kLimitCeiling,"engine 0 must reach home from every allowed stream position");
 // Build 30: applied as r14gear::scaled(kM0Window), the same 59.04 degrees at the gear in force (gear 1: 82000).
 static_assert(r14gear::at(kM0Window,1)>=r14gear::at(r14m0::kLimitCeiling,1),"and at gear 1");
+// Build 31: applied as r14limit::now_counts(), the arm travel limit (COM:LIMIT, default 60 degrees) at the
+// gear in force: the same number as the stream ceiling, so engine 0 reaches home from every allowed
+// position (41000 at gear 2 / 59.04 degrees as build 29; 41666 / 83333 at 60 degrees, gear 2 / 1).
+inline int32_t m0_window_now(){return r14limit::now_counts();}
+static_assert(r14limit::kStaticMax>=r14limit::counts(r14limit::kMaxMilli,1),"the window at every setting");
+// Build 31: 0 when this image has no WiFi and no Ethernet (R14_NET_OFF, owner msg 89), COM:BUILD? net=.
+#if defined(R14_NET_OFF)
+constexpr int kR14NetOn=0;
+#else
+constexpr int kR14NetOn=1;
+#endif
+// Build 31: the store key of the arm travel limit (milli-degrees) and whether the boot value came from it.
+constexpr const char* kLimitKey="arm_lim_md";
+bool limit_stored=false;
+void limit_reply() {
+    const int32_t md=r14limit::milli();char deg[12];r14limit::text(md,deg);
+    const int g=r14gear::now();const R14CommissionOps* o=ops.load();
+    serial_printf("LIMIT:deg=%s milli=%ld min_milli=%ld max_milli=%ld default_milli=%ld stored=%d nvs=%d gear=%d counts=%ld counts_g1=%ld counts_g2=%ld\r\n",
+        deg,(long)md,(long)r14limit::kMinMilli,(long)r14limit::kMaxMilli,(long)r14limit::kDefaultMilli,limit_stored?1:0,o && o->setting_set?1:0,
+        g,(long)r14limit::now_counts(),(long)r14limit::counts(md,1),(long)r14limit::counts(md,2));
+}
 struct M0Pub {
     uint32_t seq=0; bool dry=false,have=false,live=false; r14m0::Params p; r14m0::LiveParams lp; int start=0;
     R14StreamM0Result r; const char* end="NONE"; int32_t pos_before=0,pin_before=0,pin_other[6]={}; int pad_axes=0;
@@ -333,8 +357,8 @@ void pose_tick(const R14CommissionOps* p) {
         const int axis=cap_axis.load();
         const float scale=axis<3?1000.0f:1000000.0f;
         const int64_t gap=now-cap_prev;
-        cap[count]={int32_t(lroundf(in.in[axis]*scale)),int16_t(stage.want[lowest]),int16_t(stage.last[lowest]),
-                    int16_t(p->position(lowest)),uint16_t(gap>65535?65535:gap)};
+        cap[count]={int32_t(lroundf(in.in[axis]*scale)),int32_t(stage.want[lowest]),int32_t(stage.last[lowest]),
+                    int32_t(p->position(lowest)),uint16_t(gap>65535?65535:gap)};
         cap_prev=now;cap_count.store(count+1);
     }
     prev=now;
@@ -838,6 +862,9 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
     // The saved working maximum of the pose rate, read once; the tune stands under it.
     rate_limit.load(callbacks->setting_get);tune.rate=rate_limit.bound(tune.rate);rate_pub=rate_limit;
+    // Build 31: the arm travel limit, read once (out of 1..60 degrees or none: the default, 60).
+    {int32_t md=0;limit_stored=callbacks->setting_get && callbacks->setting_get(kLimitKey,&md) && r14limit::in_range(md);
+     r14limit::slot().store(limit_stored?md:r14limit::kDefaultMilli);}
     ops.store(&booked_ops);ready.store(true);
 }
 bool r14_commission_busy() {
@@ -995,6 +1022,15 @@ void r14_commission_tick() {
             } else if(accepted)r14gear::confirmed().store(int(r.n));
             const int g=r14gear::now(),cf=r14gear::confirmed().load();const char* why=r14gear::arm_refusal(g,cf);
             serial_printf("GEAR:gear=%d confirmed=%d arm_ok=%d why=%s\r\n",g,cf,why?0:1,why?why:"NONE");
+        } else if(r.kind==28) {
+            // Build 31, COM:LIMIT <deg>: the arm travel limit, the same rule as COM:GEAR (disarmed and
+            // still, nothing booked, every count and target 0). The store first (a flash write: phase OFF,
+            // the engine stopped), then the setting in RAM; a failed store changes nothing.
+            accepted=model.phase==Model::OFF && !model.active() && books_zero() && r14limit::in_range(r.count);
+            for(int i=0;i<6 && accepted;++i)accepted=now_pos[i]==0 && now_tgt[i]==0;
+            if(accepted)accepted=p->setting_set!=nullptr && p->setting_set(kLimitKey,r.count);
+            if(accepted){r14limit::slot().store(r.count);limit_stored=true;}
+            limit_reply();
         } else if(r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24) {
             // Build 25: COM:STREAM LIVE (23) / COM:STREAM LIVE DRY (24): the same way in, with the
             // LIVE generator (r14m0::LiveGen) in place of the pattern.
@@ -1041,7 +1077,7 @@ void r14_commission_tick() {
                 // Build 28: the soft limit of every driven axis, for its way home.
                 const uint8_t wide=six?uint8_t(r.lp.axes):uint8_t(1);
                 bool up=p->ready();
-                const int32_t m0w=r14gear::scaled(kM0Window);   // build 30: 41000 at gear 2, 82000 at gear 1
+                const int32_t m0w=m0_window_now();   // build 31: the travel limit at the gear (41666 / 83333 at 60 degrees)
                 for(int i=0;i<6 && up;++i)if((wide>>i)&1)up=p->set_limits(i,-m0w,m0w);
                 if(up) {
                     m0_wide=true;m0_wide_mask=wide;
@@ -1356,13 +1392,13 @@ bool r14_commission_command(const char* command,int source) {
         // of the poll task, taken at sample_us.
         portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         wide_printf("COM:state=%d ready=%d ref=%d token=%lu arm_id=%lu pos=%ld target=%ld pad=%ld mask=%d goal=%ld span=%ld perr=%ld raw_estop=%d reason=%s sample_us=%lld time_us=%lld"
-            " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d gear=%d\r\n",
+            " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d gear=%d limit_md=%ld\r\n",
             c.phase,ready.load(),c.ref,(unsigned long)c.token,(unsigned long)c.arm_id,
             (long)c.pos,(long)c.target,(long)c.pad,c.mask,(long)c.goal,
             (long)c.span,(long)c.perr,gpio_get_level(GPIO_NUM_21),c.reason,
             (long long)c.us,(long long)esp_timer_get_time(),
             s.eng,(long)s.g,(long)s.b,s.parked?1:0,(unsigned long)s.gaps,(unsigned long)s.jumps,(unsigned long)s.rejoins,
-            c.away?1:0,c.exact?1:0,r14gear::now());
+            c.away?1:0,c.exact?1:0,r14gear::now(),(long)r14limit::milli());
         return true;
     }
     if(!std::strcmp(command,"COM:AXES?")) {
@@ -1382,10 +1418,11 @@ bool r14_commission_command(const char* command,int source) {
         // would be taken for it, pulses a degree of the arm (milli), and the position bounds of the
         // stream path at that gear. ppd_milli is the one figure the tools convert by.
         const int g=r14gear::now(),cf=r14gear::confirmed().load();const char* why=r14gear::arm_refusal(g,cf);
-        serial_printf("GEAR:gear=%d confirmed=%d arm_ok=%d why=%s ppd_milli=%ld live_max=%ld ceiling=%ld default=%ld m0_window=%ld div_default=%ld div_max=%ld\r\n",
+        // Build 31: limit_md, the arm travel limit every bound above is made from (COM:LIMIT?).
+        serial_printf("GEAR:gear=%d confirmed=%d arm_ok=%d why=%s ppd_milli=%ld live_max=%ld ceiling=%ld default=%ld m0_window=%ld div_default=%ld div_max=%ld limit_md=%ld\r\n",
             g,cf,why?0:1,why?why:"NONE",long(lround(r14gear::pulses_per_deg(r14gear::valid(g)?g:r14gear::kDefault)*1000.0)),
-            (long)r14m0::live_max_now(),(long)r14m0::ceiling_now(),(long)r14m0::default_now(),(long)r14gear::scaled(kM0Window),
-            (long)r14m0::div_default_now(),(long)r14m0::div_max_now());
+            (long)r14m0::live_max_now(),(long)r14m0::ceiling_now(),(long)r14m0::default_now(),(long)m0_window_now(),
+            (long)r14m0::div_default_now(),(long)r14m0::div_max_now(),(long)r14limit::milli());
         return true;
     }
     if(!std::strncmp(command,"COM:GEAR ",9)) {
@@ -1399,10 +1436,29 @@ bool r14_commission_command(const char* command,int source) {
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
+    if(!std::strcmp(command,"COM:LIMIT?")) {
+        // Build 31, read-only, any phase: the arm travel limit (degrees and milli-degrees from home), its
+        // bounds and default, whether it came from the store, and the pulses it is at the gear in force.
+        limit_reply();
+        return true;
+    }
+    if(!std::strncmp(command,"COM:LIMIT ",10)) {
+        // Build 31. COM:LIMIT <deg>: the arm travel limit in degrees from home ("60", "59.04", "45.5";
+        // up to 3 decimals), clamped to 1..60. A request (kind 28), taken only disarmed (phase OFF,
+        // nothing active), no stream, every count, target and book 0; stored ("arm_lim_md"). Answered
+        // LIMIT:... (clamped=1 when the value given was out of 1..60) and COM:ACCEPT / COM:REJECT.
+        const char* q=command+10;int32_t md=0;
+        if(!r14limit::parse(q,md) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=28;c.count=r14limit::clamp(md);
+        if(c.count!=md)serial_printf("LIMIT:clamped=1 given_md=%ld to_md=%ld\r\n",(long)md,(long)c.count);
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,r14gear::now());   // build 30: gear (last)
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
+            r14gear::now(),(long)r14limit::milli(),kR14NetOn);   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
@@ -2008,12 +2064,13 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strncmp(command,"COM:CAP? ",9)) {
         const char* q=command+9;int32_t first=0;
         if(!signed_value(q,first,0,kCapN-1) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
-        char hex[8*24+1];int used=0;const int count=cap_count.load();
+        // Build 31: 36 hex digits a sample (raw, want, last, pos: 8 each; us: 4), w=32 names the layout.
+        char hex[8*36+1];int used=0;const int count=cap_count.load();
         for(int i=first;i<first+8 && i<count;++i)
-            used+=snprintf(hex+used,sizeof(hex)-used,"%08lx%04x%04x%04x%04x",(unsigned long)uint32_t(cap[i].raw),
-                (unsigned)uint16_t(cap[i].want),(unsigned)uint16_t(cap[i].last),(unsigned)uint16_t(cap[i].pos),(unsigned)cap[i].us);
+            used+=snprintf(hex+used,sizeof(hex)-used,"%08lx%08lx%08lx%08lx%04x",(unsigned long)uint32_t(cap[i].raw),
+                (unsigned long)uint32_t(cap[i].want),(unsigned long)uint32_t(cap[i].last),(unsigned long)uint32_t(cap[i].pos),(unsigned)cap[i].us);
         hex[used]=0;
-        serial_printf("CAP:i=%ld n=%d t0=%lld d=%d a=%d x=%s\r\n",(long)first,count,(long long)cap_t0.load(),cap_decim.load(),cap_axis.load(),hex);
+        wide_printf("CAP:i=%ld n=%d t0=%lld d=%d a=%d w=32 x=%s\r\n",(long)first,count,(long long)cap_t0.load(),cap_decim.load(),cap_axis.load(),hex);
         return true;
     }
     if(!std::strncmp(command,"COM:TUNE ",9)) {

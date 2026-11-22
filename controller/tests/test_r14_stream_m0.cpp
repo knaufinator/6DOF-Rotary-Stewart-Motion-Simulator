@@ -516,13 +516,69 @@ static void model() {
         require(m.tick(now+=1000,in)==Model::STOP && m.phase==Model::FAULT,"the dry rule lost");
     }
 }
+// Build 31: the walk home from the far end at both gears, paced by the poll pass (R14Hardware.cpp: 5-6 ms
+// outside S_RUN; one step a pass at most). At the travel limit of 60 degrees: 41666 at gear 2 (20 a pass),
+// 83333 at gear 1 (40 a pass), 2084 passes each. Builds 29/30 gave |linked| x 100 us + 2 s at gear 2
+// (6.17 s here, for a walk of about 10.4-12.5 s: STREAM_HOME_TIMEOUT part way); now passes x 12 ms + 2 s
+// (27.0 s). A pass of 5 or 6 ms (and a slow 9 ms one) arrives; an engine that stands still still faults.
+struct GearLimit {int g0;int32_t l0;GearLimit(int g,int32_t md):g0(r14gear::now()),l0(r14limit::milli()){r14gear::slot().store(g);r14limit::slot().store(md);}
+                  ~GearLimit(){r14gear::slot().store(g0);r14limit::slot().store(l0);}};
+static void home_far() {
+    for(int gear:{2,1}) for(uint64_t pass_us:{5000u,6000u,9000u}) for(int sign:{1,-1}) {
+        GearLimit gl(gear,60000);
+        const int32_t far=sign*r14limit::now_counts();
+        require(std::abs(far)==(gear==1?83333:41666) && Model::home_step()==(gear==1?40:20),"the far end and the step at gear "+std::to_string(gear));
+        uint64_t now=1000000;
+        r14m0::Params p;p.rate=500000;p.n=2000;p.cycles=100;p.limit=std::abs(far);
+        Model::Inputs run=good();run.torque=run.pulse=true;
+        Model m=armed(now);require(m.stream(77,m.arm_id,p,now,run),"stream at the limit");
+        bool taken=false;require(m.stream_stop(77,m.arm_id,now,taken)==Model::STREAM_HALT,"halt");
+        require(m.stream_result(far,far,true,"CONSOLE_STOP",now)==Model::RESUME,"result far out: engine 0 resumes");
+        const uint64_t t0=now,old_deadline=uint64_t(std::abs(far))*100+2000000,budget=Model::home_budget_us(far);
+        require(budget==uint64_t((std::abs(far)+Model::home_step()-1)/Model::home_step())*Model::kHomePassUs+2000000,"the budget");
+        Model::Inputs in=run;in.position=in.target=in.pad_count=far;
+        Model::Action a=Model::NONE;int steps=0;
+        for(int i=0;i<20000 && a!=Model::STOP;++i) {
+            a=m.tick(now+=pass_us,in);
+            if(a==Model::STEP){++steps;in.position=in.target=in.pad_count=m.issued;}   // the engine is there by the next pass
+            else require(a==Model::NONE || a==Model::STOP,"action on the way home");
+        }
+        require(a==Model::STOP && m.phase==Model::OFF && m.referenced && !std::strcmp(m.reason,"STREAM_DONE_DISARMED_REFERENCE_KEPT"),
+                "walked home from "+std::to_string(far)+" at gear "+std::to_string(gear)+", pass "+std::to_string(pass_us)+" us: "+m.reason);
+        const uint64_t took=now-t0;
+        require(steps==2084 && took<budget,"inside the budget");
+        if(gear==2)require(took>old_deadline,"build 29's deadline is passed at gear 2 by this walk (the fault it was)");
+        std::printf("home_far: gear %d pass %llu us from %ld: %d steps, %.2f s, budget %.2f s (builds 29/30 gear 2 rule: %.2f s)\n",gear,(unsigned long long)pass_us,(long)far,steps,
+                    double(took)*1e-6,double(budget)*1e-6,double(old_deadline)*1e-6);
+    }
+    // An engine that stands still on the way home: STREAM_HOME_TIMEOUT at the budget, the reference dropped.
+    for(int gear:{2,1}) {
+        GearLimit gl(gear,60000);
+        uint64_t now=1000000;const int32_t far=r14limit::now_counts();
+        r14m0::Params p;p.rate=500000;p.n=2000;p.cycles=100;p.limit=far;
+        Model::Inputs run=good();run.torque=run.pulse=true;
+        Model m=armed(now);require(m.stream(77,m.arm_id,p,now,run),"stream");
+        bool taken=false;require(m.stream_stop(77,m.arm_id,now,taken)==Model::STREAM_HALT,"halt");
+        require(m.stream_result(far,far,true,"x",now)==Model::RESUME,"result");
+        const uint64_t t0=now,deadline=t0+Model::home_budget_us(far);
+        Model::Inputs in=run;in.position=in.target=in.pad_count=far;
+        Model::Action a=Model::NONE;
+        for(int i=0;i<40000 && a!=Model::STOP;++i){a=m.tick(now+=1000,in);if(a==Model::STEP)in.target=m.issued;}
+        require(a==Model::STOP && m.phase==Model::FAULT && !m.referenced && !std::strcmp(m.reason,"STREAM_HOME_TIMEOUT"),"a stalled walk faults");
+        require(now>deadline && now<=deadline+1000 && deadline-t0<30000000u,"at the budget");
+    }
+    require(Model::home_step()==20 && r14limit::now_counts()==41000,"gear 2 at 59.04 again");
+}
 int main() {
+    // Build 31: build 29's bounds are the travel limit at 59.04 degrees (r14limit::kBuild29Milli).
+    r14limit::slot().store(r14limit::kBuild29Milli);
     try {
         bounds();
         patterns();
         as_build23();
         drive_patterns();
         model();
+        home_far();   // build 31
     } catch(const std::exception& x) {
         std::printf("FAIL: %s\n",x.what());return 1;
     }

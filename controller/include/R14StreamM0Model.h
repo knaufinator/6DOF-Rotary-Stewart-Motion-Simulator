@@ -26,8 +26,14 @@ constexpr int32_t kRateMax=500000,kRateMin=2000;
 // 694.44 pulses per degree of the arm at drive gear 2/1. Build 30: these are the gear-2 numbers; every
 // position bound below is applied as r14gear::scaled() of it, the same arm angle at the gear in force
 // (gear 2: the number itself, bit for bit; gear 1: twice it). The compile-time checks hold at both.
-constexpr int32_t kLimitDefault=13888;        // 20 degrees: the bound when none is given
-constexpr int32_t kLimitCeiling=41000;        // 59.04 degrees: compiled in, nothing passes it (owner bound 60 = 41666)
+// Build 31: the position bounds come from the arm travel limit (r14limit, COM:LIMIT, degrees, default 60)
+// at the gear in force. kLimitCeiling / kLiveLimitMax / kCounterSafe below are build 29's figures: the
+// bounds at gear 2 with the limit at 59.04 degrees (r14limit::kBuild29Milli), kept for the checks and
+// the host tests that hold builds 29 / 30 bit for bit. kStaticCeiling is what every compile-time check
+// is made for: gear 1 at 60 degrees.
+constexpr int32_t kLimitDefault=13888;        // 20 degrees: the bound when none is given (never past the limit)
+constexpr int32_t kLimitCeiling=41000;        // 59.04 degrees at gear 2: build 29's ceiling (r14limit::counts(59040,2))
+constexpr int32_t kStaticCeiling=r14limit::kStaticMax;   // build 31: 83334, gear 1 at 60 degrees
 // Build 29 (build 27's change, on every counted lane): each PCNT register returns to zero at
 // +-kPinCountLimit, but the driver accumulates its limit events (accum_count and the two watch
 // points, R14Commission.cpp setup_counter and pads_open), so engine 0's reads (pcnt_unit_get_count)
@@ -38,6 +44,8 @@ constexpr int32_t kPinCountLimit=30000;
 constexpr int32_t kAxis0CountLimit=kPinCountLimit;   // build 27's name
 constexpr int32_t kCounterSafe=kLimitCeiling;
 static_assert(kLimitCeiling<41666,"the ceiling is inside 60 degrees of the arm (694.44 pulses a degree)");
+static_assert(kLimitCeiling==r14limit::counts(r14limit::kBuild29Milli,2),"build 29's ceiling is the limit 59.04 at gear 2");
+static_assert(r14limit::counts(r14limit::kMaxMilli,1)<=kStaticCeiling && kStaticCeiling>kPinCountLimit,"every limit inside the static ceiling");
 // The fold is right while fewer than kPinCountLimit/2 pulses come between two reads of a lane:
 // the service reads every block (250 pulses a lane at most), and after a hard stop at most 18
 // blocks (4500 pulses) play before the last read.
@@ -71,12 +79,14 @@ struct Params {
 inline int32_t mag(int32_t v){return v<0?-v:v;}
 // How far from the start the pattern goes.
 inline int32_t excursion(const Params& p){return p.centred?mag(p.n)/2:mag(p.n);}
-inline int32_t limit_max(){return r14gear::scaled(kLimitCeiling<kCounterSafe?kLimitCeiling:kCounterSafe);}
-// Build 30: the bounds at the gear in force.
-inline int32_t ceiling_now(){return r14gear::scaled(kLimitCeiling);}
-inline int32_t counter_now(){return r14gear::scaled(kCounterSafe);}
-inline int32_t live_max_now(){return r14gear::scaled(kLiveLimitMax);}
-inline int32_t default_now(){return r14gear::scaled(kLimitDefault);}
+// Build 30: the bounds at the gear in force. Build 31: and at the travel limit in force (r14limit): the
+// ceiling, the counter bound and the LIVE bound are the limit itself (41000 at gear 2 / 59.04 degrees,
+// build 29; 41666 / 83333 at 60 degrees, gear 2 / 1); the default is 20 degrees, never past the limit.
+inline int32_t limit_max(){return r14limit::now_counts();}
+inline int32_t ceiling_now(){return r14limit::now_counts();}
+inline int32_t counter_now(){return r14limit::now_counts();}
+inline int32_t live_max_now(){return r14limit::now_counts();}
+inline int32_t default_now(){return r14limit::within(kLimitDefault);}
 inline int32_t back_rate(const Params& p){return p.rate_back?p.rate_back:p.rate;}
 // The pattern of build 24: another rate back, or a hold. False: the pattern of build 23.
 inline bool extended(const Params& p){return (p.rate_back && p.rate_back!=p.rate) || p.hold_ms;}

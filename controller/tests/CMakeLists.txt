@@ -170,7 +170,8 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         rate_max_boot rate_max_held peak_edges status_whole probe_hold
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
         stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live
-        stream_live6 stream_live6_dry gear_cmd gear1_live6_dry gear2_home_far)
+        stream_live6 stream_live6_dry gear_cmd gear1_live6_dry gear2_home_far
+        limit_cmd limit_boot limit_boot_bad)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()

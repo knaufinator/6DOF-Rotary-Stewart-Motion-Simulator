@@ -94,6 +94,10 @@ int spoof_axis=-1;int32_t spoof=0;
 int32_t pad_spoof=0;
 std::map<std::string,int32_t> store;
 bool store_fails=false;int store_writes=0;
+// Build 31: the plant boots every scenario of builds 29/30 at the travel limit of build 29 (59.04 degrees:
+// 41000 at gear 2), as if the store held it, so their numbers stand bit for bit. A scenario of the limit
+// itself sets 0 here: then the store alone answers, as on the board (nothing stored: the default 60).
+int32_t boot_limit_md=r14limit::kBuild29Milli;
 struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,target=0,pad=0; uint64_t us=0; bool await=false; } crit;
 // Review fixes of build 3. time_creep: every reading of the clock is later than the one
 // before (as on the board), so a time taken elsewhere in a tick is not the time of the sample.
@@ -164,7 +168,10 @@ const R14CommissionOps ops_table={
     [](uint32_t op,uint32_t a,uint32_t){return uint32_t(op==3 && a>=1 && a<8?a:0);},
     [](int i){return engine.getTotalSteps(i);},
     [](float scale[6]){if(no_scales){for(int i=0;i<6;++i)scale[i]=NAN;return;}AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geometry,0.90f);for(int i=0;i<6;++i)scale[i]=sc.scale[i];},
-    [](const char* key,int32_t* value){auto it=store.find(key);if(it==store.end())return false;*value=it->second;return true;},
+    [](const char* key,int32_t* value){
+        auto it=store.find(key);
+        if(it==store.end()){if(boot_limit_md>0 && !std::strcmp(key,"arm_lim_md")){*value=boot_limit_md;return true;}return false;}
+        *value=it->second;return true;},
     [](const char* key,int32_t value){
         // As the firmware's store: no flash write with the engine running.
         if(store_fails || engine.isRunning())return false;
@@ -1071,7 +1078,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==30 && num(b,"gear")==2,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==31 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -2036,7 +2043,7 @@ void gear_cmd() {
                 num(g,"div_default")==2000 && num(g,"div_max")==21000,"COM:GEAR? at boot: build 29's bounds");
         require(num(status(),"gear")==2,"COM:STATUS gear");
         const size_t mark=lines.size();command("COM:BUILD?");
-        require(lines.size()==mark+1 && lines.back().find(" build=30 ")!=std::string::npos && lines.back().find(" gear=2")!=std::string::npos,"COM:BUILD? gear: "+lines.back());
+        require(lines.size()==mark+1 && lines.back().find(" build=31 ")!=std::string::npos && lines.back().find(" gear=2")!=std::string::npos,"COM:BUILD? gear: "+lines.back());
         lines.pop_back();
     }
     for(const char* bad:{"COM:GEAR 0","COM:GEAR 3","COM:GEAR","COM:GEAR CONFIRM 0","COM:GEAR CONFIRM 4","COM:GEAR 1 1","COM:GEAR -1","COM:GEAR CONFIRM"})expect_err(bad);
@@ -2096,8 +2103,9 @@ void gear_cmd() {
     require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     stream_wait(Model::OFF,30000);
     const double t_home=double(now_us())*1e-6-t_stop;
-    std::printf("gear_cmd: home after %.3f s (deadline %.3f s)\n",t_home,double(before)*200e-6+2.0);
-    require(t_home<double(before)*200e-6+2.0,"gear 1: the walk home inside its deadline");
+    const double budget=double(Model::home_budget_us(int32_t(before)))*1e-6;   // build 31: passes x 12 ms + 2 s
+    std::printf("gear_cmd: home after %.3f s (budget %.3f s)\n",t_home,budget);
+    require(t_home<budget,"gear 1: the walk home inside its budget");
     live6_home_kept(mark,"CONSOLE_STOP",0x0f);
     std::printf("gear_cmd: gear 1 LIVE6 lanes to %ld..%ld, stopped at %ld, walked home exact\n",*std::min_element(far,far+6),*std::max_element(far,far+6),before);
     // Gear 2 again: the confirmation is cleared and build 29 arms as before, with build 29's bounds.
@@ -2120,15 +2128,16 @@ void gear_cmd() {
     store_fails=false;
     std::printf("gear_cmd: COM:GEAR grammar, phase and arm rules, bounds at gear 1 and 2, the failed store\n");
 }
-// Build 30, a record of build 29 kept at gear 2 (GATE1 G2): an ordered end of a six-lane LIVE run with
+// Build 30 recorded here build 29's fault at gear 2 (GATE1 G2): an ordered end of a six-lane LIVE run with
 // the lanes past about 13000 pulses walks 20 a 5 ms pass (4000 pps) against a deadline of 100 us a pulse
-// + 2 s, and faults STREAM_HOME_TIMEOUT part way home (the reference dropped, the arms held there). This
-// scenario passes when that happens: it is the known gear-2 behaviour, not a goal. See GEAR1.md.
+// + 2 s, and faulted STREAM_HOME_TIMEOUT part way home. Build 31 paces the deadline by the poll pass
+// (passes x 12 ms + 2 s, both gears): the same run now walks all six home exact, the reference kept.
 void gear2_home_far() {
     live6_up(1);
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
     arm();
+    const size_t mark=lines.size();
     require(request("COM:STREAM LIVE "+ids()+" 1 41000 500000 3900 7800 0 50 60 63 2000 0 41000",23),"gear 2 LIVE6 refused: "+reason());
     live6_wait_open();
     for(uint32_t n=1;n<=700 && phase()==Model::STREAM;++n) {
@@ -2142,10 +2151,144 @@ void gear2_home_far() {
     require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     for(int i=0;i<3000 && phase()==Model::STREAM;++i){if(i%5==0)keep();run_ms(10);}
     const Fields s=status();
-    std::printf("gear2_home_far: lanes at %ld, end after %.3f s (deadline %.3f s): %s, booked %s\n",before,double(now_us())*1e-6-t_stop,
-                double(before)*100e-6+2.0,s.at("reason").c_str(),axes().at("pos").c_str());
-    require(s.at("reason")=="STREAM_HOME_TIMEOUT" && num(s,"ref")==0,"gear 2 far end: "+s.at("reason"));
+    const double took=double(now_us())*1e-6-t_stop,budget=double(Model::home_budget_us(int32_t(before)))*1e-6;
+    std::printf("gear2_home_far: lanes at %ld, end after %.3f s (budget %.3f s; build 29: %.3f s): %s, booked %s\n",before,took,
+                budget,double(before)*100e-6+2.0,s.at("reason").c_str(),axes().at("pos").c_str());
+    require(took>double(before)*100e-6+2.0,"the walk takes longer than build 29's deadline (the fault it was)");
+    require(took<budget,"inside build 31's budget");
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
 }
+// ---- Build 31: the arm travel limit (R14Gear.h r14limit, COM:LIMIT) ----
+Fields limit_q(){return query("COM:LIMIT?","LIMIT:deg=");}
+Fields limit_reply(){return fields(last_line("LIMIT:deg="));}
+void live_refused(const std::string& tail,const char* why) {
+    const size_t mark=lines.size();
+    require(r14_commission_command(("COM:STREAM LIVE "+ids()+tail).c_str(),COBS_SRC_SERIAL),"command not taken");
+    require(lines.size()==mark+2 && lines[mark].rfind(std::string("STREAM:REFUSED reason=")+why+" ",0)==0,"no refusal "+std::string(why)+" for"+tail+
+            " got "+(lines.size()>mark?lines[mark]:std::string("nothing")));
+    lines.resize(mark);
+}
+// COM:LIMIT: the default 60 with nothing stored, the grammar, refused armed and in a stream, the store,
+// the clamp, a failed store, every bound made from it at gear 2 and gear 1 (41666 / 83333 at 60), and a
+// LIVE6 run of all six at gear 1 / 60 through cue + pose + IK whose ordered end walks all six home exact.
+void limit_cmd() {
+    boot_limit_md=0;   // the board's own boot: nothing stored
+    live6_up(1);
+    {
+        const Fields l=limit_q();
+        require(l.at("deg")=="60.000" && num(l,"milli")==60000 && num(l,"min_milli")==1000 && num(l,"max_milli")==60000 && num(l,"default_milli")==60000 &&
+                num(l,"stored")==0 && num(l,"nvs")==1 && num(l,"gear")==2 && num(l,"counts")==41666 && num(l,"counts_g1")==83333 && num(l,"counts_g2")==41666,
+                "COM:LIMIT? at boot: the default 60");
+        const Fields g=gear_q();
+        require(num(g,"live_max")==41666 && num(g,"ceiling")==41666 && num(g,"m0_window")==41666 && num(g,"default")==13888 && num(g,"limit_md")==60000 &&
+                num(g,"div_default")==2000 && num(g,"div_max")==21000,"COM:GEAR? at 60 degrees, gear 2");
+        require(num(status(),"limit_md")==60000,"COM:STATUS limit_md");
+        const size_t mark=lines.size();command("COM:BUILD?");
+        require(lines.size()==mark+1 && lines.back().find(" build=31 ")!=std::string::npos && lines.back().find(" limit_md=60000")!=std::string::npos &&
+                lines.back().find(" mark=b ")!=std::string::npos,"COM:BUILD? limit: "+lines.back());
+        lines.pop_back();
+        auto q=stream_query();
+        require(num(q["state"],"live_max")==41666 && num(q["state"],"ceiling")==41666 && num(q["state"],"counter_max")==41666,"COM:STREAM? at 60");
+    }
+    for(const char* bad:{"COM:LIMIT","COM:LIMIT ","COM:LIMIT -5","COM:LIMIT abc","COM:LIMIT 60.0001","COM:LIMIT 1234","COM:LIMIT 5e1","COM:LIMIT 60 1","COM:LIMIT +45"})expect_err(bad);
+    // Armed: refused, nothing changed; the LIVE bound is 41666 at gear 2.
+    require(phase()==Model::ARMED && rejected("COM:LIMIT 45",28) && r14limit::milli()==60000 && num(limit_reply(),"milli")==60000,"COM:LIMIT while armed");
+    live_refused(" 1 41667 500000 3800 3800 0 50 60 63","LIMIT_OVER_CEILING");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    // Disarmed: 45 degrees stored and in force.
+    int writes=store_writes;
+    require(request("COM:LIMIT 45",28),"COM:LIMIT 45 refused disarmed");
+    {
+        const Fields l=limit_reply();
+        require(r14limit::milli()==45000 && store["arm_lim_md"]==45000 && store_writes==writes+1 && num(l,"stored")==1 && num(l,"counts")==31250 && l.at("deg")=="45.000",
+                "45 degrees stored");
+        const Fields g=gear_q();
+        require(num(g,"live_max")==31250 && num(g,"m0_window")==31250 && num(g,"default")==13888,"the bounds at 45 degrees");
+    }
+    arm();
+    live_refused(" 1 31251 500000 3800 3800 0 50 60 63","LIMIT_OVER_CEILING");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    // The clamp: said on its own line, then taken as 60 / 1.
+    {
+        const size_t mark=lines.size();
+        require(request("COM:LIMIT 75",28) && r14limit::milli()==60000,"COM:LIMIT 75 clamped to 60");
+        bool said=false;for(size_t i=mark;i<lines.size();++i)said=said || lines[i]=="LIMIT:clamped=1 given_md=75000 to_md=60000";
+        require(said,"the clamp is said");
+        require(request("COM:LIMIT 0.5",28) && r14limit::milli()==1000 && num(limit_reply(),"counts")==694,"COM:LIMIT 0.5 clamped to 1");
+        {const Fields g=gear_q();require(num(g,"live_max")==694 && num(g,"default")==694,"the default never past the limit");}
+        require(request("COM:LIMIT 59.04",28) && r14limit::milli()==59040 && num(limit_reply(),"counts")==41000,"COM:LIMIT 59.04: build 29's 41000");
+    }
+    // A store that fails: nothing changes.
+    store_fails=true;writes=store_writes;
+    require(rejected("COM:LIMIT 30",28) && r14limit::milli()==59040 && store["arm_lim_md"]==59040 && store_writes==writes,"a failed store changes nothing");
+    store_fails=false;
+    // Gear 1 at 60 degrees: 83333 everywhere.
+    require(request("COM:GEAR 1",27) && request("COM:GEAR CONFIRM 1",27) && r14gear::now()==1,"gear 1 confirmed");
+    require(request("COM:LIMIT 60",28) && r14limit::milli()==60000,"COM:LIMIT 60 at gear 1");
+    {
+        const Fields l=limit_reply();require(num(l,"gear")==1 && num(l,"counts")==83333,"LIMIT: at gear 1");
+        const Fields g=gear_q();
+        require(num(g,"live_max")==83333 && num(g,"ceiling")==83333 && num(g,"m0_window")==83333 && num(g,"default")==27776 && num(g,"div_max")==42000,"COM:GEAR? at gear 1, 60");
+    }
+    require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+    arm();
+    live_refused(" 1 83334 500000 3900 7800 0 50 60 63 4000 0 83333","LIMIT_OVER_CEILING");
+    live_refused(" 1 83333 500000 3900 7800 0 50 60 63 4000 0 83334","WIN");
+    // A LIVE6 run of all six at gear 1, limit 60: heave up through cue, pose stage (win 83333) and IK.
+    size_t mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+" 1 83333 500000 3900 7800 0 50 60 63 4000 0 83333",23) && phase()==Model::STREAM,"gear 1 / 60 LIVE6 refused: "+reason());
+    live6_wait_open();
+    {auto q=stream_query();require(num(q["state"],"live_max")==83333 && num(q["state"],"win")==83333,"COM:STREAM? at gear 1, 60");}
+    require(rejected("COM:LIMIT 30",28) && r14limit::milli()==60000,"COM:LIMIT refused in a stream");
+    require(rejected("COM:GEAR 2",27) && r14gear::now()==1,"COM:GEAR refused in a stream");
+    {
+        const size_t m=lines.size();
+        require(r14_commission_command(("COM:LT6 "+ids()+" 1 83334 0 0 0 0 0").c_str(),COBS_SRC_SERIAL) && lines.size()==m+1 && lines.back().rfind("COM:ERR",0)==0,
+                "gear 1 / 60: a COM:LT6 target past 83333 refused by the parser");
+        lines.pop_back();
+        const size_t m2=lines.size();
+        require(r14_commission_command(("COM:LT "+ids()+" 1 83334").c_str(),COBS_SRC_SERIAL) && lines.size()==m2+1 && lines.back().rfind("COM:ERR",0)==0,
+                "gear 1 / 60: a COM:LT target past 83333 refused by the parser");
+        lines.pop_back();
+    }
+    long far[6]={};
+    for(uint32_t n=1;n<=700 && phase()==Model::STREAM;++n) {
+        const long heave=long(std::min<uint32_t>(n,350)*180);
+        char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld 0 0 0",ids().c_str(),(unsigned long)n,heave);
+        command(text);run_ms(10);
+        if(num(status(),"state")!=Model::STREAM)require(false,"left the gear 1 / 60 LIVE6 run: "+reason()+" "+last_line("STREAM:END6 "));
+        for(int a=0;a<6;++a)if(std::labs(m0f.linked6[a])>far[a])far[a]=std::labs(m0f.linked6[a]);
+    }
+    long before=0;for(int a=0;a<6;++a)before=std::max(before,std::labs(m0f.linked6[a]));
+    for(int a=0;a<6;++a)require(far[a]>41666 && far[a]<=83333,"gear 1 / 60: lane "+std::to_string(a)+" reached "+std::to_string(far[a]));
+    const double t_stop=double(now_us())*1e-6;
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,40000);
+    const double took=double(now_us())*1e-6-t_stop,budget=double(Model::home_budget_us(int32_t(before)))*1e-6;
+    std::printf("limit_cmd: gear 1 / 60 LIVE6 lanes to %ld..%ld, stopped at %ld, home after %.3f s (budget %.3f s)\n",
+                *std::min_element(far,far+6),*std::max_element(far,far+6),before,took,budget);
+    require(took<budget,"gear 1 / 60: the walk home inside its budget");
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
+    // Back to gear 2 / 59.04: build 29's numbers.
+    require(request("COM:GEAR 2",27) && request("COM:LIMIT 59.04",28) && r14gear::now()==2 && r14limit::milli()==59040,"gear 2 / 59.04 again");
+    {const Fields g=gear_q();require(num(g,"live_max")==41000 && num(g,"m0_window")==41000 && num(g,"default")==13888,"build 29's bounds again");}
+    std::printf("limit_cmd: COM:LIMIT default 60, grammar, refused armed / in a stream, stored, clamped, failed store, bounds at both gears\n");
+}
+// Build 31: the travel limit across a boot. stored: what the store holds before the boot; want: the
+// setting the board boots with (out of 1..60 the default 60, stored=0).
+void limit_boot_run(int32_t stored,int32_t want) {
+    boot_limit_md=0;
+    m0f=M0Fake();store.clear();store["arm_lim_md"]=stored;
+    pads_boot=1;bring_up();pads_boot=0;
+    watch.burst=true;watch.burst_all=true;
+    const Fields l=limit_q();
+    const bool in=stored>=1000 && stored<=60000;
+    require(num(l,"milli")==want && num(l,"stored")==(in?1:0) && r14limit::milli()==want,"the limit at boot from a store of "+std::to_string(stored));
+    require(num(gear_q(),"live_max")==r14limit::counts(want,2),"the bounds at boot");
+    std::printf("limit_boot: store %ld -> limit %ld milli-degrees (%ld pulses at gear 2)\n",(long)stored,(long)want,(long)r14limit::counts(want,2));
+}
+void limit_boot(){limit_boot_run(33000,33000);}
+void limit_boot_bad(){limit_boot_run(70000,60000);}
 // Gear 1 on the dry board (the spare's way): six lanes by COM:LT6 to +-81000 and across +-30000, an end
 // away (books kept, COM:GEAR refused while they stand), then the way back to 0 (STREAM_DRY_DONE: the
 // walk-home-equivalent end of a dry board), COM:GEAR 2 taken again.
@@ -6545,6 +6688,9 @@ int main(int argc,char** argv) {
         else if(name=="gear_cmd")gear_cmd();
         else if(name=="gear1_live6_dry")gear1_live6_dry();
         else if(name=="gear2_home_far")gear2_home_far();
+        else if(name=="limit_cmd")limit_cmd();          // build 31
+        else if(name=="limit_boot")limit_boot();
+        else if(name=="limit_boot_bad")limit_boot_bad();
         else if(name.rfind("stream_m0_cut_",0)==0) {
             int tail=-1,wait=-1;
             require(std::sscanf(name.c_str(),"stream_m0_cut_%d_%d",&tail,&wait)==2 && tail>=0 && tail<=8 && wait>=20 && wait<=1000,"stream_m0_cut_<tail>_<wait ms>");

@@ -151,8 +151,19 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     ENABLE_DEBUG_UART=1
     ENABLE_BLE=1
 )
-if(NOT PROFILE_MINI)
+# Build 31: R14_TEST_NET_OFF (set ON by the top-level CMakeLists.txt for the R14 commissioning image,
+# owner msg 89): no WiFi and no Ethernet code (the console over USB is the only link of that image).
+if(R14_AXIS0_COMMISSION AND R14_TEST_NET_OFF)
+    set(R14_NET_OFF ON)
+    message(STATUS "R14_TEST_NET_OFF=ON: WiFi and Ethernet left out of this commissioning test image")
+else()
+    set(R14_NET_OFF OFF)
+endif()
+if(NOT PROFILE_MINI AND NOT R14_NET_OFF)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ENABLE_WIFI=1)
+endif()
+if(R14_NET_OFF)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_NET_OFF=1)
 endif()
 if(PCB_VERSION EQUAL 2)
     # R14 integration is intentionally locked until the installed Hall, local
@@ -165,8 +176,10 @@ if(PCB_VERSION EQUAL 2)
         endif()
         target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_BOARD_IO=1)
     endif()
+    if(NOT R14_NET_OFF)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE ENABLE_ETHERNET=1)
+    endif()
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
-        ENABLE_ETHERNET=1
         ${STEP_DRIVER_BACKEND}=1
     )
     if(R14_FAIL_CLOSED)

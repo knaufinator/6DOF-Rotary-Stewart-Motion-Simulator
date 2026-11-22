@@ -1055,7 +1055,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==25,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==26,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
     require(l.size()==9,"link query");
@@ -5722,7 +5722,7 @@ struct Queue {unsigned length,size;std::deque<std::vector<uint8_t>> items;};
 QueueHandle_t xQueueCreate(unsigned length,unsigned size){return new Queue{length,size,{}};}
 // The task of R14Commission.cpp (build 25, the pose stage of a LIVE COM:RAW run): a notification runs
 // its body once, in the caller, up to its next ulTaskNotifyTake (which ends the pass by an exception).
-struct PlantTask {TaskFunction_t fn=nullptr;void* arg=nullptr;int takes=0;uint64_t passes=0;} plant_task;
+struct PlantTask {TaskFunction_t fn=nullptr;void* arg=nullptr;int takes=0;uint64_t passes=0;bool running=false;} plant_task;
 struct TaskPassEnd {};
 int xTaskCreatePinnedToCore(TaskFunction_t fn,const char*,uint32_t,void* arg,unsigned,TaskHandle_t* handle,int) {
     plant_task.fn=fn;plant_task.arg=arg;*handle=&plant_task;return pdPASS;
@@ -5730,7 +5730,9 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn,const char*,uint32_t,void* arg,uns
 void xTaskNotifyGive(TaskHandle_t) {
     if(!plant_task.fn)return;
     plant_task.takes=0;++plant_task.passes;
+    plant_task.running=true;
     try{plant_task.fn(plant_task.arg);}catch(const TaskPassEnd&){}
+    plant_task.running=false;
 }
 uint32_t ulTaskNotifyTake(int,uint32_t){if(plant_task.takes++)throw TaskPassEnd();return 1;}
 int xQueueSend(QueueHandle_t handle,const void* item,unsigned) {
@@ -5738,10 +5740,15 @@ int xQueueSend(QueueHandle_t handle,const void* item,unsigned) {
     const auto p=static_cast<const uint8_t*>(item);q->items.emplace_back(p,p+q->size);return pdTRUE;
 }
 int xQueueReceive(QueueHandle_t handle,void* item,unsigned) {
-    // The poll tick reads its queue once, after it has looked for an abort.
-    if(abort_mid_tick){abort_mid_tick=false;r14_commission_abort();}
+    // The poll tick reads its queue once, after it has looked for an abort (build 26: not the pose
+    // task, which reads its own job queue).
+    if(abort_mid_tick && !plant_task.running){abort_mid_tick=false;r14_commission_abort();}
     auto q=static_cast<Queue*>(handle);if(q->items.empty())return pdFALSE;
     std::memcpy(item,q->items.front().data(),q->size);q->items.pop_front();return pdTRUE;
+}
+int xQueuePeek(QueueHandle_t handle,void* item,unsigned) {
+    auto q=static_cast<Queue*>(handle);if(q->items.empty())return pdFALSE;
+    std::memcpy(item,q->items.front().data(),q->size);return pdTRUE;
 }
 int xQueueReset(QueueHandle_t handle){static_cast<Queue*>(handle)->items.clear();return pdTRUE;}
 unsigned uxQueueMessagesWaiting(QueueHandle_t handle){return unsigned(static_cast<Queue*>(handle)->items.size());}

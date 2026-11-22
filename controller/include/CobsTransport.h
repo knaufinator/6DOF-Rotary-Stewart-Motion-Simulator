@@ -84,6 +84,7 @@ typedef struct {
     uint32_t flap;    // of tx: written although the host flag read false (rule 1)
     uint32_t short_;  // of tx: the 0-tick write took less than the frame
     uint32_t down;    // true->false steps of the host flag as sampled at send and read: about a lower bound
+    uint32_t rxdrop;  // build 26: USB packets the driver dropped (its RX ring full); one COM:RAW frame is one packet
 } cobs_link_stats_t;
 
 void cobs_link_stats(cobs_link_stats_t *out);

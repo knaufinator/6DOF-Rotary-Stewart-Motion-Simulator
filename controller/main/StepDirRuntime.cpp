@@ -2596,7 +2596,13 @@ void controller_profile_run()
         NULL,                    /* parameter of the task */
         2,                       /* priority of the task */
         NULL,                    /* Task handle */
+#if defined(R14_AXIS0_COMMISSION)
+        // Build 26: core 1. On core 0, below the poll task and the stream service, it got no CPU for
+        // up to 66 ms while a LIVE run streamed, and the USB driver dropped whole COM:RAW frames.
+        1);
+#else
         0);                      /* pin task to core 0 */
+#endif
     
     xTaskCreatePinnedToCore(
         GPIOLoopTask,            /* Task function. */

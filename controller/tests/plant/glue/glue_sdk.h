@@ -34,6 +34,7 @@ enum {pdFALSE=0,pdTRUE=1};
 QueueHandle_t xQueueCreate(unsigned length,unsigned item_size);
 int xQueueSend(QueueHandle_t,const void* item,unsigned wait);
 int xQueueReceive(QueueHandle_t,void* item,unsigned wait);
+int xQueuePeek(QueueHandle_t,void* item,unsigned wait);
 int xQueueReset(QueueHandle_t);
 unsigned uxQueueMessagesWaiting(QueueHandle_t);
 

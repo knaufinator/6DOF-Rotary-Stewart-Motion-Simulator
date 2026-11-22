@@ -226,6 +226,25 @@ bool m0_wide=false,m0_dry_wanted=false;
 // by COM:LT and by the pose stage (refused ones too), for COM:LIVE?.
 bool live_first=false;
 std::atomic<uint32_t> live_lt_puts{0},live_lt_refused{0},live_pose_puts{0},live_pose_refused{0};
+// Build 26: the cue stage of a LIVE COM:RAW run runs in the pose task (core 1), not in the poll
+// task on core 0. There, next to the stream service, it left the USB console's read task no CPU:
+// the driver's RX ring filled and whole frames were dropped (spare, build 25). The poll task still
+// checks and takes each frame (model.stream_feed), then queues it here. cue_live belongs to the
+// pose task (the poll task keeps cue for the cued runs outside LIVE). live_run numbers the LIVE run
+// in hand, new at its start and at its end: a job of another run is dropped, and the pose stage is
+// published to only under track_lock with pose_live set and the run still in hand. The values the
+// first frame starts the stages with are the poll task's: they go in live_setup under track_lock
+// before that frame's job is queued. An invalid cue output on the first frame comes back to the
+// poll task by live_bad_first, which ends the run (CUE_OUTPUT_INVALID) as before.
+struct CueJob { uint32_t run=0; bool first=false; uint32_t n=0,interval=0; int64_t rx=0; float pct[6]={}; };
+struct LiveSetup { uint32_t run=0; r14::CueTune ct; float scale[6]={}; int32_t gap_ms=0; r14::PoseTune tune; uint8_t mask=0; int32_t base[6]={}; } live_setup;
+r14::CueStage cue_live;
+QueueHandle_t cue_q=nullptr;
+std::atomic<uint32_t> live_run{0},live_bad_first{0};
+// Build 26: COM:RAW of the LIVE run taken in one poll pass at most (one request per pass could not
+// keep up with 100 frames a second once the read task does).
+constexpr int kLiveDrain=4;
+void live_cue(const CueJob& j);
 
 void inhibit() {
     portENTER_CRITICAL(&permission_lock);
@@ -301,8 +320,10 @@ void pose_tick(const R14CommissionOps* p) {
     prev=now;
 }
 void pose_task(void*) {
+    static CueJob j;
     for(;;) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        while(cue_q && uxQueueMessagesWaiting(cue_q) && xQueueReceive(cue_q,&j,0)==pdTRUE)live_cue(j);   // build 26
         auto p=ops.load();
         if(p && pose_live_a.load())pose_tick(p);
     }
@@ -626,13 +647,50 @@ int64_t publish_pose(bool first,const float next[6],const Request& r) {
     portEXIT_CRITICAL(&track_lock);
     return t0;
 }
-void cue_publish(int32_t cost) {
+void cue_publish(const r14::CueStage& c,bool run,int32_t cost) {
     portENTER_CRITICAL(&track_lock);
-    cue_pub.run=stream==11;cue_pub.n=cue.last_n;cue_pub.frames=cue.frames;cue_pub.primes=cue.primes;cue_pub.skips=cue.skips;
-    cue_pub.soft=cue.soft;cue_pub.bound=cue.bound;cue_pub.bad=cue.bad;cue_pub.dups=cue.dups;cue_pub.held=cue.held;
-    for(int i=0;i<6;++i)cue_pub.peak[i]=cue.peak_pct[i];
+    cue_pub.run=run;cue_pub.n=c.last_n;cue_pub.frames=c.frames;cue_pub.primes=c.primes;cue_pub.skips=c.skips;
+    cue_pub.soft=c.soft;cue_pub.bound=c.bound;cue_pub.bad=c.bad;cue_pub.dups=c.dups;cue_pub.held=c.held;
+    for(int i=0;i<6;++i)cue_pub.peak[i]=c.peak_pct[i];
     if(cost>cue_pub.cue_us)cue_pub.cue_us=cost;
     portEXIT_CRITICAL(&track_lock);
+}
+// Build 26, pose task: the cue stage of one COM:RAW of the LIVE run in hand, then (FORWARD) its pose
+// to the stage as publish_pose does for a cued run. Jobs of a run that is no longer in hand, of a run
+// whose first frame was not started here, or of a run whose first output was invalid are dropped.
+void live_cue(const CueJob& j) {
+    static uint32_t started=0,bad=0;
+    if(j.run!=live_run.load())return;
+    if(j.first) {
+        portENTER_CRITICAL(&track_lock);const LiveSetup s=live_setup;portEXIT_CRITICAL(&track_lock);
+        if(s.run!=j.run)return;
+        started=j.run;
+        cue_live.start(s.ct,s.scale,s.gap_ms);
+        portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);
+    } else if(j.run!=started)return;
+    if(j.run==bad)return;
+    float next[6];
+    const int64_t t0=esp_timer_get_time();
+    const bool ok=cue_live.feed(j.n,j.pct,t0,next);
+    cue_publish(cue_live,true,int32_t(esp_timer_get_time()-t0));
+    if(!ok){if(j.first){bad=j.run;live_bad_first.store(j.run);}return;}
+    if(cue_live.got!=r14::CueStage::FORWARD)return;
+    portENTER_CRITICAL(&track_lock);
+    if(!pose_live || j.run!=live_run.load() || live_setup.run!=j.run){portEXIT_CRITICAL(&track_lock);return;}
+    if(j.first) {
+        pose_tune=live_setup.tune;pose_mask=live_setup.mask;pose_reset=true;pose_pub=PosePub{};
+        std::memcpy(pose_base,live_setup.base,sizeof(pose_base));
+    }
+    for(int i=0;i<6;++i){pose_in.from[i]=pose_pub.u[i];pose_in.in[i]=next[i];}
+    // The interval runs from arrival: the waits in the request queue and the job queue do not stretch it.
+    pose_in.t0=esp_timer_get_time();pose_in.dur=int64_t(j.interval)*1000-(pose_in.t0-j.rx);
+    if(pose_in.dur<int64_t(kTrackTickUs))pose_in.dur=int64_t(kTrackTickUs);
+    if(!++pose_seq)++pose_seq;
+    pose_in.seq=pose_seq;pose_in.park=false;
+    pose_on=true;
+    const int64_t t1=pose_in.t0;
+    portEXIT_CRITICAL(&track_lock);
+    cue_live.forwarded(t1);
 }
 const char* const kCuePresets[MCA_PRESET_COUNT]={"off","gentle","moderate","aggressive","race_pro"};
 bool unsigned_value(const char*& p,uint32_t& value) {
@@ -659,7 +717,8 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     booked_ops.position=booked_position;booked_ops.target=booked_target;booked_ops.set_axis0=booked_set_axis0;
     booked_ops.set_target=booked_set_target;booked_ops.reset_axis0=booked_reset_axis0;booked_ops.reset_axis=booked_reset_axis;
     requests=xQueueCreate(8,sizeof(Request));
-    if(!requests || !setup_counter())return;
+    cue_q=xQueueCreate(16,sizeof(CueJob));   // build 26: COM:RAW of a LIVE run to the cue stage in the pose task
+    if(!requests || !cue_q || !setup_counter())return;
     if(xTaskCreatePinnedToCore(pose_task,"r14pose",4096,nullptr,3,&pose_task_h,1)!=pdPASS)pose_task_h=nullptr;
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
@@ -678,6 +737,23 @@ void r14_commission_abort() {
     portEXIT_CRITICAL(&permission_lock);
     r14_stream_m0_permit(false);       // the stream of motor 0: its service makes the hard stop within 250 us
     track_off();
+}
+// Build 26: one COM:RAW into the LIVE run in hand (src 1), poll task. Checked and taken
+// (model.stream_feed) as in build 25, then queued for the cue stage in the pose task (live_cue).
+// The first frame of the run carries the values the cue and pose stages start with (live_setup);
+// it stays the first until its job is queued.
+static bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
+    if(!(cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now)))return false;
+    CueJob j;j.run=live_run.load();j.first=live_first;j.n=r.n;j.interval=r.interval;j.rx=r.rx;
+    for(int i=0;i<6;++i)j.pct[i]=float(r.pose[i])*1e-3f;
+    if(j.first) {
+        LiveSetup s;s.run=j.run;s.ct=cue_tune;p->axis_scales(s.scale);s.gap_ms=tune.gap_ms;s.tune=tune;s.mask=uint8_t(model.mask);
+        std::memcpy(s.base,now_pos,sizeof(s.base));
+        portENTER_CRITICAL(&track_lock);live_setup=s;portEXIT_CRITICAL(&track_lock);
+    }
+    if(xQueueSend(cue_q,&j,0)!=pdTRUE)return false;   // job queue full: the cue stage skips this index
+    if(j.first){stream=11;live_first=false;}
+    return true;
 }
 void r14_commission_tick() {
     if(!ready.load())return;
@@ -706,7 +782,7 @@ void r14_commission_tick() {
             // After a hard stop: the pin counter and the booked count disagree.
             model.fault("STREAM_COUNT_MISMATCH");stopped(true);
         } else if(opened && p) stop_pos[0]=p->position(0);      // the count the engine ended on
-        if(m0r.live){track_off();stream=0;live_first=false;}
+        if(m0r.live){track_off();stream=0;live_first=false;live_run.fetch_add(1);}   // build 26: its queued cue jobs are void
         M0Pub m=m0_pub;m.r=m0r;m.have=true;m.end=model.phase==Model::STREAM || model.phase==Model::HELD?model.stream_end:model.reason;
         m.pad_axes=in.pad_axes;for(int i=0;i<6;++i)m.pin_other[i]=pad_pin[i];
         portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
@@ -756,7 +832,15 @@ void r14_commission_tick() {
         portEXIT_CRITICAL(&track_lock);
         model.pose_goal(goal);
     }
+    // Build 26: the cue stage (pose task) found the first output of this LIVE run invalid: the run
+    // ends as it did when the cue stage ran here.
+    if(const uint32_t bad=live_bad_first.exchange(0)) {
+        if(bad==live_run.load() && model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN) {
+            bool taken=false;const Model::Action a=model.stream_stop(model.token,model.arm_id,now,taken,"CUE_OUTPUT_INVALID");if(taken)apply(a);
+        }
+    }
     Request r;
+    bool took_live=false;   // build 26: this pass took a COM:RAW of the LIVE run
     if(xQueueReceive(requests,&r,0)==pdTRUE) {
         bool accepted=false;
         if(r.kind==14) {
@@ -815,6 +899,7 @@ void r14_commission_tick() {
                 if(up && live) {
                     live_lt_puts.store(0);live_lt_refused.store(0);live_pose_puts.store(0);live_pose_refused.store(0);
                     live_first=r.lp.src==1;
+                    live_run.fetch_add(1);xQueueReset(cue_q);   // build 26: a new run, before pose_live is set
                     portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;portEXIT_CRITICAL(&track_lock);
                     pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);
                 }
@@ -834,29 +919,10 @@ void r14_commission_tick() {
             accepted=model.stream_feed(r.token,r.id,0,now) && r14_stream_m0_live_put(int32_t(r.count));
             if(accepted)live_lt_puts.fetch_add(1); else live_lt_refused.fetch_add(1);
         } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live) {
-            // COM:RAW into the LIVE run in hand (src 1): the cue stage and the pose stage as for
-            // a cued run (kind 11 below); the stage's axis-0 count goes to the stream (pose_tick).
-            // The first frame of the run starts the cue filters and the stage at the start (0).
-            accepted=cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now);
-            if(accepted) {
-                const bool first=live_first;
-                if(first) {
-                    float scale[6];p->axis_scales(scale);
-                    cue.start(cue_tune,scale,tune.gap_ms);stream=11;live_first=false;
-                    portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);
-                }
-                float pct[6],next[6];
-                for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
-                const int64_t t0=esp_timer_get_time();
-                const bool ok=cue.feed(r.n,pct,t0,next);
-                cue_publish(int32_t(esp_timer_get_time()-t0));
-                if(ok) {
-                    if(cue.got==r14::CueStage::FORWARD)cue.forwarded(publish_pose(first,next,r));
-                } else {
-                    accepted=false;
-                    if(first){bool taken=false;const Model::Action a=model.stream_stop(r.token,r.id,now,taken,"CUE_OUTPUT_INVALID");if(taken)apply(a);}
-                }
-            }
+            // COM:RAW into the LIVE run in hand (src 1): the cue stage (pose task, build 26) and the
+            // pose stage as for a cued run; the stage's axis-0 count goes to the stream (pose_tick).
+            accepted=live_raw(r,now,p);
+            took_live=accepted;
         } else if(r.kind==1) {
             in=inputs(board,now,r.mask);
             // A counted axis outside the mask is not declared home by this reference: its pin
@@ -944,7 +1010,7 @@ void r14_commission_tick() {
                 for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
                 const int64_t t0=esp_timer_get_time();
                 const bool ok=cue.feed(r.n,pct,t0,next);
-                cue_publish(int32_t(esp_timer_get_time()-t0));
+                cue_publish(cue,stream==11,int32_t(esp_timer_get_time()-t0));
                 if(ok) {
                     // The first frame of an arm is always FORWARD (start() precedes it).
                     if(cue.got==r14::CueStage::FORWARD)cue.forwarded(publish_pose(first,next,r));
@@ -1035,6 +1101,15 @@ void r14_commission_tick() {
         if((r.kind!=5 && r.kind!=8 && r.kind!=11 && r.kind!=25) || !accepted)
         serial_printf("COM:%s kind=%d token=%lu arm_id=%lu\r\n",accepted?"ACCEPT":"REJECT",r.kind,
                       (unsigned long)r.token,(unsigned long)model.arm_id);
+    }
+    // Build 26: after a COM:RAW of the LIVE run, up to kLiveDrain-1 more of them in this pass, each
+    // judged on this pass's board sample; any other request waits for the next pass.
+    for(int k=1;took_live && k<kLiveDrain;++k) {
+        if(probe_hold.load() || abort_requested.load() || r14_stream_m0_state()==0 ||
+           !(model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN))break;
+        if(xQueuePeek(requests,&r,0)!=pdTRUE || r.kind!=11 || xQueueReceive(requests,&r,0)!=pdTRUE)break;
+        if(!live_raw(r,now,p))
+            serial_printf("COM:REJECT kind=%d token=%lu arm_id=%lu\r\n",r.kind,(unsigned long)r.token,(unsigned long)model.arm_id);
     }
     // A stop the firmware decides with the hardware sound and the gate open is taken engine
     // first. Not a fault: whatever went wrong there, the gate closes before anything else.
@@ -1133,9 +1208,9 @@ bool r14_commission_command(const char* command,int source) {
             cobs_link_set_rule(rule);
         }
         cobs_link_stats_t l;cobs_link_stats(&l);
-        serial_printf("LINK:rule=%d rx=%lu rxbad=%lu rxovf=%lu tx=%lu skip=%lu flap=%lu short=%lu down=%lu\r\n",l.rule,
+        serial_printf("LINK:rule=%d rx=%lu rxbad=%lu rxovf=%lu tx=%lu skip=%lu flap=%lu short=%lu down=%lu rxdrop=%lu\r\n",l.rule,
             (unsigned long)l.rx,(unsigned long)l.rxbad,(unsigned long)l.rxovf,(unsigned long)l.tx,(unsigned long)l.skip,
-            (unsigned long)l.flap,(unsigned long)l.short_,(unsigned long)l.down);
+            (unsigned long)l.flap,(unsigned long)l.short_,(unsigned long)l.down,(unsigned long)l.rxdrop);
         return true;
     }
     if(!std::strcmp(command,"COM:PERR?")) {

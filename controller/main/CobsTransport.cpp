@@ -285,6 +285,11 @@ void cobs_link_stats(cobs_link_stats_t *out) {
     out->flap = s_ln_flap;
     out->short_ = s_ln_short;
     out->down = s_ln_down;
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    out->rxdrop = usb_serial_jtag_rx_drops();   // build 26 (vendored driver, components/)
+#else
+    out->rxdrop = 0;
+#endif
 }
 
 void cobs_link_set_rule(int rule) { s_link_rule = rule ? 1 : 0; }

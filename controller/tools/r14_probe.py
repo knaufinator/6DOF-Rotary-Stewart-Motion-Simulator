@@ -101,7 +101,9 @@ reference) and are never mixed with the sequences above in one run:
 Exit status: 0 every test ok, 1 a test not ok, 2 the run could not be made.
 """
 
-import r14_gear   # build 31: pulses per degree of the board
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))   # r14_gear next to this tool
+import r14_gear   # build 31: pulses per degree of the board  # noqa: E402
 import argparse
 import os
 import json

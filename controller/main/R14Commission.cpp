@@ -1300,11 +1300,11 @@ bool r14_commission_command(const char* command,int source) {
         }
         if(!std::strncmp(q," KNOB ",6)) {
             // COM:USBDIAG KNOB rd cue1 drain (diag 3): only with no stream of motor 0 in hand.
-            const char* v=q+6;int32_t rd=0,c1=0,dr=1;
-            if(!signed_value(v,rd,0,1) || !signed_value(v,c1,0,1) || !signed_value(v,dr,1,8) || !ending(v) || r14_stream_m0_state()!=0)
+            const char* v=q+6;int32_t rd=0,c1=0,dr=1,rcore=0;
+            if(!signed_value(v,rd,0,1) || !signed_value(v,c1,0,1) || !signed_value(v,dr,1,8) || (!ending(v) && !signed_value(v,rcore,0,1)) || !ending(v) || r14_stream_m0_state()!=0)
                 {serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
-            cobs_reader_set_bulk(rd);k_cue1.store(c1);k_drain.store(dr);
-            serial_printf("USBDIAG:knob rd=%d cue1=%d drain=%d\r\n",cobs_reader_bulk(),k_cue1.load(),k_drain.load());
+            cobs_reader_set_bulk(rd);k_cue1.store(c1);k_drain.store(dr);cobs_reader_set_core(rcore);
+            serial_printf("USBDIAG:knob rd=%d cue1=%d drain=%d rcore=%d\r\n",cobs_reader_bulk(),k_cue1.load(),k_drain.load(),int(rcore));
             return true;
         }
         if(std::strcmp(q,"?")){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
@@ -1332,8 +1332,8 @@ bool r14_commission_command(const char* command,int source) {
             (unsigned long)r14io_diag_passes.load(),(unsigned long)r14io_diag_busy_us.load(),(unsigned long)r14io_diag_max_us.load(),
             (unsigned long)r14io_diag_tick_us.load(),(unsigned long)r14io_diag_tick_max_us.load(),
             (unsigned long)d_idle_us[0],(unsigned long)d_idle_us[1],(unsigned long)d_tick_burst,(unsigned long)d_tick_max_us);
-        wide_printf("USBDIAG3:rd=%d cue1=%d drain=%d drained=%lu cueq_full=%lu cue1_runs=%lu cue1_drop=%lu disp_sum_us=%lu disp_max_us=%lu\r\n",
-            cobs_reader_bulk(),k_cue1.load(),k_drain.load(),(unsigned long)d_drained.load(),(unsigned long)d_cueq_full.load(),
+        wide_printf("USBDIAG3:rcore=%d rd=%d cue1=%d drain=%d drained=%lu cueq_full=%lu cue1_runs=%lu cue1_drop=%lu disp_sum_us=%lu disp_max_us=%lu\r\n",
+            cobs_reader_core(),cobs_reader_bulk(),k_cue1.load(),k_drain.load(),(unsigned long)d_drained.load(),(unsigned long)d_cueq_full.load(),
             (unsigned long)d_cue1_runs.load(),(unsigned long)d_cue1_drop.load(),(unsigned long)d.disp_sum_us,(unsigned long)d.disp_max_us);
         return true;
     }

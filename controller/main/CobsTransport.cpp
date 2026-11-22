@@ -298,6 +298,17 @@ static std::atomic<bool> s_rd_reset{false};
 static void *s_rd_task = NULL;
 static std::atomic<int> s_rd_bulk{0};
 void cobs_reader_set_bulk(int on) { s_rd_bulk.store(on ? 1 : 0); }
+// Diag 4: two read tasks (core 0 and core 1); the one that owns the console hands it over at its own
+// loop top only, so the decoder state is never touched by both.
+static std::atomic<int> s_rd_want{0}, s_rd_owner{0};
+void cobs_reader_set_core(int core) { s_rd_want.store(core ? 1 : 0); }
+int cobs_reader_core(void) { return s_rd_owner.load(); }
+int cobs_reader_mine(int me) {
+    if (s_rd_owner.load() != me) return 0;
+    const int w = s_rd_want.load();
+    if (w != me) { s_rd_owner.store(w); return 0; }
+    return 1;
+}
 int cobs_reader_bulk(void) { return s_rd_bulk.load(); }
 uint32_t cobs_reader_backlog(void) {
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
@@ -317,7 +328,7 @@ void *cobs_reader_task(void) { return s_rd_task; }
 int cobs_read_process(int timeout_ms) {
     (void)timeout_ms;
     const int64_t t_in = esp_timer_get_time();
-    if (!s_rd_task) s_rd_task = (void *)xTaskGetCurrentTaskHandle();
+    s_rd_task = (void *)xTaskGetCurrentTaskHandle();
     if (s_rd_reset.exchange(false)) { s_rd = cobs_reader_diag_t{}; s_rd_since_us = t_in; s_rd_last_us = 0; }
     if (s_rd_last_us) {
         const uint32_t gap = (uint32_t)(t_in - s_rd_last_us);

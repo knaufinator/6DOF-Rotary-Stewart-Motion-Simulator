@@ -105,6 +105,9 @@ void cobs_reader_diag_reset(void);
 uint32_t cobs_reader_backlog(void);        // bytes waiting in the RX ring now
 void cobs_reader_set_bulk(int on);        // diag 3: 1 = read the driver's ring in one call, 0 = VFS read()
 int  cobs_reader_bulk(void);
+void cobs_reader_set_core(int core);      // diag 4: which read task reads the console (0: InterfaceMonitor, 1: the core-1 one)
+int  cobs_reader_core(void);
+int  cobs_reader_mine(int me);            // called at the loop top of each read task: 1 = this task reads now
 void *cobs_reader_task(void);              // the read task (TaskHandle_t), NULL before its first call
 
 #ifdef __cplusplus

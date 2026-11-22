@@ -381,6 +381,9 @@ void canary_try(const Ticket& t);
 // task's IK and cue code evict the flash cache between two blocks. From flash it held the lock
 // up to 211 us on the spare (smoke s0, MEASURED), and the service of core 0, spinning for the
 // lock with its interrupts masked, left the USB console ring to overflow (rxdrop 413 in one lap).
+// The same for the stream of motor 0 (a LIVE run of axis 0 and the pattern): spare session a, build 28 d4041ce
+// against 26c in one session (MEASURED): with next() from flash the axis-0 LIVE replays lost 50, 256 and 279
+// COM:RAW (rxdrop) where 26c lost 0, and a COM:STOP took 871 ms to answer. The arithmetic is the same code.
 IRAM_ATTR __attribute__((noinline,flatten)) bool next6_ram(int64_t now,Ticket& t){return core.next(now,m0_stage,t);}
 bool render_one(bool task,bool& any) {
     Ticket t;
@@ -391,7 +394,7 @@ bool render_one(bool task,bool& any) {
         const int32_t lead=int32_t(core.chain.ahead(now_us()));
         if(lead<e.lead_min)e.lead_min=lead;
     }
-    bool on=e.open && !e.dead && (m0.on?(m0.six?next6_ram(now_us(),t):core.next(now_us(),m0_stage,t)):core.next(now_us(),e.pat,t));
+    bool on=e.open && !e.dead && (m0.on?next6_ram(now_us(),t):core.next(now_us(),e.pat,t));
     if(on && m0.on && !(m0.six?(r14m0::m6_ticket_ok(t.n,m0.axes) && r14m0::m6_target_ok(core.target,m0.axes,m0.limit)):
                               (r14m0::m0_ticket_ok(t.n) && r14m0::m0_target_ok(core.target,m0.limit)))) {
         // Refused before a word of it is rendered: a pulse of an axis that is not axis 0 (build 28:

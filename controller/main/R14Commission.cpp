@@ -393,7 +393,7 @@ void stopped(bool hard) {
         int32_t linked=0;
         if(r14_stream_m0_stop(linked))book0.store(linked);
         int32_t v6[6]={};
-        if(r14_stream_live6_linked(v6))for(int i=1;i<6;++i)bookn[i].store(v6[i]);
+        if(m0_pub.live && m0_pub.lp.axes!=1 && r14_stream_live6_linked(v6))for(int i=1;i<6;++i)bookn[i].store(v6[i]);
         // Build 22: the gate closed before the revoke, so booked and counted pulses may not have
         // reached the drive, by a number nothing here can bound. The model has dropped the
         // reference on every way that leads here; should one have kept it, it goes now.
@@ -832,7 +832,9 @@ void r14_commission_tick() {
         }
         else if(st) {
             int32_t l=0;if(r14_stream_m0_linked(l))book0.store(l);
-            int32_t v6[6]={};if(r14_stream_live6_linked(v6))for(int i=1;i<6;++i)bookn[i].store(v6[i]);
+            // Build 28: only in a LIVE6 run. The axis-0 run takes the engine lock once a tick, as in 26c (a second
+            // take on core 0 waits for the renderer's hold of core 1 with interrupts masked: spare session a).
+            int32_t v6[6]={};if(m0_pub.live && m0_pub.lp.axes!=1 && r14_stream_live6_linked(v6))for(int i=1;i<6;++i)bookn[i].store(v6[i]);
         }
     }
     m0_dry_wanted=model.phase==Model::STREAM && model.stream_dry;

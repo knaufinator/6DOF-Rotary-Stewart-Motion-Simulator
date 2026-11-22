@@ -369,8 +369,20 @@ class AppWorld(World):
     def __init__(self):
         super().__init__()
         self.build = 25; self.padsel = 0; self.pin_other = "0,0,0,0,0"; self.app = {}; self.app_calls = []
+        self.rx = 100; self.rxdrop = 0; self.app_tx = 1070; self.app_tx_reported = None; self.stop_changes = {}; self.feeds = 1070
 
     def command(self, cmd):
+        self.rx += 1                       # the board counts every frame it receives (COM:LINK? rx, CobsTransport)
+        if cmd == "COM:LINK?":
+            self.events.append(cmd)
+            return "LINK:rule=0 rx=%d rxbad=0 rxovf=0 tx=5 skip=0 flap=0 short=0 down=0 rxdrop=%d" % (self.rx, self.rxdrop)
+        if cmd == "COM:LIVE?":
+            self.events.append(cmd)
+            return "LIVE:state=0 live=1 running=0 feeds=%d pose=0,0 booked=0 pad=0 n500=0" % self.feeds
+        if cmd == "COM:STOP" and self.state == 0 and self.stop_changes is not None:
+            self.events.append(cmd)
+            for k, v in self.stop_changes.items(): setattr(self, k, v)
+            return "COM:STOP requested; pulse inhibit asserted"
         if cmd.startswith("COM:PADSEL "):
             self.events.append(cmd)
             k = int(cmd.split()[1])
@@ -389,8 +401,9 @@ class AppWorld(World):
         fn = self.app.get(label)
         if fn: return fn(self)
         if not (self.field and self.ref and self.state == 0 and token == self.token): return 2, {"ok": False, "why": "no reference"}, "FAIL " + label
-        self.torque = 1; self.reason = "STREAM_DONE_DISARMED_REFERENCE_KEPT"
-        return 0, {"ok": True, "why": None, "summary": {"state": "ENDED", "booked": 12, "pin": 12, "diff": 0}}, "RESULT OK " + label
+        self.torque = 1; self.reason = "STREAM_DONE_DISARMED_REFERENCE_KEPT"; self.rx += self.app_tx
+        tx = self.app_tx if self.app_tx_reported is None else self.app_tx_reported
+        return 0, {"ok": True, "why": None, "summary": {"state": "ENDED", "booked": 12, "pin": 12, "diff": 0}, "app_tx": tx}, "RESULT OK " + label
 
 
 class AppDeps(Deps):
@@ -425,7 +438,8 @@ class AppSession(unittest.TestCase):
     def go(self, deps=None, **k):
         a = SimpleNamespace(out=str(self.dir / "out"), port="COM10", steps=str(self.dir / "steps.txt"), engine0_result=str(self.dir / "e0.json"),
                             settle=2.0, quiet_wait=10.0, band=0.15, owner_accepts_six_torque_latch=True, view="v", camera_index=1,
-                            quiet_python=True, allow_python=[r"C:\6dof-soak\full-swing\stream\camhub.py"])
+                            quiet_python=True, allow_python=[r"C:\6dof-soak\full-swing\stream\camhub.py"],
+                            fw_build=self.w.build, fw_commit=self.w.commit, stop_check_after=None)
         for key, v in k.items(): setattr(a, key, v)
         code = bench.session(a, (deps or AppDeps)(self.w))
         self.rec = json.loads((self.dir / "out" / "session.json").read_text(encoding="utf-8"))
@@ -536,6 +550,132 @@ class AppSession(unittest.TestCase):
         self.assertIsNone(bench.swing_build_fault({"L1": bench.step_needs(["app", "--live"])}, {"rev": "11", "build": "25"}))
 
 
+class AppSession26(AppSession):
+    """pps-game-live26: build 26b (c3a2a98) named on the command line, COM:LINK? around every step, the final COM:LIVE?,
+    and the one COM:STOP at rest after L0 (--stop-check-after L0)."""
+    def setUp(self):
+        super().setUp()
+        self.w.build = 26; self.w.commit = "c3a2a98"
+        self.e0(engine0(self.w, pads={"pin": [0, 0, 0, 0, None, None], "diff": [0, 0, 0, 0, None, None], "build": [11, 26],
+                                      "record": None, "mismatch_axes": [], "unread": []}))
+
+    def go(self, deps=None, **k):
+        k.setdefault("stop_check_after", "L0"); k.setdefault("fw_build", 26); k.setdefault("fw_commit", "c3a2a98")
+        return super().go(deps, **k)
+
+    def test_the_live_steps_run_through_the_session_loop(self):
+        # the build-25 test without the idle STOP (it counts COM:STOP 0)
+        self.assertEqual(self.go(stop_check_after=None), 0, self.rec.get("stopped"))
+        self.assertEqual(self.count("COM:STOP"), 0); self.assertEqual(self.count("COM:LINK?"), 6)
+
+    def test_build_26b_session_with_link_live_and_the_stop_check(self):
+        self.assertEqual(self.go(), 0, self.rec.get("stopped"))
+        ev = self.w.events
+        self.assertEqual(self.count("COM:REF"), 1); self.assertEqual(self.count("COM:STOP"), 1); self.assertEqual(self.count("COM:LIVE?"), 3)
+        for label, argv, token in self.w.app_calls:
+            self.assertEqual(argv[argv.index("--expect-build") + 1], "26"); self.assertEqual(argv[argv.index("--expect-commit") + 1], "c3a2a98")
+        for i, label in enumerate(("L0", "L1", "L2")):
+            app = self.at("APP " + label); close = max(j for j, e in enumerate(ev[:app]) if e == "CLOSE")
+            self.assertEqual(ev[close - 1], "COM:LINK?", "COM:LINK? is not the last line before the hand-over of " + label)
+            reopen = app + ev[app:].index("OPEN")
+            self.assertEqual(ev[reopen + 1], "COM:LINK?", "COM:LINK? is not the first line after the reopen of " + label)
+            s = self.rec["steps"][i]
+            self.assertEqual(int(s["link"]["after"]["rx"]) - int(s["link"]["before"]["rx"]), self.w.app_tx + 1)
+            self.assertEqual(s["live_final"]["feeds"], "1070")
+        # the STOP at rest: after L0's camera check, before L1's PADSEL; nothing moves between
+        stop = self.at("COM:STOP"); cam0 = self.at("CAMERA", 1); ps1 = self.at("COM:PADSEL", 1)
+        self.assertTrue(cam0 < stop < ps1, ev)
+        self.assertLess(self.rec["steps"][0]["stop_check"]["reply_ms"], 20.0)
+        self.assertEqual(self.rec["steps"][0]["stop_check"]["status"]["ref"], "1")
+        self.assertEqual(self.rec["fw"], {"build": 26, "commit": "c3a2a98"})
+        self.assert_field_off_last_after_rest_and_read()
+
+    def test_another_image_or_no_named_firmware_is_refused(self):
+        for change, kw in (({"commit": "f5377b8"}, {}),            # build 26 without the stacks
+                           ({"build": 25, "commit": "366efb8"}, {}),
+                           ({"build": 27, "commit": "e22e398"}, {}),
+                           ({}, {"fw_build": None, "fw_commit": None}),
+                           ({}, {"fw_commit": None}),
+                           ({}, {"fw_commit": "c3a2a98-dirty"}),
+                           ({"commit": "c3a2a98-dirty"}, {"fw_commit": "c3a2a98"}),
+                           ({}, {"fw_build": 25})):
+            with self.subTest(change=change, kw=kw):
+                self.tearDown(); self.setUp()
+                for key, v in change.items(): setattr(self.w, key, v)
+                self.assertEqual(self.go(**kw), 2); self.sent_nothing_that_moves()
+                self.assertEqual(self.w.app_calls, [])
+
+    def test_a_full_commit_hash_is_accepted(self):
+        self.assertEqual(self.go(fw_commit="c3a2a98" + "0" * 33), 0, self.rec.get("stopped"))
+
+    def test_rxdrop_after_a_step_stops(self):
+        orig = self.w.app_step
+        def dropping(out, label, argv, token):
+            r = orig(out, label, argv, token); self.w.rxdrop = 3; return r
+        self.w.app_step = dropping
+        self.stopped(self.go()); self.assertEqual([c[0] for c in self.w.app_calls], ["L0"]); self.assertIn("rxdrop", self.rec["stopped"])
+
+    def test_rx_growth_other_than_the_frames_the_app_wrote_stops(self):
+        for told in (1069, 1071):
+            with self.subTest(told=told):
+                self.tearDown(); self.setUp()
+                self.w.app_tx_reported = told
+                self.stopped(self.go()); self.assertIn("rx grew by 1071", self.rec["stopped"])
+
+    def test_no_app_tx_count_stops(self):
+        self.w.app["L0"] = lambda w: (setattr(w, "torque", 1), (0, {"ok": True, "summary": {}}, "RESULT OK"))[1]
+        self.stopped(self.go()); self.assertIn("app_tx", self.rec["stopped"])
+
+    def test_the_stop_check_stops_when_the_board_changes_or_answers_late(self):
+        for changes in ({"ref": 0}, {"state": 6}, {"token": 5}):
+            with self.subTest(changes=changes):
+                self.tearDown(); self.setUp()
+                self.w.stop_changes = changes
+                self.stopped(self.go()); self.assertEqual([c[0] for c in self.w.app_calls], ["L0"])
+                self.assertIn("idle COM:STOP check", self.rec["stopped"])
+        from unittest import mock
+        self.tearDown(); self.setUp()
+        with mock.patch.object(bench, "STOP_REPLY_MAX_MS", -1.0):
+            self.stopped(self.go())
+        self.assertIn("over", self.rec["stopped"]); self.assertEqual([c[0] for c in self.w.app_calls], ["L0"])
+
+    def test_no_reply_to_the_stop_check_stops(self):
+        self.w.stop_changes = None              # World's COM:STOP: no answer
+        self.stopped(self.go()); self.assertEqual([c[0] for c in self.w.app_calls], ["L0"])
+
+    def test_stop_check_of_an_unknown_step_is_refused(self):
+        self.assertEqual(self.go(stop_check_after="L9"), 2); self.sent_nothing_that_moves()
+
+    def test_a_steps_file_may_not_name_the_firmware(self):
+        with self.assertRaises(bench.Refused):
+            bench.parse_steps("L0 app --relay x.bin --secs 12 --gain 45 --limit 3000 --expect-build 26")
+        with self.assertRaises(bench.Refused):
+            bench.parse_steps("L0 app --relay x.bin --secs 12 --gain 45 --limit 3000 --expect-commit c3a2a98")
+
+    def test_the_real_run_app_step_against_a_runner_at_bench_app(self):
+        # build 26: run_app_step hands the runner's app_tx (frames written, from its r14.log) to the session
+        from unittest import mock
+        runner = self.dir / "fake_runner.py"
+        runner.write_text(FAKE_RUNNER.replace("'rc': rc}", "'rc': rc, 'app_tx': {'frames': 1234, 'raw': 1100}}"), encoding="utf-8")
+        with mock.patch.object(bench, "BENCH_APP", runner):
+            rc, srec, text = bench.run_app_step(str(self.dir / "o"), "L0", ["app", "--relay", "x.bin", "--secs", "12", "--gain", "45", "--limit", "3000",
+                                                                           "--padsel", "1", "--expect-build", "26", "--expect-commit", "c3a2a98"], 77)
+        self.assertEqual((rc, srec["app_tx"]), (0, 1234))
+        got = json.loads((self.dir / "o" / "app" / "L0" / "run.json").read_text(encoding="utf-8"))["argv"]
+        self.assertEqual(got[got.index("--expect-build") + 1:got.index("--expect-build") + 4], ["26", "--expect-commit", "c3a2a98"])
+        self.assertNotIn("--padsel", got)
+
+    def test_link_fault_rules(self):
+        b26, b25 = {"rev": "11", "build": "26"}, {"rev": "11", "build": "25"}
+        good = lambda rx: {"rx": str(rx), "rxdrop": "0"}
+        self.assertIsNone(bench.link_fault(good(10), good(21), b26, 10))
+        self.assertIsNone(bench.link_fault(None, None, b25, None))             # build 25: no rxdrop, not judged
+        self.assertIsNotNone(bench.link_fault(good(10), {"rx": "21"}, b26, 10))
+        self.assertIsNotNone(bench.link_fault(good(10), good(20), b26, 10))
+        self.assertIsNone(bench.link_fault(good(10), good(99), b26, None, check_rx=False))
+        self.assertIsNotNone(bench.link_fault(good(10), {"rx": "99", "rxdrop": "1"}, b26, None, check_rx=False))
+
+
 class Steps(unittest.TestCase):
     def ok(self, line): return bench.parse_steps("a " + line)
 
@@ -588,7 +728,7 @@ class Steps(unittest.TestCase):
 
     def test_live_app_steps_of_pps_game_live(self):
         import os
-        self.assertTrue(str(bench.BENCH_APP).endswith("live\\bench_app_live.py"))
+        self.assertTrue(str(bench.BENCH_APP).endswith("live26\\bench_app_live.py"))   # pps-game-live26: the build-26b runner
         old = os.environ.pop("R14_CAMHUB", None)
         try:
             with self.assertRaises(bench.Refused): bench.parse_steps("L1 app --live --secs 120 --rec --max-s 200")

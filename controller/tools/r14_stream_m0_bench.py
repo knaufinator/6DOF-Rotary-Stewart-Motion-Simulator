@@ -106,8 +106,14 @@ SIX_LATCH = ("COM:ARM clocks the one torque latch of ALL SIX drives (R14Hardware
 # pps-game-live: the live runner (C:\6dof-soak\game-ai-500k\live\bench_app_live.py, BUILD-LIVE.md): the same app step plus
 # the LIVE arming gate (plugin LIVE and >= 50 samples/s reaching the app's R14 link for 3 s before r14_arm), LFS with
 # the in-car driver camera, the camhub camera watchdog (R14_CAMHUB) and --rec (raw camera + game recorder).
-BENCH_APP = Path(r"C:\6dof-soak\game-ai-500k\live\bench_app_live.py")
+# pps-game-live26 (build 26b, BUILD-LIVE26.md): the runner of live26\ (app build-app-26, expect_build exactly {26}).
+# The firmware an app step may meet is named on the command line (--fw-build N --fw-commit C): the session refuses a
+# board that answers anything else and hands the same pair to the runner, which checks the app's BUILD line again.
+# Around every step COM:LINK? (rx, rxdrop of build 26) is read before the hand-over and after the reopen.
+BENCH_APP = Path(r"C:\6dof-soak\game-ai-500k\live26\bench_app_live.py")
 APP_LIMIT_MAX = 13888                   # the first gate's window for a LIVE run (FW_PATH R3)
+LINK_BUILD = (11, 26)                   # COM:LINK? carries rxdrop from build 26 on
+STOP_REPLY_MAX_MS = 20.0                # the idle COM:STOP check (--stop-check-after): reply within 20 ms
 
 
 def app_parser():
@@ -118,7 +124,42 @@ def app_parser():
     p.add_argument("--limit", type=int, default=10500); p.add_argument("--w100", type=int, default=0)
     p.add_argument("--max-s", type=int, default=120); p.add_argument("--padsel", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--rec", action="store_true")       # pps-game-live: raw recorder during the step (needs R14_CAMHUB)
+    # pps-game-live26: set by the session from --fw-build / --fw-commit, never by a steps file
+    p.add_argument("--expect-build", type=int, default=None); p.add_argument("--expect-commit", default=None)
     return p
+
+
+def fw_identity_fault(build, fw_build, fw_commit, has_app):
+    """Why the board's COM:BUILD? row is not the firmware named for this session, None when it is.
+    App steps need the pair named; without app steps an unnamed pair checks nothing (as before)."""
+    if fw_build is None and fw_commit is None:
+        return "app steps need --fw-build and --fw-commit (the firmware the app is pinned to)" if has_app else None
+    if fw_build is None or not fw_commit: return "--fw-build and --fw-commit go together"
+    if not re.fullmatch(r"[0-9a-f]{7,40}", fw_commit): return "--fw-commit %s is not a commit" % fw_commit
+    got = (str(build.get("rev")), str(build.get("build")), build.get("commit", ""))
+    if got[0] != "11" or got[1] != str(fw_build) or len(got[2]) < 7 or "dirty" in got[2] or not fw_commit.startswith(got[2]):
+        return "the board answers rev %s build %s commit %s; this session is for rev 11 build %d commit %s" % (got + (fw_build, fw_commit))
+    return None
+
+
+def link_row(board):
+    """COM:LINK? -> its row (rx, rxbad, rxovf, tx, ..., rxdrop), read-only in any phase."""
+    return m0.row(board.ask("COM:LINK?", "LINK:", 1.0))
+
+
+def link_fault(before, after, build, app_tx, check_rx=True):
+    """Why the link counters around one step are not clean, None when they are. Build 26 on: rxdrop 0 before and
+    after, and rx grew by exactly the frames the app wrote (app_tx, from its r14.log) plus the COM:LINK? after."""
+    if (int(build.get("rev", 0)), int(build.get("build", 0))) < LINK_BUILD: return None
+    for k, r in (("before", before), ("after", after)):
+        if r is None or "rxdrop" not in r or "rx" not in r: return "COM:LINK? %s the step gave no rx/rxdrop: %s" % (k, r)
+    if after["rxdrop"] != before["rxdrop"] or after["rxdrop"] != "0":
+        return "rxdrop %s before, %s after: the board dropped received frames" % (before["rxdrop"], after["rxdrop"])
+    if not check_rx: return None
+    if app_tx is None: return "the app's count of written frames is missing (run.json app_tx)"
+    grew = int(after["rx"]) - int(before["rx"])
+    if grew != int(app_tx) + 1: return "rx grew by %d, the app wrote %d frames (+1 for COM:LINK?)" % (grew, int(app_tx))
+    return None
 
 
 def app_step_args(label, argv):
@@ -132,6 +173,13 @@ def app_step_args(label, argv):
     if a.w100 < 0 or a.w100 > 3800: raise Refused(label + ": --w100")
     if a.rec and not os.environ.get("R14_CAMHUB"): raise Refused(label + ": --rec reads the camera through camhub: set R14_CAMHUB")
     return a
+
+
+def app_step_file_args(label, argv):
+    """An app step as a steps file may write it: the firmware pair comes from the session, never from the file."""
+    if "--expect-build" in argv or "--expect-commit" in argv:
+        raise Refused(label + ": --expect-build / --expect-commit come from the session (--fw-build / --fw-commit)")
+    return app_step_args(label, argv)
 
 
 class Refused(Exception):
@@ -180,7 +228,7 @@ def parse_steps(text, swing=False):
         seen.add(label)
         if argv and argv[0] == "app":
             if swing: raise Refused("%s: a --swing session takes swing steps only, not app steps" % label)
-            app_step_args(label, argv[1:]); steps.append((label, argv)); continue
+            app_step_file_args(label, argv[1:]); steps.append((label, argv)); continue
         for w in argv:
             if w.startswith("--") and w not in (SWING_OPTIONS if swing else STEP_OPTIONS): raise Refused("%s: %s is not for an unattended session" % (label, w))
         try:
@@ -247,7 +295,7 @@ def run_app_step(out, label, argv, token):
     fin = rec.get("r14_final") or {}
     srec = {"ok": p.returncode == 0, "why": fin.get("why") or rec.get("error"), "summary": {k: fin.get(k) for k in (
         "state", "booked", "pin", "diff", "mismatch", "sent_raw", "decimated", "holds", "raw_rejected", "queue_full", "board_feeds",
-        "board_n500", "run_s")}}
+        "board_n500", "run_s")}, "app_tx": (rec.get("app_tx") or {}).get("frames"), "polls": rec.get("polls")}
     return p.returncode, srec, (p.stdout + p.stderr).strip()
 
 
@@ -488,6 +536,12 @@ def session(a, d):
             st, drv = ask_both(board, "before")
             why = board_rest_fault(st, drv, build)
             if why: raise Refused(why)
+            fw_build, fw_commit = getattr(a, "fw_build", None), getattr(a, "fw_commit", None)
+            why = fw_identity_fault(build, fw_build, fw_commit, any(n.app for n in needs.values()))
+            if why: raise Refused(why)
+            rec["fw"] = {"build": fw_build, "commit": fw_commit}
+            stop_check = getattr(a, "stop_check_after", None)
+            if stop_check is not None and stop_check not in needs: raise Refused("--stop-check-after %s is not a step of this session" % stop_check)
             late = [l for l, n in needs.items() if n.rate_back or n.hold_ms]
             if late and (int(build["rev"]), int(build["build"])) < m0.EXT_BUILD:
                 raise Refused("steps %s need build 24 (--rate-back, --hold-ms): the board is rev %s build %s" % (late, build["rev"], build["build"]))
@@ -550,6 +604,10 @@ def session(a, d):
             if need.app and need.padsel:
                 ps = board.ask("COM:PADSEL %d" % need.padsel, "PADSEL:", 1.0); note("  " + ps)
                 if "set=%d" % need.padsel not in ps: raise Stop("step %s: COM:PADSEL %d not taken: %s" % (label, need.padsel, ps))
+            if need.app and fw_build is not None: argv += ["--expect-build", str(fw_build), "--expect-commit", fw_commit]
+            linked = (int(build["rev"]), int(build["build"])) >= LINK_BUILD
+            link_before = link_row(board) if linked else None
+            if linked: note("  link before %s: rx=%s rxdrop=%s rxbad=%s rxovf=%s" % (label, link_before.get("rx"), link_before.get("rxdrop"), link_before.get("rxbad"), link_before.get("rxovf")))
             board.close(); board = None
             note("step %s: %s" % (label, " ".join(argv)))
             if need.app: rc, srec, text = d.app_step(out, label, argv, token)
@@ -564,8 +622,19 @@ def session(a, d):
             if need.drive_status: row["drive_stream"] = srec.get("drive_stream"); row["drive_armed"] = srec.get("drive_armed")
             rec["steps"].append(row); save()
             board = d.open(a.port, log); board.pump(0.2)
+            if linked:
+                # read-only, first thing after the reopen (also when the step failed: the record wants it)
+                try: link_after = link_row(board)
+                except Exception as e: link_after = None; note("  COM:LINK? after %s: %r" % (label, e))  # noqa: BLE001
+                row["link"] = {"before": link_before, "after": link_after, "app_tx": srec.get("app_tx")}
+                if link_after: note("  link after %s: rx=%s rxdrop=%s rxbad=%s rxovf=%s; app wrote %s frames" % (label, link_after.get("rx"), link_after.get("rxdrop"),
+                                    link_after.get("rxbad"), link_after.get("rxovf"), srec.get("app_tx")))
+                save()
             if rc == 3 and not need.app: raise Stop("FINDING in step %s: the counts are right and the camera disagrees: %s" % (label, srec.get("camera_finding")))
             if rc != 0: raise Stop("step %s ended with exit %d: %s" % (label, rc, srec.get("why")))
+            if linked:
+                why = link_fault(link_before, row["link"]["after"], build, srec.get("app_tx"), check_rx=bool(need.app))
+                if why: raise Stop("after step %s: %s" % (label, why))
             st, drv = ask_both(board, "after_" + label); row["status"] = st; row["drive"] = drv
             why = after_step_fault(st, drv)
             if why: raise Stop("after step %s: %s" % (label, why))
@@ -573,10 +642,29 @@ def session(a, d):
             if need.app:
                 tl = m0.row(board.ask("COM:STREAM?", "STREAM:TIMING", 1.0)); row["timing"] = tl
                 if tl.get("pin_other") != "0,0,0,0,0": raise Stop("after step %s: pin_other %s" % (label, tl.get("pin_other")))
+                if linked:
+                    # the final feeds of the step (the app's last COM:LIVE? may be up to 250 ms before its end): recorded
+                    lv = m0.row(board.ask("COM:LIVE?", "LIVE:", 1.0)); row["live_final"] = lv
+                    sm = srec.get("summary") or {}
+                    note("  final COM:LIVE? feeds=%s; app sent_raw=%s raw_rejected=%s board_feeds(last poll)=%s" % (lv.get("feeds"), sm.get("sent_raw"), sm.get("raw_rejected"), sm.get("board_feeds")))
             cam = d.camera(); row["camera"] = cam
             why = camera_fault(cam, a.band)
             if why: raise Stop("after step %s: %s" % (label, why))
             note("  home %+.3f deg, alarms %s, torque %s" % (cam["deg"], drv.get("alarms"), drv.get("torque_q_all")))
+            if label == stop_check:
+                # One COM:STOP with the board AT REST at home (state 0, referenced, disarmed): the model takes an idle
+                # abort as the pulse inhibit only (R14CommissionModel.h abort(): OFF -> NONE; R14Commission.cpp aborted() ->
+                # inhibit()), so the reference stands. A COM:STOP in a running stream would FAULT and drop the reference
+                # away from home (hold(): phase STREAM -> fault), which the standing limits forbid unattended.
+                t_s = time.perf_counter(); line = board.ask("COM:STOP", "COM:STOP requested", 1.0); ms = (time.perf_counter() - t_s) * 1000.0
+                board.pump(0.3)
+                st2, drv2 = ask_both(board, "after_stop_check_" + label)
+                row["stop_check"] = {"reply_ms": round(ms, 2), "line": line, "status": st2, "drive": drv2}; save()
+                note("  idle COM:STOP check: reply in %.1f ms (%s); after: state=%s ref=%s token=%s pos=%s pad=%s pulse_enable=%s" % (
+                    ms, line, st2.get("state"), st2.get("ref"), st2.get("token"), st2.get("pos"), st2.get("pad"), drv2.get("pulse_enable")))
+                if ms > STOP_REPLY_MAX_MS: raise Stop("idle COM:STOP check after %s: reply in %.1f ms, over %.0f ms" % (label, ms, STOP_REPLY_MAX_MS))
+                why = after_step_fault(st2, drv2)
+                if why or st2.get("token") != str(token): raise Stop("idle COM:STOP check after %s: the board is not as before: %s" % (label, why or "token changed"))
             m0.status_note({"step": label, "phase": "check", "target_pulses": tgt, "home_deg": round(cam["deg"], 3), "state": st.get("state"), "ref": st.get("ref"),
                             "booked": (srec.get("summary") or {}).get("booked"), "pin0": (srec.get("summary") or {}).get("pin"),
                             "pin_other": (srec.get("summary") or {}).get("pin_other") or (row.get("timing") or {}).get("pin_other"), "verdict": "PASS"})
@@ -683,6 +771,9 @@ def parser():
     r.add_argument("--settle", type=float, default=2.0, help="seconds of rest before R14:FIELD=0 (at least 1)")
     r.add_argument("--quiet-wait", type=float, default=300.0, help="seconds to wait for a busy PC before a step")
     r.add_argument("--swing", action="store_true", help="build 27 slow full swing: steps carry --limit = |n| (see the head)")
+    r.add_argument("--fw-build", type=int, default=None, help="pps-game-live26: the build the board must answer (app steps need it)")
+    r.add_argument("--fw-commit", default=None, help="pps-game-live26: the commit the board must answer, e.g. c3a2a98 (build 26b)")
+    r.add_argument("--stop-check-after", default=None, help="pps-game-live26: after this step's checks, one COM:STOP at rest (reply <= 20 ms, reference kept)")
     for q in (e, r):
         q.add_argument("--quiet-python", action="store_true",
                        help="a python process that is not this one, its children or its parents counts as a busy PC")

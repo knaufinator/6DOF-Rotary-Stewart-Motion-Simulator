@@ -243,7 +243,7 @@ QueueHandle_t cue_q=nullptr;
 std::atomic<uint32_t> live_run{0},live_bad_first{0};
 // Build 26: COM:RAW of the LIVE run taken in one poll pass at most (one request per pass could not
 // keep up with 100 frames a second once the read task does).
-constexpr int kLiveDrain=4;
+constexpr int kLiveDrain=4,kLiveBacklog=2;
 void live_cue(const CueJob& j);
 
 void inhibit() {
@@ -1103,8 +1103,12 @@ void r14_commission_tick() {
                       (unsigned long)r.token,(unsigned long)model.arm_id);
     }
     // Build 26: after a COM:RAW of the LIVE run, up to kLiveDrain-1 more of them in this pass, each
-    // judged on this pass's board sample; any other request waits for the next pass.
+    // judged on this pass's board sample; any other request waits for the next pass. Only on a backlog
+    // (kLiveBacklog or more requests waiting); otherwise one per pass with 1 ms passes as in build 25.
+    // Taking every waiting frame at once changed the motion on the spare: about 13 % more blocks at
+    // 500k on the full lap than build 25 and the simulation (peaks and pulses unchanged).
     for(int k=1;took_live && k<kLiveDrain;++k) {
+        if(uxQueueMessagesWaiting(requests)<unsigned(kLiveBacklog))break;
         if(probe_hold.load() || abort_requested.load() || r14_stream_m0_state()==0 ||
            !(model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN))break;
         if(xQueuePeek(requests,&r,0)!=pdTRUE || r.kind!=11 || xQueueReceive(requests,&r,0)!=pdTRUE)break;

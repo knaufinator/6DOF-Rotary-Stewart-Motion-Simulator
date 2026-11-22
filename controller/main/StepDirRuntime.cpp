@@ -907,9 +907,6 @@ static uint32_t binPktCount = 0;
 void InterfaceMonitorTask(void * pvParameters) {
     int64_t lastDbg = 0;
     for(;;) {
-#if defined(R14_AXIS0_COMMISSION)
-        if (!cobs_reader_mine(0)) { vTaskDelay(2); continue; }   // build 26 diag 4: the core-1 read task has the console
-#endif
         // COBS transport: read bytes, decode frames, dispatch to registered handlers
         // (data_handler → serial_packet_handler, cmd_handler → process_data)
         int got = cobs_read_process(5);
@@ -926,16 +923,6 @@ void InterfaceMonitorTask(void * pvParameters) {
             vTaskDelay(1);
     }
 }
-
-#if defined(R14_AXIS0_COMMISSION)
-// Build 26 diag 4: the console read task on core 1 (COM:USBDIAG KNOB ... rcore 1). No debug telemetry here.
-void InterfaceMon1Task(void * pvParameters) {
-    for(;;) {
-        if (!cobs_reader_mine(1)) { vTaskDelay(2); continue; }
-        if (cobs_read_process(5) == 0) vTaskDelay(1);
-    }
-}
-#endif
 
 void GPIOLoopTask(void * pvParameters) {
     esp_task_wdt_add(NULL);
@@ -2610,9 +2597,6 @@ void controller_profile_run()
         2,                       /* priority of the task */
         NULL,                    /* Task handle */
         0);                      /* pin task to core 0 */
-#if defined(R14_AXIS0_COMMISSION)
-    xTaskCreatePinnedToCore(InterfaceMon1Task, "InterfaceMon1", 8192, NULL, 2, NULL, 1);   // build 26 diag 4
-#endif
     
     xTaskCreatePinnedToCore(
         GPIOLoopTask,            /* Task function. */

@@ -1554,6 +1554,3 @@ extern "C" void r14_stream_engine_boot(void) {
         down.sel_after=after;down.released=1;
     }
 }
-// Build 26 diagnostic (COM:USBDIAG TASKS?): calls of the stream service and their summed time since the
-// engine last opened (cycles at 240 MHz -> us).
-void r14_stream_svc_diag(uint32_t* n,uint64_t* sum_us) {if(n)*n=e.svc_n;if(sum_us)*sum_us=e.svc_sum/240u;}

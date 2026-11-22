@@ -16,8 +16,6 @@
 
 extern "C" void r14_report_normalized_drive_alarm(int axis);
 extern "C" void r14_report_transport_reconnect(void);
-// Build 26 diagnostic (COM:USBDIAG?): passes of the poll task R14IO and the time they take (us).
-std::atomic<uint32_t> r14io_diag_passes{0},r14io_diag_busy_us{0},r14io_diag_max_us{0},r14io_diag_tick_us{0},r14io_diag_tick_max_us{0};
 
 namespace {
 const gpio_num_t kAlarmPins[] = {GPIO_NUM_1,GPIO_NUM_2,GPIO_NUM_15,GPIO_NUM_16,GPIO_NUM_18,GPIO_NUM_40};
@@ -75,7 +73,6 @@ void task(void*) {
     uint8_t reported = 0;
     bool io_fault_reported = false;
     for (;;) {
-        const int64_t pass_t0 = esp_timer_get_time();
         const uint8_t mask = alarms(); // independent of I2C transaction success
         for (int i = 0; i < 6; ++i) if ((mask & (1u << i)) && !(reported & (1u << i)))
             r14_report_normalized_drive_alarm(i);
@@ -95,15 +92,7 @@ void task(void*) {
             xSemaphoreGive(mutex);
         }
 #if defined(R14_AXIS0_COMMISSION)
-        const int64_t tick_t0 = esp_timer_get_time();
         r14_commission_tick();
-        {
-            const int64_t t1 = esp_timer_get_time();
-            const uint32_t tick = uint32_t(t1 - tick_t0), pass = uint32_t(t1 - pass_t0);
-            r14io_diag_passes.fetch_add(1); r14io_diag_busy_us.fetch_add(pass); r14io_diag_tick_us.fetch_add(tick);
-            if (pass > r14io_diag_max_us.load()) r14io_diag_max_us.store(pass);
-            if (tick > r14io_diag_tick_max_us.load()) r14io_diag_tick_max_us.store(tick);
-        }
         TickType_t delay = pdMS_TO_TICKS(r14_commission_busy() ? 1 : 5);
 #else
         TickType_t delay = pdMS_TO_TICKS(5);

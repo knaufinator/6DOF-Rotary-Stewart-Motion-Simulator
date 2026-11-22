@@ -15,7 +15,6 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_vfs.h"
 #include "driver/uart.h"
@@ -24,7 +23,6 @@
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
-#include "driver/usb_serial_jtag_select.h"   // usb_serial_jtag_get_read_bytes_available (build 26 diagnostic)
 #endif
 
 static SemaphoreHandle_t s_tx_mutex = NULL;
@@ -291,77 +289,14 @@ void cobs_link_stats(cobs_link_stats_t *out) {
 
 void cobs_link_set_rule(int rule) { s_link_rule = rule ? 1 : 0; }
 
-// ---- build 26 diagnostic: the read task ----
-static cobs_reader_diag_t s_rd = {};
-static int64_t s_rd_last_us = 0, s_rd_since_us = 0;
-static std::atomic<bool> s_rd_reset{false};
-static void *s_rd_task = NULL;
-static std::atomic<int> s_rd_bulk{0};
-void cobs_reader_set_bulk(int on) { s_rd_bulk.store(on ? 1 : 0); }
-// Diag 4: two read tasks (core 0 and core 1); the one that owns the console hands it over at its own
-// loop top only, so the decoder state is never touched by both.
-static std::atomic<int> s_rd_want{0}, s_rd_owner{0};
-void cobs_reader_set_core(int core) { s_rd_want.store(core ? 1 : 0); }
-int cobs_reader_core(void) { return s_rd_owner.load(); }
-int cobs_reader_mine(int me) {
-    if (s_rd_owner.load() != me) return 0;
-    const int w = s_rd_want.load();
-    if (w != me) { s_rd_owner.store(w); return 0; }
-    return 1;
-}
-int cobs_reader_bulk(void) { return s_rd_bulk.load(); }
-uint32_t cobs_reader_backlog(void) {
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-    return (uint32_t)usb_serial_jtag_get_read_bytes_available();
-#else
-    return 0;
-#endif
-}
-void cobs_reader_diag(cobs_reader_diag_t *out) {
-    if (!out) return;
-    *out = s_rd;
-    out->since_us = (uint32_t)(esp_timer_get_time() - s_rd_since_us);
-}
-void cobs_reader_diag_reset(void) { s_rd_reset.store(true); }
-void *cobs_reader_task(void) { return s_rd_task; }
-
 int cobs_read_process(int timeout_ms) {
     (void)timeout_ms;
-    const int64_t t_in = esp_timer_get_time();
-    s_rd_task = (void *)xTaskGetCurrentTaskHandle();
-    if (s_rd_reset.exchange(false)) { s_rd = cobs_reader_diag_t{}; s_rd_since_us = t_in; s_rd_last_us = 0; }
-    if (s_rd_last_us) {
-        const uint32_t gap = (uint32_t)(t_in - s_rd_last_us);
-        if (gap > s_rd.gap_max_us) s_rd.gap_max_us = gap;
-        if (gap > 2000) s_rd.gap_gt2++;
-        if (gap > 5000) s_rd.gap_gt5++;
-        if (gap > 10000) s_rd.gap_gt10++;
-        if (gap > 20000) s_rd.gap_gt20++;
-        if (gap > 50000) s_rd.gap_gt50++;
-    }
-    s_rd_last_us = t_in;
-    s_rd.calls++;
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     link_sample();
-    {
-        const uint32_t backlog = cobs_reader_backlog();
-        if (backlog > s_rd.backlog_max) s_rd.backlog_max = backlog;
-        if (backlog >= 1024) s_rd.backlog_ge1k++;
-        if (backlog >= 2048) s_rd.backlog_ge2k++;
-        if (backlog >= 3072) s_rd.backlog_ge3k++;
-    }
 #endif
     uint8_t buf[128];
-    int len;
-#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
-    if (s_rd_bulk.load()) len = usb_serial_jtag_read_bytes(buf, sizeof(buf), 0);
-    else
-#endif
-    len = read(s_stdin_fd, buf, sizeof(buf));
+    int len = read(s_stdin_fd, buf, sizeof(buf));
     if (len <= 0) return 0;
-    s_rd.nonempty++;
-    s_rd.bytes += (uint32_t)len;
-    if ((uint32_t)len > s_rd.rd_max) s_rd.rd_max = (uint32_t)len;
 
     for (int i = 0; i < len; i++) {
         if (buf[i] == 0x00) {
@@ -370,13 +305,7 @@ int cobs_read_process(int timeout_ms) {
                 int dec_len = cobs_decode(s_rx_acc, s_rx_pos, decoded);
                 if (dec_len > 0) {
                     s_ln_rx++;
-                    s_rd.frames++;
-                    if (decoded[0] == COBS_CH_CMD) s_rd.lines++;
-                    const int64_t td = esp_timer_get_time();
                     dispatch_frame(decoded, dec_len);
-                    const uint32_t disp = (uint32_t)(esp_timer_get_time() - td);
-                    s_rd.disp_sum_us += disp;
-                    if (disp > s_rd.disp_max_us) s_rd.disp_max_us = disp;
                 } else {
                     s_ln_rxbad++;
                 }
@@ -390,11 +319,6 @@ int cobs_read_process(int timeout_ms) {
                 s_ln_rxovf++;
             }
         }
-    }
-    {
-        const uint32_t proc = (uint32_t)(esp_timer_get_time() - t_in);
-        s_rd.proc_sum_us += proc;
-        if (proc > s_rd.proc_max_us) s_rd.proc_max_us = proc;
     }
     return len;
 }

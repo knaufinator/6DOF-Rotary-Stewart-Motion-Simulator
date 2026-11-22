@@ -342,6 +342,200 @@ class Session(unittest.TestCase):
         self.assertEqual(self.go(), 0); self.assertEqual(self.count("STEP"), 2)
 
 
+# FIX2 (2026-11-21): the session loop `run` with APP steps. The live bench session of 23:19 stopped right after its
+# one COM:REF with AttributeError: step_needs() gave app steps no `n` and the status note read need.n. No test ran
+# the loop with an app step (the capture proofs ran the runner directly), so these do: the steps of
+# live\game_m0-live.steps, the board of World plus what an app step asks of it (COM:PADSEL, COM:STREAM?), the
+# runner replaced by AppWorld.app_step (or, in one test, by a script at BENCH_APP through the real run_app_step).
+LIVE_STEPS = """# as live\\game_m0-live.steps (06f11e85)
+L0 app --relay C:/6dof-soak/game-ai-500k/replay/R2-60s.bin --secs 12 --gain 45 --limit 3000 --w100 3800 --max-s 30 --padsel 1
+L1 app --live --secs 120 --gain 225 --limit 8000 --w100 3800 --max-s 200 --padsel 2 --rec
+L2 app --live --secs 120 --gain 450 --limit 8000 --w100 3800 --max-s 200 --padsel 1 --rec
+"""
+
+FAKE_RUNNER = (
+    "import json, os, sys\n"
+    "args = sys.argv[1:]\n"
+    "label = args[0]; out = args[args.index('--out') + 1]\n"
+    "os.makedirs(os.path.join(out, label))\n"
+    "rc = int(os.environ.get('FAKE_RUNNER_RC', '0'))\n"
+    "json.dump({'argv': args, 'r14_final': {'state': 'ENDED', 'why': 'STREAM_ENDED', 'booked': 12, 'pin': 12, 'diff': 0, 'mismatch': False,\n"
+    "           'sent_raw': 900, 'board_feeds': 900, 'run_s': 12.0}, 'rc': rc}, open(os.path.join(out, label, 'run.json'), 'w'))\n"
+    "print('RESULT OK' if rc == 0 else 'RESULT NOT OK')\n"
+    "sys.exit(rc)\n")
+
+
+class AppWorld(World):
+    def __init__(self):
+        super().__init__()
+        self.build = 25; self.padsel = 0; self.pin_other = "0,0,0,0,0"; self.app = {}; self.app_calls = []
+
+    def command(self, cmd):
+        if cmd.startswith("COM:PADSEL "):
+            self.events.append(cmd)
+            k = int(cmd.split()[1])
+            if self.state == 0 and not self.pos and not self.pad: self.padsel = k   # the firmware: only disarmed with every count 0
+            return "PADSEL:set=%d axes=%d" % (self.padsel, {0: 0, 1: 15, 2: 49}[self.padsel])
+        if cmd == "COM:STREAM?":
+            self.events.append(cmd)
+            return ("STREAM:TIMING seq=6 renders=0 render_max_us=0 r_over=0 svc_max_us=0 svc_gap_us=0 wake_max_us=0 lead_min=0 pad_axes=14 "
+                    "pin_other=%s heap=1,1 lent=0" % self.pin_other)
+        return super().command(cmd)
+
+    def app_step(self, out, label, argv, token):
+        assert not self.is_open, "an app step ran while the session still held the port"
+        assert argv[0] == "app"
+        self.events.append("APP " + label); self.app_calls.append((label, list(argv), token))
+        fn = self.app.get(label)
+        if fn: return fn(self)
+        if not (self.field and self.ref and self.state == 0 and token == self.token): return 2, {"ok": False, "why": "no reference"}, "FAIL " + label
+        self.torque = 1; self.reason = "STREAM_DONE_DISARMED_REFERENCE_KEPT"
+        return 0, {"ok": True, "why": None, "summary": {"state": "ENDED", "booked": 12, "pin": 12, "diff": 0}}, "RESULT OK " + label
+
+
+class AppDeps(Deps):
+    def app_step(self, out, label, argv, token): return self.w.app_step(out, label, argv, token)
+    def step(self, port, out, label, argv): raise AssertionError("an app step went to r14_stream_m0.py")
+
+
+class AppSession(unittest.TestCase):
+    """The session loop with the app steps of the live run (game_m0-live.steps)."""
+    e0, at, count, sent_nothing_that_moves = Session.e0, Session.at, Session.count, Session.sent_nothing_that_moves
+    assert_field_off_last_after_rest_and_read, stopped = Session.assert_field_off_last_after_rest_and_read, Session.stopped
+
+    def setUp(self):
+        import os
+        from unittest import mock
+        self.tmp = tempfile.TemporaryDirectory(); self.dir = Path(self.tmp.name)
+        self.w = AppWorld()
+        self.e0(engine0(self.w, pads={"pin": [0, 0, 0, 0, None, None], "diff": [0, 0, 0, 0, None, None], "build": [11, 25],
+                                      "record": None, "mismatch_axes": [], "unread": []}))
+        (self.dir / "steps.txt").write_text(LIVE_STEPS, encoding="utf-8")
+        self.notes = []; real = bench.m0.status_note
+        def note(fields): self.notes.append(dict(fields)); real(fields)
+        self.status = self.dir / "status.json"
+        self.patches = [mock.patch.dict(os.environ, {"R14_CAMHUB": "r14cam_v1", "R14_STATUS_JSON": str(self.status)}),
+                        mock.patch.object(bench.m0, "status_note", note)]
+        for p in self.patches: p.start()
+
+    def tearDown(self):
+        for p in reversed(getattr(self, "patches", [])): p.stop()
+        self.tmp.cleanup()
+
+    def go(self, deps=None, **k):
+        a = SimpleNamespace(out=str(self.dir / "out"), port="COM10", steps=str(self.dir / "steps.txt"), engine0_result=str(self.dir / "e0.json"),
+                            settle=2.0, quiet_wait=10.0, band=0.15, owner_accepts_six_torque_latch=True, view="v", camera_index=1,
+                            quiet_python=True, allow_python=[r"C:\6dof-soak\full-swing\stream\camhub.py"])
+        for key, v in k.items(): setattr(a, key, v)
+        code = bench.session(a, (deps or AppDeps)(self.w))
+        self.rec = json.loads((self.dir / "out" / "session.json").read_text(encoding="utf-8"))
+        return code
+
+    def test_the_live_steps_run_through_the_session_loop(self):
+        self.assertEqual(self.go(), 0, self.rec.get("stopped"))
+        ev = self.w.events
+        self.assertEqual(self.count("COM:REF"), 1); self.assertEqual(self.count("R14:FIELD=1"), 1); self.assertEqual(self.count("COM:STOP"), 0)
+        self.assertEqual([c[0] for c in self.w.app_calls], ["L0", "L1", "L2"])
+        self.assertTrue(all(c[2] == self.w.token for c in self.w.app_calls), "the app was not handed the session's token")
+        last = self.at("COM:REF")
+        for i, (label, padsel) in enumerate((("L0", 1), ("L1", 2), ("L2", 1))):
+            ps, app = self.at("COM:PADSEL", i), self.at("APP " + label)
+            close = max(j for j, e in enumerate(ev[:app]) if e == "CLOSE")
+            reopen = app + ev[app:].index("OPEN"); stream = app + ev[app:].index("COM:STREAM?"); cam = app + ev[app:].index("CAMERA")
+            self.assertEqual(ev[ps], "COM:PADSEL %d" % padsel)
+            self.assertTrue(last < ps < close < app < reopen < stream < cam, (label, ev))
+            self.assertIn("PCCHECK", ev[last:ps], "the PC was not checked before " + label)
+            self.assertIn("R14:STATUS", ev[reopen:cam]); self.assertIn("COM:STATUS", ev[reopen:cam])
+            last = cam
+        self.assertLess(last, self.at("R14:FIELD=0"))
+        self.assert_field_off_last_after_rest_and_read()
+        self.assertFalse((self.dir / "out" / "STOPPED.txt").exists())
+        # the status notes of the overlay: run and check of every step, no fixed target for an app step
+        self.assertEqual([(n["step"], n["phase"]) for n in self.notes], [(l, p) for l in ("L0", "L1", "L2") for p in ("run", "check")])
+        self.assertTrue(all(n["target_pulses"] is None and n.get("target_deg") is None for n in self.notes))
+        self.assertTrue(all(n["pin_other"] == "0,0,0,0,0" for n in self.notes if n["phase"] == "check"))
+        self.assertEqual(json.loads(self.status.read_text(encoding="utf-8"))["step"], "L2")
+        # what session.json keeps of every app step
+        self.assertEqual([s["label"] for s in self.rec["steps"]], ["L0", "L1", "L2"])
+        for s in self.rec["steps"]:
+            self.assertEqual((s["rc"], s["ok"]), (0, True)); self.assertEqual(s["timing"]["pin_other"], "0,0,0,0,0")
+            self.assertEqual(s["status"]["ref"], "1"); self.assertEqual(s["argv"][0], "app")
+            self.assertNotIn("--camera-view", s["argv"])
+        self.assertEqual(set(self.rec["allowed_python_by_step"]), {"L0", "L1", "L2"})
+
+    def test_a_non_zero_app_exit_stops_and_nothing_follows(self):
+        for rc in (2, 3, 4):
+            with self.subTest(rc=rc):
+                self.tearDown(); self.setUp()
+                self.w.app["L1"] = lambda w, rc=rc: (rc, {"ok": False, "why": "LIVE GATE NOT MET"}, "RESULT NOT OK")
+                self.stopped(self.go())
+                self.assertEqual([c[0] for c in self.w.app_calls], ["L0", "L1"])
+                self.assertIn("exit %d" % rc, self.rec["stopped"])
+                self.assertEqual(self.notes[-1]["verdict"], "STOPPED")
+
+    def test_pin_other_after_an_app_step_stops(self):
+        self.w.pin_other = "0,1,0,0,0"
+        self.stopped(self.go())
+        self.assertEqual([c[0] for c in self.w.app_calls], ["L0"]); self.assertIn("pin_other", self.rec["stopped"])
+
+    def test_padsel_not_taken_stops_before_the_app(self):
+        orig = self.w.command
+        def no_padsel_2(cmd):
+            if cmd == "COM:PADSEL 2": self.w.events.append(cmd); return "PADSEL:set=1 axes=14"
+            return orig(cmd)
+        self.w.command = no_padsel_2
+        self.stopped(self.go())
+        self.assertEqual([c[0] for c in self.w.app_calls], ["L0"]); self.assertIn("COM:PADSEL 2 not taken", self.rec["stopped"])
+
+    def test_an_app_step_that_leaves_the_board_away_stops(self):
+        for change in ({"ref": 0}, {"pos": 5}, {"pad": -2}, {"token": 9}, {"alarms": "0x02"}, {"state": 6}):
+            with self.subTest(change):
+                self.tearDown(); self.setUp()
+                def odd(w, change=change):
+                    w.torque = 1
+                    for k, v in change.items(): setattr(w, k, v)
+                    return 0, {"ok": True}, "RESULT OK"
+                self.w.app["L0"] = odd
+                self.stopped(self.go()); self.assertEqual([c[0] for c in self.w.app_calls], ["L0"])
+
+    def test_the_real_run_app_step_against_a_runner_at_bench_app(self):
+        # The exact code of run_app_step (command line, --padsel kept from the runner, run.json read back) with a
+        # script in place of bench_app_live.py: no app, no LFS, no port.
+        import os
+        from unittest import mock
+        class Real(AppDeps):
+            def app_step(self, out, label, argv, token):
+                assert not self.w.is_open
+                self.w.events.append("APP " + label); self.w.app_calls.append((label, list(argv), token))
+                rc, srec, text = bench.run_app_step(out, label, argv, token)
+                self.w.torque = 1
+                return rc, srec, text
+        runner = self.dir / "fake_runner.py"; runner.write_text(FAKE_RUNNER, encoding="utf-8")
+        with mock.patch.object(bench, "BENCH_APP", runner):
+            self.assertEqual(self.go(deps=Real), 0, self.rec.get("stopped"))
+        for label in ("L0", "L1", "L2"):
+            got = json.loads((self.dir / "out" / "app" / label / "run.json").read_text(encoding="utf-8"))["argv"]
+            self.assertEqual(got[0], label); self.assertEqual(got[got.index("--token") + 1], str(self.w.token))
+            self.assertNotIn("--padsel", got); self.assertNotIn("--capture", got)
+            self.assertEqual(got[got.index("--out") + 1], str(self.dir / "out" / "app"))
+            self.assertEqual("--rec" in got, label != "L0"); self.assertEqual("--live" in got, label != "L0")
+        s = self.rec["steps"][1]
+        self.assertEqual(s["summary"]["booked"], 12); self.assertEqual(s["summary"]["state"], "ENDED"); self.assertTrue(s["ok"])
+        self.assertIn("RESULT OK", (self.dir / "out" / "session.log").read_text(encoding="utf-8"))
+        # a runner that fails stops the session
+        self.tearDown(); self.setUp()
+        runner = self.dir / "fake_runner.py"; runner.write_text(FAKE_RUNNER, encoding="utf-8")
+        with mock.patch.object(bench, "BENCH_APP", runner), mock.patch.dict(os.environ, {"FAKE_RUNNER_RC": "4"}):
+            self.stopped(self.go(deps=Real))
+        self.assertEqual([c[0] for c in self.w.app_calls], ["L0"])
+
+    def test_a_swing_session_refuses_app_steps(self):
+        self.assertEqual(self.go(swing=True), 2); self.sent_nothing_that_moves()
+        self.assertIn("not app steps", self.rec["refused"])
+        self.assertEqual(bench.step_needs(["app", "--live", "--secs", "10"]).n, 0)
+        self.assertIsNone(bench.swing_build_fault({"L1": bench.step_needs(["app", "--live"])}, {"rev": "11", "build": "25"}))
+
+
 class Steps(unittest.TestCase):
     def ok(self, line): return bench.parse_steps("a " + line)
 

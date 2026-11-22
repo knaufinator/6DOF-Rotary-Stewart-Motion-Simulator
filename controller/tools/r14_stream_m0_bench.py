@@ -179,6 +179,7 @@ def parse_steps(text, swing=False):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", label) or label in seen: raise Refused("label not usable or used twice: " + label)
         seen.add(label)
         if argv and argv[0] == "app":
+            if swing: raise Refused("%s: a --swing session takes swing steps only, not app steps" % label)
             app_step_args(label, argv[1:]); steps.append((label, argv)); continue
         for w in argv:
             if w.startswith("--") and w not in (SWING_OPTIONS if swing else STEP_OPTIONS): raise Refused("%s: %s is not for an unattended session" % (label, w))
@@ -220,9 +221,16 @@ def step_needs(argv):
     if argv and argv[0] == "app":
         a = app_step_args("app", list(argv[1:]))
         a.app = True; a.camera = False; a.plateau_ref = None; a.drive_status = False; a.rate_back = 0; a.hold_ms = 0
+        a.n = 0                         # FIX2: no pattern, so no fixed target (the loop and swing_build_fault read n)
         return a
     a = m0.parser().parse_args(["--port", "X", "--out", "X"] + list(argv)); a.app = False
     return a
+
+
+def note_target(need):
+    """target_pulses, target_deg of a step for the status note: None, None for an app step (the game sets the target)."""
+    if need.app: return None, None
+    return need.n, round(need.n / m0.PULSES_PER_DEG, 2)
 
 
 def run_app_step(out, label, argv, token):
@@ -533,7 +541,8 @@ def session(a, d):
                 note("PC busy (%s): ending in order before %s" % (busy, label)); break
             need = needs[label]; argv = list(argv)
             rec.setdefault("allowed_python_by_step", {})[label] = getattr(d, "allowed_seen", {})
-            m0.status_note({"step": label, "phase": "run", "target_pulses": need.n, "target_deg": round(need.n / m0.PULSES_PER_DEG, 2), "verdict": "RUNNING"})
+            tgt, tgt_deg = note_target(need)
+            m0.status_note({"step": label, "phase": "run", "target_pulses": tgt, "target_deg": tgt_deg, "verdict": "RUNNING"})
             if need.camera: argv += ["--camera-view", str(a.view), "--camera-index", str(a.camera_index)]
             if need.plateau_ref is not None:
                 if far_ends.get(need.plateau_ref) is None: raise Stop("step %s: the calibration step %s left no far end" % (label, need.plateau_ref))
@@ -555,7 +564,7 @@ def session(a, d):
             if need.drive_status: row["drive_stream"] = srec.get("drive_stream"); row["drive_armed"] = srec.get("drive_armed")
             rec["steps"].append(row); save()
             board = d.open(a.port, log); board.pump(0.2)
-            if rc == 3: raise Stop("FINDING in step %s: the counts are right and the camera disagrees: %s" % (label, srec.get("camera_finding")))
+            if rc == 3 and not need.app: raise Stop("FINDING in step %s: the counts are right and the camera disagrees: %s" % (label, srec.get("camera_finding")))
             if rc != 0: raise Stop("step %s ended with exit %d: %s" % (label, rc, srec.get("why")))
             st, drv = ask_both(board, "after_" + label); row["status"] = st; row["drive"] = drv
             why = after_step_fault(st, drv)
@@ -568,9 +577,9 @@ def session(a, d):
             why = camera_fault(cam, a.band)
             if why: raise Stop("after step %s: %s" % (label, why))
             note("  home %+.3f deg, alarms %s, torque %s" % (cam["deg"], drv.get("alarms"), drv.get("torque_q_all")))
-            m0.status_note({"step": label, "phase": "check", "target_pulses": need.n, "home_deg": round(cam["deg"], 3), "state": st.get("state"), "ref": st.get("ref"),
+            m0.status_note({"step": label, "phase": "check", "target_pulses": tgt, "home_deg": round(cam["deg"], 3), "state": st.get("state"), "ref": st.get("ref"),
                             "booked": (srec.get("summary") or {}).get("booked"), "pin0": (srec.get("summary") or {}).get("pin"),
-                            "pin_other": (srec.get("summary") or {}).get("pin_other"), "verdict": "PASS"})
+                            "pin_other": (srec.get("summary") or {}).get("pin_other") or (row.get("timing") or {}).get("pin_other"), "verdict": "PASS"})
         if code == 0: note("all %d steps passed" % len(steps))
     except Stop as e:
         code = code or 1; rec["stopped"] = str(e); note("STOP: " + str(e))

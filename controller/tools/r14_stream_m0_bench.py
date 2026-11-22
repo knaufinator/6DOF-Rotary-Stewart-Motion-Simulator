@@ -693,6 +693,12 @@ def session(a, d):
             else: rc, srec, text = d.step(a.port, out, label, argv)
             for line in ((text.splitlines()[-2:] if need.camera else text.splitlines()[-1:]) if text else ["(no output)"]): note("  " + line.strip())
             row = {"label": label, "argv": list(argv), "rc": rc, "ok": bool(srec.get("ok")), "why": srec.get("why"), "summary": srec.get("summary")}
+            if not need.app:
+                # FIX5: the gap monitor of the step (r14_stream_m0.py Keeper): the host heartbeat, the loop, the log
+                kp = srec.get("keep") or {}; row["keep"] = kp
+                note("  keep %s: sends %s, max send gap %s ms (stream %s ms at %s s), max loop gap %s ms, max log write %s ms, late %s, abort %s" % (
+                    label, kp.get("sends"), kp.get("send_gap_max_ms"), kp.get("stream_send_gap_max_ms"), kp.get("stream_send_gap_at_s"),
+                    kp.get("main_gap_max_ms"), kp.get("log_write_max_ms"), kp.get("late"), kp.get("abort")))
             if need.camera:
                 c = srec.get("camera") or {}; p = c.get("plateau") or {}
                 row["camera_step"] = {k: c.get(k) for k in ("min_deg", "max_deg", "home_before_deg", "home_after_deg", "drift_deg", "drift_pulses", "drift_pulses_per_cycle", "findings")}

@@ -72,6 +72,16 @@ Stops, for the tests of the stop paths (--stop-after seconds from the accept):
                    hand afterwards). The same end follows a COM:STOP this script sends when it fails.
   --stop silent    the host stops the heartbeat: the firmware ends the stream in order after 250 ms.
 
+The heartbeat (bench-g31 FIX5): COM:KEEP goes out from a thread of its own (Keeper) every KEEP_PERIOD_S, at a
+raised thread priority and with the 1 ms timer, from the ARM accept to the end of the stream. It never waits on
+the camera, the log (AsyncLog: the log file is written by a thread of its own), the status polls or the overlay
+file. The gap monitor: the keeper measures every gap between two of its sends; one over KEEP_ABORT_S (180 ms,
+before the board's 250 ms lease) while the stream plays ends it in order (COM:STREAM STOP) and fails the run
+(keep_abort KEEP_LATE). The loop that supervises (camera guard, polls) ticks the keeper; silent for MAIN_STALE_S
+the keeper ends the stream in order (MAIN_STALE), and the loop ends it when the keeper's last send is older than
+KEEP_ABORT_S (KEEPER_STALE). Every run records the monitor in "keep" (sends, max send gap, max loop gap, max log
+write), also printed on the result line (keep_gap= main_gap= ms).
+
 Per run, in --out: <label>.json (build and commit, the parameters, pulses booked, the pin counter of axis 0,
 their difference, the counters of the other axes, render worst and r_over, the worst service gap, underruns,
 the verdict of the engine, the position before and after, the drive-side readings R14:STATUS before and
@@ -106,6 +116,12 @@ ARM_POLL_S = 0.25                       # build 31: COM:STATUS in the arming wai
 #                   exact (measured on build 12, the + side read 3 to 6 % low), so the allowance grows with the
 #                   angle. A far end judged against its calibration step (--plateau-ref-deg) has stop_deg alone.
 #   skip_s, guard_s the part of a hold that counts as settled: from skip_s after its start to guard_s before its end
+KEEP_PERIOD_S = 0.05                    # FIX5: COM:KEEP every 50 ms from the keeper thread (the lease of the board is 250 ms)
+KEEP_LEASE_S = 0.25                     # the board ends a stream HOST_SILENT 250 ms after the last heartbeat
+KEEP_ABORT_S = 0.18                     # FIX5: a send gap over this while streaming -> COM:STREAM STOP before the lease
+KEEP_SWITCH_S = 0.001                   # FIX5: the GIL switch interval while the keeper runs (Python default 0.005)
+KEEP_LATE_S = 0.12                      # a send gap over this is counted as late (record only)
+MAIN_STALE_S = 0.9                      # FIX5: the supervising loop (camera guard, polls) silent this long -> ordered stop
 CAMERA_LOST_S = 0.5                     # the camera watchdog: no frame for this long while the stream runs ends it
 CAMERA = {"noise_deg": 0.02, "stop_deg": 0.15, "scale_allow": 0.08, "skip_s": 0.4, "guard_s": 0.1, "min_hold_ms": 700, "min_frames": 5}
 
@@ -357,6 +373,220 @@ class CameraSampler:
         return list(self.samples)
 
 
+KEEP_THREAD_PRIORITY = 2                # FIX5: THREAD_PRIORITY_HIGHEST (base 10 in a normal process, above builds at 8);
+                                        # not TIME_CRITICAL: with the GIL it gained nothing and starved more often (host test)
+_WIN = {}
+
+
+def _win_api():
+    """kernel32 / winmm through ctypes, loaded ONCE in the calling thread (FIX5: an import inside the keeper thread
+    waited behind busy Python threads for up to seconds in the host test). {} when not Windows."""
+    if "ok" in _WIN: return _WIN
+    _WIN["ok"] = False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetCurrentThread.restype = wintypes.HANDLE; k.GetCurrentThread.argtypes = []
+        k.SetThreadPriority.restype = wintypes.BOOL; k.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k.GetThreadPriority.restype = ctypes.c_int; k.GetThreadPriority.argtypes = [wintypes.HANDLE]
+        w = ctypes.WinDLL("winmm")
+        w.timeBeginPeriod.argtypes = [ctypes.c_uint]; w.timeEndPeriod.argtypes = [ctypes.c_uint]
+        _WIN.update(k=k, w=w, ok=True)
+    except Exception:  # noqa: BLE001 - not Windows: the keeper runs at the normal priority and timer
+        pass
+    return _WIN
+
+
+def raise_thread_priority(level=None):
+    """The calling thread at KEEP_THREAD_PRIORITY (Windows); the priority it got, or None elsewhere / on failure.
+    _win_api() must have been called before (Keeper.start does it in the thread that starts the keeper)."""
+    api = _WIN
+    if not api.get("ok"): return None
+    try:
+        k = api["k"]; h = k.GetCurrentThread()           # the pseudo handle, pointer wide on 64 bit
+        if k.SetThreadPriority(h, KEEP_THREAD_PRIORITY if level is None else level): return int(k.GetThreadPriority(h))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def timer_1ms(on):
+    """The 1 ms system timer while the keeper runs (Windows timeBeginPeriod / timeEndPeriod); True when it was set."""
+    api = _WIN
+    if not api.get("ok"): return False
+    try:
+        w = api["w"]
+        return (w.timeBeginPeriod(1) if on else w.timeEndPeriod(1)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class AsyncLog:
+    """The log file of a run written by a thread of its own (FIX5): write() puts the text in a queue and returns,
+    so no sender and no guard ever waits on the disk. flush() is a no-op (the writer flushes every batch);
+    close() writes the rest and closes the file. write_max_s: the slowest write + flush the writer saw."""
+    def __init__(self, f):
+        import queue, threading
+        self.f = f; self.q = queue.SimpleQueue(); self.write_max_s = 0.0; self.writes = 0; self.error = None; self.closed = False
+        self._empty = queue.Empty
+        self.thread = threading.Thread(target=self._run, daemon=True, name="r14-log"); self.thread.start()
+
+    def write(self, text):
+        if not self.closed: self.q.put(text)
+
+    def flush(self):
+        pass
+
+    def _run(self):
+        end = False
+        while not end:
+            batch = [self.q.get()]
+            if batch[0] is None: break
+            while True:
+                try: x = self.q.get_nowait()
+                except self._empty: break
+                if x is None: end = True; break
+                batch.append(x)
+            t = time.monotonic()
+            try: self.f.write("".join(batch)); self.f.flush()
+            except Exception as e:  # noqa: BLE001 - the log is a record, never a reason to stop a sender
+                self.error = repr(e)
+            d = time.monotonic() - t; self.writes += 1
+            if d > self.write_max_s: self.write_max_s = d
+
+    def close(self):
+        if self.closed: return
+        self.closed = True; self.q.put(None); self.thread.join(10.0)
+        try: self.f.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class Keeper:
+    """COM:KEEP <token> <arm_id> from a thread of its own (FIX5, bench-g31 b11: a 437 ms stall of the one loop that
+    sent the heartbeat, polled, guarded and logged let the 250 ms lease lapse: STREAM:END end=HOST_SILENT).
+
+    The thread runs at a raised priority with the 1 ms timer and its own deadline (every `period`); it sends
+    nothing but COM:KEEP (and, once, COM:STREAM STOP), logs nothing and waits on nothing of the run. While a stream
+    plays (open_stream .. close_stream/halt) it is also the gap monitor:
+      KEEP_LATE   a gap between two of its sends over `abort_s` (180 ms < the 250 ms lease): COM:STREAM STOP;
+      MAIN_STALE  the supervising loop (camera guard, polls) has not called tick() for `main_stale_s`: COM:STREAM STOP
+                  (the heartbeat never outlives the guards);
+    and the loop calls check(), which ends the stream (KEEPER_STALE) when the last send is older than `abort_s`.
+    The first of them sets `abort`; the run is failed on it."""
+    def __init__(self, board, token, arm_id, period=KEEP_PERIOD_S, abort_s=KEEP_ABORT_S, main_stale_s=MAIN_STALE_S, late_s=KEEP_LATE_S,
+                 raise_priority=True, clock=time.perf_counter):
+        import threading
+        self.b = board; self.token = token; self.arm_id = arm_id; self.clock = clock
+        self.period, self.abort_s, self.main_stale_s, self.late_s = period, abort_s, main_stale_s, late_s
+        self.want_priority = raise_priority; self.priority = None; self.timer = False
+        self.quit = threading.Event(); self.alock = threading.Lock()
+        self.streaming = False; self.silent = False; self.stopped = False; self.abort = None
+        self.sends = 0; self.errors = 0; self.error = None; self.late = 0
+        self.last = None; self.gap_max = 0.0; self.stream_gap_max = 0.0; self.stream_gap_at = None; self.send_max = 0.0
+        self.t_open = None; self.main_tick = clock(); self.main_gap_max = 0.0; self.main_gap_at = None
+        self.thread = threading.Thread(target=self._run, daemon=True, name="r14-keep")
+
+    def start(self):
+        # The GIL is handed on every 1 ms (default 5 ms) while the keeper runs, so a busy Python thread (the camera's
+        # numpy, a hog) holds the keeper back by a few ms at most; restored by halt().
+        _win_api()                                   # ctypes loaded here, never in the keeper thread
+        import threading
+        if hasattr(self.b, "__dict__"): self.b.__dict__.setdefault("wlock", threading.Lock())
+        self.switch_was = sys.getswitchinterval()
+        if self.switch_was > KEEP_SWITCH_S: sys.setswitchinterval(KEEP_SWITCH_S)
+        self.started = self.clock(); self.thread.start(); return self
+
+    # ---- called by the supervising loop ----
+    def open_stream(self, arm_id):
+        self.arm_id = arm_id; now = self.clock(); self.t_open = now; self.main_tick = now; self.streaming = True
+
+    def mark_stopped(self):
+        """The loop ended the stream itself (camera guard, --stop): no STOP of the keeper's own after it."""
+        self.stopped = True
+
+    def silence(self):
+        """--stop silent: no heartbeat from now on (the test of the lease)."""
+        self.silent = True
+
+    def tick(self):
+        now = self.clock(); g = now - self.main_tick
+        if self.streaming and g > self.main_gap_max: self.main_gap_max = g; self.main_gap_at = round(now - (self.t_open or now), 3)
+        self.main_tick = now
+
+    def age(self):
+        """Seconds since the last send (since start() before the first one); None when not started."""
+        ref = self.last if self.last is not None else getattr(self, "started", None)
+        return None if ref is None else self.clock() - ref
+
+    def check(self):
+        """The keeper itself late (its last send older than abort_s, or its thread gone) ends the stream in order."""
+        if self.streaming and not self.silent and not self.stopped and self.abort is None:
+            age = self.age()
+            if age is None or age > self.abort_s or not self.thread.is_alive():
+                self.stop_stream("KEEPER_STALE", age_ms=None if age is None else round(age * 1000.0, 1), alive=self.thread.is_alive())
+        return self.abort
+
+    def stop_stream(self, why, **kw):
+        with self.alock:
+            if self.abort is not None or self.stopped: return
+            now = self.clock()
+            self.abort = dict(why=why, t=round(now - (self.t_open or now), 3), **kw)
+        try: self.b.post("COM:STREAM STOP %d %d" % (self.token, self.arm_id), quiet=True)
+        except Exception as e:  # noqa: BLE001 - recorded; the lease ends the stream anyway
+            self.abort["send_error"] = repr(e)
+
+    def halt(self, join=1.0):
+        import threading
+        self.streaming = False; self.quit.set()
+        was = self.__dict__.pop("switch_was", None)
+        if was is not None: sys.setswitchinterval(was)
+        if join and self.thread.is_alive() and self.thread is not threading.current_thread(): self.thread.join(join)
+
+    # ---- the thread ----
+    def _run(self):
+        if self.want_priority: self.priority = raise_thread_priority()
+        self.timer = timer_1ms(True)
+        try:
+            nxt = self.clock()
+            while not self.quit.is_set():
+                now = self.clock()
+                if now < nxt:
+                    time.sleep(min(nxt - now, 0.002)); continue
+                nxt += self.period
+                if nxt < now: nxt = now + self.period          # late: the next one a period from now, no burst
+                if self.silent: continue
+                if self.streaming and not self.stopped and self.abort is None and now - self.main_tick > self.main_stale_s:
+                    self.stop_stream("MAIN_STALE", main_age_ms=round((now - self.main_tick) * 1000.0, 1))
+                t1 = self.clock()
+                try:
+                    self.b.post("COM:KEEP %d %d" % (self.token, self.arm_id), quiet=True)
+                except Exception as e:  # noqa: BLE001 - counted; the gap monitor (here and in the loop) acts on it
+                    self.errors += 1; self.error = repr(e); continue
+                t2 = self.clock(); self.sends += 1
+                if t2 - t1 > self.send_max: self.send_max = t2 - t1
+                gap = None if self.last is None else t1 - self.last
+                self.last = t1
+                if gap is None: continue
+                if gap > self.gap_max: self.gap_max = gap
+                if gap > self.late_s: self.late += 1
+                if self.streaming:
+                    if gap > self.stream_gap_max: self.stream_gap_max = gap; self.stream_gap_at = round(t1 - (self.t_open or t1), 3)
+                    if gap > self.abort_s and not self.stopped and self.abort is None:
+                        self.stop_stream("KEEP_LATE", gap_ms=round(gap * 1000.0, 1))
+        finally:
+            if self.timer: timer_1ms(False)
+
+    def report(self):
+        ms = lambda v: None if v is None else round(v * 1000.0, 1)
+        return {"period_ms": ms(self.period), "abort_ms": ms(self.abort_s), "lease_ms": ms(KEEP_LEASE_S), "main_stale_ms": ms(self.main_stale_s),
+                "sends": self.sends, "errors": self.errors, "error": self.error, "late": self.late, "late_ms": ms(self.late_s),
+                "send_gap_max_ms": ms(self.gap_max), "stream_send_gap_max_ms": ms(self.stream_gap_max), "stream_send_gap_at_s": self.stream_gap_at,
+                "send_ms_max": ms(self.send_max), "main_gap_max_ms": ms(self.main_gap_max), "main_gap_at_s": self.main_gap_at,
+                "thread_priority": self.priority, "timer_1ms": self.timer, "switch_interval_s": KEEP_SWITCH_S, "abort": self.abort}
+
+
 DRIVE_KEYS = ("pulse_enable", "alarms", "torque_q_all", "field_good_local", "field_fault", "fresh")
 
 
@@ -446,8 +676,10 @@ class Board:
         from r14_preflight import encode, decode
         self.encode, self.decode = encode, decode
         self.s = serial.Serial(port=None, baudrate=115200, timeout=0.005)
-        self.s.port = port; self.s.dtr = True; self.s.rts = False; self.s.open()
+        self.s.port = port; self.s.dtr = True; self.s.rts = False; self.s.write_timeout = 0.1; self.s.open()
         self.buf = bytearray(); self.t0 = time.monotonic(); self.log = log; self.lines = []
+        import threading
+        self.wlock = threading.Lock()               # FIX5: the keeper thread writes too
 
     def out(self, text):
         line = "%9.3f %s" % (time.monotonic() - self.t0, text)
@@ -469,8 +701,17 @@ class Board:
         return got
 
     def post(self, cmd, quiet=False):
+        """One command. FIX5: the keeper thread posts too, so the write is under a lock (100 ms write timeout)."""
         if not quiet: self.out("> " + cmd)
-        self.s.write(self.encode(bytes([2]) + cmd.encode()) + b"\0"); self.s.flush()
+        lock = self.__dict__.get("wlock")
+        if lock is None:
+            import threading
+            lock = self.__dict__.setdefault("wlock", threading.Lock())     # a Board made without __init__ (tests)
+        if not lock.acquire(timeout=0.2): raise RuntimeError("serial write lock not free in 200 ms: " + cmd)
+        try:
+            self.s.write(self.encode(bytes([2]) + cmd.encode()) + b"\0"); self.s.flush()
+        finally:
+            lock.release()
 
     def close(self):
         self.s.close()
@@ -496,7 +737,7 @@ def run(a):
     if why: raise SystemExit(why)
     PULSES_PER_DEG = a.pulses_per_deg       # bench-gear1: every camera figure of this run (694.44 unless asked); build 30+: the board's
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    log = open(out / (a.label + ".log"), "w", encoding="utf-8")
+    log = AsyncLog(open(out / (a.label + ".log"), "w", encoding="utf-8"))     # FIX5: no sender waits on the disk
     rec = {"label": a.label, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "dry": a.dry, "rate": a.rate, "n": a.n, "cycles": a.cycles,
            "centred": a.centred, "ramp": a.ramp, "limit": a.limit, "stop": a.stop, "stop_after": a.stop_after,
            "pattern_pulses": total_pulses(a.n, a.cycles), "pulses_per_deg": PULSES_PER_DEG, "scale_check": bool(a.scale_check),
@@ -516,7 +757,7 @@ def run(a):
             print("FAIL %s %s (nothing was sent to the board)" % (a.label, rec["error"]), flush=True)
             log.close(); return 1
     b = Board(a.port, log)
-    refused = None; res = tim = None; pads_after = None; after = {}
+    refused = None; res = tim = None; pads_after = None; after = {}; keeper = None
     try:
         b.pump(0.3)
         build = row(b.ask("COM:BUILD?", "BUILD:"))
@@ -565,11 +806,12 @@ def run(a):
             line = b.ask("COM:ARM %d" % token, "COM:", 2.0)
             if "ACCEPT" not in line: raise RuntimeError("COM:ARM: " + line)
             arm_id = int(row(line)["arm_id"])
-            # The arming wait: COM:KEEP about every 70 ms (the lease is 250 ms), COM:STATUS at most every ARM_POLL_S
+            # FIX5: from the ARM accept on, the heartbeat is the keeper's (a thread of its own, every KEEP_PERIOD_S).
+            keeper = Keeper(b, token, arm_id).start()
+            # The arming wait: COM:STATUS at most every ARM_POLL_S
             # (build 31 spare step: the <= 4 Hz status-poll rule holds in the arming wait too; it was 15-20 Hz).
             end = time.monotonic() + 3.0; last_q = -1.0
             while True:
-                b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True)
                 if time.monotonic() - last_q >= ARM_POLL_S:
                     last_q = time.monotonic()
                     st = row(b.ask("COM:STATUS", "COM:state", 0.5))
@@ -582,14 +824,12 @@ def run(a):
                 # Armed and at rest for half a second: the home the camera reads before the stream. The heartbeat goes on.
                 rest = time.monotonic() + 0.6
                 while time.monotonic() < rest:
-                    b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True); b.pump(0.07)
+                    b.pump(0.07)
                 marks["home"] = window_median(list(cam.samples), marks["armed"], time.monotonic())[0]
         if a.drive_status:
             # Armed, immediately before the stream opens.
-            if arm_id is not None: b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True)
             rec["drive_armed"] = b.peek("R14:STATUS", "R14:iox=", 0.5)
             rec["status_armed"] = row(b.peek("COM:STATUS", "COM:state", 0.5) or "")
-            if arm_id is not None: b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True)
         marks["cmd"] = time.monotonic()
         b.post(cmd)
         got = b.pump(1.0, "COM:")
@@ -601,23 +841,36 @@ def run(a):
         if "ACCEPT" not in answer[-1] and not refused: refused = answer[-1]
         if not refused:
             arm_id = int(row(answer[-1])["arm_id"])
-            t0 = time.monotonic(); stopped = False; last_keep = 0.0; last_poll = 0.0; silent = False
+            t0 = time.monotonic(); stopped = False; last_poll = 0.0; silent = False
+            if keeper is None: keeper = Keeper(b, token, arm_id).start()     # --dry: no ARM before, the heartbeat starts here
+            keeper.open_stream(arm_id)
             marks["open"] = t0
             limit = t0 + expected_seconds(a.rate, a.n, a.cycles, a.ramp, a.rate_back, a.hold_ms) * 1.5 + 40 + abs(a.n) / 20000.0
             while True:
                 now = time.monotonic()
-                if not silent and now - last_keep >= 0.08:
-                    b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True); last_keep = now
+                if keeper:
+                    # FIX5: the gap monitor. The keeper sends; the loop ticks it and ends the stream when the keeper is late.
+                    keeper.tick()
+                    if not stopped and keeper.check():
+                        stopped = True; rec["keep_abort"] = keeper.abort
+                        b.out("# keep-alive late (%s): COM:STREAM STOP sent" % (keeper.abort,))
+                    elif not stopped and keeper.abort:
+                        stopped = True; rec["keep_abort"] = keeper.abort
+                        b.out("# keep-alive late (%s): COM:STREAM STOP sent by the keeper" % (keeper.abort,))
                 if a.stop and not stopped and now - t0 >= a.stop_after:
                     stopped = True; rec["stop_sent_s"] = round(now - t0, 4)
+                    if keeper and a.stop != "silent": keeper.mark_stopped()
                     if a.stop == "stream": b.post("COM:STREAM STOP %d %d" % (token, arm_id))
                     elif a.stop == "estop": b.post("COM:STOP")
-                    else: silent = True; b.out("# heartbeat stopped")
+                    else:
+                        silent = True; b.out("# heartbeat stopped")
+                        if keeper: keeper.silence()
                 lost_t = getattr(cam, "last_frame_t", None) if cam else None
                 if cam and not stopped and (getattr(cam, "error", None) or (lost_t is not None and now - lost_t > CAMERA_LOST_S)):
                     # The camera watchdog: a guard that gets no frame is blind. End the stream in order (as the
                     # guard does) and fail the run: the camera was lost while the motor ran.
                     stopped = True
+                    if keeper: keeper.mark_stopped()
                     rec["camera_lost"] = {"t": round(now - t0, 3), "error": getattr(cam, "error", None),
                                           "frame_age_s": None if lost_t is None else round(now - lost_t, 3)}
                     b.out("# camera lost (%s): COM:STREAM STOP" % rec["camera_lost"])
@@ -627,7 +880,9 @@ def run(a):
                     # order (COM:STREAM STOP: what is linked plays out, engine 0 walks the booked count home).
                     off = camera_outside(cam.samples[-3:], marks.get("home"), a.n, guard_ppd, bool(a.centred))
                     if off is not None:
-                        stopped = True; rec["camera_guard"] = {"t": round(now - t0, 3), "deg": off, "envelope_deg": list(camera_envelope(a.n, guard_ppd, bool(a.centred)))}
+                        stopped = True
+                        if keeper: keeper.mark_stopped()
+                        rec["camera_guard"] = {"t": round(now - t0, 3), "deg": off, "envelope_deg": list(camera_envelope(a.n, guard_ppd, bool(a.centred)))}
                         b.out("# camera guard: arm 0 at %+.3f deg, outside the envelope: COM:STREAM STOP" % off)
                         b.post("COM:STREAM STOP %d %d" % (token, arm_id))
                 b.pump(0.01)
@@ -646,10 +901,15 @@ def run(a):
                     if int(s["state"]) == 0 and int(s["phase"]) in (OFF, FAULT, HELD):
                         break
                 if now > limit: raise RuntimeError("the run did not end in time")
+            if keeper:
+                keeper.tick(); keeper.halt()
+                if keeper.abort and "keep_abort" not in rec:
+                    rec["keep_abort"] = keeper.abort; b.out("# keep-alive late (%s): COM:STREAM STOP sent by the keeper" % (keeper.abort,))
             rec["seconds"] = round(time.monotonic() - t0, 3)
             marks["exit"] = time.monotonic()
             if a.drive_status: rec["drive_end"] = b.peek("R14:STATUS", "R14:iox=", 0.5)
             if cam: b.pump(1.6)                 # the arm at rest after the run, for the camera
+        if keeper: keeper.halt()                # no heartbeat after the stream (as before), also after a refusal
         if cam:
             samples = cam.stop()
             if "open" in marks:
@@ -681,11 +941,16 @@ def run(a):
         rec["link"] = b.ask("COM:LINK?", "LINK:")
     except Exception as e:  # noqa: BLE001 - every failure ends the run with the inhibit asked for
         rec["error"] = str(e)
+        if keeper: keeper.halt(join=0)
         try:
             b.post("COM:STOP"); b.pump(0.5)
         except Exception:  # noqa: BLE001
             pass
     if cam: cam.quit.set()
+    if keeper:
+        keeper.halt()
+        rec["keep"] = keeper.report()
+    rec.setdefault("keep", {})["log_write_max_ms"] = round(log.write_max_s * 1000.0, 1)
     if track:
         rec["polls"] = polls
         if a.hold_ms and not a.stop:
@@ -698,9 +963,11 @@ def run(a):
     rec["held"] = [l for l in b.lines if l.startswith("COM:HELD")]
     if "error" in rec: ok, why = False, [rec["error"]]
     else:
-        if rec.get("camera_guard") or rec.get("camera_lost"): a.stop = "stream"        # judged as the ordered stop it was
+        if rec.get("camera_guard") or rec.get("camera_lost") or rec.get("keep_abort"): a.stop = "stream"        # judged as the ordered stop it was
         ok, why = verdict(a, res, tim, rec.get("status_before", {}), after, pads_after, refused, rec.get("drive_after"))
         if rec.get("camera_lost"): ok = False; why = ["the camera was lost while the stream ran: %s" % rec["camera_lost"]] + list(why)
+        if rec.get("keep_abort"):
+            ok = False; why = ["the host keep-alive was late; the stream was ended in order before the lease: %s" % rec["keep_abort"]] + list(why)
     if a.drive_status and not refused and "error" not in rec:
         bad, taken = drive_faults(polls, a.dry)
         if not a.dry and armed_fault(rec.get("drive_armed")): bad = [armed_fault(rec.get("drive_armed"))] + bad
@@ -721,12 +988,15 @@ def run(a):
         rec["summary"] = {"booked": r.get("booked"), "pin": r.get("pin"), "diff": r.get("diff"), "pulses": r.get("pulses"), "cycles_done": r.get("cycles"),
                           "underruns": r.get("underruns"), "fault": r.get("fault"), "pin_other": t.get("pin_other"), "render_max_us": t.get("render_max_us"),
                           "r_over": t.get("r_over"), "svc_gap_us": t.get("svc_gap_us"), "svc_max_us": t.get("svc_max_us"), "lead_min": t.get("lead_min"),
-                          "pos_after": num(after.get("pos")), "pad_after": num(after.get("pad")), "state_after": num(after.get("state")), "reason": after.get("reason")}
-    json.dump(rec, open(out / (a.label + ".json"), "w", encoding="utf-8"), indent=1)
+                          "pos_after": num(after.get("pos")), "pad_after": num(after.get("pad")), "state_after": num(after.get("state")), "reason": after.get("reason"),
+                          "keep_gap_max_ms": (rec.get("keep") or {}).get("stream_send_gap_max_ms"), "main_gap_max_ms": (rec.get("keep") or {}).get("main_gap_max_ms")}
+    k = rec.get("keep") or {}
+    log.write("%9.3f # keep: %s\n" % (time.monotonic() - b.t0, json.dumps(k)))
+    with open(out / (a.label + ".json"), "w", encoding="utf-8") as f: json.dump(rec, f, indent=1)
     s = rec.get("summary", {})
-    print("%s %s rate=%d n=%d cycles=%d centred=%d ramp=%d stop=%s | pulses=%s booked=%s pin=%s diff=%s others=%s under=%s fault=%s r_max=%s r_over=%s gap=%s | pos=%s pad=%s state=%s %s %s" % (
+    print("%s %s rate=%d n=%d cycles=%d centred=%d ramp=%d stop=%s | pulses=%s booked=%s pin=%s diff=%s others=%s under=%s fault=%s r_max=%s r_over=%s gap=%s keep_gap=%s main_gap=%s | pos=%s pad=%s state=%s %s %s" % (
         "PASS" if ok else "FAIL", a.label, a.rate, a.n, a.cycles, a.centred, a.ramp, a.stop, s.get("pulses"), s.get("booked"), s.get("pin"), s.get("diff"),
-        s.get("pin_other"), s.get("underruns"), s.get("fault"), s.get("render_max_us"), s.get("r_over"), s.get("svc_gap_us"), s.get("pos_after"), s.get("pad_after"),
+        s.get("pin_other"), s.get("underruns"), s.get("fault"), s.get("render_max_us"), s.get("r_over"), s.get("svc_gap_us"), k.get("stream_send_gap_max_ms"), k.get("main_gap_max_ms"), s.get("pos_after"), s.get("pad_after"),
         s.get("state_after"), s.get("reason"), "; ".join(why)), flush=True)
     if a.camera:
         c = rec.get("camera") or {}; p = c.get("plateau") or {}

@@ -244,7 +244,7 @@ def verdict(tm, end, spare=False):
     if tm.get("host_lost"): bad.append("HOST_LOST")
     if tm.get("counts_nonzero"): bad.append("%d status rows with a count not 0" % tm["counts_nonzero"])
     stream = fields(end.get("stream")); link = fields(end.get("link")); drv = fields(end.get("r14"))
-    if stream.get("pin_other") not in ("0,0,0,0,0",): bad.append("pin_other %s" % stream.get("pin_other"))
+    if stream.get("pin_other") != "0,0,0,0,0": bad.append("pin_other %s (COM:STREAM? STREAM:TIMING)" % stream.get("pin_other"))
     if link.get("rxdrop") != "0": bad.append("rxdrop %s" % link.get("rxdrop"))
     if drv.get("alarms") != "0x00": bad.append("alarms %s" % drv.get("alarms"))
     st = fields(end.get("status"))
@@ -318,7 +318,7 @@ def end_in_order(p, a, res, why, arm_id, token, say, t_arm=None):
     t_end = p.now()
     p.tx("R14:FIELD=0"); p.pump(0.5)
     end = {"status": p.ask("COM:STATUS", "COM:state"), "r14": p.ask("R14:STATUS", "R14:iox="),
-           "stream": p.ask("COM:STREAM?", "STREAM:"), "link": p.ask("COM:LINK?", "LINK:")}
+           "stream": p.ask("COM:STREAM?", "STREAM:TIMING"), "link": p.ask("COM:LINK?", "LINK:")}
     if a.armdiag:
         end["armspin"] = p.ask("COM:ARMDIAG?", "ARMSPIN:"); p.pump(0.15)
         end["armdiag"] = next((e["rx"] for e in reversed(p.events) if "rx" in e and e["rx"].startswith("ARMDIAG:con")), None)

@@ -24,7 +24,7 @@ class SimBoard:
         self.c, self.arm_ms, self.stall_ms, self.field, self.ref_ok, self.build = clock, arm_ms, stall_ms, field, ref_ok, build
         self.out = []; self.sent = []; self.state = "0"; self.reason = "BOOT_LOCKED"; self.ref = "0"; self.token = "0"
         self.arm_id = 0; self.t_arm = None; self.last_keep = None; self.field_on = False; self.stall_until = None
-        self.backlog = []; self.reached = None
+        self.backlog = []; self.reached = None; self.pin_other = "0,0,0,0,0"
 
     def us(self): return int(self.c() * 1e6)
 
@@ -84,7 +84,10 @@ class SimBoard:
             if ok: self.state = "0"; self.reason = "DISARMED_REFERENCE_KEPT"
             self.say("COM:%s kind=6 token=%s arm_id=7" % ("ACCEPT" if ok else "REJECT", self.token))
         elif cmd == "COM:STOP": self.say("COM:STOP requested; pulse inhibit asserted")
-        elif cmd == "COM:STREAM?": self.say("STREAM:runs=0 pin_other=0,0,0,0,0")
+        elif cmd == "COM:STREAM?":
+            # The real board: three lines, pin_other only in the STREAM:TIMING line.
+            self.say("STREAM:state=0 phase=0 runs=0 pos=0 pad=0"); self.say("STREAM:RESULT seq=0 have=0 booked=0 pin=0 diff=0")
+            self.say("STREAM:TIMING seq=0 renders=0 pad_axes=0 pin_other=%s heap=31924,25600" % self.pin_other)
         elif cmd == "COM:ARMDIAG RESET": self.say("ARMDIAG:reset now_us=1")
         elif cmd == "COM:ARMDIAG?": self.say("ARMSPIN:spin_n=0"); self.say("ARMDIAG:con_core=0 con_max_us=1900")
         else: self.say("COM:ERR unknown " + cmd)
@@ -140,6 +143,13 @@ class ArmProbe(unittest.TestCase):
         self.assertIn("COM:STOP", cmds); self.assertEqual(cmds.count("R14:FIELD=0"), 1)
         self.assertLess(cmds.index("COM:STOP"), cmds.index("R14:FIELD=0"))
         self.assertNotIn("COM:DISARM 123456 7", cmds)
+
+    def test_pin_other_is_read_from_the_timing_line(self):
+        c = Clock(); b = SimBoard(c); b.pin_other = "0,3,0,0,0"; p = ap.Probe(b, clock=c, sleep=c.sleep)
+        res = ap.session(p, args(), 123456, say=lambda s: None)
+        self.assertTrue(any(f.startswith("pin_other 0,3,0,0,0") for f in res["failed"]), res["failed"])
+        res, _, _ = run()
+        self.assertIn("pin_other=0,0,0,0,0", res["end"]["stream"])
 
     def test_slow_arming_fails_the_window(self):
         res, _, _ = run({"arm_ms": 600})

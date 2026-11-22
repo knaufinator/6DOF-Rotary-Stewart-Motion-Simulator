@@ -1401,6 +1401,7 @@ void m0_end(int fault,bool dead) {
         for(int a=0;a<6;++a){l.linked[a]=f.linked6[a];l.pin[a]=((f.counted>>a)&1u)?int32_t(plant::axes[a].pin_steps-f.pin6[a]):0;}
         for(int a=0;a<6;++a){l.peak_hi[a]=f.lg6.sh[a].peak_hi;l.peak_lo[a]=f.lg6.sh[a].peak_lo;l.n500[a]=f.lg6.sh[a].n500;}
         l.updates=f.lg6.updates;l.div_peak=f.lg6.div_peak;l.div_end=f.lg6.div_end;l.div_hits=f.lg6.div_hits;
+        l.css=f.lg6.p.css;l.css_blocks=f.lg6.css_blocks;l.css_scaled=f.lg6.css_scaled;l.css_hold=f.lg6.css_hold;l.css_forced=f.lg6.css_forced;l.css_min_pm=f.lg6.css_min_pm();   // build 31css
         l.fault_axis=fault==3?f.fault_lane:-1;
         f.r.linked=f.linked6[0];f.r.pin=l.pin[0];f.r.cycles=f.lg6.updates;f.r.updates=f.lg6.updates;
     }
@@ -1946,6 +1947,60 @@ void stream_live6() {
         require(rejected("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"a LIVE6 run after the hard stop");
     }
     std::printf("stream_live6: refusals, COM:RAW into six lanes, ordered ends home on all six, the run's pose window (win), a lane mismatch named, COM:STOP\n");
+}
+// Build 31css: COM:LIVE6CFG css 0|1 (RAM, default r14m0::kCssDefault), taken only with no stream open; a
+// six-axis run takes the setting at its open (LiveGen6 p.css), COM:STREAM? and STREAM:END6 show it; the
+// ordered end walks all six home exact at css 1 as at css 0.
+void live6_css() {
+    live6_up(1);
+    {const Fields f=query("COM:LIVE6CFG?","LIVE6CFG:");require(num(f,"css")==r14m0::kCssDefault && num(f,"default")==r14m0::kCssDefault && num(f,"open")==0,"COM:LIVE6CFG? at boot");}
+    expect_err("COM:LIVE6CFG css 2");
+    expect_err("COM:LIVE6CFG css");
+    expect_err("COM:LIVE6CFG css 1 1");
+    expect_err("COM:LIVE6CFG foo 1");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+    // From OFF and from ARMED (no stream open): taken.
+    require(request("COM:LIVE6CFG css 1",29),"COM:LIVE6CFG css 1 refused from OFF");
+    require(num(fields(last_line("LIVE6CFG:")),"css")==1,"LIVE6CFG reply after css 1");
+    arm();
+    require(request("COM:LIVE6CFG css 0",29) && request("COM:LIVE6CFG css 1",29),"COM:LIVE6CFG refused while armed");
+    for(int css:{1,0}) {
+        if(css==0)require(request("COM:LIVE6CFG css 0",29),"COM:LIVE6CFG css 0 between runs");
+        if(css==0)arm();
+        const size_t mark=lines.size();
+        require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23) && phase()==Model::STREAM,"LIVE6 refused: "+reason());
+        live6_wait_open();
+        require(m0f.lg6.p.css==css,"the run did not take css "+std::to_string(css));
+        {auto q=stream_query();require(num(q["state"],"css")==css && num(q["state"],"css_cfg")==css,"COM:STREAM? css");}
+        // While the stream is open the setting is refused and stays.
+        require(rejected("COM:LIVE6CFG css "+std::to_string(1-css),29),"COM:LIVE6CFG taken with a stream open");
+        {const Fields f=query("COM:LIVE6CFG?","LIVE6CFG:");require(num(f,"css")==css && num(f,"open")==1,"COM:LIVE6CFG? with a stream open");}
+        long moved[6]={};
+        for(uint32_t n=1;n<=300;++n) {
+            // Steps of the heave every 50 frames on top of the part-1 sines: the lanes meet their rules.
+            const long roll=long(lroundf(5000.0f*sinf(float(n)*0.0628f))),pitch=long(lroundf(4000.0f*sinf(float(n)*0.05f)));
+            const long heave=((n/50)%2?30000L:-30000L)+long(lroundf(6000.0f*sinf(float(n)*0.03f)));
+            char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
+            command(text);run_ms(10);
+            if(num(status(),"state")!=Model::STREAM)require(false,"left the LIVE6 css run: "+reason()+" "+last_line("STREAM:END6 "));
+            for(int a=0;a<6;++a)if(std::labs(m0f.linked6[a])>moved[a])moved[a]=std::labs(m0f.linked6[a]);
+        }
+        for(int a=0;a<6;++a)require(moved[a]>50,"lane "+std::to_string(a)+" did not move at css "+std::to_string(css));
+        const uint32_t blocks=m0f.lg6.css_blocks,scaled=m0f.lg6.css_scaled;
+        if(css)require(blocks>1000 && scaled>0,"css 1: blocks "+std::to_string(blocks)+" scaled "+std::to_string(scaled));
+        else require(blocks==0 && scaled==0,"css 0 ran the shared scale");
+        require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+        stream_wait(Model::OFF,8000);
+        live6_home_kept(mark,"CONSOLE_STOP",0x0f);
+        const std::vector<long> c=list(end6(mark),"css");
+        require(c.size()==6 && c[0]==css && c[1]==long(m0f.lg6.css_blocks) && c[2]==long(m0f.lg6.css_scaled) && c[4]==long(m0f.lg6.css_forced)
+                && c[5]==long(m0f.lg6.css_min_pm()),"STREAM:END6 css figures");
+        std::printf("live6_css: css %d blocks %lu scaled %lu hold %lu forced %lu min %ld permille\n",css,(unsigned long)m0f.lg6.css_blocks,
+                    (unsigned long)m0f.lg6.css_scaled,(unsigned long)m0f.lg6.css_hold,(unsigned long)m0f.lg6.css_forced,(long)m0f.lg6.css_min_pm());
+    }
+    {const Fields f=query("COM:LIVE6CFG?","LIVE6CFG:");require(num(f,"css")==0 && num(f,"open")==0,"COM:LIVE6CFG? at the end");}
+    std::printf("live6_css: setting refused by grammar and with a stream open, taken by the next six-axis run, shown in COM:STREAM? and STREAM:END6, both settings home exact\n");
 }
 // The dry way of LIVE6 (the spare board): COM:LT6 sets, a run that ends away, then a new pad set
 // (the dry zero) and a run under it; one lane alone needs its lane counted.
@@ -6684,6 +6739,7 @@ int main(int argc,char** argv) {
         else if(name=="stream_m0_drive")stream_m0_drive();
         else if(name=="stream_m0_live")stream_m0_live();
         else if(name=="stream_live6")stream_live6();
+        else if(name=="live6_css")live6_css();          // build 31css
         else if(name=="stream_live6_dry")stream_live6_dry();
         else if(name=="gear_cmd")gear_cmd();
         else if(name=="gear1_live6_dry")gear1_live6_dry();

@@ -158,6 +158,10 @@ constexpr int32_t kLiveW20Max=3900;           // the window rule's ceiling (driv
 constexpr int32_t kLiveAccMax=7800;
 constexpr int32_t kLiveStaleMin=10,kLiveStaleMax=250;
 constexpr int32_t kLiveMaxS=240;              // the longest LIVE run, s (a lap and its tail; gate item)
+// Build 28: the divergence ceiling of a six-axis LIVE run (LiveGen6), pulses: the default and the bound.
+constexpr int32_t kLiveDivDefault=2000,kLiveDivMax=21000;
+inline bool live_axes_ok(int32_t axes){return axes==1 || axes==63 || axes==2 || axes==4 || axes==8 || axes==16 || axes==32;}
+inline bool live_canary_ok(int32_t c){return c==0 || ((c/10==1 || c/10==2) && c%10>=0 && c%10<kAxes);}
 struct LiveParams {
     int32_t limit=kLimitDefault; // the clamp of target and count about the position at OPEN, pulses
     int32_t vmax=kRateMax;       // pulses/s, a whole number of pulses per block
@@ -167,6 +171,15 @@ struct LiveParams {
     int32_t stale_ms=50;
     int32_t max_s=60;            // the run ends (TIME_BUDGET) after this
     int32_t src=0;               // 0: COM:LT writes the mailbox; 1: COM:RAW (the pose stage)
+    // Build 28 (LIVE6). axes: the lanes the run drives; 1 is build 26c exactly (LiveGen, axis 0
+    // alone); 63 all six (LiveGen6); 1<<k one lane k (the bench ladder B1). div_max: the
+    // divergence ceiling of a six-axis run, pulses (see LiveGen6); 0 off (dry only). canary: dry
+    // only, 0 off, else 10*mode+lane (mode 1 one unbooked STEP rise of lane `lane` while it holds,
+    // judged in the run; mode 2 the same in a block where the lane moves, the lane's in-run check
+    // off, judged at the end). Neither is used when axes is 1.
+    int32_t axes=1;
+    int32_t div_max=kLiveDivDefault;
+    int32_t canary=0;
 };
 inline const char* live_refusal(const LiveParams& p) {
     if(p.limit<1 || p.limit>kLimitCeiling)return "LIMIT_OVER_CEILING";
@@ -178,6 +191,11 @@ inline const char* live_refusal(const LiveParams& p) {
     if(p.stale_ms<kLiveStaleMin || p.stale_ms>kLiveStaleMax)return "STALE";
     if(p.max_s<1 || p.max_s>kLiveMaxS)return "MAX_S";
     if(p.src<0 || p.src>1)return "SRC";
+    if(!live_axes_ok(p.axes))return "AXES";
+    if(p.div_max<0 || p.div_max>kLiveDivMax)return "DIV_MAX";
+    if(!live_canary_ok(p.canary))return "CANARY";
+    if(p.axes==1 && (p.canary || p.div_max!=kLiveDivDefault))return "AXES";   // axis 0 alone: build 26c, nothing new
+    if(p.canary && !((p.axes>>(p.canary%10))&1))return "CANARY";
     return nullptr;
 }
 inline bool live_bounds(const LiveParams& p){return live_refusal(p)==nullptr;}
@@ -258,6 +276,146 @@ struct LiveGen {
         if(target[0]<peak_lo)peak_lo=int32_t(target[0]);
     }
 };
+// ---- Build 28: LIVE6, the stream of all six lanes that follows six live targets -------------
+// LiveShaper is the per-axis part of LiveGen above, its arithmetic line for line (the rules'
+// memory, the rate, accel, window, dwell and clamp rules, the counters): given the goal of the
+// block it returns the pulses of the block. LiveGen6 is one mailbox of six targets with one
+// sequence number and one time, and six shapers. The pose task writes all six counts of one IK
+// evaluation in one critical section of the engine lock (put6); the renderer reads them under
+// the same lock (step), so a block never sees parts of two sets. Stale is one decision per
+// block for all six: every axis holds in the same block. LiveGen (axis 0, build 25/26c) is left
+// as it is: axes==1 runs it, not this. PC tests: tests/test_r14_stream_live6.cpp (LiveGen6 lane a
+// against LiveGen given the same targets and P, block for block, and against sim.py plan() per axis).
+// Divergence (design review, required change 1b): per block, e[a] = |goal[a] - target[a]| over
+// the driven axes, and spread = max e - min e. A spread above div_max (when set) ends the run in
+// order: from that block on every target is P (all six hold where they stand), div_end is set,
+// and the commissioning code ends the stream (LIVE_DIVERGENCE). Judged only on fresh blocks with
+// a target in hand; a stale block holds anyway. Per-axis shaping is not pose-coherent: this is
+// the firmware's bound on how far the legs may leave the IK pose, not a proof that they stay on it.
+struct LiveShaper {
+    int16_t ring[256];int32_t s40[32];
+    int32_t win40,win200;uint32_t b;int64_t last_P;int32_t last_s;
+    int32_t peak_hi,peak_lo,err_max;
+    uint32_t n500,nfast,hit_rate,hit_acc,hit_win,hit_w100,hit_clamp;
+    void reset() {
+        for(int i=0;i<256;++i)ring[i]=0;
+        for(int i=0;i<32;++i)s40[i]=0;
+        win40=win200=0;b=0;last_P=0;last_s=0;peak_hi=peak_lo=err_max=0;
+        n500=nfast=hit_rate=hit_acc=hit_win=hit_w100=hit_clamp=0;
+    }
+    static int32_t lo2(int32_t a,int32_t c){return a>c?a:c;}
+    static int32_t hi2(int32_t a,int32_t c){return a<c?a:c;}
+    // active: !done && !quit of the run. -> the pulses of this block (the target is P plus that).
+    int32_t step(const LiveParams& p,bool active,bool stale,int64_t goal,int64_t P) {
+        if(b) {
+            const int32_t real=int32_t(P-last_P),d=real-last_s;
+            if(d){ring[(b-1u)&255u]=int16_t(real);win40+=d;win200+=d;s40[(b-1u)&31u]+=d;}
+        }
+        const int32_t old40=b>=40u?ring[(b-40u)&255u]:0,old200=b>=200u?ring[(b-200u)&255u]:0;
+        win40-=old40;win200-=old200;
+        int32_t st=0;
+        if(active) {
+            const int64_t e=goal-P;
+            {const int64_t m=e<0?-e:e;if(m>err_max)err_max=int32_t(m);}
+            const int32_t vb=p.vmax/kBlockRate;
+            st=int32_t(e>vb?vb:e<-vb?-vb:e);
+            if(int64_t(st)!=e)++hit_rate;
+            if(!stale) {
+                const int32_t ref=b>=20u?s40[(b-20u)&31u]:0;
+                const int32_t alo=ref-p.acc-win40,ahi=ref+p.acc-win40;
+                if(st<alo){st=alo;++hit_acc;} else if(st>ahi){st=ahi;++hit_acc;}
+            }
+            int32_t hlo=lo2(-vb,-p.w20-win40),hhi=hi2(vb,p.w20-win40);
+            if(st<hlo){st=hlo;++hit_win;} else if(st>hhi){st=hhi;++hit_win;}
+            if(p.w100) {
+                const int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+                if(st<dlo){st=dlo;++hit_w100;} else if(st>dhi){st=dhi;++hit_w100;}
+                if(st<-vb)st=-vb; else if(st>vb)st=vb;
+            }
+            // Last: the clamp. Its interval holds 0 (|P| <= limit), so the rate bound stands.
+            const int32_t clo=int32_t(-p.limit-P),chi=int32_t(p.limit-P);
+            if(st<clo){st=clo;++hit_clamp;} else if(st>chi){st=chi;++hit_clamp;}
+        }
+        ring[b&255u]=int16_t(st);win40+=st;win200+=st;s40[b&31u]=win40;++b;last_P=P;last_s=st;
+        const int64_t t=P+st;
+        const int32_t m=st<0?-st:st;
+        if(m>=250)++n500;
+        if(m>125)++nfast;
+        if(t>peak_hi)peak_hi=int32_t(t);
+        if(t<peak_lo)peak_lo=int32_t(t);
+        return st;
+    }
+};
+struct LiveGen6 {
+    LiveParams p;
+    bool done=true,quit=false,div_end=false;
+    // The mailbox: written by put6() under the engine lock, read by step() under the same lock.
+    int32_t mail[kAxes]={};uint32_t mail_seq=0;int64_t mail_us=0;
+    int32_t T[kAxes]={};uint32_t seen=0;int64_t t_upd=0;bool have=false;
+    LiveShaper sh[kAxes];
+    uint32_t updates=0,stale_blocks=0,stales=0,clamped_in=0,div_hits=0,div_over=0;
+    int32_t div_peak=0;          // the largest spread seen on a judged block
+    // How many driven lanes ran at 250 pulses (500k pps) in a block: n500_k[k] blocks with k lanes at 500k at once.
+    uint32_t n500_k[kAxes+1]={};
+    bool was_stale=false;
+    LiveGen6(){for(int a=0;a<kAxes;++a)sh[a].reset();}
+    // In place (the firmware's stack is small): every field as a new generator has it.
+    void start(const LiveParams& lp,int64_t now) {
+        p=lp;done=false;quit=false;div_end=false;mail_seq=0;mail_us=0;seen=0;t_upd=now;have=false;
+        for(int a=0;a<kAxes;++a){mail[a]=0;T[a]=0;sh[a].reset();}
+        updates=stale_blocks=stales=clamped_in=div_hits=div_over=0;div_peak=0;was_stale=false;
+        for(int k=0;k<=kAxes;++k)n500_k[k]=0;
+    }
+    void put6(const int32_t t[kAxes],int64_t now){for(int a=0;a<kAxes;++a)mail[a]=t[a];++mail_seq;mail_us=now;}
+    void land(){quit=true;}
+    bool driven(int a) const {return ((uint32_t(p.axes)>>a)&1u)!=0;}
+    void step(int64_t target[kAxes],const int64_t P[kAxes],int64_t now) {
+        const bool active=!done && !quit;
+        bool stale=false;
+        if(active) {
+            if(mail_seq!=seen) {
+                // The whole set at once: one sequence number, one time, six targets.
+                seen=mail_seq;t_upd=mail_us;have=true;++updates;
+                for(int a=0;a<kAxes;++a) {
+                    const int32_t v=mail[a];
+                    T[a]=v>p.limit?p.limit:v<-p.limit?-p.limit:v;
+                    if(T[a]!=v && driven(a))++clamped_in;
+                }
+            }
+            stale=now-t_upd>int64_t(p.stale_ms)*1000;
+            if(stale){++stale_blocks;if(!was_stale)++stales;}
+            was_stale=stale;
+        }
+        int64_t emax=-1,emin=-1;int fast=0;
+        for(int a=0;a<kAxes;++a) {
+            if(!driven(a)){target[a]=P[a];continue;}
+            const int64_t goal=(stale || !have)?P[a]:int64_t(T[a]);
+            const int32_t st=sh[a].step(p,active,stale,goal,P[a]);
+            target[a]=P[a]+st;
+            if(st>=250 || st<=-250)++fast;
+            int64_t e=goal-target[a];if(e<0)e=-e;
+            if(emax<0 || e>emax)emax=e;
+            if(emin<0 || e<emin)emin=e;
+        }
+        if(active)++n500_k[fast];
+        if(active && !stale && have && emax>=0) {
+            const int64_t spread=emax-emin;
+            if(spread>div_peak)div_peak=int32_t(spread>INT32_MAX?INT32_MAX:spread);
+            if(spread>p.div_max/2)++div_over;          // blocks above half the ceiling: the margin
+            if(p.div_max && spread>p.div_max){++div_hits;quit=true;div_end=true;}
+        }
+    }
+};
+// The refusal per block of a LIVE6 run: no pulse on a lane outside axes, no driven target past
+// the limit, every other target 0.
+inline bool m6_ticket_ok(const int32_t n[kAxes],uint32_t axes){for(int a=0;a<kAxes;++a)if(n[a] && !((axes>>a)&1u))return false;return true;}
+inline bool m6_target_ok(const int64_t target[kAxes],uint32_t axes,int32_t limit) {
+    for(int a=0;a<kAxes;++a) {
+        if(!((axes>>a)&1u)){if(target[a])return false;continue;}
+        if(target[a]>limit || target[a]<-int64_t(limit))return false;
+    }
+    return true;
+}
 // The refusal of the firmware, per block: nothing but axis 0 may hold a pulse, and axis 0
 // no further from the start than the limit.
 inline bool m0_ticket_ok(const int32_t n[kAxes]){for(int a=1;a<kAxes;++a)if(n[a])return false;return true;}

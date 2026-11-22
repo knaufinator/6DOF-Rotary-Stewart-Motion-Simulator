@@ -17,7 +17,9 @@ public:
     // the pad counter before and after, and reports through burst_result() in the same tick.
     // STREAM_HALT (build 21): the caller ends the feed of the stream engine in order (what is
     // linked plays out); the engine reports through stream_result() when it has given the pads back.
-    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE, STREAM_HALT };
+    // STEP6 (build 28): the way home of a six-axis LIVE run; the caller sets the target of every
+    // axis of stream_axes to issued6[a] (STEP sets axis 0 to issued, as ever).
+    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE, STREAM_HALT, STEP6 };
     struct Inputs {
         bool healthy=false, torque=false, pulse=false;
         int32_t position=0, target=0, pad_count=0; // axis 0
@@ -39,6 +41,8 @@ public:
         // booked count outside two bracketing pad reads, as pad_error is of axis 0.
         uint8_t pad_axes=0;
         int32_t pad_diff[6]={}, pad_err[6]={};
+        // Build 28: the booked count and target of every axis (pos6[0] is position, tgt6[0] target).
+        int32_t pos6[6]={}, tgt6[6]={};
     };
     static constexpr int kMoveCap=350, kWindow=500;
     // Streamed targets: 15 degrees at 694.4445 pulses/degree is 10417 pulses.
@@ -281,6 +285,12 @@ public:
     uint32_t live_feeds=0;
     int32_t stream_linked=0, stream_pin=0;
     uint32_t stream_runs=0;
+    // Build 28: the lanes of the stream run in hand (1 for every run but a LIVE run with axes != 1),
+    // the way home of each, and the books of its end (counted: the lanes pin-counted; bad_axis the
+    // lane a refusal of stream_result6 named, -1 none).
+    uint8_t stream_axes=1, stream_counted=1;
+    int32_t issued6[6]={}, stream_linked6[6]={}, stream_pin6[6]={};
+    int stream_bad_axis=-1;
     const char* stream_end="NONE";
     // Only from ARMED on axis 0 alone, referenced, at the untouched reference (booked count,
     // target and pin counter all 0: the position at OPEN is home), at rest, with torque and
@@ -302,18 +312,29 @@ public:
         stream_begin(p,true,now); return true;
     }
     // Build 25: COM:STREAM LIVE, from where stream() starts (the same rules) or the dry way.
+    // Build 28: lp.axes must be the referenced mask (1 is build 26c: axis 0 alone). A six-axis
+    // run on the motors takes no raw count targets (src 0 with more than one lane), no divergence
+    // ceiling off and no canary: those are for the dry board alone (design review, change 1c).
+    static bool live_motor_ok(const r14m0::LiveParams& lp) {
+        const uint32_t ax=uint32_t(lp.axes);
+        if(lp.canary || lp.div_max==0) return false;
+        if(lp.src==0 && (ax&(ax-1))) return false;
+        return true;
+    }
     bool stream_live_start(uint32_t value,uint32_t id,const r14m0::LiveParams& lp,uint64_t now,const Inputs& in) {
-        if(phase!=ARMED || away || mask!=1 || !referenced || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
+        if(phase!=ARMED || away || mask!=uint8_t(lp.axes) || !referenced || value!=token || id!=arm_id || !in.healthy || !in.torque || !in.pulse ||
            !in.other_axes_zero || issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
-        if(pad_off(in,0,false) || !r14m0::live_bounds(lp)) return false;
+        if(pad_off(in,0,false) || !r14m0::live_bounds(lp) || !live_motor_ok(lp)) return false;
+        for(int a=0;a<6;++a) if(in.pos6[a]!=0 || in.tgt6[a]!=0) return false;
         live_begin(lp,false,now); return true;
     }
     bool stream_live_dry_start(uint32_t value,const r14m0::LiveParams& lp,uint64_t now,const Inputs& in) {
         if((phase!=OFF && phase!=FAULT) || referenced || !value || !in.dry || in.pulse || !in.other_axes_zero ||
            in.position!=0 || in.target!=0 || in.pad_count!=0) return false;
         if(pad_off(in,0,false) || !r14m0::live_bounds(lp)) return false;
+        for(int a=0;a<6;++a) if(in.pos6[a]!=0 || in.tgt6[a]!=0) return false;
         token=value; ++arm_id; if(!arm_id) ++arm_id;
-        mask=1; issued=goal=track_goal=0; away=inexact=false; pose_mode=false; pad_axis=-1;
+        mask=uint8_t(lp.axes); issued=goal=track_goal=0; away=inexact=false; pose_mode=false; pad_axis=-1;
         live_begin(lp,true,now); return true;
     }
     // A live target (COM:LT, src 0) or a telemetry frame (COM:RAW, src 1) of the LIVE run in
@@ -349,7 +370,40 @@ public:
         if(linked==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
         stream_stage=S_HOME;return RESUME;
     }
+    // Build 28: the end of a LIVE run that drives more than axis 0 (stream_axes != 1). linked[a]:
+    // what the engine booked on lane a; pin[a]: its pin counter, for the lanes of counted (axis 0
+    // always, and the COM:PADSEL set in force inside the driven lanes). Every counted lane must
+    // agree exactly; the first that does not names itself (STREAM_COUNT_MISMATCH_AXISa).
+    // Uncounted lanes are booked and rendered by the same code; their exactness is not shown here.
+    Action stream_result6(const int32_t linked[6],const int32_t pin[6],uint32_t counted,bool engine_ok,const char* how,uint64_t now) {
+        static const char* const kMis[6]={"STREAM_COUNT_MISMATCH_AXIS0","STREAM_COUNT_MISMATCH_AXIS1","STREAM_COUNT_MISMATCH_AXIS2",
+            "STREAM_COUNT_MISMATCH_AXIS3","STREAM_COUNT_MISMATCH_AXIS4","STREAM_COUNT_MISMATCH_AXIS5"};
+        static const char* const kLim[6]={"STREAM_LIMIT_EXCEEDED_AXIS0","STREAM_LIMIT_EXCEEDED_AXIS1","STREAM_LIMIT_EXCEEDED_AXIS2",
+            "STREAM_LIMIT_EXCEEDED_AXIS3","STREAM_LIMIT_EXCEEDED_AXIS4","STREAM_LIMIT_EXCEEDED_AXIS5"};
+        if(phase!=STREAM || (stream_stage!=S_RUN && stream_stage!=S_END)) return NONE;
+        stream_counted=uint8_t(counted);stream_bad_axis=-1;
+        int32_t far=0;bool any=false;
+        for(int a=0;a<6;++a){stream_linked6[a]=linked[a];stream_pin6[a]=((counted>>a)&1)?pin[a]:0;}
+        stream_linked=linked[0];stream_pin=pin[0];
+        if(stream_stage==S_RUN) stream_end=how;
+        if(!engine_ok) return fault("STREAM_ENGINE_FAULT");
+        for(int a=0;a<6;++a) if(((counted>>a)&1) && linked[a]!=pin[a]) {stream_bad_axis=a;return fault(kMis[a]);}
+        for(int a=0;a<6;++a) {
+            if(!((stream_axes>>a)&1)) {if(linked[a]) {stream_bad_axis=a;return fault("STREAM_LANE_OUTSIDE_AXES");} continue;}
+            if(linked[a]>stream_p.limit || linked[a] < -stream_p.limit) {stream_bad_axis=a;return fault(kLim[a]);}
+            const int32_t m=linked[a]<0?-linked[a]:linked[a];
+            if(m>far) far=m;
+            if(linked[a]) any=true;
+        }
+        if(stream_dry && any) {++stream_runs;phase=OFF;reason="STREAM_DRY_ENDED_AWAY";return STOP;}
+        for(int a=0;a<6;++a) issued6[a]=((stream_axes>>a)&1)?linked[a]:0;
+        issued=issued6[0];
+        stream_deadline=now+uint64_t(far)*100+2000000;
+        if(!any) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
+        stream_stage=S_HOME;return RESUME;
+    }
     Action stream_tick(uint64_t now,const Inputs& in) {
+        if(stream_axes!=1) return stream_tick6(now,in);
         const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
         if(stream_dry) {
             if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
@@ -394,6 +448,69 @@ public:
             if(!referenced || inexact) return fault("STREAM_END_WITHOUT_EXACT_REFERENCE");
             reason="STREAM_DONE_DISARMED_REFERENCE_KEPT";
             phase=OFF;away=false;issued=0;
+            return STOP;
+        }
+        return NONE;
+    }
+    // Build 28: stream_tick for a run of stream_axes != 1. The same stages and rules as the
+    // axis-0 run, per axis: the limit on every driven count (span), the counted lanes outside
+    // the run exact, axis 0 still at 0 when it is not driven; the way home of every driven axis
+    // by engine 0 at kStreamHomeStep a tick each; every counted lane judged by its bracket on the
+    // way and exactly at the settle.
+    Action stream_tick6(uint64_t now,const Inputs& in) {
+        static const char* const kRes[6]={"STREAM_HOME_PAD_RESIDUAL","STREAM_HOME_PAD_RESIDUAL_AXIS1","STREAM_HOME_PAD_RESIDUAL_AXIS2",
+            "STREAM_HOME_PAD_RESIDUAL_AXIS3","STREAM_HOME_PAD_RESIDUAL_AXIS4","STREAM_HOME_PAD_RESIDUAL_AXIS5"};
+        const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
+        if(stream_dry) {
+            if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
+        } else {
+            if(!in.healthy) return fault(in.estop?"STREAM_ESTOP_REFERENCE_DROPPED":"INPUT_OR_OTHER_AXIS_FAULT");
+            if(!in.torque) return fault("HARDWARE_PERMISSION_LOST");
+            if(!in.pulse) return fault("STREAM_PULSE_LOST_REFERENCE_DROPPED");
+        }
+        if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
+        if(!(stream_axes&1) && (in.position!=0 || in.target!=0 || in.pad_count!=0)) return fault("INPUT_OR_OTHER_AXIS_FAULT");
+        if(const int a=pad_off(in,0,false,uint8_t(~stream_axes))) return pad_fault(a,PAD_UNMASKED);
+        if(in.span>stream_p.limit) return fault("STREAM_LIMIT_EXCEEDED");
+        if(stream_stage==S_RUN) {
+            if(lost || now>stream_deadline) {
+                stream_stage=S_END;stream_t=now;stream_end=lost?"HOST_SILENT":"TIME_BUDGET";return STREAM_HALT;
+            }
+            return NONE;
+        }
+        if(stream_stage==S_END) {
+            if(now-stream_t>kStreamEndUs) return fault("STREAM_ENGINE_TIMEOUT");
+            return NONE;
+        }
+        // Engine 0 has the pads. The way home goes on without the host (as a park does).
+        for(int a=0;a<6;++a) if(((stream_axes>>a)&1) && in.tgt6[a]!=issued6[a]) return fault("COUNT_OR_TARGET_MISMATCH");
+        if((stream_axes&1) && in.pad_error>kTrackPadTolerance) return fault("TRACK_PAD_MISMATCH");
+        if(const int a=pad_off(in,kTrackPadTolerance,true,stream_axes)) return pad_fault(a,PAD_TRACK);
+        if(stream_stage==S_HOME) {
+            if(now>stream_deadline) return fault("STREAM_HOME_TIMEOUT");
+            bool home=true,step=false;
+            for(int a=0;a<6;++a) {
+                if(!((stream_axes>>a)&1)) continue;
+                if(in.pos6[a]!=issued6[a]) {home=false;continue;}
+                if(issued6[a]==0) continue;
+                home=false;step=true;
+                const int32_t v=issued6[a];
+                const int32_t d=v>0?(v>kStreamHomeStep?kStreamHomeStep:v):(v < -kStreamHomeStep?-kStreamHomeStep:v);
+                issued6[a]=v-d;
+            }
+            issued=issued6[0];
+            if(home) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
+            return step?STEP6:NONE;
+        }
+        for(int a=0;a<6;++a) if(((stream_axes>>a)&1) && in.pos6[a]!=0) return fault("COUNT_OR_TARGET_MISMATCH");
+        if(now-stream_t>=kParkSettleUs) {
+            if(in.pad_count!=0) return fault(kRes[0]);
+            if(const int a=pad_off(in,0,false,stream_axes)) {pad_axis=a;return fault(kRes[a]);}
+            ++stream_runs;
+            if(stream_dry) {phase=OFF;reason="STREAM_DRY_DONE";return STOP;}
+            if(!referenced || inexact) return fault("STREAM_END_WITHOUT_EXACT_REFERENCE");
+            reason="STREAM_DONE_DISARMED_REFERENCE_KEPT";
+            phase=OFF;away=false;issued=0;for(int a=0;a<6;++a) issued6[a]=0;
             return STOP;
         }
         return NONE;
@@ -593,14 +710,17 @@ private:
     uint64_t stream_deadline=0,stream_t=0;
     void stream_begin(const r14m0::Params& p,bool dry,uint64_t now) {
         stream_p=p;stream_dry=dry;stream_stage=S_RUN;stream_end="PATTERN_DONE";stream_linked=stream_pin=0;stream_live=false;
+        stream_axes=1;stream_counted=1;stream_bad_axis=-1;for(int a=0;a<6;++a){issued6[a]=stream_linked6[a]=stream_pin6[a]=0;}
         phase=STREAM;last_keep=now;stream_deadline=now+r14m0::budget_us(p);reason=dry?"STREAM_DRY_AXIS0":"STREAM_AXIS0";
     }
     void live_begin(const r14m0::LiveParams& lp,bool dry,uint64_t now) {
         r14m0::Params p;p.limit=lp.limit;
         stream_p=p;stream_lp=lp;stream_live=true;live_feeds=0;
         stream_dry=dry;stream_stage=S_RUN;stream_end="LIVE";stream_linked=stream_pin=0;
+        stream_axes=uint8_t(lp.axes);stream_counted=1;stream_bad_axis=-1;for(int a=0;a<6;++a){issued6[a]=stream_linked6[a]=stream_pin6[a]=0;}
         // The open of the engine (up to about 0.3 s) comes out of the run's own time.
-        phase=STREAM;last_keep=now;stream_deadline=now+uint64_t(lp.max_s)*1000000u;reason=dry?"STREAM_LIVE_DRY_AXIS0":"STREAM_LIVE_AXIS0";
+        phase=STREAM;last_keep=now;stream_deadline=now+uint64_t(lp.max_s)*1000000u;
+        reason=lp.axes==1?(dry?"STREAM_LIVE_DRY_AXIS0":"STREAM_LIVE_AXIS0"):lp.axes==63?(dry?"STREAM_LIVE6_DRY":"STREAM_LIVE6"):(dry?"STREAM_LIVE_DRY_ONE_AXIS":"STREAM_LIVE_ONE_AXIS");
     }
     int direction=1;
     bool burst_first=false;

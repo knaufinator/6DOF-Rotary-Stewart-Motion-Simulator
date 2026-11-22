@@ -70,6 +70,46 @@ bool r14_stream_m0_live_put(int32_t target);
 // The counters of the LIVE run in hand as they stand (r.live, updates.., peaks, linked in r.linked).
 // False: no LIVE run is open (r is left alone).
 bool r14_stream_m0_live_peek(R14StreamM0Result& r);
+// ---- Build 28: LIVE6, a LIVE run of more than axis 0 (r14m0::LiveGen6, LiveParams::axes != 1) ----
+// The pads of every lane of axes are taken (STEP a to LCD line a, DIR a to line 6+a), each STEP
+// pad must read low first, and each counted lane's DIR sign is checked at the open. The counted
+// lanes are axis 0's unit and the COM:PADSEL units of the lanes of axes, found by the GPIO
+// matrix; the engine's bracket check runs on every counted lane in the run (one counting
+// routine, as axis 0's: raw differences, never folded). The same states and calls as the stream
+// of motor 0 (r14_stream_m0_state, _halt, _stop, _take, _permit); r14_stream_m0_live_put is
+// refused in such a run (r14_stream_live6_put in its place).
+// R14Live6Result: the books of the last LIVE run of any axes (a run of axis 0 has its timing and
+// lane 0 only). Kept in a static of the engine, copied out whole under the engine lock; a caller
+// keeps its own static copy (no stack grows: the 26b lesson).
+struct R14Live6Result {
+    bool have=false,running=false;
+    int open_step=0,open_detail=0;
+    uint32_t axes=1,counted=1;
+    int32_t linked[6]={},pin[6]={};        // pin: counted lanes only (0 for the others)
+    uint64_t pulses[6]={};
+    int fault_axis=-1;int64_t bad_count=0,bad_lo=0,bad_hi=0;   // the engine's first disagreement (bracket or dwell)
+    int32_t peak_hi[6]={},peak_lo[6]={},err_max[6]={};
+    uint32_t n500[6]={},hit_rate[6]={},hit_acc[6]={},hit_win[6]={},hit_w100[6]={},hit_clamp[6]={};
+    uint32_t updates=0,stale_blocks=0,stales=0,clamped_in=0,div_hits=0,div_over=0;int32_t div_peak=0;bool div_end=false;
+    uint32_t n500_k[7]={};                 // blocks with k driven lanes at 250 pulses (500k pps) at once, k = 0..6
+    uint32_t gen_max_us=0,hold_max_us=0;   // LiveGen(6)::step inside core.next; the first lock hold of render_one
+    int can_lane=-1,can_mode=0,can_sign=0;bool can_done=false;uint32_t can_block=0,can_tries=0;
+};
+// 0: started. 1 refused (busy, bounds, axes 1, a canary or no divergence ceiling on the motors),
+// 2 no task, 3 the pin counter of axis 0 was not found. counted: the lanes the caller expects
+// counted (axis 0 and its COM:PADSEL set inside axes); a different set found at the open fails
+// it (open_step 3). engine_inv: engine 0's DIR inversion mask (COM:ENG? stats[15]).
+int r14_stream_live6_start(const r14m0::LiveParams& p,bool dry,uint32_t counted,uint32_t engine_inv);
+// The mailbox of a LIVE6 run: one whole set of six targets, under the engine lock.
+bool r14_stream_live6_put(const int32_t t[r14m0::kAxes]);
+// The six booked counts of the LIVE6 run in hand. False: none is open.
+bool r14_stream_live6_linked(int32_t v[r14m0::kAxes]);
+// The books of the LIVE run in hand as they stand (running set). False: none is open (r left alone).
+bool r14_stream_live6_peek(R14Live6Result& r);
+// The divergence ceiling of the LIVE6 run in hand was passed (LiveGen6::div_end): it holds; the caller ends it in order.
+bool r14_stream_live6_div_end();
+// The books of the last LIVE run (have=false: none since the boot).
+void r14_stream_live6_last(R14Live6Result& r);
 // 0 idle, 1 opening, 2 the pattern plays, 3 ending (what is linked plays out, the pads go back), 4 done: take the result.
 int r14_stream_m0_state();
 // The engine is free for a stream of motor 0 (idle, the S2 engine closed, the pin counter of axis 0 found).

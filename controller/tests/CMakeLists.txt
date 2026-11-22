@@ -169,7 +169,8 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         rate_max_setting rate_max_default status_snapshot pad_peak
         rate_max_boot rate_max_held peak_edges status_whole probe_hold
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
-        stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live)
+        stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live
+        stream_live6 stream_live6_dry)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -320,6 +321,12 @@ set_tests_properties(commission_stream_m0 PROPERTIES TIMEOUT 300)
 # Build 25: the LIVE generator of the stream of motor 0 (R14StreamM0Model.h LiveGen) on the
 # renderer and a model of the pins, against a reference of its rules (GAME_MAP.md sim.py), and
 # the model's LIVE start, feed and ends.
+# Build 28: LIVE6 (r14m0::LiveGen6): lane a against LiveGen and against sim.py plan() per axis, block
+# for block; whole sets; stale on all six in one block; clamp; divergence; the six-axis commissioning model.
+add_executable(r14-stream-live6 test_r14_stream_live6.cpp)
+target_include_directories(r14-stream-live6 PRIVATE ../include)
+add_test(NAME commission_stream_live6 COMMAND r14-stream-live6)
+set_tests_properties(commission_stream_live6 PROPERTIES TIMEOUT 600)
 add_executable(r14-stream-m0-live test_r14_stream_m0_live.cpp)
 target_include_directories(r14-stream-m0-live PRIVATE ../include)
 add_test(NAME commission_stream_m0_live COMMAND r14-stream-m0-live)
@@ -334,6 +341,10 @@ target_link_libraries(r14-cue-stage PRIVATE stewart_math)
 add_test(NAME commission_cue_stage COMMAND r14-cue-stage)
 # PC replay of a cued playback: frames -> cue stage -> IK -> pose stage, JSON out. The host tool
 # runs it before any motion (gain search and limit pre-check).
+# Build 28: the six-axis LIVE simulation of a capture (cue, pose, IK, LiveGen6, forward kinematics). A tool, not a test.
+add_executable(r14-live6-sim ../tools/r14_live6_sim.cpp)
+target_include_directories(r14-live6-sim PRIVATE ../include)
+target_link_libraries(r14-live6-sim PRIVATE stewart_math)
 add_executable(r14-cue-replay ../tools/r14_cue_replay.cpp)
 target_include_directories(r14-cue-replay PRIVATE ../include)
 target_link_libraries(r14-cue-replay PRIVATE stewart_math)

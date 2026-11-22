@@ -68,12 +68,17 @@ std::atomic<const R14CommissionOps*> ops{nullptr};
 const R14CommissionOps* raw_ops=nullptr;
 R14CommissionOps booked_ops;
 std::atomic<int32_t> book0{0};
-int32_t booked_position(int i){const int32_t v=raw_ops->position(i);return i?v:v+book0.load();}
-int32_t booked_target(int i){const int32_t v=raw_ops->target(i);return i?v:v+book0.load();}
+// Build 28: the books of lanes 1-5 of a LIVE6 run, as book0 is of axis 0 (index 0 unused). Written
+// by the poll task only; 0 unless a LIVE6 run is in hand or ended away from home.
+std::atomic<int32_t> bookn[6];
+int32_t book_of(int i){return i?bookn[i].load():book0.load();}
+int32_t booked_position(int i){return raw_ops->position(i)+book_of(i);}
+int32_t booked_target(int i){return raw_ops->target(i)+book_of(i);}
 bool booked_set_axis0(int32_t v){return raw_ops->set_axis0(v-book0.load());}
-bool booked_set_target(int i,int32_t v){return raw_ops->set_target(i,i?v:v-book0.load());}
+bool booked_set_target(int i,int32_t v){return raw_ops->set_target(i,v-book_of(i));}
 void booked_reset_axis0(){raw_ops->reset_axis0();book0.store(0);}
-void booked_reset_axis(int i){raw_ops->reset_axis(i);if(!i)book0.store(0);}
+void booked_reset_axis(int i){raw_ops->reset_axis(i);if(!i)book0.store(0);else bookn[i].store(0);}
+bool books_zero(){if(book0.load())return false;for(int i=1;i<6;++i)if(bookn[i].load())return false;return true;}
 std::atomic<bool> abort_requested{false}, ready{false};
 // COM:PRB ENTER granted (phase OFF, engine stopped): the stage-1 probes may run and every
 // other request is refused until COM:PRB EXIT. Off at boot; nothing else sets it.
@@ -161,6 +166,9 @@ bool pose_on=false,pose_reset=false;
 // Build 25: the pose stage feeds the LIVE run of motor 0 (COM:STREAM LIVE src 1) in place of
 // engine 0: its axis-0 count goes to the mailbox of the stream (r14_stream_m0_live_put).
 bool pose_live=false;
+// Build 28: the LIVE run in hand drives more than axis 0: the pose stage's six counts of one
+// evaluation go to the stream as one set (r14_stream_live6_put). Under track_lock, with pose_live.
+bool pose_live6=false;
 // In a LIVE run the stream engine's service runs in the esp_timer task every 250 us (runner_tick), the
 // task that also runs track_tick. The pose stage's filters and IK must not run there: on the spare the
 // esp_timer task then held core 0 for 336 ms after the open (no reply, no poll pass; HOST_SILENT). In a
@@ -222,6 +230,10 @@ struct M0Pub {
     R14StreamM0Result r; const char* end="NONE"; int32_t pos_before=0,pin_before=0,pin_other[6]={}; int pad_axes=0;
 } m0_pub;
 bool m0_wide=false,m0_dry_wanted=false;
+uint8_t m0_wide_mask=1;     // build 28: the axes whose soft limit the run widened
+// Build 28: the books of the last LIVE run (R14Live6Result), a copy for each reader: the poll task
+// (tick6) and the console (con6). Static, so no stack grows; never shared between the two.
+R14Live6Result tick6,con6;
 // Build 25: the first COM:RAW of a LIVE run starts the cue stage (poll task); mailbox writes
 // by COM:LT and by the pose stage (refused ones too), for COM:LIVE?.
 bool live_first=false;
@@ -288,12 +300,12 @@ void pose_tick(const R14CommissionOps* p) {
         cost=int32_t(esp_timer_get_time()-now);if(cost>ik_max)ik_max=cost;++evals;
     }
     int lowest=0;while(lowest<5 && !((mask>>lowest)&1))++lowest;
-    int32_t live_want=0;bool live_put=false;
+    int32_t live_want=0;bool live_put=false,live_six=false;int32_t want6[6]={};
     portENTER_CRITICAL(&track_lock);
     if(pose_on && !pose_reset) {
         // LIVE: the stream of motor 0 takes the axis-0 count of each evaluation (it shapes the
         // rate itself); engine 0 is stopped and gets no target.
-        if(pose_live){if(cost>=0){live_want=stage.want[0];live_put=true;}}
+        if(pose_live){if(cost>=0){live_want=stage.want[0];live_put=true;if(pose_live6){live_six=true;for(int i=0;i<6;++i)want6[i]=stage.want[i];}}}
         else
         for(int i=0;i<6;++i) if((mask>>i)&1) if(!p->set_target(i,stage.step(i,now-prev))) {pose_on=false;track_failed.store(true);break;}
         for(int i=0;i<6;++i){pose_pub.u[i]=stage.u[i];pose_pub.want[i]=stage.want[i];pose_pub.last[i]=stage.last[i];}
@@ -306,7 +318,7 @@ void pose_tick(const R14CommissionOps* p) {
         pose_pub.parked=stage.parked(mask);
     }
     portEXIT_CRITICAL(&track_lock);
-    if(live_put){if(r14_stream_m0_live_put(live_want))live_pose_puts.fetch_add(1); else live_pose_refused.fetch_add(1);}
+    if(live_put){if(live_six?r14_stream_live6_put(want6):r14_stream_m0_live_put(live_want))live_pose_puts.fetch_add(1); else live_pose_refused.fetch_add(1);}
     const int count=cap_count.load();
     if(cost>=0 && cap_on.load() && count<kCapN && evals%uint32_t(cap_decim.load())==0) {
         if(!count){cap_t0.store(now);cap_prev=now;}
@@ -347,7 +359,7 @@ void track_tick(void*) {
     portEXIT_CRITICAL(&track_lock);
 }
 void track_off() {
-    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;portEXIT_CRITICAL(&track_lock);
+    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;pose_live6=false;portEXIT_CRITICAL(&track_lock);
     pose_live_a.store(false);
 }
 // Inhibit first: for a stop the firmware did not choose (COM:STOP, E-stop, lost permission).
@@ -378,6 +390,8 @@ void stopped(bool hard) {
         hard=true;inhibit();
         int32_t linked=0;
         if(r14_stream_m0_stop(linked))book0.store(linked);
+        int32_t v6[6]={};
+        if(r14_stream_live6_linked(v6))for(int i=1;i<6;++i)bookn[i].store(v6[i]);
         // Build 22: the gate closed before the revoke, so booked and counted pulses may not have
         // reached the drive, by a number nothing here can bound. The model has dropped the
         // reference on every way that leads here; should one have kept it, it goes now.
@@ -441,7 +455,8 @@ void pads_close() {
 }
 // All of a set or none of it. The engine is stopped and every count is 0 (the caller's rule).
 bool pads_open(int set) {
-    static const int8_t kPadSet[3][3]={{0,0,0},{1,2,3},{4,5,0}};
+    // Build 28: set 3 = axes 3 4 5. With set 1 (1 2 3) two runs count every lane, and 0 and 3 in both.
+    static const int8_t kPadSet[4][3]={{0,0,0},{1,2,3},{4,5,0},{3,4,5}};
     pads_close();
     uint32_t stats[32]={};ops.load()->engine_stats(stats,false);
     for(int k=0;k<3;++k) {
@@ -465,6 +480,18 @@ bool pads_open(int set) {
     pad_set=set;return true;
 }
 int pads_axes() {int m=1;for(const auto& s:pad_slot)if(s.unit)m|=1<<s.axis;return m;}
+// Build 28, design review change 4: a dry board without a reference has no position to keep. Every
+// axis (engine 0's count, its book, the stop count) and every counted unit (axis 0's and the
+// COM:PADSEL set's) goes to 0, so a dry run that ended away on any lane leaves neither a dry
+// re-entry nor a new COM:PADSEL refused. The caller has checked the dry rule and that no reference stands.
+bool dry_zero(const R14CommissionOps* p) {
+    p->stop();p->clear_targets();
+    for(int i=0;i<6;++i){p->reset_axis(i);stop_pos[i]=0;}
+    p->reset_axis0();
+    bool ok=pcnt_unit_clear_count(counter)==ESP_OK;
+    for(const auto& s:pad_slot)if(s.unit && pcnt_unit_clear_count(s.unit)!=ESP_OK)ok=false;
+    return ok;
+}
 Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
     Model::Inputs in;auto p=ops.load();
     bool snapshot=r14_hardware_snapshot(board);
@@ -504,7 +531,7 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
         for(int i=0;i<6;++i) {
             now_trv[i]=p->travel(i);
             const int32_t a=p->position(i),b=p->target(i);
-            now_pos[i]=a;now_tgt[i]=b;
+            now_pos[i]=a;now_tgt[i]=b;in.pos6[i]=a;in.tgt6[i]=b;
             if(a!=stop_pos[i] || b!=stop_pos[i])in.moved=true;
             if((mask>>i)&1) {
                 const int32_t m=std::abs(a)>std::abs(b)?std::abs(a):std::abs(b);
@@ -569,6 +596,30 @@ void pad_record(const Model::Inputs& in,int before,int64_t at) {
     for(uint32_t i=1;i<8;++i)r.late_ticks+=p->engine_hist(3,i,0);
     pad_rec=r;
 }
+// Build 28: STREAM:END6, the books of a LIVE6 run that ended, after STREAM:END (which stays for
+// axis 0). x: a lane not pin-counted in this run (no pin, no diff). From tick6 (poll task).
+// Longest line (REASONED): counts within +-29000 and diffs within +-58000 are 6 to 7 characters
+// each, about 330 characters in all; the line buffer is 448 (wide_printf), so nothing is cut.
+void live6_end_line(uint32_t seq,const char* end) {
+    const R14Live6Result& t=tick6;
+    char pin[96],diff[96],booked[96];size_t a=0,b=0,c=0;
+    for(int i=0;i<6;++i) {
+        const char* sep=i?",":"";
+        c+=size_t(snprintf(booked+c,sizeof(booked)-c,"%s%ld",sep,(long)t.linked[i]));
+        if((t.counted>>i)&1) {
+            a+=size_t(snprintf(pin+a,sizeof(pin)-a,"%s%ld",sep,(long)t.pin[i]));
+            b+=size_t(snprintf(diff+b,sizeof(diff)-b,"%s%ld",sep,(long)(t.linked[i]-t.pin[i])));
+        } else {
+            a+=size_t(snprintf(pin+a,sizeof(pin)-a,"%sx",sep));
+            b+=size_t(snprintf(diff+b,sizeof(diff)-b,"%sx",sep));
+        }
+    }
+    wide_printf("STREAM:END6 seq=%lu axes=%lu counted=0x%02lx booked=%s pin=%s diff=%s end=%s reason=%s open=%d,%d fault_axis=%d"
+        " div=%ld,%lu,%lu,%d gen_max_us=%lu hold_max_us=%lu canary=%d,%d,%d,%d,%lu\r\n",
+        (unsigned long)seq,(unsigned long)t.axes,(unsigned long)t.counted,booked,pin,diff,end,model.reason,t.open_step,t.open_detail,t.fault_axis,
+        (long)t.div_peak,(unsigned long)t.div_over,(unsigned long)t.div_hits,t.div_end?1:0,(unsigned long)t.gen_max_us,(unsigned long)t.hold_max_us,
+        t.can_lane,t.can_mode,t.can_done?1:0,t.can_sign,(unsigned long)t.can_block);
+}
 // hard: how a STOP action is carried out (see stopped()).
 void apply(Model::Action action,bool hard=false) {
     auto p=ops.load();if(!p)return;
@@ -589,13 +640,17 @@ void apply(Model::Action action,bool hard=false) {
     case Model::STEP:ok=p->set_axis0(model.issued);break;
     case Model::STOP:stopped(hard);break;
     case Model::STREAM_HALT:r14_stream_m0_halt();break;
+    case Model::STEP6:
+        // Build 28: the way home of a LIVE6 run, every driven axis to its issued count.
+        for(int i=0;i<6;++i)if((model.stream_axes>>i)&1)ok=p->set_target(i,model.issued6[i]) && ok;
+        break;
     default:break;
     }
     if(!ok){model.fault("HARDWARE_OPERATION_FAILED");stopped(true);}
     // An abort during an arming or move action faults: a permission may be half given. With no
     // such action in hand the poll tick takes the abort as it takes any other (aborted()).
     const bool acting=action==Model::TORQUE || action==Model::INHIBIT_RELEASE || action==Model::ARM_EDGE ||
-        action==Model::RESUME || action==Model::STEP;
+        action==Model::RESUME || action==Model::STEP || action==Model::STEP6;
     if(acting && abort_requested.load() && model.phase!=Model::OFF && model.phase!=Model::HELD && model.phase!=Model::FAULT) {
         model.fault("STOP_DURING_ACTION");stopped(true);
     }
@@ -763,8 +818,19 @@ void r14_commission_tick() {
     R14StreamM0Result m0r;bool m0_ended=false;
     {
         const int st=r14_stream_m0_state();
-        if(st==4){m0_ended=r14_stream_m0_take(m0r);if(m0_ended && !m0r.open_step)book0.store(m0r.linked);}
-        else if(st) {int32_t l=0;if(r14_stream_m0_linked(l))book0.store(l);}
+        if(st==4) {
+            m0_ended=r14_stream_m0_take(m0r);
+            if(m0_ended && !m0r.open_step)book0.store(m0r.linked);
+            // Build 28: the books of lanes 1-5 of a LIVE6 run that ended.
+            if(m0_ended && m0_pub.live && m0_pub.lp.axes!=1) {
+                r14_stream_live6_last(tick6);
+                if(!m0r.open_step && tick6.have)for(int i=1;i<6;++i)bookn[i].store(tick6.linked[i]);
+            }
+        }
+        else if(st) {
+            int32_t l=0;if(r14_stream_m0_linked(l))book0.store(l);
+            int32_t v6[6]={};if(r14_stream_live6_linked(v6))for(int i=1;i<6;++i)bookn[i].store(v6[i]);
+        }
     }
     m0_dry_wanted=model.phase==Model::STREAM && model.stream_dry;
     auto in=inputs(board,now,model.mask);auto p=ops.load();
@@ -774,14 +840,25 @@ void r14_commission_tick() {
         // refused, or a chain that did not come to rest is a fault of the run.
         const bool ok=!opened || ((m0r.fault==0 || m0r.fault==1) && !m0r.dead && !m0r.refused && m0r.quiet);
         const char* how=!opened?"OPEN_FAILED":m0r.fault==1?"UNDERRUN":"PATTERN_DONE";
+        const bool six=m0_pub.live && m0_pub.lp.axes!=1;
+        int mis=-1;                    // build 28: the first counted lane whose booked and pin counts disagree
+        if(opened && six && tick6.have){for(int i=0;i<6 && mis<0;++i)if(((tick6.counted>>i)&1) && tick6.linked[i]!=tick6.pin[i])mis=i;}
         if(model.phase==Model::STREAM) {
-            const Model::Action a=model.stream_result(opened?m0r.linked:0,opened?m0r.pin:0,ok,how,now);
+            static const int32_t zero6[6]={};
+            const Model::Action a=six?model.stream_result6(opened && tick6.have?tick6.linked:zero6,opened && tick6.have?tick6.pin:zero6,
+                                                          opened && tick6.have?tick6.counted:1u,ok && (!opened || tick6.have),how,now):
+                                      model.stream_result(opened?m0r.linked:0,opened?m0r.pin:0,ok,how,now);
             if(a==Model::RESUME)apply(a);
             else if(a==Model::STOP)stopped(true);
-        } else if(opened && m0r.linked!=m0r.pin && model.phase!=Model::OFF) {
+        } else if(opened && (six?mis>=0:m0r.linked!=m0r.pin) && model.phase!=Model::OFF) {
             // After a hard stop: the pin counter and the booked count disagree.
-            model.fault("STREAM_COUNT_MISMATCH");stopped(true);
-        } else if(opened && p) stop_pos[0]=p->position(0);      // the count the engine ended on
+            static const char* const kMis[6]={"STREAM_COUNT_MISMATCH_AXIS0","STREAM_COUNT_MISMATCH_AXIS1","STREAM_COUNT_MISMATCH_AXIS2",
+                "STREAM_COUNT_MISMATCH_AXIS3","STREAM_COUNT_MISMATCH_AXIS4","STREAM_COUNT_MISMATCH_AXIS5"};
+            model.fault(six?kMis[mis]:"STREAM_COUNT_MISMATCH");stopped(true);
+        } else if(opened && p) {
+            stop_pos[0]=p->position(0);      // the count the engine ended on
+            if(six)for(int i=1;i<6;++i)stop_pos[i]=p->position(i);
+        }
         if(m0r.live){track_off();stream=0;live_first=false;live_run.fetch_add(1);}   // build 26: its queued cue jobs are void
         M0Pub m=m0_pub;m.r=m0r;m.have=true;m.end=model.phase==Model::STREAM || model.phase==Model::HELD?model.stream_end:model.reason;
         m.pad_axes=in.pad_axes;for(int i=0;i<6;++i)m.pin_other[i]=pad_pin[i];
@@ -790,6 +867,7 @@ void r14_commission_tick() {
             (unsigned long)m.seq,m.dry?1:0,m0r.open_step,m0r.detail,m.end,int(model.phase),(long)m0r.linked,(long)m0r.pin,(long)(m0r.linked-m0r.pin),
             m0r.fault,m0r.dead?1:0,m0r.quiet?1:0,m0r.done?1:0,(unsigned long)m0r.cycles,(unsigned long long)m0r.pulses,(unsigned long)m0r.underruns,(unsigned long)m0r.refused,
             m0r.live?1:0,(unsigned long)m0r.n500);
+        if(six)live6_end_line(m.seq,m.end);
         in=inputs(board,esp_timer_get_time(),model.mask);
     }
     if(doubt_ticks) {
@@ -856,7 +934,7 @@ void r14_commission_tick() {
         } else if(probe_hold.load()) {
             // Refused: the probes own the board until COM:PRB EXIT.
         } else if(r14_stream_m0_state()!=0 && r.kind!=3 && r.kind!=22 &&
-                  !(model.phase==Model::STREAM && model.stream_live && (r.kind==11 || r.kind==25))) {
+                  !(model.phase==Model::STREAM && model.stream_live && (r.kind==11 || r.kind==25 || r.kind==26))) {
             // Refused: the stream of motor 0 is in hand (or its engine has not given the pads
             // back yet). Only COM:KEEP and COM:STREAM STOP are taken; COM:STOP is no request.
         } else if(r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24) {
@@ -867,18 +945,31 @@ void r14_commission_tick() {
             // reference). Dry: Model::stream_dry_start (no reference, the dry rule), with the
             // pin counter of axis 0 zeroed first: on a dry board it has no reference to keep.
             const bool dry=r.kind==21 || r.kind==24,live=r.kind==23 || r.kind==24;
-            bool ok=r14_stream_m0_can() && (dry || book0.load()==0);  // the dry way zeroes its own count below
+            // Build 28: a LIVE run of more than axis 0 (r.lp.axes != 1, LiveGen6).
+            const bool six=live && r.lp.axes!=1;
+            bool ok=r14_stream_m0_can() && (dry || (six?books_zero():book0.load()==0));  // the dry way zeroes its own count below
             if(ok && dry) {
                 m0_dry_wanted=true;
                 // A dry board (no field supply, the inhibit asserted) without a reference has no
                 // position to keep: the count a stopped dry stream left is zeroed with the counter.
                 ok=!model.referenced && (model.phase==Model::OFF || model.phase==Model::FAULT) && r14_stream_m0_dry();
-                if(ok){p->stop();p->clear_targets();p->reset_axis0();stop_pos[0]=0;ok=pcnt_unit_clear_count(counter)==ESP_OK;}
-                if(ok)in=inputs(board,now,1);
+                // Build 28: after a LIVE6 dry run that ended away (books of lanes 1-5 standing), the axis-0
+                // dry way zeroes every axis too; otherwise it is the build 26c line exactly.
+                if(ok && !six && !books_zero() && bookn[1].load()|bookn[2].load()|bookn[3].load()|bookn[4].load()|bookn[5].load())ok=dry_zero(p);
+                if(ok && !six){p->stop();p->clear_targets();p->reset_axis0();stop_pos[0]=0;ok=pcnt_unit_clear_count(counter)==ESP_OK;}
+                if(ok && six)ok=dry_zero(p);   // build 28: every axis and every counted unit
+                if(ok)in=inputs(board,now,six?uint32_t(r.lp.axes):1u);
+            }
+            // Build 28, design review change 9: a run of one lane k > 0 is taken only with lane k
+            // counted (the COM:PADSEL set in force holds it), so it always pin-counts its lane.
+            const uint32_t expect=six?(1u|(uint32_t(pads_axes())&uint32_t(r.lp.axes))):1u;
+            if(ok && six && r.lp.axes!=63 && !(expect&uint32_t(r.lp.axes))) {
+                serial_printf("STREAM:REFUSED reason=LANE_NOT_COUNTED axes=%ld padsel=%d\r\n",(long)r.lp.axes,pad_set);ok=false;
             }
             if(live && r.lp.src==1 && !pose_task_h)ok=false;   // no task for the pose stage: no COM:RAW run
             if(live)ok=ok && (dry?model.stream_live_dry_start(r.token,r.lp,now,in):model.stream_live_start(r.token,r.id,r.lp,now,in));
             else ok=ok && (dry?model.stream_dry_start(r.token,r.sp,now,in):model.stream(r.token,r.id,r.sp,now,in));
+            if(ok && six)model.stream_counted=uint8_t(expect);
             if(ok) {
                 M0Pub m=m0_pub;++m.seq;m.dry=dry;m.live=live;m.lp=r.lp;m.have=false;m.p=r.sp;m.r=R14StreamM0Result();m.end="RUNNING";
                 m.pos_before=in.position;m.pin_before=in.pad_count;
@@ -889,18 +980,22 @@ void r14_commission_tick() {
                 // the heap alone does not hold it). The capture is ended and empty from here.
                 track_off();cap_on.store(false);cap_count.store(0);
                 r14_stream_m0_lend(cap,sizeof(cap));
-                bool up=p->ready() && p->set_limits(0,-kM0Window,kM0Window);
+                // Build 28: the soft limit of every driven axis, for its way home.
+                const uint8_t wide=six?uint8_t(r.lp.axes):uint8_t(1);
+                bool up=p->ready();
+                for(int i=0;i<6 && up;++i)if((wide>>i)&1)up=p->set_limits(i,-kM0Window,kM0Window);
                 if(up) {
-                    m0_wide=true;
+                    m0_wide=true;m0_wide_mask=wide;
                     r14_stream_m0_permit(true);
-                    m.start=live?r14_stream_m0_start_live(r.lp,dry):r14_stream_m0_start(r.sp,dry);
+                    uint32_t st[32]={};if(six)p->engine_stats(st,false);
+                    m.start=six?r14_stream_live6_start(r.lp,dry,expect,st[15]):live?r14_stream_m0_start_live(r.lp,dry):r14_stream_m0_start(r.sp,dry);
                     up=m.start==0;
                 }
                 if(up && live) {
                     live_lt_puts.store(0);live_lt_refused.store(0);live_pose_puts.store(0);live_pose_refused.store(0);
                     live_first=r.lp.src==1;
                     live_run.fetch_add(1);xQueueReset(cue_q);   // build 26: a new run, before pose_live is set
-                    portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;portEXIT_CRITICAL(&track_lock);
+                    portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;portEXIT_CRITICAL(&track_lock);
                     pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);
                 }
                 portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
@@ -917,6 +1012,12 @@ void r14_commission_tick() {
         } else if(r.kind==25) {
             // COM:LT: a count target for the LIVE run in hand (src 0). Test drivers only.
             accepted=model.stream_feed(r.token,r.id,0,now) && r14_stream_m0_live_put(int32_t(r.count));
+            if(accepted)live_lt_puts.fetch_add(1); else live_lt_refused.fetch_add(1);
+        } else if(r.kind==26) {
+            // Build 28, COM:LT6: six count targets, one set, for the LIVE6 run in hand (src 0). Test
+            // drivers on the dry board only for more than one lane (the model refuses src 0 there on
+            // the motors); one lane k on the bench ladder.
+            accepted=model.stream_feed(r.token,r.id,0,now) && r14_stream_live6_put(r.pose);
             if(accepted)live_lt_puts.fetch_add(1); else live_lt_refused.fetch_add(1);
         } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live) {
             // COM:RAW into the LIVE run in hand (src 1): the cue stage (pose task, build 26) and the
@@ -1092,13 +1193,17 @@ void r14_commission_tick() {
             // counter starts at the count of its axis. All of the set or none: on a failure no
             // set is selected. The record of a stop stands (a reference clears it). Not while a
             // counter in hand reads a pulse its axis never booked: that count would be lost.
+            // Build 28: on a dry board without a reference, the counts a dry run left (STREAM_DRY_ENDED_AWAY)
+            // are zeroed first, as the dry way in zeroes them: a dry board has no position to keep.
+            if(model.phase==Model::OFF && !model.referenced && r14_stream_m0_state()==0 && r14_stream_m0_dry() && dry_zero(p))
+                in=inputs(board,esp_timer_get_time(),model.mask);
             accepted=model.phase==Model::OFF && !Model::pad_off(in,0,false);
             for(int i=0;i<6 && accepted;++i)accepted=now_pos[i]==0 && now_tgt[i]==0;
             if(accepted){accepted=pads_open(int(r.n));in=inputs(board,esp_timer_get_time(),model.mask);}
             serial_printf("PADSEL:set=%d axes=%d\r\n",pad_set,pads_axes());
         }
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
-        if((r.kind!=5 && r.kind!=8 && r.kind!=11 && r.kind!=25) || !accepted)
+        if((r.kind!=5 && r.kind!=8 && r.kind!=11 && r.kind!=25 && r.kind!=26) || !accepted)
         serial_printf("COM:%s kind=%d token=%lu arm_id=%lu\r\n",accepted?"ACCEPT":"REJECT",r.kind,
                       (unsigned long)r.token,(unsigned long)model.arm_id);
     }
@@ -1127,13 +1232,21 @@ void r14_commission_tick() {
     // A burst run that ended at the reference: the engine is stopped with its own count off by
     // what was booked. Both are zeroed together, so the next arm starts as after a reference.
     if(model.phase==Model::OFF && book0.load()!=0 && p->position(0)==0 && p->target(0)==0)p->reset_axis0();
+    // Build 28: the same for every lane of a LIVE6 run that came home.
+    for(int i=1;i<6;++i)if(model.phase==Model::OFF && bookn[i].load()!=0 && p->position(i)==0 && p->target(i)==0)p->reset_axis(i);
     // The stream of motor 0 keeps its permission only while the model is in the stream and
     // the engine has the pads (S_RUN, S_END).
     r14_stream_m0_permit(model.phase==Model::STREAM && (model.stream_stage==Model::S_RUN || model.stream_stage==Model::S_END));
     // The soft limit of axis 0 back to what it was, once the run is over and engine 0 stands stopped.
     if(m0_wide && r14_stream_m0_state()==0 && (model.phase==Model::OFF || model.phase==Model::FAULT)) {
-        const int32_t w=model.referenced?Model::kTrackWindow:500;
-        if(p->set_limits(0,-w,w))m0_wide=false;
+        // Build 28: every axis the run widened, back as the reference (or the boot) left it.
+        bool back=true;
+        for(int i=0;i<6;++i) {
+            if(!((m0_wide_mask>>i)&1))continue;
+            const int32_t w=i==0?(model.referenced?Model::kTrackWindow:500):(model.referenced && ((model.mask>>i)&1)?Model::kTrackWindow:0);
+            back=p->set_limits(i,-w,w) && back;
+        }
+        if(back){m0_wide=false;m0_wide_mask=1;}
     }
     // An abort that arrived while this tick ran is taken now, not a tick later.
     if(abort_requested.exchange(false)){in=inputs(board,esp_timer_get_time(),model.mask);aborted(in);}
@@ -1158,6 +1271,11 @@ void r14_commission_tick() {
             bool taken=false;const Model::Action a=model.stream_stop(model.token,model.arm_id,now,taken,"CUE_CLIP");
             if(taken){apply(a);portENTER_CRITICAL(&track_lock);++cue_pub.clip;portEXIT_CRITICAL(&track_lock);}
         }
+    }
+    // Build 28: a LIVE6 run whose legs left one another by more than its divergence ceiling holds
+    // (LiveGen6) and is ended in order here: what is linked plays out, engine 0 walks home.
+    if(model.phase==Model::STREAM && model.stream_live && model.stream_axes!=1 && model.stream_stage==Model::S_RUN && r14_stream_live6_div_end()) {
+        bool taken=false;const Model::Action a=model.stream_stop(model.token,model.arm_id,now,taken,"LIVE_DIVERGENCE");if(taken)apply(a);
     }
     // The stage eases home for as long as the model is parking.
     portENTER_CRITICAL(&track_lock);pose_in.park=model.phase==Model::PARKING;portEXIT_CRITICAL(&track_lock);
@@ -1287,10 +1405,10 @@ bool r14_commission_command(const char* command,int source) {
         return true;
     }
     if(!std::strncmp(command,"COM:PADSEL ",11)) {
-        // COM:PADSEL <0|1|2>: a request (kind 19), answered PADSEL:set=<in force> axes=<mask>
-        // and COM:ACCEPT / COM:REJECT. 0 none, 1 axes 1 2 3, 2 axes 4 5 (axis 0 always).
+        // COM:PADSEL <0|1|2|3>: a request (kind 19), answered PADSEL:set=<in force> axes=<mask>
+        // and COM:ACCEPT / COM:REJECT. 0 none, 1 axes 1 2 3, 2 axes 4 5, 3 axes 3 4 5 (build 28) (axis 0 always).
         const char* q=command+11;Request c;c.kind=19;
-        if(!unsigned_value(q,c.n) || !ending(q) || c.n>2){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(!unsigned_value(q,c.n) || !ending(q) || c.n>3){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
@@ -1356,6 +1474,40 @@ bool r14_commission_command(const char* command,int source) {
             (long)pp.ik_us,(long)pp.ik_max,(unsigned long)pp.evals,(unsigned long)pp.clamped,pp.limited);
         return true;
     }
+    if(!std::strcmp(command,"COM:LIVE6?")) {
+        // Build 28, read-only: the books of the LIVE run in hand (running=1) or of the last one, all
+        // six lanes: booked, pin (x: not counted), the generator's figures per lane, the divergence,
+        // the time of LiveGen(6)::step and of the first lock hold of a render, the canary.
+        // con6 is the console's own static copy (the poll task has tick6).
+        if(!r14_stream_live6_peek(con6))r14_stream_live6_last(con6);
+        portENTER_CRITICAL(&track_lock);const PosePub pp=pose_pub;portEXIT_CRITICAL(&track_lock);
+        const R14Live6Result& t=con6;
+        long v[36];
+        for(int i=0;i<6;++i){v[i]=t.linked[i];v[6+i]=((t.counted>>i)&1)?t.pin[i]:0;v[12+i]=t.peak_hi[i];v[18+i]=t.peak_lo[i];v[24+i]=t.err_max[i];v[30+i]=long(t.n500[i]);}
+        wide_printf("LIVE6:have=%d running=%d open=%d,%d axes=%lu counted=0x%02lx booked=%ld,%ld,%ld,%ld,%ld,%ld pin=%ld,%ld,%ld,%ld,%ld,%ld"
+            " upd=%lu stale_blocks=%lu stales=%lu clamped_in=%lu div=%ld,%lu,%lu,%d gen_max_us=%lu hold_max_us=%lu fault_axis=%d bad=%lld,%lld,%lld"
+            " canary=%d,%d,%d,%d,%lu,%lu lt=%lu,%lu pose=%lu,%lu evals=%lu ik_max=%ld\r\n",
+            t.have?1:0,t.running?1:0,t.open_step,t.open_detail,(unsigned long)t.axes,(unsigned long)t.counted,
+            v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],
+            (unsigned long)t.updates,(unsigned long)t.stale_blocks,(unsigned long)t.stales,(unsigned long)t.clamped_in,
+            (long)t.div_peak,(unsigned long)t.div_over,(unsigned long)t.div_hits,t.div_end?1:0,(unsigned long)t.gen_max_us,(unsigned long)t.hold_max_us,
+            t.fault_axis,(long long)t.bad_count,(long long)t.bad_lo,(long long)t.bad_hi,
+            t.can_lane,t.can_mode,t.can_done?1:0,t.can_sign,(unsigned long)t.can_block,(unsigned long)t.can_tries,
+            (unsigned long)live_lt_puts.load(),(unsigned long)live_lt_refused.load(),(unsigned long)live_pose_puts.load(),(unsigned long)live_pose_refused.load(),
+            (unsigned long)pp.evals,(long)pp.ik_max);
+        wide_printf("LIVE6:AXES peak_hi=%ld,%ld,%ld,%ld,%ld,%ld peak_lo=%ld,%ld,%ld,%ld,%ld,%ld err_max=%ld,%ld,%ld,%ld,%ld,%ld n500=%ld,%ld,%ld,%ld,%ld,%ld"
+            " hit_rate=%lu,%lu,%lu,%lu,%lu,%lu hit_win=%lu,%lu,%lu,%lu,%lu,%lu hit_clamp=%lu,%lu,%lu,%lu,%lu,%lu\r\n",
+            v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23],v[24],v[25],v[26],v[27],v[28],v[29],v[30],v[31],v[32],v[33],v[34],v[35],
+            (unsigned long)t.hit_rate[0],(unsigned long)t.hit_rate[1],(unsigned long)t.hit_rate[2],(unsigned long)t.hit_rate[3],(unsigned long)t.hit_rate[4],(unsigned long)t.hit_rate[5],
+            (unsigned long)t.hit_win[0],(unsigned long)t.hit_win[1],(unsigned long)t.hit_win[2],(unsigned long)t.hit_win[3],(unsigned long)t.hit_win[4],(unsigned long)t.hit_win[5],
+            (unsigned long)t.hit_clamp[0],(unsigned long)t.hit_clamp[1],(unsigned long)t.hit_clamp[2],(unsigned long)t.hit_clamp[3],(unsigned long)t.hit_clamp[4],(unsigned long)t.hit_clamp[5]);
+        wide_printf("LIVE6:PULSES pulses=%llu,%llu,%llu,%llu,%llu,%llu hit_acc=%lu,%lu,%lu,%lu,%lu,%lu hit_w100=%lu,%lu,%lu,%lu,%lu,%lu n500_k=%lu,%lu,%lu,%lu,%lu,%lu,%lu\r\n",
+            (unsigned long long)t.pulses[0],(unsigned long long)t.pulses[1],(unsigned long long)t.pulses[2],(unsigned long long)t.pulses[3],(unsigned long long)t.pulses[4],(unsigned long long)t.pulses[5],
+            (unsigned long)t.hit_acc[0],(unsigned long)t.hit_acc[1],(unsigned long)t.hit_acc[2],(unsigned long)t.hit_acc[3],(unsigned long)t.hit_acc[4],(unsigned long)t.hit_acc[5],
+            (unsigned long)t.hit_w100[0],(unsigned long)t.hit_w100[1],(unsigned long)t.hit_w100[2],(unsigned long)t.hit_w100[3],(unsigned long)t.hit_w100[4],(unsigned long)t.hit_w100[5],
+            (unsigned long)t.n500_k[0],(unsigned long)t.n500_k[1],(unsigned long)t.n500_k[2],(unsigned long)t.n500_k[3],(unsigned long)t.n500_k[4],(unsigned long)t.n500_k[5],(unsigned long)t.n500_k[6]);
+        return true;
+    }
     if(!std::strncmp(command,"COM:STREAM LIVE ",16)) {
         // Build 25. COM:STREAM LIVE token arm_id src limit vmax w20 acc w100 stale_ms max_s   motor 0 (kind 23)
         //           COM:STREAM LIVE DRY token src limit vmax w20 acc w100 stale_ms max_s      the dry board (kind 24)
@@ -1366,16 +1518,27 @@ bool r14_commission_command(const char* command,int source) {
         // stale_ms: 10..250; max_s: 1..240. r14m0::live_refusal, named in STREAM:REFUSED.
         const bool dry=!std::strncmp(command+16,"DRY ",4);
         const char* q=command+(dry?20:16);Request c;c.kind=dry?24:23;c.rx=esp_timer_get_time();
-        int32_t v[8]={};
+        // Build 28: then [axes [div_max [canary]]]: 1 (not given) is build 26c; 63 all six (LiveGen6).
+        int32_t v[11]={};int extra=0;
         bool ok=unsigned_value(q,c.token) && c.token && (dry || (unsigned_value(q,c.id) && c.id));
         for(int i=0;i<8 && ok;++i)ok=signed_value(q,v[i],0,1000000);
+        for(;ok && extra<3 && !ending(q);++extra)ok=signed_value(q,v[8+extra],0,1000000);
         ok=ok && ending(q);
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         c.lp.src=v[0];c.lp.limit=v[1];c.lp.vmax=v[2];c.lp.w20=v[3];c.lp.acc=v[4];c.lp.w100=v[5];c.lp.stale_ms=v[6];c.lp.max_s=v[7];
+        if(extra>0)c.lp.axes=v[8];
+        if(extra>1)c.lp.div_max=v[9];
+        if(extra>2)c.lp.canary=v[10];
         c.sp=r14m0::Params();c.sp.limit=c.lp.limit;
         if(const char* why=r14m0::live_refusal(c.lp)) {
-            serial_printf("STREAM:REFUSED reason=%s live=1 src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld\r\n",why,
-                (long)c.lp.src,(long)c.lp.limit,(long)c.lp.vmax,(long)c.lp.w20,(long)c.lp.acc,(long)c.lp.w100,(long)c.lp.stale_ms,(long)c.lp.max_s);
+            serial_printf("STREAM:REFUSED reason=%s live=1 src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld axes=%ld div_max=%ld canary=%ld\r\n",why,
+                (long)c.lp.src,(long)c.lp.limit,(long)c.lp.vmax,(long)c.lp.w20,(long)c.lp.acc,(long)c.lp.w100,(long)c.lp.stale_ms,(long)c.lp.max_s,
+                (long)c.lp.axes,(long)c.lp.div_max,(long)c.lp.canary);
+            serial_printf("COM:ERR invalid command or bounds\r\n");return true;
+        }
+        // Build 28: the canary and a six-axis run without its divergence ceiling are for the dry board alone.
+        if(!dry && (c.lp.canary || (c.lp.axes!=1 && !c.lp.div_max))) {
+            serial_printf("STREAM:REFUSED reason=DRY_ONLY live=1 axes=%ld div_max=%ld canary=%ld\r\n",(long)c.lp.axes,(long)c.lp.div_max,(long)c.lp.canary);
             serial_printf("COM:ERR invalid command or bounds\r\n");return true;
         }
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
@@ -1766,6 +1929,7 @@ bool r14_commission_command(const char* command,int source) {
     else if(!std::strncmp(command,"COM:REARM ",10)){r.kind=10;p=command+10;}
     else if(!std::strncmp(command,"COM:RAW ",8)){r.kind=11;p=command+8;}
     else if(!std::strncmp(command,"COM:LT ",7)){r.kind=25;p=command+7;}
+    else if(!std::strncmp(command,"COM:LT6 ",8)){r.kind=26;p=command+8;}
     bool valid=p && unsigned_value(p,r.token) && r.token;
     // COM:REARM token: the arm does not exist yet. Every other request from KEEP on names it.
     if(valid && r.kind>=3 && r.kind!=10)valid=unsigned_value(p,r.id) && r.id;
@@ -1797,6 +1961,11 @@ bool r14_commission_command(const char* command,int source) {
         int32_t c=0;
         valid=unsigned_value(p,r.n) && signed_value(p,c,-r14m0::kLimitCeiling,r14m0::kLimitCeiling);
         r.count=int(c);
+    }
+    if(valid && r.kind==26) {
+        // COM:LT6 token arm_id seq c0 c1 c2 c3 c4 c5 (build 28): six count targets, one set.
+        valid=unsigned_value(p,r.n);
+        for(int i=0;i<6 && valid;++i)valid=signed_value(p,r.pose[i],-r14m0::kLimitCeiling,r14m0::kLimitCeiling);
     }
     if(valid && r.kind==4) {
         while(*p==' ')++p;

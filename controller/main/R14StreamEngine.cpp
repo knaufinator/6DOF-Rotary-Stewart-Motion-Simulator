@@ -255,12 +255,28 @@ struct M0 {
     uint32_t refused=0;                // blocks refused: a pulse of another axis, or a target past the limit
     uint32_t sel_step=0,sel_dir=0;     // the two pads as found
     bool halted=false;
+    // Build 28: a LIVE6 run (axes != 1): lg6 in place of lg, the pads of every lane of axes, and
+    // the pin counter of every counted lane (axis 0's unit, and the COM:PADSEL units of the
+    // lanes of axes that are counted). hw6[0] is hw. Each counter is read as axis 0's is: the
+    // difference of two raw reads, never folded (the count of a lane stays inside +-29000 of 0,
+    // the units return to 0 at +-30000 only). One counting routine for every lane.
+    bool six=false;
+    uint32_t axes=1,counted=1;
+    int hw6[kAxes]={-1,-1,-1,-1,-1,-1},last6[kAxes]={};int64_t total6[kAxes]={};
+    uint32_t sel6_step[kAxes]={},sel6_dir[kAxes]={};
+    r14m0::LiveGen6 lg6;
+    // The canary (dry only): lane, mode (1 hold, 2 moving), done, the sign it counts, the block it went in.
+    int can_lane=-1,can_mode=0,can_sign=0;bool can_done=false;uint32_t can_block=0,can_tries=0;
+    // LiveGen6::step (or LiveGen::step) inside core.next, and the first hold of the lock in
+    // render_one (next() and the refusal), longest, cycles. r_max holds render_ram only.
+    uint32_t gen_max=0,hold_max=0;
 };
 M0 m0;
 std::atomic<bool> m0_permit{false};
 std::atomic<int> m0_state{0};
 struct M0Stage {void step(int64_t target[kAxes]) {
-    if(m0.live)m0.lg.step(target,core.chain.planned[0],now_us());
+    if(m0.six){const uint32_t c=cycles();m0.lg6.step(target,core.chain.planned,now_us());const uint32_t d=cycles()-c;if(d>m0.gen_max)m0.gen_max=d;}
+    else if(m0.live){const uint32_t c=cycles();m0.lg.step(target,core.chain.planned[0],now_us());const uint32_t d=cycles()-c;if(d>m0.gen_max)m0.gen_max=d;}
     else m0.gen.step(target,core.chain.planned[0]);
 }};
 M0Stage m0_stage;
@@ -358,26 +374,33 @@ void m0_fault_locked(int why) {
 IRAM_ATTR __attribute__((noinline,flatten)) void render_ram(Ticket& t){core.render(t);}
 // One block: chosen with the lock, rendered without it, linked with it if the hand-off
 // still stands (Core::commit). Called by the one context that renders. False: nothing to render.
+void canary_try(const Ticket& t);
 bool render_one(bool task,bool& any) {
     Ticket t;
     portENTER_CRITICAL(&lock);
+    const uint32_t h0=cycles();
     if(e.open && !e.dead && core.feed && core.chain.live) {
         // How far the tail is ahead when the renderer comes to look, in blocks.
         const int32_t lead=int32_t(core.chain.ahead(now_us()));
         if(lead<e.lead_min)e.lead_min=lead;
     }
     bool on=e.open && !e.dead && (m0.on?core.next(now_us(),m0_stage,t):core.next(now_us(),e.pat,t));
-    if(on && m0.on && !(r14m0::m0_ticket_ok(t.n) && r14m0::m0_target_ok(core.target,m0.limit))) {
-        // Refused before a word of it is rendered: a pulse of an axis that is not axis 0, or
-        // a target past the limit of this stream. The stream ends by a hard stop.
+    if(on && m0.on && !(m0.six?(r14m0::m6_ticket_ok(t.n,m0.axes) && r14m0::m6_target_ok(core.target,m0.axes,m0.limit)):
+                              (r14m0::m0_ticket_ok(t.n) && r14m0::m0_target_ok(core.target,m0.limit)))) {
+        // Refused before a word of it is rendered: a pulse of an axis that is not axis 0 (build 28:
+        // of a lane outside the run's axes), or a target past the limit of this stream. The stream
+        // ends by a hard stop.
         ++m0.refused;m0_fault_locked(F_FILL);publish(now_us());on=false;
     }
+    const bool canary=on && m0.on && m0.six && m0.can_mode && !m0.can_done && m0.dry && core.rendered>=uint64_t(m0.can_block);
+    if(m0.on){const uint32_t h=cycles()-h0;if(h>m0.hold_max)m0.hold_max=h;}
     if(!on){if(task)e.awake=false;portEXIT_CRITICAL(&lock);return false;}
     e.rendering=true;
     portEXIT_CRITICAL(&lock);
     const uint32_t c0=cycles();
     render_ram(t);                     // the block is free: nothing reads it, no stop writes to it
     const uint32_t took=cycles()-c0;
+    if(canary)canary_try(t);           // dry only (three gates: the model, m0.dry, dry_pads() now)
     const uint32_t wait=e.stall_us;
     if(wait){esp_rom_delay_us(wait);e.stall_us=0;}
     portENTER_CRITICAL(&lock);
@@ -443,13 +466,17 @@ void service_body() {
     if(d<0)d=r14lcd::eof_desc();       // a torn read
     if(d<0)d=core.addr;                // nothing read to an end yet
     counters_poll();
-    if(m0.on){const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}
+    if(m0.on) {
+        {const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}
+        if(m0.six)for(int a=1;a<kAxes;++a)if(m0.hw6[a]>=0){const int v=raw(m0.hw6[a]);m0.total6[a]+=v-m0.last6[a];m0.last6[a]=v;}
+    }
     e.dma|=r14lcd::dma_events();e.lcd|=r14lcd::lcd_events();
     const bool dry=m0.on?(m0.dry?dry_pads() && m0_permit.load(std::memory_order_relaxed):m0_rule()):dry_pads();
     const int64_t t2=now_us();
     int64_t count[kAxes]={};
     for(int k=0;k<kCounters;++k)count[kCountSet[e.set][k]]=e.cnt[k].total;
-    if(m0.on)count[0]=m0.total;        // the mask is axis 0 alone
+    if(m0.on)count[0]=m0.total;        // the mask is axis 0 alone (build 28, LIVE6: the counted lanes)
+    if(m0.on && m0.six)for(int a=1;a<kAxes;++a)if(m0.hw6[a]>=0)count[a]=m0.total6[a];
     const bool hard=core.begin(d,t1,t2,count,e.mask);
     if(!dry){if(m0.on)m0_fault_locked(F_DRY);else dry_fault_locked();publish(now_us());portEXIT_CRITICAL(&lock);return;}
     if(hard)hard_stop_locked(0);
@@ -1219,6 +1246,11 @@ namespace {
 r14m0::Params m0_params;bool m0_dry_way=false;
 r14m0::LiveParams m0_lp;bool m0_live_way=false;
 R14StreamM0Result m0_result;
+// Build 28: a LIVE6 run (r14_stream_live6_start): the lanes the caller says are counted, engine 0's
+// DIR inversion mask (COM:ENG? stats[15]), and the books of the last LIVE run (any axes), kept off
+// every stack (the 26b lesson): written by the r14m0 task under the lock, copied out under it.
+bool m0_six_way=false;uint32_t m0_expect=1,m0_inv=0;
+R14Live6Result live6_last;
 TaskHandle_t m0_task_handle=nullptr;
 // The hardware unit that counts GPIO4 by the level of GPIO10 (the commissioning code's): the
 // one unit whose channel 0 has both inputs so. -1: none, or more than one.
@@ -1231,6 +1263,25 @@ int m0_counter() {
     }
     return n==1?found:-1;
 }
+// Build 28: the same for lane a (STEP a by the level of DIR a): the COM:PADSEL unit of that lane.
+int lane_counter(int a) {
+    int found=-1,n=0;
+    for(int i=0;i<4;++i) {
+        const auto& sig=GPIO.func_in_sel_cfg[PCNT_SIG_CH0_IN0_IDX+4*i];
+        const auto& ctl=GPIO.func_in_sel_cfg[PCNT_CTRL_CH0_IN0_IDX+4*i];
+        if(sig.sig_in_sel && ctl.sig_in_sel && int(sig.func_sel)==kStepPad[a] && int(ctl.func_sel)==kDirPad[a]){found=i;++n;}
+    }
+    return n==1?found:-1;
+}
+// Build 28: the sign a counted lane's unit gives a STEP rise is the sign the renderer books it with:
+// the rise counts up (pos 1, neg 0) and the DIR level inverts it as kDirInverted says (a lane the
+// renderer drives inverted counts up on DIR low: high INVERSE, low KEEP). Read from the unit's
+// registers, not from the setting that made it (design review, change 6).
+bool lane_sign_ok(int hw,int a) {
+    const auto& c=PCNT.conf_unit[hw].conf0;
+    const bool inv=r14stream::kDirInverted[a];
+    return c.ch0_pos_mode_un==1u && c.ch0_neg_mode_un==0u && c.ch0_hctrl_mode_un==(inv?1u:0u) && c.ch0_lctrl_mode_un==(inv?0u:1u);
+}
 // Give-back: the two pads as they were found. STEP0 is low at the idle word of the LCD and
 // engine 0 stands stopped with its gate forced low: low to low. DIR0 goes back to its latch,
 // which engine 0 wrote last and this file never writes; STEP0 is low while it changes.
@@ -1240,8 +1291,15 @@ void m0_close() {
     portENTER_CRITICAL(&lock);e.open=false;portEXIT_CRITICAL(&lock);
     gate.release(1);
     hook_on=false;
-    GPIO.func_out_sel_cfg[kStepPad[0]].val=m0.sel_step;
-    GPIO.func_out_sel_cfg[kDirPad[0]].val=m0.sel_dir;
+    if(m0.six) {
+        // Build 28: every lane of the run, STEP first (low to low: the idle word, engine 0's gate),
+        // then DIR back to its latch with every STEP low.
+        for(int a=0;a<kAxes;++a)if((m0.axes>>a)&1u){GPIO.out_w1tc=1u<<kStepPad[a];GPIO.func_out_sel_cfg[kStepPad[a]].val=m0.sel6_step[a];}
+        for(int a=0;a<kAxes;++a)if((m0.axes>>a)&1u)GPIO.func_out_sel_cfg[kDirPad[a]].val=m0.sel6_dir[a];
+    } else {
+        GPIO.func_out_sel_cfg[kStepPad[0]].val=m0.sel_step;
+        GPIO.func_out_sel_cfg[kDirPad[0]].val=m0.sel_dir;
+    }
     r14lcd::halt();r14lcd::release();r14lcd::lend(nullptr,0);
     portENTER_CRITICAL(&lock);m0.on=false;portEXIT_CRITICAL(&lock);
 }
@@ -1276,6 +1334,7 @@ int m0_open(bool dry,int& detail) {
     portENTER_CRITICAL(&lock);
     m0.dry=dry;m0.hw=hw;m0.last=raw(hw);m0.total=0;m0.limit=m0_params.limit;m0.refused=0;m0.halted=false;m0.gen=r14m0::Gen();
     m0.live=m0_live_way;m0.lg.done=true;m0.lg.quit=false;
+    m0.six=false;m0.axes=1;m0.counted=1;m0.gen_max=m0.hold_max=0;m0.can_mode=0;m0.can_lane=-1;m0.can_done=false;
     m0.on=true;
     const int64_t t=now_us();
     r14lcd::go();
@@ -1301,16 +1360,153 @@ int m0_open(bool dry,int& detail) {
     if(!shutdown_set || !runner_start()){m0_close();return 20;}
     return 0;
 }
+// Build 28, the take-over of a LIVE6 run: every lane of axes. 0: open. 1 the rule (dry or motor),
+// 3 the pin counters (detail: the counted mask found, not the one the caller expects), 4 a STEP
+// pad of the run does not read low (detail: the lane), 5 the DIR sign of a lane (detail: the
+// lane; its counter does not count as the renderer books, or engine 0 inverts it otherwise),
+// 10+ the transport, 20 the runner, 21 a settings write did not end.
+int live6_open(bool dry,int& detail) {
+    detail=0;
+    if(dry?!(dry_read().ok && m0_permit.load()):!m0_rule())return 1;
+    const uint32_t axes=uint32_t(m0_lp.axes);
+    int hw6[kAxes];uint32_t counted=0;
+    for(int a=0;a<kAxes;++a) {
+        hw6[a]=-1;
+        if(!((axes>>a)&1u) && a)continue;
+        hw6[a]=a?lane_counter(a):m0_counter();
+        if(hw6[a]>=0 && ((axes>>a)&1u || !a))counted|=1u<<a;
+    }
+    if(hw6[0]<0){detail=int(counted);return 3;}
+    // Axis 0's unit is counted always (when axis 0 is not driven it must stay at 0: the model).
+    if(counted!=m0_expect){detail=int(counted);return 3;}
+    for(int a=0;a<kAxes;++a) {
+        if(((counted>>a)&1u) && !lane_sign_ok(hw6[a],a)){detail=a;return 5;}
+        if(((axes>>a)&1u) && (((m0_inv>>a)&1u)!=0)!=r14stream::kDirInverted[a]){detail=a;return 5;}
+    }
+    gate.hold(1);
+    for(int i=0;i<500 && !gate.idle();++i)vTaskDelay(1);
+    if(!gate.idle()){gate.release(1);return 21;}
+    e.hooked=false;
+    // The bracket of the engine runs on every counted lane, but a lane whose in-run check the
+    // moving canary turns off (judged at the end alone).
+    const int can=m0_lp.canary;
+    const uint32_t judged=counted&~((can/10==2)?(1u<<(can%10)):0u);
+    e.set=1;e.where=int(kWhereSplit);e.mask=judged;e.dead=false;e.pads=false;
+    e.stall_us=0;e.rendering=false;e.down_req=0;armed_kind=0;e.awake=false;
+    e.r_limit=r14probe::kRenderLimitUs*esp_rom_get_cpu_ticks_per_us();
+    for(int k=0;k<kCounters;++k){e.cnt[k]=Counter();e.cnt[k].hw=-1;}
+    uint16_t dir=0;uint32_t pins=0;
+    for(int a=0;a<kAxes;++a) {
+        if((GPIO.out>>kDirPad[a])&1u)dir|=Render::dir_bit(a);
+        if((GPIO.in>>kDirPad[a])&1u)pins|=1u<<a;
+    }
+    e.dir_latch=uint32_t(dir>>kAxes);e.dir_pins=pins;
+    for(int a=0;a<kAxes;++a){m0.sel6_step[a]=GPIO.func_out_sel_cfg[kStepPad[a]].val;m0.sel6_dir[a]=GPIO.func_out_sel_cfg[kDirPad[a]].val;}
+    m0.sel_step=m0.sel6_step[0];m0.sel_dir=m0.sel6_dir[0];
+    r14lcd::lend(m0_lent,m0_lent_bytes);
+    const int step=r14lcd::open(r14stream::kBlockWords,r14lcd::kEof);
+    m0_lent_blocks=r14lcd::lent_blocks();
+    if(step){detail=step;gate.release(1);r14lcd::halt();r14lcd::release();r14lcd::lend(nullptr,0);return 10+step;}
+    r14lcd::start(dir);
+    portENTER_CRITICAL(&lock);
+    m0.dry=dry;m0.hw=hw6[0];m0.last=raw(hw6[0]);m0.total=0;m0.limit=m0_lp.limit;m0.refused=0;m0.halted=false;m0.gen=r14m0::Gen();
+    m0.live=true;m0.lg.done=true;m0.lg.quit=false;
+    m0.six=true;m0.axes=axes;m0.counted=counted;m0.lg6.done=true;m0.lg6.quit=false;m0.gen_max=m0.hold_max=0;
+    for(int a=0;a<kAxes;++a){m0.hw6[a]=((counted>>a)&1u)?hw6[a]:-1;m0.last6[a]=m0.hw6[a]>=0?raw(m0.hw6[a]):0;m0.total6[a]=0;}
+    m0.can_mode=can/10;m0.can_lane=can?can%10:-1;m0.can_done=false;m0.can_sign=0;m0.can_block=2000;m0.can_tries=0;
+    m0.on=true;
+    const int64_t t=now_us();
+    r14lcd::go();
+    core.start(t,dir,r14lcd::eof_desc());
+    stats_clear();
+    e.pat=Pattern();e.pat.land();
+    publish(t);
+    portEXIT_CRITICAL(&lock);
+    esp_rom_delay_us(2000);            // the lines stand at the idle word
+    // Engine 0 is stopped: its gate holds every STEP low. If a pad of the run reads high, nothing is switched.
+    for(int a=0;a<kAxes;++a)if(((axes>>a)&1u) && ((GPIO.in>>kStepPad[a])&1u)) {
+        gate.release(1);r14lcd::halt();r14lcd::release();r14lcd::lend(nullptr,0);
+        portENTER_CRITICAL(&lock);m0.on=false;m0.six=false;portEXIT_CRITICAL(&lock);
+        detail=a;return 4;
+    }
+    // The pads of the lanes of axes, and no other.
+    for(int a=0;a<kAxes;++a)if((axes>>a)&1u) {
+        esp_rom_gpio_connect_out_signal(uint32_t(kStepPad[a]),uint32_t(LCD_DATA_OUT0_IDX+a),false,false);
+        esp_rom_gpio_connect_out_signal(uint32_t(kDirPad[a]),uint32_t(LCD_DATA_OUT0_IDX+kAxes+a),false,false);
+    }
+    if(!shutdown_set)shutdown_set=esp_register_shutdown_handler(on_shutdown)==ESP_OK;
+    e.field_seen=now_us();
+    portENTER_CRITICAL(&lock);e.open=true;portEXIT_CRITICAL(&lock);
+    hook_on=true;
+    if(!shutdown_set || !runner_start()){m0_close();return 20;}
+    return 0;
+}
+// The books of a LIVE run into r (with the lock held): a LIVE6 run all six lanes, a run of axis 0 its timing.
+void live6_fill(R14Live6Result& r) {
+    r.have=true;r.axes=m0.six?m0.axes:1u;r.counted=m0.six?m0.counted:1u;
+    r.gen_max_us=us_of(m0.gen_max);r.hold_max_us=us_of(m0.hold_max);
+    r.fault_axis=core.bad_axis;r.bad_count=core.bad_count;r.bad_lo=core.bad_lo;r.bad_hi=core.bad_hi;
+    for(int a=0;a<kAxes;++a){r.linked[a]=int32_t(core.chain.linked[a]);r.pulses[a]=core.made[a];}
+    for(int a=0;a<kAxes;++a)r.pin[a]=a?(m0.six && m0.hw6[a]>=0?int32_t(m0.total6[a]):0):int32_t(m0.total);
+    if(m0.six) {
+        const r14m0::LiveGen6& g=m0.lg6;
+        for(int a=0;a<kAxes;++a) {
+            const r14m0::LiveShaper& h=g.sh[a];
+            r.peak_hi[a]=h.peak_hi;r.peak_lo[a]=h.peak_lo;r.err_max[a]=h.err_max;r.n500[a]=h.n500;
+            r.hit_rate[a]=h.hit_rate;r.hit_acc[a]=h.hit_acc;r.hit_win[a]=h.hit_win;r.hit_w100[a]=h.hit_w100;r.hit_clamp[a]=h.hit_clamp;
+        }
+        r.updates=g.updates;r.stale_blocks=g.stale_blocks;r.stales=g.stales;r.clamped_in=g.clamped_in;
+        r.div_hits=g.div_hits;r.div_over=g.div_over;r.div_peak=g.div_peak;r.div_end=g.div_end;
+        for(int k=0;k<=kAxes;++k)r.n500_k[k]=g.n500_k[k];
+        r.can_lane=m0.can_lane;r.can_mode=m0.can_mode;r.can_done=m0.can_done;r.can_sign=m0.can_sign;r.can_block=m0.can_block;r.can_tries=m0.can_tries;
+    }
+}
+// The canary (build 28, dry only, design review change 3): one STEP rise of lane can_lane that no
+// book holds, written into the block just rendered, before its link. Mode 1: only in a block where
+// the lane holds (no pulse of its own), at words 496..499. Mode 2: only in a block where the lane
+// moves at 1..60 pulses, in the first gap of 12 or more low words away from the block's ends,
+// 4 words in. Both: DIR of the lane stands through the whole block, the rise has 4 low words
+// before and after it and is 4 words (2 us) high, as the renderer's own shape at that rate.
+// The third gate: the dry pads read now.
+void canary_try(const Ticket& t) {
+    if(!dry_pads())return;
+    const int k=m0.can_lane;
+    if(k<0 || k>=kAxes)return;
+    const uint16_t sb=uint16_t(1u<<k),db=uint16_t(1u<<(kAxes+k));
+    uint16_t* w=r14lcd::block(t.d);
+    ++m0.can_tries;
+    const uint16_t d0=uint16_t(w[0]&db);
+    for(int i=0;i<r14stream::kBlockWords;++i)if(uint16_t(w[i]&db)!=d0)return;
+    int at=-1;
+    if(m0.can_mode==1) {
+        if(t.n[k])return;
+        for(int i=480;i<520;++i)if(w[i]&sb)return;
+        at=496;
+    } else {
+        const int32_t n=t.n[k]<0?-t.n[k]:t.n[k];
+        if(n<1 || n>60)return;
+        int run=0;
+        for(int i=40;i<r14stream::kBlockWords-40;++i) {
+            if(w[i]&sb){run=0;continue;}
+            if(++run>=12){at=i-11+4;break;}
+        }
+        if(at<0)return;
+    }
+    for(int i=at;i<at+4;++i)w[i]=uint16_t(w[i]|sb);
+    m0.can_sign=((d0!=0)!=r14stream::kDirInverted[k])?1:-1;
+    m0.can_done=true;m0.can_block=uint32_t(core.rendered);
+}
 void m0_run() {
     R14StreamM0Result r;
     const int64_t t0=now_us();
-    r.open_step=m0_open(m0_dry_way,r.detail);
+    r.open_step=m0_six_way?live6_open(m0_dry_way,r.detail):m0_open(m0_dry_way,r.detail);
     if(!r.open_step) {
         bool on=wait_quiet(200);
         if(on) {
             portENTER_CRITICAL(&lock);
             core.clear();
-            if(m0.live)m0.lg.start(m0_lp,now_us());
+            if(m0.six)m0.lg6.start(m0_lp,now_us());
+            else if(m0.live)m0.lg.start(m0_lp,now_us());
             else m0.gen=r14m0::Gen(m0_params);
             stats_clear();
             on=!e.dead && m0_permit.load() && core.resume(now_us());
@@ -1318,7 +1514,10 @@ void m0_run() {
         }
         if(!on){m0_close();r.open_step=40;}
     }
-    if(r.open_step){m0_result=r;m0_state.store(4);return;}
+    if(r.open_step) {
+        if(m0_live_way){portENTER_CRITICAL(&lock);live6_last=R14Live6Result();live6_last.have=true;live6_last.open_step=r.open_step;live6_last.open_detail=r.detail;live6_last.axes=uint32_t(m0_lp.axes);portEXIT_CRITICAL(&lock);}
+        m0_result=r;m0_state.store(4);return;
+    }
     m0_state.store(2);
     for(;;) {
         vTaskDelay(1);
@@ -1341,11 +1540,19 @@ void m0_run() {
         // What the revoke left plays out within the 18 blocks of the chain (9 ms); after 30 ms the pin
         // counter of axis 0 must stand still, and that is the rest of a stopped stream.
         vTaskDelay(30);
-        const int a=raw(m0.hw);vTaskDelay(10);r.quiet=raw(m0.hw)==a;
+        if(m0.six) {
+            // Build 28: every counted lane must stand still.
+            int a6[kAxes];for(int a=0;a<kAxes;++a)a6[a]=m0.hw6[a]>=0?raw(m0.hw6[a]):0;
+            vTaskDelay(10);
+            r.quiet=true;for(int a=0;a<kAxes;++a)if(m0.hw6[a]>=0 && raw(m0.hw6[a])!=a6[a])r.quiet=false;
+        } else {
+            const int a=raw(m0.hw);vTaskDelay(10);r.quiet=raw(m0.hw)==a;
+        }
     } else r.quiet=wait_quiet(300);
     vTaskDelay(2);
     portENTER_CRITICAL(&lock);
     {const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}
+    if(m0.six)for(int a=1;a<kAxes;++a)if(m0.hw6[a]>=0){const int v=raw(m0.hw6[a]);m0.total6[a]+=v-m0.last6[a];m0.last6[a]=v;}
     const auto& c=core.chain;
     r.linked=int32_t(c.linked[0]);r.pin=int32_t(m0.total);r.fault=core.fault;r.dead=e.dead;r.halted=m0.halted;
     r.underruns=core.underruns;r.refused=m0.refused;r.dropped=core.dropped;r.stops=core.stops;r.halts=core.halts;
@@ -1359,6 +1566,15 @@ void m0_run() {
         r.clamped_in=g.clamped_in;r.err_max=g.err_max;
     }
     r.pulses=core.made[0];r.blocks=core.rendered;
+    if(m0.six) {
+        // The axis-0 result carries lane 0 (r.linked, r.pin) and the run's own figures; lanes 1-5 are in live6_last.
+        const r14m0::LiveGen6& g=m0.lg6;
+        r.live=true;r.cycles=g.updates;r.updates=g.updates;r.stale_blocks=g.stale_blocks;r.stales=g.stales;r.clamped_in=g.clamped_in;
+        r.peak_hi=g.sh[0].peak_hi;r.peak_lo=g.sh[0].peak_lo;r.err_max=g.sh[0].err_max;r.n500=g.sh[0].n500;r.nfast=g.sh[0].nfast;
+        r.hit_rate=g.sh[0].hit_rate;r.hit_acc=g.sh[0].hit_acc;r.hit_win=g.sh[0].hit_win;r.hit_w100=g.sh[0].hit_w100;r.hit_clamp=g.sh[0].hit_clamp;
+        r.pulses=0;for(int a=0;a<kAxes;++a)r.pulses+=core.made[a];
+    }
+    if(m0.live){live6_last=R14Live6Result();live6_fill(live6_last);}
     portEXIT_CRITICAL(&lock);
     m0_close();
     r.ms=uint32_t((now_us()-t0)/1000);
@@ -1373,7 +1589,7 @@ int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0_state.load()!=0 || e.open || !r14m0::bounds(p))return 1;
     if(m0_counter()<0)return 3;
     if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",4096,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
-    m0_params=p;m0_dry_way=dry;m0_live_way=false;
+    m0_params=p;m0_dry_way=dry;m0_live_way=false;m0_six_way=false;
     m0_state.store(1);
     xTaskNotifyGive(m0_task_handle);
     return 0;
@@ -1383,14 +1599,51 @@ int r14_stream_m0_start_live(const r14m0::LiveParams& p,bool dry) {
     if(m0_counter()<0)return 3;
     if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",4096,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
     // The refusal per block (m0_target_ok) bounds the stream at the LIVE limit.
-    m0_params=r14m0::Params();m0_params.limit=p.limit;m0_lp=p;m0_dry_way=dry;m0_live_way=true;
+    if(p.axes!=1)return 1;             // build 28: a run of more than axis 0 is r14_stream_live6_start
+    m0_params=r14m0::Params();m0_params.limit=p.limit;m0_lp=p;m0_dry_way=dry;m0_live_way=true;m0_six_way=false;
     m0_state.store(1);
     xTaskNotifyGive(m0_task_handle);
     return 0;
 }
+int r14_stream_live6_start(const r14m0::LiveParams& p,bool dry,uint32_t counted,uint32_t engine_inv) {
+    if(m0_state.load()!=0 || e.open || !r14m0::live_bounds(p) || p.axes==1)return 1;
+    if(!dry && (p.canary || !p.div_max))return 1;   // the dry board alone (the model refuses it first)
+    if(m0_counter()<0)return 3;
+    if(!m0_task_handle && xTaskCreatePinnedToCore(m0_task,"r14m0",4096,nullptr,2,&m0_task_handle,0)!=pdPASS){m0_task_handle=nullptr;return 2;}
+    m0_params=r14m0::Params();m0_params.limit=p.limit;m0_lp=p;m0_dry_way=dry;m0_live_way=true;m0_six_way=true;
+    m0_expect=counted;m0_inv=engine_inv;
+    m0_state.store(1);
+    xTaskNotifyGive(m0_task_handle);
+    return 0;
+}
+bool r14_stream_live6_put(const int32_t t[r14m0::kAxes]) {
+    portENTER_CRITICAL(&lock);
+    const bool ok=m0.on && m0.six && e.open && !e.dead && !m0.lg6.done && !m0.lg6.quit;
+    if(ok)m0.lg6.put6(t,now_us());
+    portEXIT_CRITICAL(&lock);
+    return ok;
+}
+bool r14_stream_live6_linked(int32_t v[r14m0::kAxes]) {
+    portENTER_CRITICAL(&lock);
+    const bool on=m0.on && m0.six;
+    if(on)for(int a=0;a<kAxes;++a)v[a]=int32_t(core.chain.linked[a]);
+    portEXIT_CRITICAL(&lock);
+    return on;
+}
+bool r14_stream_live6_peek(R14Live6Result& r) {
+    portENTER_CRITICAL(&lock);
+    const bool on=m0.on && m0.live;
+    if(on){r=R14Live6Result();live6_fill(r);r.running=true;}
+    portEXIT_CRITICAL(&lock);
+    return on;
+}
+bool r14_stream_live6_div_end(){return m0.on && m0.six && m0.lg6.div_end;}
+void r14_stream_live6_last(R14Live6Result& r) {
+    portENTER_CRITICAL(&lock);r=live6_last;portEXIT_CRITICAL(&lock);
+}
 bool r14_stream_m0_live_put(int32_t target) {
     portENTER_CRITICAL(&lock);
-    const bool ok=m0.on && m0.live && e.open && !e.dead && !m0.lg.done && !m0.lg.quit;
+    const bool ok=m0.on && m0.live && !m0.six && e.open && !e.dead && !m0.lg.done && !m0.lg.quit;
     if(ok)m0.lg.put(target,now_us());
     portEXIT_CRITICAL(&lock);
     return ok;
@@ -1420,7 +1673,7 @@ bool r14_stream_m0_linked(int32_t& v) {
 void r14_stream_m0_permit(bool on){m0_permit.store(on);}
 void r14_stream_m0_halt() {
     portENTER_CRITICAL(&lock);
-    if(m0.on && e.open && !e.dead){m0.gen.land();m0.lg.land();m0.halted=true;core.halt();}
+    if(m0.on && e.open && !e.dead){m0.gen.land();m0.lg.land();m0.lg6.land();m0.halted=true;core.halt();}
     portEXIT_CRITICAL(&lock);
 }
 bool r14_stream_m0_stop(int32_t& linked) {

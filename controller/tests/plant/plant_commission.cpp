@@ -31,6 +31,7 @@
 #include "R14Probe.h"
 #include "../../main/R14StreamEngine.h"
 #include "R14ProbeModel.h"
+#include "R14StreamModel.h"   // build 28: kDirInverted for the LIVE6 stand-in
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
@@ -171,6 +172,7 @@ struct Watch {
     int worst=0;       // most edges of one axis in one regular tick
     int limit=0;       // tighter per-tick bound a scenario may set for a stretch (0 = rate cap only)
     bool burst=false;  // axis 0 is in a burst run: its edges are not bound by the pose rate
+    bool burst_all=false;  // build 28: a LIVE6 run, every axis (with burst)
     int rate=0;        // pose rate of the tune in force when it is not kRate (0 = kRate)
 } watch;
 void watch_reset(){for(int i=0;i<6;++i)watch.edges[i]=plant::axes[i].rising_edges;watch.at=now_us();}
@@ -181,9 +183,9 @@ void watch_tick() {
         watch.edges[i]+=d;watch.total[i]+=d;
         // The stage issues at most rate * elapsed per tick; the engine may carry a step over.
         const uint64_t cap=uint64_t(watch.rate?watch.rate:kRate)*dt/1000000+2;
-        if(d>cap && !(watch.burst && i==0))throw std::runtime_error("step burst above the rate cap: axis "+std::to_string(i)+" "+std::to_string(d)+
+        if(d>cap && !(watch.burst && (i==0 || watch.burst_all)))throw std::runtime_error("step burst above the rate cap: axis "+std::to_string(i)+" "+std::to_string(d)+
             " edges in "+std::to_string(dt)+" us");
-        if(dt<=600 && !(watch.burst && i==0)) {
+        if(dt<=600 && !(watch.burst && (i==0 || watch.burst_all))) {
             if(int(d)>watch.worst)watch.worst=int(d);
             if(watch.limit && int(d)>watch.limit)throw std::runtime_error("step burst above the ramp bound: axis "+
                 std::to_string(i)+" "+std::to_string(d)+" edges in one tick, bound "+std::to_string(watch.limit));
@@ -1055,7 +1057,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==26,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==28,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
     require(l.size()==10,"link query");   // build 26: rxdrop
@@ -1352,8 +1354,15 @@ struct M0Fake {
     bool live=false;r14m0::LiveParams lp;r14m0::LiveGen lg;uint64_t puts=0;   // build 25: a LIVE run
     int32_t linked=0;int64_t pin0=0;uint64_t next=0,blocks=0,pulses=0,other_edges=0;
     R14StreamM0Result r;
+    // Build 28: a LIVE6 run (r14_stream_live6_start): the lanes, the counted ones the caller expects
+    // and the ones the stand-in finds (axis 0 and the lanes of axes the pad units count), every
+    // lane's books and pin. fault_lane: the lane fault_kind 3 / 4 puts its unbooked pulse on.
+    bool six=false;uint32_t axes=1,counted=1,inv=0;int fault_lane=0;
+    r14m0::LiveGen6 lg6;int32_t linked6[6]={};int64_t pin6[6]={};uint64_t puts6=0;
+    R14Live6Result l6;
 } m0f;
-uint64_t other_edges(){uint64_t n=0;for(int i=1;i<6;++i)n+=plant::axes[i].rising_edges;return n;}
+bool dir_before6[6]={};
+uint64_t other_edges(){uint64_t n=0;for(int i=1;i<6;++i)if(!m0f.six || !((m0f.axes>>i)&1u))n+=plant::axes[i].rising_edges;return n;}
 void m0_end(int fault,bool dead) {
     auto& f=m0f;
     f.r.linked=f.linked;f.r.pin=int32_t(plant::axes[0].pin_steps-f.pin0);f.r.fault=fault;f.r.dead=dead;f.r.quiet=true;
@@ -1364,12 +1373,42 @@ void m0_end(int fault,bool dead) {
         f.r.n500=f.lg.n500;f.r.nfast=f.lg.nfast;f.r.stale_blocks=f.lg.stale_blocks;f.r.stales=f.lg.stales;f.r.hit_clamp=f.lg.hit_clamp;
         f.r.hit_win=f.lg.hit_win;f.r.hit_acc=f.lg.hit_acc;f.r.hit_rate=f.lg.hit_rate;f.r.err_max=f.lg.err_max;
     }
+    if(f.six) {
+        // Build 28: the books of every lane; pin for the counted lanes only, as the engine has them.
+        R14Live6Result& l=f.l6;l=R14Live6Result();l.have=true;l.axes=f.axes;l.counted=f.counted;
+        for(int a=0;a<6;++a){l.linked[a]=f.linked6[a];l.pin[a]=((f.counted>>a)&1u)?int32_t(plant::axes[a].pin_steps-f.pin6[a]):0;}
+        for(int a=0;a<6;++a){l.peak_hi[a]=f.lg6.sh[a].peak_hi;l.peak_lo[a]=f.lg6.sh[a].peak_lo;l.n500[a]=f.lg6.sh[a].n500;}
+        l.updates=f.lg6.updates;l.div_peak=f.lg6.div_peak;l.div_end=f.lg6.div_end;l.div_hits=f.lg6.div_hits;
+        l.fault_axis=fault==3?f.fault_lane:-1;
+        f.r.linked=f.linked6[0];f.r.pin=l.pin[0];f.r.cycles=f.lg6.updates;f.r.updates=f.lg6.updates;
+    }
     require(other_edges()==f.other_edges,"a pulse on axes 1-5 while the stream of motor 0 had the pads");
     plant::force_dir(0,f.dir_before);        // the DIR pad is the latch of engine 0 again
+    if(f.six)for(int a=1;a<6;++a)if((f.axes>>a)&1u)plant::force_dir(a,dir_before6[a]);
     f.state=3;f.next=now_us()+1000;
+}
+// Build 28: one block of a LIVE6 run, every lane of axes. The DIR level for a count up is the
+// renderer's (kDirInverted), which the plant decodes as the drives are wired.
+void m6_block() {
+    auto& f=m0f;
+    int64_t t[6]={},P[6]={};for(int a=0;a<6;++a)P[a]=t[a]=f.linked6[a];
+    f.lg6.step(t,P,int64_t(now_us()));
+    require(r14m0::m6_target_ok(t,f.axes,f.p.limit),"the LIVE6 generator left the limit or wrote a lane outside axes");
+    for(int a=0;a<6;++a) {
+        const int d=int(t[a]-f.linked6[a]);
+        require(d<=250 && d>=-250,"more than 250 pulses in a block");
+        if(!d)continue;
+        if(engine.isRunning())f.ran_with_engine0=true;
+        const bool want=(d>0)!=r14stream::kDirInverted[a];
+        if(plant::dir_level(a)!=want){plant::force_dir(a,want);plant::run_us(10);}
+        plant::external_pulses(a,d>0?d:-d);
+        f.linked6[a]=int32_t(t[a]);f.pulses+=uint64_t(d>0?d:-d);
+    }
+    f.linked=f.linked6[0];++f.blocks;
 }
 void m0_block() {
     auto& f=m0f;
+    if(f.six){m6_block();return;}
     int64_t t[6]={};t[0]=f.linked;
     if(f.live)f.lg.step(t,f.linked,int64_t(now_us()));
     else f.gen.step(t,f.linked);
@@ -1403,7 +1442,18 @@ void m0_advance() {
         require(plant::all_step_low(),"the stream opened on a STEP pin that is high");
         f.pin0=plant::axes[0].pin_steps;f.dir_before=plant::dir_level(0);f.linked=0;f.blocks=f.pulses=0;f.halt=false;
         f.other_edges=other_edges();
-        if(f.live)f.lg.start(f.lp,int64_t(now)); else f.gen=r14m0::Gen(f.p);
+        if(f.six) {
+            // As live6_open: the counted lanes found must be the ones the caller expects, and the
+            // DIR inversion of engine 0 must be the renderer's on every driven lane.
+            uint32_t found=1;for(int k=0;k<4;++k)if(pad_unit[k].used && pad_unit[k].channel && pad_unit[k].axis>0 && ((f.axes>>pad_unit[k].axis)&1u))found|=1u<<pad_unit[k].axis;
+            uint32_t want=0;for(int a=0;a<6;++a)if(r14stream::kDirInverted[a])want|=1u<<a;
+            f.l6=R14Live6Result();f.l6.have=true;f.l6.axes=f.axes;
+            if(found!=f.counted){f.r.open_step=3;f.r.detail=int(found);f.l6.open_step=3;f.l6.open_detail=int(found);f.state=4;return;}
+            if((f.inv&f.axes)!=(want&f.axes)){f.r.open_step=5;f.l6.open_step=5;f.state=4;return;}
+            for(int a=0;a<6;++a){f.linked6[a]=0;f.pin6[a]=plant::axes[a].pin_steps;dir_before6[a]=plant::dir_level(a);}
+            f.lg6.start(f.lp,int64_t(now));
+        }
+        else if(f.live)f.lg.start(f.lp,int64_t(now)); else f.gen=r14m0::Gen(f.p);
         f.state=2;f.next=now;
     }
     if(f.state==2 && now>=f.next) {
@@ -1414,7 +1464,7 @@ void m0_advance() {
             m0_block();
             if(int(f.blocks)==f.fault_at) {
                 if(f.fault_kind==1){m0_end(1,false);break;}                               // an underrun: silence, exact books
-                plant::external_pulses(0,1);                                               // a pulse nobody booked
+                plant::external_pulses(f.six?f.fault_lane:0,1);                            // a pulse nobody booked
                 if(f.fault_kind==3){m0_end(3,true);break;}                                 // the bracket check saw it
                 f.fault_at=-1;                                                             // kind 4: nobody saw it
             }
@@ -1612,7 +1662,7 @@ void stream_m0_live() {
         lines.resize(mark);
     }
     expect_err("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50");
-    expect_err("COM:STREAM LIVE "+ids()+lt_run+" 1");
+    expect_err("COM:STREAM LIVE "+ids()+lt_run+" 1 2000 0 5");   // build 28: up to three more (axes div_max canary)
     expect_err("COM:LT "+ids()+" 1");
     require(rejected("COM:STREAM LIVE "+ids()+lt_run,23),"LIVE while disarmed");
     require(!lt(100),"COM:LT with no LIVE run");
@@ -1690,6 +1740,241 @@ void stream_m0_live() {
     command("COM:STOP");run_ms(50);
     hard_stopped_stream("COM:STOP in a LIVE run");
     std::printf("stream_m0_live: LIVE runs fed by COM:LT and COM:RAW, the clamp, stale, the ordered ends and COM:STOP\n");
+}
+// ---- Build 28: LIVE6, a LIVE run of all six lanes (r14m0::LiveGen6) ----
+// The commissioning side of a six-axis LIVE run: the grammar and its refusals (axes, the dry-only
+// knobs, a lane that is not counted); COM:RAW through the cue and pose stages, the six counts of one
+// IK evaluation into the stream as one set; the ordered ends walk all six home by engine 0 with
+// booked = pin on every counted lane; a counted lane that disagrees names itself; COM:STOP drops the
+// reference with the books of all six kept; one lane alone; the dry way and its re-entry under
+// another pad set after a run that ended away.
+std::vector<std::string> live6_lines() {
+    const size_t mark=lines.size();command("COM:LIVE6?");
+    require(lines.size()==mark+3 && lines[mark].rfind("LIVE6:have=",0)==0 && lines[mark+1].rfind("LIVE6:AXES ",0)==0 && lines[mark+2].rfind("LIVE6:PULSES ",0)==0,"COM:LIVE6? lines");
+    std::vector<std::string> out(lines.begin()+long(mark),lines.end());
+    for(const auto& l:out)require(l.size()<=448,"COM:LIVE6? reply longer than a COBS frame carries");
+    lines.resize(mark);return out;
+}
+Fields end6(size_t from) {
+    for(size_t i=lines.size();i-->from;)if(lines[i].rfind("STREAM:END6 ",0)==0){require(lines[i].size()<=448,"STREAM:END6 too long");return fields(lines[i]);}
+    throw std::runtime_error("no STREAM:END6 line");
+}
+bool lt6(const long c[6]) {
+    static uint32_t seq=0;
+    const size_t mark=lines.size();
+    char text[200];std::snprintf(text,sizeof(text),"COM:LT6 %s %lu %ld %ld %ld %ld %ld %ld",ids().c_str(),(unsigned long)++seq,c[0],c[1],c[2],c[3],c[4],c[5]);
+    command(text);run_ms(6);
+    for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("COM:REJECT kind=26 ",0)==0)return false;
+    return true;
+}
+void lt6_follow(const long c[6],int ms){for(int t=0;t<ms;t+=10)require(lt6(c),"COM:LT6 refused: "+reason());}
+void live6_up(int set) {
+    m0f=M0Fake();store.clear();
+    pads_boot=set;bring_up();pads_boot=0;   // six axes referenced (mask 63) and armed, the pad set in force
+    watch.burst=true;watch.burst_all=true;
+}
+// Every lane home, the reference kept, every counted lane exact, the end named.
+void live6_home_kept(size_t mark,const char* end,uint32_t counted) {
+    const Fields s=status();
+    require(s.at("reason")=="STREAM_DONE_DISARMED_REFERENCE_KEPT" && num(s,"ref")==1 && num(s,"exact")==1,"end of the LIVE6 run: "+s.at("reason"));
+    const Fields e=end6(mark);
+    require(e.at("end")==end,"LIVE6 end is "+e.at("end")+", not "+end);
+    require(std::strtoul(e.at("counted").c_str(),nullptr,16)==counted,"counted lanes "+e.at("counted"));
+    const std::vector<long> b=list(e,"booked");
+    require(b.size()==6,"STREAM:END6 booked");
+    {
+        // diff 0 on every counted lane, x on the others.
+        const std::string d=e.at("diff");size_t at=0;
+        for(int a=0;a<6;++a) {
+            const size_t c=d.find(',',at);const std::string v=d.substr(at,c==std::string::npos?std::string::npos:c-at);at=c+1;
+            if((counted>>a)&1u)require(v=="0","diff of counted lane "+std::to_string(a)+" is "+v);
+            else require(v=="x","uncounted lane "+std::to_string(a)+" shows "+v);
+        }
+    }
+    for(int a=0;a<6;++a)require(plant::axes[a].pin_steps==0 && plant::axes[a].physical==0,"lane "+std::to_string(a)+" not home");
+    for(int a=0;a<6;++a)require(engine.getPosition(a)==0 && engine.getTarget(a)==0,"engine 0 not at 0, axis "+std::to_string(a));
+    const Fields x=axes();
+    require(x.at("pos")=="0,0,0,0,0,0" && x.at("tgt")=="0,0,0,0,0,0","booked counts after the walk home "+x.at("pos"));
+    require(!m0f.ran_with_engine0,"the stream played while engine 0 ran");
+    require(!board.pulse && board.pin47==1 && plant::all_step_low(),"permission or a STEP pin after the run");
+}
+void live6_wait_open() {
+    for(int i=0;i<400 && r14_stream_m0_state()!=2;++i){if(i%40==0)keep();run_ms(1);}
+    require(r14_stream_m0_state()==2,"the LIVE6 run did not open");
+}
+const char* const kLive6Run=" 0 10500 500000 3800 3800 0 50 60 63";
+void stream_live6() {
+    live6_up(1);
+    // Grammar: the new knobs refused by name, the dry-only ones refused on the motors.
+    struct Bad {const char* tail;const char* why;};
+    for(const Bad& b:{Bad{" 1 10500 500000 3800 3800 0 50 60 5","AXES"},Bad{" 1 10500 500000 3800 3800 0 50 60 0","AXES"},
+                      Bad{" 1 10500 500000 3800 3800 0 50 60 63 21001","DIV_MAX"},Bad{" 1 10500 500000 3800 3800 0 50 60 63 2000 36","CANARY"},
+                      Bad{" 1 10500 500000 3800 3800 0 50 60 4 2000 13","CANARY"},Bad{" 1 10500 500000 3800 3800 0 50 60 1 1000","AXES"},
+                      Bad{" 1 10500 500000 3800 3800 0 50 60 63 2000 13","DRY_ONLY"},Bad{" 1 10500 500000 3800 3800 0 50 60 63 0","DRY_ONLY"}}) {
+        const size_t mark=lines.size();
+        require(r14_commission_command(("COM:STREAM LIVE "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
+        require(lines.size()==mark+2 && lines[mark].rfind("STREAM:REFUSED reason="+std::string(b.why)+" ",0)==0 && lines[mark+1].rfind("COM:ERR",0)==0,
+                std::string("no refusal ")+b.why+" for"+b.tail+" got "+(lines.size()>mark?lines[mark]:std::string("nothing")));
+        lines.resize(mark);
+    }
+    expect_err("COM:LT6 "+ids()+" 1 0 0 0 0 0");
+    // The axes of the run must be the referenced mask (63 here): axis 0 alone is refused, and a
+    // six-axis run of raw count targets (src 0) on the motors is refused (dry only).
+    require(rejected("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60",23),"axis-0 LIVE on a six-axis reference");
+    require(rejected("COM:STREAM LIVE "+ids()+kLive6Run,23),"COM:LT6 run on the motors");
+    require(m0f.starts==0 && phase()==Model::ARMED,"a refused LIVE6 run did something");
+    // 1. COM:RAW (src 1) through cue, pose and IK: every lane moves, the ordered end walks all six home.
+    {
+        // Cue settings change only disarmed: once more from OFF.
+        require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+        require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+        arm();
+    }
+    size_t mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23) && phase()==Model::STREAM,"LIVE6 src 1 refused: "+reason());
+    require(reason()=="STREAM_LIVE6","reason of a LIVE6 run: "+reason());
+    live6_wait_open();
+    require(m0f.six && m0f.axes==63 && m0f.counted==0x0f && m0f.inv==0x2a,"LIVE6 start: lanes, counted 0,1,2,3 (set 1), engine 0's inversion");
+    require(!lt(100),"COM:LT into a LIVE6 run");
+    long moved[6]={};
+    for(uint32_t n=1;n<=300;++n) {
+        const long roll=long(lroundf(5000.0f*sinf(float(n)*0.0628f))),pitch=long(lroundf(4000.0f*sinf(float(n)*0.05f))),heave=long(lroundf(6000.0f*sinf(float(n)*0.03f)));
+        char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
+        command(text);run_ms(10);
+        if(num(status(),"state")!=Model::STREAM)require(false,"left the LIVE6 run: "+reason()+" "+last_line("STREAM:END6 ")+" CUE clip="+query("COM:CUE?","CUE:")["clip"]);
+        for(int a=0;a<6;++a)if(std::labs(m0f.linked6[a])>moved[a])moved[a]=std::labs(m0f.linked6[a]);
+    }
+    for(int a=0;a<6;++a)require(moved[a]>50,"lane "+std::to_string(a)+" did not move in the COM:RAW run");
+    {
+        const std::vector<std::string> l=live6_lines();
+        const Fields f=fields(l[0]);
+        require(num(f,"running")==1 && num(f,"axes")==63,"COM:LIVE6? while running");
+        // The pose stage wrote whole sets (one per evaluation); the stand-in took them as LiveGen6 does.
+        require(m0f.puts6>100 && m0f.lg6.updates>100,"the pose stage did not write six-count sets");
+    }
+    // While it runs, COM:AXES? shows the booked counts of all six (the books of lanes 1-5).
+    {
+        const Fields x=axes();const std::vector<long> pos=list(x,"pos");
+        for(int a=0;a<6;++a)require(pos[a]==m0f.linked6[a],"booked count of lane "+std::to_string(a)+" in COM:AXES?");
+    }
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,8000);
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
+    // 2. Host silence (COM:LT6 is dry only on the motors: COM:RAW, then nothing).
+    arm();mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"LIVE6 refused");
+    live6_wait_open();
+    for(uint32_t n=1;n<=60;++n){char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 0 %ld 0 0",ids().c_str(),(unsigned long)n,long(n)*400);command(text);run_ms(10);}
+    stream_wait(Model::OFF,8000,false);
+    live6_home_kept(mark,"HOST_SILENT",0x0f);
+    // 3. A counted lane with a pulse nobody booked, seen only at the end (fault_kind 4): the run
+    //    is a fault that names the lane, the reference dropped.
+    arm();mark=lines.size();
+    m0f.fault_at=300;m0f.fault_kind=4;m0f.fault_lane=2;
+    require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"LIVE6 refused");
+    live6_wait_open();
+    for(uint32_t n=1;n<=60;++n){char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld 0 0 0",ids().c_str(),(unsigned long)n,long(n)*300);command(text);run_ms(10);}
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i){if(i%40==0)keep();run_ms(1);}
+    {
+        const Fields s=status();
+        require(num(s,"state")==Model::FAULT && s.at("reason")=="STREAM_COUNT_MISMATCH_AXIS2" && num(s,"ref")==0,"lane 2 mismatch: "+s.at("reason"));
+        const Fields e=end6(mark);const std::string d=e.at("diff");
+        require(d.find("x")!=std::string::npos && list(e,"diff")[2]!=0,"STREAM:END6 diff of lane 2: "+d);
+    }
+    // 4. COM:STOP in a LIVE6 run (the reference is new): a fault, the books of all six kept as linked.
+    m0f.fault_at=-1;
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference again");
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"LIVE6 refused");
+    live6_wait_open();
+    int64_t p0[6];for(int a=0;a<6;++a)p0[a]=plant::axes[a].pin_steps;
+    for(uint32_t n=1;n<=40;++n){char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 0 0 %ld 0",ids().c_str(),(unsigned long)n,long(n)*300);command(text);run_ms(10);}
+    command("COM:STOP");run_ms(60);
+    {
+        const Fields s=status();
+        require(num(s,"state")==Model::FAULT && num(s,"ref")==0,"COM:STOP in LIVE6: "+s.at("reason"));
+        const Fields x=axes();const std::vector<long> pos=list(x,"pos"),stop=list(x,"stop");
+        bool any=false;
+        for(int a=0;a<6;++a){require(pos[a]==plant::axes[a].pin_steps-p0[a] && stop[a]==pos[a],"lane "+std::to_string(a)+" books after COM:STOP");if(pos[a])any=true;}
+        require(any,"COM:STOP: nothing had moved");
+        require(rejected("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"a LIVE6 run after the hard stop");
+    }
+    std::printf("stream_live6: refusals, COM:RAW into six lanes, ordered ends home on all six, a lane mismatch named, COM:STOP\n");
+}
+// The dry way of LIVE6 (the spare board): COM:LT6 sets, a run that ends away, then a new pad set
+// (the dry zero) and a run under it; one lane alone needs its lane counted.
+void stream_live6_dry() {
+    live6_up(1);
+    // A dry board has no reference: drop it (field off), the pulse gate closed.
+    r14_commission_abort();board.field=false;run_ms(100);
+    m0f.dry_ok=true;
+    for(int i=0;i<200 && (phase()!=Model::OFF || num(status(),"ref")!=0);++i)run_ms(5);
+    require(num(status(),"ref")==0,"reference still standing on the dry board: "+reason());
+    uint32_t dry_token=11;
+    auto dry_run=[&](const char* tail,int kind)->bool{return request("COM:STREAM LIVE DRY "+std::to_string(dry_token)+tail,kind);};
+    size_t mark=lines.size();
+    require(dry_run(" 0 10500 500000 3800 3800 0 50 60 63 0",24),"dry LIVE6 refused: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    const std::string saved_ids=ids();
+    live6_wait_open();
+    require(m0f.counted==0x0f,"dry LIVE6 set 1 counted");
+    // A burst of distinct sets, then a gap: whole sets only, all six hold together.
+    {
+        auto lt6d=[&](const long c[6]){char text[200];std::snprintf(text,sizeof(text),"COM:LT6 %lu %lu 1 %ld %ld %ld %ld %ld %ld",(unsigned long)dry_token,(unsigned long)arm_id,c[0],c[1],c[2],c[3],c[4],c[5]);command(text);run_ms(10);};
+        const long c1[6]={3000,-2000,1000,-500,2500,-3000};
+        for(int i=0;i<40;++i)lt6d(c1);
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==c1[a],"dry LIVE6: lane "+std::to_string(a)+" did not reach its target");
+        const long c2[6]={-4000,4000,0,2000,-2000,100};
+        for(int i=0;i<40;++i)lt6d(c2);
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==c2[a],"dry LIVE6: lane "+std::to_string(a)+" second set");
+    }
+    require(request("COM:STREAM STOP "+std::to_string(dry_token)+" "+std::to_string(arm_id),22),"dry stop");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i){if(i%40==0)command("COM:KEEP "+std::to_string(dry_token)+" "+std::to_string(arm_id));run_ms(1);}
+    {
+        const Fields s=status();
+        require(num(s,"state")==Model::OFF && s.at("reason")=="STREAM_DRY_ENDED_AWAY","dry LIVE6 end: "+s.at("reason"));
+        const Fields e=end6(mark);
+        require(list(e,"diff")[0]==0 && list(e,"diff")[3]==0 && e.at("counted")=="0x0f","dry LIVE6 end books "+e.at("diff"));
+    }
+    // A new pad set after a run that ended away: the dry zero makes it possible (design review change 4).
+    require(request("COM:PADSEL 3",19),"PADSEL 3 after a dry run that ended away");
+    {
+        const Fields x=axes();
+        require(x.at("pos")=="0,0,0,0,0,0","dry zero: booked counts");
+    }
+    mark=lines.size();
+    ++dry_token;
+    require(dry_run(" 0 10500 500000 3800 3800 0 50 60 63 0",24),"dry LIVE6 under set 3 refused: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    live6_wait_open();
+    require(m0f.counted==0x39,"dry LIVE6 set 3 counted 0,3,4,5");
+    {
+        const long c[6]={500,600,-700,800,-900,1000};
+        for(int i=0;i<30;++i){char text[200];std::snprintf(text,sizeof(text),"COM:LT6 %lu %lu 1 %ld %ld %ld %ld %ld %ld",(unsigned long)dry_token,(unsigned long)arm_id,c[0],c[1],c[2],c[3],c[4],c[5]);command(text);run_ms(10);}
+        const long z[6]={0,0,0,0,0,0};
+        for(int i=0;i<30;++i){char text[200];std::snprintf(text,sizeof(text),"COM:LT6 %lu %lu 1 %ld %ld %ld %ld %ld %ld",(unsigned long)dry_token,(unsigned long)arm_id,z[0],z[1],z[2],z[3],z[4],z[5]);command(text);run_ms(10);}
+    }
+    require(request("COM:STREAM STOP "+std::to_string(dry_token)+" "+std::to_string(arm_id),22),"dry stop 2");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i)run_ms(1);
+    require(reason()=="STREAM_DRY_DONE","dry LIVE6 back at 0 ends STREAM_DRY_DONE: "+reason());
+    require(end6(mark).at("counted")=="0x39","set 3 counted in STREAM:END6");
+    // One lane alone: lane 1 is not counted under set 3 (refused), lane 4 is (taken).
+    ++dry_token;
+    {
+        const size_t m=lines.size();
+        require(!dry_run(" 0 10500 500000 3800 3800 0 50 60 2 2000",24),"one lane that is not counted");
+        bool named=false;for(size_t i=m;i<lines.size();++i)if(lines[i].rfind("STREAM:REFUSED reason=LANE_NOT_COUNTED ",0)==0)named=true;
+        require(named,"LANE_NOT_COUNTED not named");
+    }
+    require(dry_run(" 0 10500 500000 3800 3800 0 50 60 16 2000",24),"one counted lane refused: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    live6_wait_open();
+    require(m0f.counted==0x11 && m0f.axes==16,"one lane: counted 0 and 4");
+    require(request("COM:STREAM STOP "+std::to_string(dry_token)+" "+std::to_string(arm_id),22),"dry stop 3");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i)run_ms(1);
+    (void)saved_ids;
+    std::printf("stream_live6_dry: dry LIVE6 under sets 1 and 3, the dry zero after a run away, one lane alone counted\n");
 }
 void stream_m0_drive() {
     stream_up();
@@ -4085,7 +4370,7 @@ void pads_select() {
     // Boot: axis 0 alone, as build 12. No other counter is made, read or touched.
     require(pad_io.made==1 && pad_units_live()==1 && pad_io.inside==0 && pad_io.outside==0 && pad_io.pullups_off==0,"a pad counter beside axis 0 at boot");
     pads_agree("boot");no_record("boot");
-    expect_err("COM:PADSEL 3");expect_err("COM:PADSEL x");expect_err("COM:PADSEL 1 2");expect_err("COM:PADSEL -1");expect_err("COM:PADSEL ");
+    expect_err("COM:PADSEL 4");expect_err("COM:PADSEL x");expect_err("COM:PADSEL 1 2");expect_err("COM:PADSEL -1");expect_err("COM:PADSEL ");
     // Armed: refused, nothing changes.
     require(phase()==Model::ARMED && rejected("COM:PADSEL 1",19),"pad set taken while armed");
     require(last_line("PADSEL:")=="PADSEL:set=0 axes=1" && pad_io.made==1,"refused selection changed the counters");
@@ -5804,11 +6089,12 @@ int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0f.state!=0 || !r14m0::bounds(p))return 1;
     if(!m0f.can)return 3;
     if(!m0f.lent)return 4;             // the memory of the transport was not given
-    m0f.p=p;m0f.dry=dry;m0f.live=false;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
+    m0f.p=p;m0f.dry=dry;m0f.live=false;m0f.six=false;m0f.axes=1;m0f.counted=1;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
     return 0;
 }
 int r14_stream_m0_start_live(const r14m0::LiveParams& lp,bool dry) {
-    if(m0f.state!=0 || !r14m0::live_bounds(lp))return 1;
+    if(m0f.state!=0 || !r14m0::live_bounds(lp) || lp.axes!=1)return 1;
+    m0f.six=false;m0f.axes=1;m0f.counted=1;
     if(!m0f.can)return 3;
     if(!m0f.lent)return 4;
     m0f.p=r14m0::Params();m0f.p.limit=lp.limit;m0f.lp=lp;m0f.live=true;m0f.puts=0;
@@ -5817,7 +6103,7 @@ int r14_stream_m0_start_live(const r14m0::LiveParams& lp,bool dry) {
 }
 bool r14_stream_m0_live_put(int32_t target) {
     m0_advance();
-    if(m0f.state!=2 || !m0f.live || m0f.lg.quit || m0f.lg.done)return false;
+    if(m0f.state!=2 || !m0f.live || m0f.six || m0f.lg.quit || m0f.lg.done)return false;
     m0f.lg.put(target,int64_t(now_us()));++m0f.puts;return true;
 }
 bool r14_stream_m0_live_peek(R14StreamM0Result& r) {
@@ -5825,11 +6111,36 @@ bool r14_stream_m0_live_peek(R14StreamM0Result& r) {
     r.live=true;r.linked=m0f.linked;r.updates=m0f.lg.updates;r.n500=m0f.lg.n500;r.peak_hi=m0f.lg.peak_hi;r.peak_lo=m0f.lg.peak_lo;
     return true;
 }
+// Build 28: LIVE6 as the commissioning side sees it.
+int r14_stream_live6_start(const r14m0::LiveParams& lp,bool dry,uint32_t counted,uint32_t engine_inv) {
+    if(m0f.state!=0 || !r14m0::live_bounds(lp) || lp.axes==1)return 1;
+    if(!dry && (lp.canary || !lp.div_max))return 1;
+    if(!m0f.can)return 3;
+    if(!m0f.lent)return 4;
+    m0f.p=r14m0::Params();m0f.p.limit=lp.limit;m0f.lp=lp;m0f.live=true;m0f.six=true;m0f.axes=uint32_t(lp.axes);
+    m0f.counted=counted;m0f.inv=engine_inv;m0f.puts6=0;
+    m0f.dry=dry;m0f.state=1;m0f.next=now_us()+2000;++m0f.starts;
+    return 0;
+}
+bool r14_stream_live6_put(const int32_t t[6]) {
+    m0_advance();
+    if(m0f.state!=2 || !m0f.six || m0f.lg6.quit || m0f.lg6.done)return false;
+    m0f.lg6.put6(t,int64_t(now_us()));++m0f.puts6;return true;
+}
+bool r14_stream_live6_linked(int32_t v[6]){m0_advance();if(!m0f.six || (m0f.state!=2 && m0f.state!=3))return false;for(int a=0;a<6;++a)v[a]=m0f.linked6[a];return true;}
+bool r14_stream_live6_peek(R14Live6Result& r) {
+    if(!m0f.live || (m0f.state!=2 && m0f.state!=3))return false;
+    r=R14Live6Result();r.have=true;r.running=true;r.axes=m0f.six?m0f.axes:1u;r.counted=m0f.six?m0f.counted:1u;
+    for(int a=0;a<6;++a)r.linked[a]=m0f.six?m0f.linked6[a]:(a?0:m0f.linked);
+    return true;
+}
+bool r14_stream_live6_div_end(){return m0f.six && m0f.state==2 && m0f.lg6.div_end;}
+void r14_stream_live6_last(R14Live6Result& r){r=m0f.l6;}
 int r14_stream_m0_state(){m0_advance();return m0f.state;}
 bool r14_stream_m0_can(){return m0f.can && m0f.state==0;}
 bool r14_stream_m0_linked(int32_t& v){m0_advance();if(m0f.state!=2 && m0f.state!=3)return false;v=m0f.linked;return true;}
 void r14_stream_m0_permit(bool on){m0f.permit=on;}
-void r14_stream_m0_halt(){if(m0f.state==2){m0f.halt=true;m0f.gen.land();m0f.lg.land();}++m0f.halts;}
+void r14_stream_m0_halt(){if(m0f.state==2){m0f.halt=true;m0f.gen.land();m0f.lg.land();m0f.lg6.land();}++m0f.halts;}
 bool r14_stream_m0_stop(int32_t& linked) {
     m0f.permit=false;++m0f.stops;
     if(m0f.state==2)m0_dead();
@@ -5965,6 +6276,8 @@ int main(int argc,char** argv) {
         else if(name=="stream_m0_stops")stream_m0_stops();
         else if(name=="stream_m0_drive")stream_m0_drive();
         else if(name=="stream_m0_live")stream_m0_live();
+        else if(name=="stream_live6")stream_live6();
+        else if(name=="stream_live6_dry")stream_live6_dry();
         else if(name.rfind("stream_m0_cut_",0)==0) {
             int tail=-1,wait=-1;
             require(std::sscanf(name.c_str(),"stream_m0_cut_%d_%d",&tail,&wait)==2 && tail>=0 && tail<=8 && wait>=20 && wait<=1000,"stream_m0_cut_<tail>_<wait ms>");

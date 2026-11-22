@@ -3,10 +3,11 @@
 import argparse,json,re,csv
 from pathlib import Path
 import cv2,numpy as np
+import r14_gear   # build 31: pulses per degree of the run (its record or --gear), never a constant
 
 def main():
- ap=argparse.ArgumentParser();ap.add_argument('run');a=ap.parse_args();root=Path(a.run)
- result=json.loads((root/'result.json').read_text());timestamps=json.loads((root/'camera-times.json').read_text())['frames'];events=json.loads((root/'events.json').read_text())
+ ap=argparse.ArgumentParser();ap.add_argument('run');ap.add_argument('--gear',type=int,choices=(1,2),default=None,help='build 31: the drive gear of the run when result.json names none');a=ap.parse_args();root=Path(a.run)
+ result=json.loads((root/'result.json').read_text());ppd=r14_gear.pulses_per_deg(a.gear) if a.gear else r14_gear.from_record(result,2);timestamps=json.loads((root/'camera-times.json').read_text())['frames'];events=json.loads((root/'events.json').read_text())
  roi=(800,210,1270,400);x,y,x1,y1=roi;capture=cv2.VideoCapture(str(root/'camera.avi'));frames=[]
  while True:
   ok,im=capture.read()
@@ -45,12 +46,12 @@ def main():
   samples.append({'host_ns':e['t_ns'],'time_s':(e['t_ns']-start)/1e9,'commanded_pulses':int(fields['target']),'engine_pulses':int(fields['pos']),'pad_pulses':int(fields['pad'])})
  with (root/'counts.csv').open('w',newline='') as f:
   w=csv.DictWriter(f,fieldnames=list(samples[0]));w.writeheader();w.writerows(samples)
- summary={'commanded_peak_deg':runs[0]['count']/694.4445,'camera_peak':peak_fit,'camera_return':return_fit,'static_registration_noise_std_deg':float(np.std(noise,ddof=1)),'plateau_frame_counts':[n0,n1,n2],'roi_xyxy':roi,'frames':len(frames),'mean_read_interval_ms':float(np.mean(np.diff(times))/1e6),'truncated_status_lines':truncated,'timing':('Device-time tails are truncated; use host monotonic timestamps only. ' if truncated else 'No status truncation detected; analysis uses host monotonic timestamps. ')+'Camera times are after-read; capture/USB delay not calibrated. AVI rate is nominal, not measured frame timing.','angle_limits':'ECC Euclidean image rotation of visible arm ROI, image sign reversed to match positive pulse direction; perspective, lens distortion and mechanical datum not calibrated. Static noise is not a total angle-accuracy bound.','results':[{'counts':r['count'],'host_send_to_done_s':(r['done_host_ns']-r['start_host_ns'])/1e9,'pad_final':r['final']['pad'],'engine_final':r['final']['pos']} for r in runs]}
+ summary={'pulses_per_deg':ppd,'commanded_peak_deg':runs[0]['count']/ppd,'camera_peak':peak_fit,'camera_return':return_fit,'static_registration_noise_std_deg':float(np.std(noise,ddof=1)),'plateau_frame_counts':[n0,n1,n2],'roi_xyxy':roi,'frames':len(frames),'mean_read_interval_ms':float(np.mean(np.diff(times))/1e6),'truncated_status_lines':truncated,'timing':('Device-time tails are truncated; use host monotonic timestamps only. ' if truncated else 'No status truncation detected; analysis uses host monotonic timestamps. ')+'Camera times are after-read; capture/USB delay not calibrated. AVI rate is nominal, not measured frame timing.','angle_limits':'ECC Euclidean image rotation of visible arm ROI, image sign reversed to match positive pulse direction; perspective, lens distortion and mechanical datum not calibrated. Static noise is not a total angle-accuracy bound.','results':[{'counts':r['count'],'host_send_to_done_s':(r['done_host_ns']-r['start_host_ns'])/1e9,'pad_final':r['final']['pad'],'engine_final':r['final']['pos']} for r in runs]}
  (root/'validation.json').write_text(json.dumps(summary,indent=2))
  composite=np.hstack([ref,peak,returned]);cv2.imwrite(str(root/'arm-before-out-return.png'),np.clip(composite*255,0,255).astype(np.uint8))
  try:
   import matplotlib;matplotlib.use('Agg');import matplotlib.pyplot as plt
-  fig,ax=plt.subplots(figsize=(10,4));ax.step([s['time_s'] for s in samples],[s['pad_pulses']/694.4445 for s in samples],where='post',label='STEP-pad count / configured pulses per degree',color='black')
+  fig,ax=plt.subplots(figsize=(10,4));ax.step([s['time_s'] for s in samples],[s['pad_pulses']/ppd for s in samples],where='post',label='STEP-pad count / configured pulses per degree',color='black')
   valid=[v for v in trace if v['apparent_angle_deg'] is not None];ax.plot([v['time_s'] for v in valid],[v['apparent_angle_deg'] for v in valid],label='Apparent camera rotation (uncalibrated)',color='#0072b2',alpha=.85)
   ax.set(xlabel='Host monotonic time from first move send (s)',ylabel='Angle (degrees)',title=f"Axis 0: {runs[0]['count']} pulses out and back; no Hall reference")
   ax.grid(alpha=.25);ax.legend(fontsize=8);fig.text(.01,.01,'Timing uses host receipt/read timestamps. Camera perspective and latency are not calibrated.',fontsize=8);fig.tight_layout(rect=(0,.05,1,1));fig.savefig(root/'validation.png',dpi=150);plt.close(fig)

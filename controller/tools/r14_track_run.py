@@ -28,7 +28,8 @@ import r14_pads
 from r14_commission_run import fields
 from r14_preflight import decode, encode
 
-PULSES_PER_DEG = 694.4445
+PULSES_PER_DEG = 694.4445   # build 31: gear 2 only. This tool takes COM_CONFIG rev 2..10 (no gear setting before rev 11
+                            # build 30), so every board it accepts is at gear 2 (r14_gear.PULSES_PER_DEG_GEAR2).
 AMP_MAX_DEG = 15.0            # prescribed test amplitude; the firmware window is 10500 pulses
 PAD_SETTLE = 16               # counted pulses may differ this much from the count at the end of a move (six axes)
 UNATTENDED_MASK = 0b100001    # axes 0 and 5 are in the camera view (2026-11-18)
@@ -103,10 +104,8 @@ class Camera(threading.Thread):
 
     def run(self):
         import cv2
-        c = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
-        c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        c.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        c.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        import r14_camsrc
+        c = r14_camsrc.open_camera(self.index)   # camhub's ring when R14_CAMHUB is set (raises -> CAMERA_ERROR)
         writer = None
         n = 0
         try:

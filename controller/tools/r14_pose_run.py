@@ -54,6 +54,7 @@ import r14_m6p
 import r14_pads
 from r14_commission_run import fields
 from r14_track_run import PULSES_PER_DEG, USB_SERIAL, Camera, Link, fit_sine, sine_profile
+import r14_gear   # build 31: pulses per degree at the drive gear (--gear), checked against the board
 
 AMP_MAX_DEG = 10.0            # prescribed travel of arm 0 about the reference
 UNATTENDED_MASK = 0b100001    # axes 0 and 5 are in the camera view and may run without the owner (2026-11-18)
@@ -572,6 +573,14 @@ def read_capture(link):
     for first in range(0, n, 8):
         row = fields(link.ask(f"COM:CAP? {first}", f"CAP:i={first} "))
         text = row.get("x", "")
+        if row.get("w") == "32":
+            # Build 31: want, last and pos are 32 bits (8 hex digits each), 36 digits a sample.
+            for j in range(0, len(text) - 35, 36):
+                h = text[j:j + 36]
+                vals = [int(h[k:k + 8], 16) for k in (0, 8, 16, 24)]
+                signed = [v - (1 << 32) if v >= (1 << 31) else v for v in vals]
+                rows.append((*signed, int(h[32:36], 16)))
+            continue
         for j in range(0, len(text) - 23, 24):
             h = text[j:j + 24]
             raw = int(h[0:8], 16)
@@ -988,8 +997,12 @@ class InjectedStop(Exception):
 
 
 def main():
+    global PULSES_PER_DEG
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--gear", type=int, choices=(1, 2), default=2,
+                    help="build 31: the drive gear every degree of this run is converted at (2: 694.4445 pulses/deg, as "
+                         "before; 1: 1388.889). Checked against the board (COM:BUILD? / COM:GEAR?) before anything moves")
     ap.add_argument("--manual-reference", action="store_true", help="operator states the arms are at the reference now")
     ap.add_argument("--amp-deg", type=float, default=None, help="arm-0 amplitude (sine) or step size; required except "
                                                                 "with --rearm-park")
@@ -1096,6 +1109,7 @@ def main():
                          "COM:PADSEL after the reference: 1 = axes 1 2 3, 2 = axes 4 5, 0 = none. The chip counts four "
                          "pins at a time. Not given: the selection of the board is left as it is")
     a = ap.parse_args()
+    PULSES_PER_DEG = r14_gear.pulses_per_deg(a.gear)   # build 31: the one source (r14_gear); the board must agree
     try:  # a host stall above 250 ms drops the firmware heartbeat; keep this process ahead of background work
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x80)
@@ -1256,6 +1270,10 @@ def main():
         config = fields(link.ask("FIXTURE?", "COM_CONFIG:"))
         if config.get("rev") not in ("4", "5", "6", "7", "8", "9") + ENGAGE_REVS or config.get("track_window") != "10500":
             raise RuntimeError("firmware lacks the IK test mode")
+        if config.get("rev") == "11":
+            # Build 31: the board's gear must be the gear of this run (a board before build 30 is gear 2).
+            result["pulses_per_deg"] = r14_gear.agree(link.ask, PULSES_PER_DEG)
+            result["gear"] = a.gear
         engage = config["rev"] in ENGAGE_REVS          # firmware ramps, PARKING and HELD, COM:PARK / COM:REARM / COM:AXES?
         limits = rate_limits(config, link.ask)         # the ceiling and the working maximum, as the board states them
         result["rate_limits"] = limits

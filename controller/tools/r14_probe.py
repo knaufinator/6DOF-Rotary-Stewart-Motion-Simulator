@@ -101,6 +101,7 @@ reference) and are never mixed with the sequences above in one run:
 Exit status: 0 every test ok, 1 a test not ok, 2 the run could not be made.
 """
 
+import r14_gear   # build 31: pulses per degree of the board
 import argparse
 import os
 import json
@@ -142,7 +143,8 @@ S1_ITEMS = (("S1.1", "stream"), ("S1.2", "walk"), ("S1.3", "addr"), ("S1.4", "st
 TICK_US = 150
 PIN_UNREAD = 2147483647              # a pin count the firmware could not read
 MOTION = ("width", "burst")
-STROKE = 1389                        # 2 deg at 694.4445 pulses/deg
+STROKE = 1389                        # 2 deg at 694.4445 pulses/deg (gear 2); build 31: 1 deg at gear 1 (pulses, the safe way)
+PPD = 694.4445                       # build 31: set from the board (r14_gear.board) where the probe reads COM:BUILD?
 RATES = (50000, 100000, 200000)
 OFF, ARMED, FAULT, TRACKING, HELD, BURST_RUN = "0", "4", "6", "7", "9", "10"
 # The firmware bounds of a burst run (R14CommissionModel.h burst_bounds).
@@ -1108,6 +1110,11 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
         try:
             build = fields(link.ask("COM:BUILD?", ("BUILD:",)))
             got = (int(build.get("rev", 0)), int(build.get("build", 0)))
+            if got >= (11, 30):
+                # Build 31: degrees in the messages at the board's gear (r14_gear, BUILD? gear= with COM:GEAR?).
+                global PPD
+                PPD = r14_gear.from_board(lambda c, p: link.ask(c, (p,)))
+                result["pulses_per_deg"] = PPD
             if got < MIN_BUILD_MOTION:
                 raise ProbeError(f"firmware rev {got[0]} build {got[1]}: width and burst need rev {MIN_BUILD_MOTION[0]} "
                                  f"build {MIN_BUILD_MOTION[1]}")
@@ -1157,7 +1164,7 @@ def execute_motion(link, sequences, token, rates=RATES, cycles=1, mask=63, dwell
                     off = int(s.get("pad") or 0) or int(s.get("pos") or 0)
                     result["end"]["away"], result["end"]["away_counts"] = off != 0, off
                     if off:
-                        result["release"].append(f"arm 0 is {off} pulses ({off / 694.4445:.2f} degrees) from home (board counts "
+                        result["release"].append(f"arm 0 is {off} pulses ({off / PPD:.2f} degrees) from home (board counts "
                                                  f"pos={s.get('pos')} pad={s.get('pad')}): bring it home before COM:REF, which "
                                                  "would take that place as the new home")
                 result["end"]["width_us"] = fields(link.ask("COM:WIDTH?", ("WIDTH:us=",)))["us"]

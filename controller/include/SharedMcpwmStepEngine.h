@@ -912,6 +912,10 @@ private:
         return true;
 #endif
     }
+    // smse_poll never blocks from resume() to stop() and outranks every task: nothing else runs on
+    // its core meanwhile. Build 26c: nothing the COM:KEEP / COM:STOP / heartbeat path needs (USB
+    // console task InterfaceMonitor, R14IO) may be pinned to that core (26b's console on core 1
+    // starved for one heartbeat at COM:ARM and the board disarmed HOST_LOST).
     bool _pollTaskEnsure() {
 #if defined(SMSE_POLL_TASK)
         if (!_pollTask &&

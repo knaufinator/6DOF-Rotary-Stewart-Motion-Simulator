@@ -2602,13 +2602,13 @@ void controller_profile_run()
         NULL,                    /* parameter of the task */
         2,                       /* priority of the task */
         NULL,                    /* Task handle */
-#if defined(R14_AXIS0_COMMISSION)
-        // Build 26: core 1. On core 0, below the poll task and the stream service, it got no CPU for
-        // up to 66 ms while a LIVE run streamed, and the USB driver dropped whole COM:RAW frames.
-        1);
-#else
+        // Build 26c: core 0 again (build 26/26b had it on core 1). In poll mode (COM:ENGMODE 1) engine 0
+        // runs as the task smse_poll, pinned to core 1 at configMAX_PRIORITIES-1, and it never blocks from
+        // resume() to stop(): from COM:ARM's RESUME on, a console task on core 1 got no CPU at all, so
+        // COM:KEEP waited in the USB ring and R14IO disarmed HOST_LOST after 250 ms (bench, 26b, 03:38).
+        // Nothing the COM:KEEP / COM:STOP / heartbeat path needs may be pinned to the engine's core in
+        // poll mode. The frame-loss fix keeps F1 (cue in r14pose), F3 and F4.
         0);                      /* pin task to core 0 */
-#endif
     
     xTaskCreatePinnedToCore(
         GPIOLoopTask,            /* Task function. */

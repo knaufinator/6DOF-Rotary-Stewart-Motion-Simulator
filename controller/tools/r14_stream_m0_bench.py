@@ -138,6 +138,11 @@ SIX_LATCH = ("COM:ARM clocks the one torque latch of ALL SIX drives (R14Hardware
 # board that answers anything else and hands the same pair to the runner, which checks the app's BUILD line again.
 # Around every step COM:LINK? (rx, rxdrop of build 26) is read before the hand-over and after the reopen.
 BENCH_APP = Path(r"C:\6dof-soak\game-ai-500k\live26\bench_app_live.py")
+# bench-g31 FIX5: the motor-0 game runner of build 31 at drive gear 1/1 (app-g31, expect_build 31, expect_gear 1, the
+# board's scale and limit, camera guard through camhub). A session at gear 1 (--pulses-per-deg 1388.889) runs its app
+# steps with it, and only on a board named --fw-build 31 or later; gear 2 sessions keep BENCH_APP as before.
+BENCH_APP_G1 = Path(r"C:\6dof-soak\bench-g31\game-g31\bench_app_g31.py")
+APP_RUNNER = {"gear": 2}                # set by session(): the drive gear of the session's app steps
 APP_LIMIT_MAX = 13888                   # the first gate's window for a LIVE run (FW_PATH R3)
 LINK_BUILD = (11, 26)                   # COM:LINK? carries rxdrop from build 26 on
 STOP_REPLY_MAX_MS = 20.0                # the idle COM:STOP check (--stop-check-after): reply within 20 ms
@@ -153,6 +158,7 @@ def app_parser():
     p.add_argument("--rec", action="store_true")       # pps-game-live: raw recorder during the step (needs R14_CAMHUB)
     # pps-game-live26: set by the session from --fw-build / --fw-commit, never by a steps file
     p.add_argument("--expect-build", type=int, default=None); p.add_argument("--expect-commit", default=None)
+    p.add_argument("--expect-gear", type=int, choices=[1, 2], default=None)   # FIX5: from the session (gear 1 runner)
     return p
 
 
@@ -204,8 +210,8 @@ def app_step_args(label, argv):
 
 def app_step_file_args(label, argv):
     """An app step as a steps file may write it: the firmware pair comes from the session, never from the file."""
-    if "--expect-build" in argv or "--expect-commit" in argv:
-        raise Refused(label + ": --expect-build / --expect-commit come from the session (--fw-build / --fw-commit)")
+    if "--expect-build" in argv or "--expect-commit" in argv or "--expect-gear" in argv:
+        raise Refused(label + ": --expect-build / --expect-commit / --expect-gear come from the session (--fw-build / --fw-commit / --pulses-per-deg)")
     return app_step_args(label, argv)
 
 
@@ -324,12 +330,18 @@ def note_target(need):
     return need.n, round(need.n / m0.PULSES_PER_DEG, 2)
 
 
+def app_runner():
+    """The runner of the session's app steps: BENCH_APP at gear 2 (as before), BENCH_APP_G1 at gear 1 (FIX5)."""
+    return BENCH_APP_G1 if APP_RUNNER.get("gear") == 1 else BENCH_APP
+
+
 def run_app_step(out, label, argv, token):
     """One app step in a process of its own -> (exit code, its record, its console text)."""
     a = app_step_args(label, list(argv[1:]))
     rest = [w for w in argv[1:]]
     if "--padsel" in rest: k = rest.index("--padsel"); del rest[k:k + 2]
-    cmd = [sys.executable, str(BENCH_APP), label, "--token", str(token), "--out", str(Path(out) / "app")] + rest
+    if APP_RUNNER.get("gear") == 1 and a.expect_gear != 1: raise Refused(label + ": a gear-1 app step without --expect-gear 1")
+    cmd = [sys.executable, str(app_runner()), label, "--token", str(token), "--out", str(Path(out) / "app")] + rest
     p = subprocess.run(cmd, capture_output=True, text=True)
     rec = {}
     try: rec = json.loads((Path(out) / "app" / label / "run.json").read_text(encoding="utf-8"))
@@ -339,6 +351,8 @@ def run_app_step(out, label, argv, token):
     srec = {"ok": p.returncode == 0, "why": fin.get("why") or rec.get("error"), "summary": {k: fin.get(k) for k in (
         "state", "booked", "pin", "diff", "mismatch", "sent_raw", "decimated", "holds", "raw_rejected", "queue_full", "board_feeds",
         "board_n500", "run_s")}, "app_tx": (rec.get("app_tx") or {}).get("frames"), "polls": rec.get("polls")}
+    if "scale" in rec or "camera_guard" in rec:     # FIX5 gear-1 runner: the board's scale and the camera guard of the step
+        srec["scale"] = rec.get("scale"); srec["camera_guard"] = rec.get("camera_guard"); srec["trips"] = rec.get("trips")
     return p.returncode, srec, (p.stdout + p.stderr).strip()
 
 
@@ -598,7 +612,15 @@ def session(a, d):
             ppd = float(getattr(a, "pulses_per_deg", None) or m0.PPD_DEFAULT)
             if m0.gear_of(ppd) is None: raise Refused("--pulses-per-deg %s is neither gear" % ppd)
             rec["pulses_per_deg"] = ppd; rec["gear"] = m0.gear_of(ppd); rec["max_poll_hz"] = getattr(a, "max_poll_hz", None); rec["cpu_max"] = getattr(a, "cpu_max", None)
-            if m0.gear_of(ppd) != 2 and any(n.app for n in needs.values()): raise Refused("app steps know drive gear 2/1 only: not with --pulses-per-deg %s" % ppd)
+            has_app = any(n.app for n in needs.values())
+            APP_RUNNER["gear"] = m0.gear_of(ppd)
+            if m0.gear_of(ppd) != 2 and has_app:
+                # FIX5: gear 1 app steps run bench_app_g31.py (build 31: the board's gear and limit bound the run)
+                fwb = getattr(a, "fw_build", None)
+                if m0.gear_of(ppd) != 1 or fwb is None or fwb < 31:
+                    raise Refused("app steps at drive gear %s need build 31 or later named with --fw-build (the gear-1 runner): not --fw-build %s" % (m0.gear_of(ppd), fwb))
+                if not BENCH_APP_G1.exists(): raise Refused("app steps at gear 1: the runner %s is not there" % BENCH_APP_G1)
+                rec["app_runner"] = str(BENCH_APP_G1)
             m0.PULSES_PER_DEG = ppd               # FIX_GUARD: the run's figure for every conversion here, given or not
             rec["quiet_python"] = bool(getattr(a, "quiet_python", False)); far_ends = {}
             try: e0 = json.loads(Path(a.engine0_result).read_text(encoding="utf-8"))
@@ -684,6 +706,7 @@ def session(a, d):
                 ps = board.ask("COM:PADSEL %d" % need.padsel, "PADSEL:", 1.0); note("  " + ps)
                 if "set=%d" % need.padsel not in ps: raise Stop("step %s: COM:PADSEL %d not taken: %s" % (label, need.padsel, ps))
             if need.app and fw_build is not None: argv += ["--expect-build", str(fw_build), "--expect-commit", fw_commit]
+            if need.app and APP_RUNNER.get("gear") == 1: argv += ["--expect-gear", "1"]
             linked = (int(build["rev"]), int(build["build"])) >= LINK_BUILD
             link_before = link_row(board) if linked else None
             if linked: note("  link before %s: rx=%s rxdrop=%s rxbad=%s rxovf=%s" % (label, link_before.get("rx"), link_before.get("rxdrop"), link_before.get("rxbad"), link_before.get("rxovf")))

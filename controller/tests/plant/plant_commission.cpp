@@ -38,6 +38,9 @@
 #include "InverseKinematics.h"
 #include <glue_sdk.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
+// Build 29b: the plant's core (defined with the task glue below).
+extern int plant_core,pcnt_task_runs,pcnt_units_core0;
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -380,7 +383,8 @@ void bring_up(int rate=kRate) {
     for(int i=1;i<6;++i)limits=engine.setSoftLimits(i,0,0) && limits;
     require(limits,"soft limits refused");
     next_tick=now_us()+5000;
-    r14_commission_init(&ops_table);
+    plant_core=1;r14_commission_init(&ops_table);plant_core=0;   // build 29b: the board calls it on core 1
+    require(pcnt_task_runs>0 && pcnt_units_core0>0,"axis 0's counter not made by the core-0 task");
     require(timer_callback!=nullptr,"commissioning did not start its timer");
     for(int i=0;i<6;++i)require(plant::axes[i].pin_steps==0 && plant::axes[i].physical==0,"steps before any arm");
     watch=Watch{};watch_reset();
@@ -927,7 +931,8 @@ void begin(const Setup& s=Setup{}) {
     for(int i=1;i<6;++i)limits=engine.setSoftLimits(i,0,0) && limits;
     require(limits,"soft limits refused");
     next_tick=now_us()+5000;
-    r14_commission_init(&ops_table);
+    plant_core=1;r14_commission_init(&ops_table);plant_core=0;   // build 29b: the board calls it on core 1
+    require(pcnt_task_runs>0 && pcnt_units_core0>0,"axis 0's counter not made by the core-0 task");
     require(timer_callback!=nullptr,"commissioning did not start its timer");
     watch=Watch{};watch_reset();
     run_ms(20);
@@ -6060,6 +6065,10 @@ int pcnt_new_unit(const pcnt_unit_config_t* c,pcnt_unit_handle_t* out) {
     // Build 29: every unit that counts a lane (axis 0's and the COM:PADSEL units) accumulates its
     // limit events, so engine 0's reads count past +-30000.
     plant::require(c->flags.accum_count==1,"accum_count of a pad unit");
+    // Build 29b (G7): accum_count makes the driver allocate the PCNT interrupt on the caller's core: every
+    // unit is made on core 0 (axis 0's by the r14pcnt0 task, the COM:PADSEL units in the poll task).
+    plant::require(xPortGetCoreID()==0,"PCNT unit (and its interrupt) made on core 1");
+    ++pcnt_units_core0;
     for(int k=0;k<pcnt_units;++k) if(!pad_unit[k].used){pad_unit[k]=PadUnit{};pad_unit[k].used=true;++pad_io.made;*out=&pad_unit[k];return ESP_OK;}
     return ESP_FAIL;
 }
@@ -6246,7 +6255,25 @@ QueueHandle_t xQueueCreate(unsigned length,unsigned size){return new Queue{lengt
 // its body once, in the caller, up to its next ulTaskNotifyTake (which ends the pass by an exception).
 struct PlantTask {TaskFunction_t fn=nullptr;void* arg=nullptr;int takes=0;uint64_t passes=0;bool running=false;} plant_task;
 struct TaskPassEnd {};
-int xTaskCreatePinnedToCore(TaskFunction_t fn,const char*,uint32_t,void* arg,unsigned,TaskHandle_t* handle,int) {
+// Build 29b: the core the code runs on. 0 (R14IO, the poll task) but for r14_commission_init, which the
+// board calls on core 1 (StepDirRuntime.cpp); the short task "r14pcnt0" (setup_counter_core0) runs at once
+// in the caller on the core it is pinned to, up to its vTaskDelete.
+int plant_core=0,pcnt_task_runs=0,pcnt_units_core0=0;
+struct TaskDeleted {};
+int xPortGetCoreID(){return plant_core;}
+void vTaskDelete(TaskHandle_t){throw TaskDeleted();}
+namespace {struct PlantSem{int n=0;};}
+SemaphoreHandle_t xSemaphoreCreateBinary(){return new PlantSem{};}
+int xSemaphoreGive(SemaphoreHandle_t s){static_cast<PlantSem*>(s)->n=1;return pdTRUE;}
+int xSemaphoreTake(SemaphoreHandle_t s,uint32_t){auto p=static_cast<PlantSem*>(s);plant::require(p->n==1,"semaphore taken before it was given (no task would give it on the plant)");p->n=0;return pdTRUE;}
+void vSemaphoreDelete(SemaphoreHandle_t s){delete static_cast<PlantSem*>(s);}
+int xTaskCreatePinnedToCore(TaskFunction_t fn,const char* name,uint32_t,void* arg,unsigned,TaskHandle_t* handle,int core) {
+    if(name && !std::strcmp(name,"r14pcnt0")) {
+        plant::require(core==0,"r14pcnt0 pinned to core 0");
+        const int was=plant_core;plant_core=core;++pcnt_task_runs;
+        try{fn(arg);plant::require(false,"r14pcnt0 returned without vTaskDelete");}catch(const TaskDeleted&){}
+        plant_core=was;if(handle)*handle=nullptr;return pdPASS;
+    }
     plant_task.fn=fn;plant_task.arg=arg;*handle=&plant_task;return pdPASS;
 }
 void xTaskNotifyGive(TaskHandle_t) {

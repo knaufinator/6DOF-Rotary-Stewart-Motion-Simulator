@@ -36,6 +36,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_rom_gpio.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
@@ -453,6 +454,29 @@ bool setup_counter() {
            pcnt_channel_set_level_action(channel,PCNT_CHANNEL_LEVEL_ACTION_KEEP,PCNT_CHANNEL_LEVEL_ACTION_INVERSE)==ESP_OK &&
            pcnt_unit_enable(counter)==ESP_OK && pcnt_unit_clear_count(counter)==ESP_OK && pcnt_unit_start(counter)==ESP_OK;
 }
+// Build 29b (gate item G7, PROOF29 N1): pcnt_new_unit with accum_count allocates the PCNT group's
+// shared interrupt on the core of the CALLER (IDF 5.5.2 pulse_cnt.c 252-263, esp_intr_alloc). Build 29
+// made axis 0's unit from r14_commission_init, which runs on core 1, so PCNT (source 41) sat on a core-1
+// line and every limit event of any unit interrupted core 1. Here the unit is made by a short task
+// pinned to core 0, and the caller waits for it; COM:PADSEL's units are made in R14IO (core 0) as before.
+// Nothing else on core 1 changes: no task, no line, no priority (COM:PRB ENG TASKS? / ENG:LINES shows it).
+struct CounterCall { SemaphoreHandle_t done=nullptr; bool ok=false; int core=-1; };
+void counter_task(void* arg) {
+    CounterCall* c=static_cast<CounterCall*>(arg);
+    c->core=int(xPortGetCoreID());c->ok=setup_counter();
+    xSemaphoreGive(c->done);vTaskDelete(nullptr);
+}
+int counter_core=-1;   // the core setup_counter() ran on
+bool setup_counter_core0() {
+    if(xPortGetCoreID()==0){counter_core=0;return setup_counter();}
+    static CounterCall c;   // static: the task never outlives what it points at
+    c.done=xSemaphoreCreateBinary();c.ok=false;c.core=-1;
+    if(!c.done)return false;
+    bool ok=xTaskCreatePinnedToCore(counter_task,"r14pcnt0",3072,&c,5,nullptr,0)==pdPASS;
+    if(ok){xSemaphoreTake(c.done,portMAX_DELAY);ok=c.ok;counter_core=c.core;}
+    vSemaphoreDelete(c.done);c.done=nullptr;
+    return ok && counter_core==0;
+}
 // pads_close() counts on pcnt_del_channel leaving the output of a pad alone: it does from
 // ESP-IDF 5.4 on (read there and in 5.5); an older one may reset the pad, which would take STEP
 // and DIR of a counted axis off their drivers.
@@ -808,7 +832,7 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     booked_ops.set_target=booked_set_target;booked_ops.reset_axis0=booked_reset_axis0;booked_ops.reset_axis=booked_reset_axis;
     requests=xQueueCreate(8,sizeof(Request));
     cue_q=xQueueCreate(16,sizeof(CueJob));   // build 26: COM:RAW of a LIVE run to the cue stage in the pose task
-    if(!requests || !cue_q || !setup_counter())return;
+    if(!requests || !cue_q || !setup_counter_core0())return;   // build 29b: on core 0 (G7)
     if(xTaskCreatePinnedToCore(pose_task,"r14pose",4096,nullptr,3,&pose_task_h,1)!=pdPASS)pose_task_h=nullptr;
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
@@ -1378,7 +1402,7 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s gear=%d\r\n",kR14CommissionBuild,R14_GIT_COMMIT,r14gear::now());   // build 30: gear
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,r14gear::now());   // build 30: gear (last)
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {

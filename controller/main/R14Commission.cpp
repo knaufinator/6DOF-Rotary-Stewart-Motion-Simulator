@@ -244,7 +244,7 @@ constexpr int kR14NetOn=0;
 #else
 constexpr int kR14NetOn=1;
 #endif
-// Build 31opt (owner msg 96): the optimisation-pass test image (R14_TEST_OPT: BLE off, flash QIO, 240 MHz pinned)
+// Build 31opt (owner msg 96): the optimisation-pass test image (R14_TEST_OPT: BLE off, 240 MHz pinned, flash DIO)
 // adds " opt=1 ble=0" at the end of the COM:BUILD? line; every other image prints the build 31 line unchanged.
 #if defined(R14_TEST_OPT)
 constexpr const char* kR14OptTag=" opt=1 ble=0";

@@ -179,7 +179,7 @@ if(R14_TEST_OPT)
         message(FATAL_ERROR "R14_TEST_OPT needs R14_TEST_NET_OFF=ON (the commissioning test image)")
     endif()
     target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_TEST_OPT=1)
-    message(STATUS "R14_TEST_OPT=ON: BLE off, flash QIO 80 MHz, CPU 240 MHz pinned (owner msg 96)")
+    message(STATUS "R14_TEST_OPT=ON: BLE off, flash DIO 80 MHz (QIO out), CPU 240 MHz pinned (owner msg 96)")
 endif()
 if(PCB_VERSION EQUAL 2)
     # R14 integration is intentionally locked until the installed Hall, local

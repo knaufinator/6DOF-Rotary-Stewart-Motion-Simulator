@@ -1,7 +1,7 @@
-"""Build 31opt (owner msg 96, optimisation pass): source checks of the R14_TEST_OPT test configuration, and, when a
+"""Build 31opt (owner msg 96, optimisation pass; flash QIO taken out again, OPT.md section 5): source checks of the R14_TEST_OPT test configuration, and, when a
 build directory of it exists (build-r14-opt), checks of the sdkconfig IDF generated from it.
 
-What the pass may change: Bluetooth off, flash QIO at 80 MHz, CPU pinned at 240 MHz with power management off, IDF
+What the pass may change: Bluetooth off, flash DIO at 80 MHz kept (QIO taken out), CPU pinned at 240 MHz with power management off, IDF
 log strings above INFO compiled out, no certificate bundle, a read-only COM:SYS? report, an " opt=1 ble=0" tag on
 COM:BUILD?. What it must not change: every safety option (watchdogs, brownout, memory protection, stack canary,
 assertions, panic reboot), the compiler level, the FreeRTOS tick, and build 31 itself without -DR14_TEST_OPT=ON."""
@@ -36,7 +36,7 @@ class Build31Opt(unittest.TestCase):
         self.com = (ROOT / "main" / "R14Commission.cpp").read_text(encoding="utf-8")
 
     def test_opt_file_sets_the_pass(self):
-        want = {"CONFIG_BT_ENABLED": "n", "CONFIG_ESPTOOLPY_FLASHMODE_QIO": "y", "CONFIG_ESPTOOLPY_FLASHFREQ_80M": "y",
+        want = {"CONFIG_BT_ENABLED": "n", "CONFIG_ESPTOOLPY_FLASHMODE_DIO": "y", "CONFIG_ESPTOOLPY_FLASHFREQ_80M": "y",
                 "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240": "y", "CONFIG_PM_ENABLE": "n", "CONFIG_LOG_MAXIMUM_LEVEL_INFO": "y",
                 "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE": "n"}
         self.assertEqual(self.opt, want)
@@ -81,7 +81,7 @@ class Build31Opt(unittest.TestCase):
         if not sc.exists():
             self.skipTest("no build-r14-opt build directory")
         s = settings(sc.read_text(encoding="utf-8"))
-        for k, v in {"CONFIG_BT_ENABLED": "n", "CONFIG_ESPTOOLPY_FLASHMODE_QIO": "y", "CONFIG_ESPTOOLPY_FLASHMODE": '"dio"',  # the write mode: a QIO image has a DIO header, the bootloader goes quad
+        for k, v in {"CONFIG_BT_ENABLED": "n", "CONFIG_ESPTOOLPY_FLASHMODE_DIO": "y", "CONFIG_ESPTOOLPY_FLASHMODE": '"dio"',  # QIO out (OPT.md section 5)
                      "CONFIG_ESPTOOLPY_FLASHFREQ": '"80m"', "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ": "240", "CONFIG_PM_ENABLE": "n",
                      "CONFIG_LOG_MAXIMUM_LEVEL": "3", "CONFIG_ETH_USE_SPI_ETHERNET": "n", "CONFIG_ESP_TASK_WDT_TIMEOUT_S": "5",
                      "CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0": "y", "CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1": "y",

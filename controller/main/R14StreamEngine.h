@@ -67,6 +67,7 @@ int r14_stream_m0_start_live(const r14m0::LiveParams& p,bool dry);
 // The mailbox of a LIVE run, written under the engine lock (any context but an interrupt).
 // False: no LIVE run is open and alive (nothing written).
 bool r14_stream_m0_live_put(int32_t target);
+void r14_stream_svc_diag(uint32_t* n,uint64_t* sum_us);   // build 26 diagnostic
 // The counters of the LIVE run in hand as they stand (r.live, updates.., peaks, linked in r.linked).
 // False: no LIVE run is open (r is left alone).
 bool r14_stream_m0_live_peek(R14StreamM0Result& r);

@@ -254,11 +254,28 @@ bool IRAM_ATTR d_idle0(){const int64_t t=esp_timer_get_time();const int64_t d=t-
 bool IRAM_ATTR d_idle1(){const int64_t t=esp_timer_get_time();const int64_t d=t-d_idle_last[1];if(d<50)d_idle_us[1]+=uint32_t(d);d_idle_last[1]=t;return false;}
 void IRAM_ATTR d_tick0(){const int64_t t=esp_timer_get_time();if(d_tick_last){const int64_t d=t-d_tick_last;if(d<300)++d_tick_burst;if(uint32_t(d)>d_tick_max_us)d_tick_max_us=uint32_t(d);}d_tick_last=t;}
 void d_max(std::atomic<uint32_t>& a,uint32_t v){uint32_t o=a.load();while(v>o && !a.compare_exchange_weak(o,v)){}}
+// Per-task CPU since the last reset (run-time counter of each task, us with the esp_timer clock).
+struct TaskSnap { TaskHandle_t h; uint64_t rt; };
+constexpr int kTaskSnapN=40;
+TaskSnap task_snap[kTaskSnapN];int task_snap_n=0;uint64_t task_snap_total=0;
+uint32_t svc_snap_n=0;uint64_t svc_snap_us=0;
+uint32_t d_isr0[5]={0,0,0,0,0};   // ISR counters at the last reset (they count from boot)
+void d_task_snapshot() {
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    static TaskStatus_t st[kTaskSnapN];
+    configRUN_TIME_COUNTER_TYPE total=0;
+    const UBaseType_t n=uxTaskGetSystemState(st,kTaskSnapN,&total);
+    task_snap_n=int(n);task_snap_total=uint64_t(total);
+    for(UBaseType_t i=0;i<n;++i)task_snap[i]={st[i].xHandle,uint64_t(st[i].ulRunTimeCounter)};
+#endif
+    r14_stream_svc_diag(&svc_snap_n,&svc_snap_us);
+}
 void d_reset() {
     d_raw_parsed=0;d_raw_queued=0;d_raw_qfull=0;d_raw_taken=0;d_raw_accepted=0;d_raw_gap_ev=0;d_raw_gap_fr=0;d_q_max=0;
     d_cue_runs=0;d_cue_sum_us=0;d_cue_max_us=0;d_lat_max_us=0;d_lat_sum_us=0;d_raw_last_n=0;d_gap_w=0;
     d_idle_us[0]=d_idle_us[1]=0;d_tick_burst=0;d_tick_max_us=0;d_since_us=esp_timer_get_time();
-    cobs_reader_diag_reset();
+    cobs_reader_diag_reset();d_task_snapshot();
+    d_isr0[0]=usj_diag_rx_pkts;d_isr0[1]=usj_diag_rx_bytes;d_isr0[2]=usj_diag_rx_full_pkts;d_isr0[3]=usj_diag_rx_drop_pkts;d_isr0[4]=usj_diag_rx_drop_bytes;
 }
 
 void inhibit() {
@@ -1192,6 +1209,27 @@ bool r14_commission_command(const char* command,int source) {
             }
             return true;
         }
+        if(!std::strcmp(q," TASKS?")) {
+            // name:core:prio:us of CPU since the reset, every task; svc: stream service calls and us.
+            uint32_t sn=0;uint64_t su=0;r14_stream_svc_diag(&sn,&su);
+            char line[440];int n=std::snprintf(line,sizeof(line),"USBTASKS:win_us=%lu svc_n=%lu svc_us=%llu",(unsigned long)(esp_timer_get_time()-d_since_us),
+                (unsigned long)(sn>=svc_snap_n?sn-svc_snap_n:sn),(unsigned long long)(su>=svc_snap_us?su-svc_snap_us:su));
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+            static TaskStatus_t st[kTaskSnapN];configRUN_TIME_COUNTER_TYPE total=0;
+            const UBaseType_t cnt=uxTaskGetSystemState(st,kTaskSnapN,&total);
+            n+=std::snprintf(line+n,sizeof(line)-n," rt_total=%llu",(unsigned long long)(uint64_t(total)-task_snap_total));
+            for(UBaseType_t i=0;i<cnt;++i) {
+                uint64_t base=0;for(int k=0;k<task_snap_n;++k)if(task_snap[k].h==st[i].xHandle){base=task_snap[k].rt;break;}
+                const uint64_t used=uint64_t(st[i].ulRunTimeCounter)-base;
+                if(n>int(sizeof(line))-40){wide_printf("%s\r\n",line);n=std::snprintf(line,sizeof(line),"USBTASKS+:");}
+                n+=std::snprintf(line+n,sizeof(line)-n," %s:%d:%u:%llu",st[i].pcTaskName,int(xTaskGetCoreID(st[i].xHandle)),unsigned(st[i].uxCurrentPriority),(unsigned long long)used);
+            }
+#else
+            n+=std::snprintf(line+n,sizeof(line)-n," rt=off");
+#endif
+            wide_printf("%s\r\n",line);
+            return true;
+        }
         if(std::strcmp(q,"?")){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         cobs_reader_diag_t d;cobs_reader_diag(&d);cobs_link_stats_t l;cobs_link_stats(&l);
         const uint32_t win=uint32_t(esp_timer_get_time()-d_since_us);
@@ -1200,8 +1238,8 @@ bool r14_commission_command(const char* command,int source) {
             " rd_calls=%lu rd_nonempty=%lu rd_bytes=%lu rd_max=%lu backlog_max=%lu bl1k=%lu bl2k=%lu bl3k=%lu"
             " gap_max_us=%lu gap2=%lu gap5=%lu gap10=%lu gap20=%lu gap50=%lu proc_max_us=%lu proc_sum_us=%lu frames=%lu lines=%lu"
             " link_rx=%lu rxbad=%lu rxovf=%lu down=%lu rd_prio=%d\r\n",
-            (unsigned long)win,(unsigned long)usj_diag_rx_pkts,(unsigned long)usj_diag_rx_bytes,(unsigned long)usj_diag_rx_full_pkts,
-            (unsigned long)usj_diag_rx_drop_pkts,(unsigned long)usj_diag_rx_drop_bytes,(unsigned long)cobs_reader_backlog(),
+            (unsigned long)win,(unsigned long)(usj_diag_rx_pkts-d_isr0[0]),(unsigned long)(usj_diag_rx_bytes-d_isr0[1]),(unsigned long)(usj_diag_rx_full_pkts-d_isr0[2]),
+            (unsigned long)(usj_diag_rx_drop_pkts-d_isr0[3]),(unsigned long)(usj_diag_rx_drop_bytes-d_isr0[4]),(unsigned long)cobs_reader_backlog(),
             (unsigned long)d.calls,(unsigned long)d.nonempty,(unsigned long)d.bytes,(unsigned long)d.rd_max,(unsigned long)d.backlog_max,
             (unsigned long)d.backlog_ge1k,(unsigned long)d.backlog_ge2k,(unsigned long)d.backlog_ge3k,
             (unsigned long)d.gap_max_us,(unsigned long)d.gap_gt2,(unsigned long)d.gap_gt5,(unsigned long)d.gap_gt10,(unsigned long)d.gap_gt20,(unsigned long)d.gap_gt50,

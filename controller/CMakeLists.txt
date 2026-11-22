@@ -19,6 +19,17 @@ endif()
 if(R14_AXIS0_COMMISSION AND R14_TEST_NET_OFF AND NOT PROFILE_MINI)
     set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults;${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.r14test")
 endif()
+# Build 31opt (owner msg 96, "an optimization pass on the ESP ... 240 megahertz"): -DR14_TEST_OPT=ON adds
+# sdkconfig.defaults.r14opt after r14test: Bluetooth off (the BLE stack is unused at the bench), flash QIO at 80 MHz,
+# CPU pinned at 240 MHz with power management off, IDF log strings above INFO compiled out, no certificate bundle.
+# Only on top of the commissioning test image with the network off; off by default (build 31 unchanged).
+option(R14_TEST_OPT "R14 commissioning test image, optimisation pass (owner msg 96): BLE off, flash QIO, 240 MHz pinned" OFF)
+if(R14_TEST_OPT)
+    if(PROFILE_MINI OR NOT R14_AXIS0_COMMISSION OR NOT R14_TEST_NET_OFF)
+        message(FATAL_ERROR "R14_TEST_OPT needs the R14 commissioning test image with R14_TEST_NET_OFF=ON")
+    endif()
+    list(APPEND SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.r14opt")
+endif()
 
 # Both ESP32 and ESP32-S3 are supported targets
 set(SUPPORTED_TARGETS esp32 esp32s3)

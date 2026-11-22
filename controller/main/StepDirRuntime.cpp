@@ -25,6 +25,12 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_task_wdt.h"
+#if defined(R14_AXIS0_COMMISSION)
+#include "esp_heap_caps.h"
+#include "esp_private/esp_clk.h"   // esp_clk_cpu_freq (COM:SYS?, build 31opt)
+#include "sdkconfig.h"
+static int64_t s_sysReadyUs = 0;   // build 31opt: esp_timer time at the end of setup (COM:SYS? ready_us)
+#endif
 
 // Project headers
 #include "helpers.h"
@@ -2678,13 +2684,61 @@ void controller_profile_run()
     led_status_set(LED_STATE_READY);
 #endif
     ESP_LOGI(TAG, "Setup Complete!");
+#if defined(R14_AXIS0_COMMISSION)
+    s_sysReadyUs = esp_timer_get_time();   // build 31opt: COM:SYS? ready_us (boot time to the end of setup)
+#endif
     serial_println("READY");
     
     // app_main returns, tasks continue running
 }
 
+#if defined(R14_AXIS0_COMMISSION)
+// Build 31opt (owner msg 96): COM:SYS? reports the clocks and memory of the running image, MEASURED on the board
+// rather than read from the configuration. Read only (heap and clock queries, no allocation, no lock held).
+//   cpu_mhz   the CPU clock now (esp_clk_cpu_freq); pm=0: no power management (no frequency scaling) in the image
+//   flash     the flash mode and clock the image was built for (the bootloader log "SPI Mode" is the proof on the board)
+//   int_*     internal RAM (MALLOC_CAP_INTERNAL): free, largest block, lowest free since boot
+//   dma_*     internal DMA-capable RAM (MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL), the pool of the LCD_CAM/GDMA blocks
+//   ready_us  esp_timer time at the end of setup (boot time from the ROM's start of the app); up_us now
+//   tasks     FreeRTOS tasks; opt/ble/net: the build options of the image
+static void sys_report() {
+    const uint32_t ifree=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const uint32_t ilarge=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    const uint32_t imin=(uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    const uint32_t dfree=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
+    const uint32_t dlarge=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
+    const uint32_t dmin=(uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
+#if defined(CONFIG_PM_ENABLE)
+    const int pm=1;
+#else
+    const int pm=0;
+#endif
+#if defined(R14_TEST_OPT)
+    const int opt=1;
+#else
+    const int opt=0;
+#endif
+#if defined(ENABLE_BLE)
+    const int ble=1;
+#else
+    const int ble=0;
+#endif
+#if defined(R14_NET_OFF)
+    const int net=0;
+#else
+    const int net=1;
+#endif
+    serial_printf("SYS:cpu_mhz=%d pm=%d flash=%s/%s int_free=%lu int_largest=%lu int_min=%lu dma_free=%lu dma_largest=%lu dma_min=%lu"
+        " ready_us=%lld up_us=%lld tasks=%u opt=%d ble=%d net=%d\r\n",
+        (int)(esp_clk_cpu_freq()/1000000),pm,CONFIG_ESPTOOLPY_FLASHMODE,CONFIG_ESPTOOLPY_FLASHFREQ,
+        (unsigned long)ifree,(unsigned long)ilarge,(unsigned long)imin,(unsigned long)dfree,(unsigned long)dlarge,(unsigned long)dmin,
+        (long long)s_sysReadyUs,(long long)esp_timer_get_time(),(unsigned)uxTaskGetNumberOfTasks(),opt,ble,net);
+}
+#endif
+
 void controller_profile_command(char* cmd, int source) {
 #if defined(R14_AXIS0_COMMISSION)
+    if(!strcmp(cmd,"COM:SYS?")){sys_report();return;}   // build 31opt: read only, any phase, nothing changed
     if(r14_commission_command(cmd,source))return;
     // Only observational commands, field control and unconditional stop are admitted.
     const bool readonly=!strcmp(cmd,"FINGERPRINT?") || !strcmp(cmd,"VERSION?") ||

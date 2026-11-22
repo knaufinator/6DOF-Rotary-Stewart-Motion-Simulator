@@ -71,6 +71,11 @@ if(PROFILE_MINI)
     list(REMOVE_ITEM PCB_SRCS "WifiTransport.cpp")
     set(PROFILE_ASSETS "../profiles/mini/laps123_moderate.m6p")
 endif()
+# Build 31opt: the opt image needs none of the radio or network components (their sources compile to nothing
+# without ENABLE_BLE / ENABLE_WIFI / ENABLE_ETHERNET).
+if(R14_TEST_OPT)
+    list(REMOVE_ITEM PRIV_REQS bt esp_wifi esp_netif esp_event esp_eth)
+endif()
 idf_component_register(
     SRCS ${PCB_SRCS}
     INCLUDE_DIRS 
@@ -149,8 +154,12 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     FIRMWARE_PROFILE_NAME="${FIRMWARE_PROFILE}"
     PCB_VERSION=${PCB_VERSION}
     ENABLE_DEBUG_UART=1
-    ENABLE_BLE=1
 )
+# Build 31opt (owner msg 96): R14_TEST_OPT (top-level CMakeLists.txt, sdkconfig.defaults.r14opt, CONFIG_BT_ENABLED=n)
+# leaves the BLE GATT server out of the commissioning test image; every other image keeps it.
+if(NOT R14_TEST_OPT)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ENABLE_BLE=1)
+endif()
 # Build 31: R14_TEST_NET_OFF (set ON by the top-level CMakeLists.txt for the R14 commissioning image,
 # owner msg 89): no WiFi and no Ethernet code (the console over USB is the only link of that image).
 if(R14_AXIS0_COMMISSION AND R14_TEST_NET_OFF)
@@ -164,6 +173,13 @@ if(NOT PROFILE_MINI AND NOT R14_NET_OFF)
 endif()
 if(R14_NET_OFF)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_NET_OFF=1)
+endif()
+if(R14_TEST_OPT)
+    if(NOT R14_NET_OFF)
+        message(FATAL_ERROR "R14_TEST_OPT needs R14_TEST_NET_OFF=ON (the commissioning test image)")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_TEST_OPT=1)
+    message(STATUS "R14_TEST_OPT=ON: BLE off, flash QIO 80 MHz, CPU 240 MHz pinned (owner msg 96)")
 endif()
 if(PCB_VERSION EQUAL 2)
     # R14 integration is intentionally locked until the installed Hall, local

@@ -2696,7 +2696,7 @@ void controller_profile_run()
 // Build 31opt (owner msg 96): COM:SYS? reports the clocks and memory of the running image, MEASURED on the board
 // rather than read from the configuration. Read only (heap and clock queries, no allocation, no lock held).
 //   cpu_mhz   the CPU clock now (esp_clk_cpu_freq); pm=0: no power management (no frequency scaling) in the image
-//   flash     the flash mode and clock the image was built for (the bootloader log "SPI Mode" is the proof on the board)
+//   flash     the flash mode and clock the image runs (the app log "spi_flash: flash io:" is the proof on the board)
 //   int_*     internal RAM (MALLOC_CAP_INTERNAL): free, largest block, lowest free since boot
 //   dma_*     internal DMA-capable RAM (MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL), the pool of the LCD_CAM/GDMA blocks
 //   ready_us  esp_timer time at the end of setup (boot time from the ROM's start of the app); up_us now
@@ -2708,6 +2708,15 @@ static void sys_report() {
     const uint32_t dfree=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
     const uint32_t dlarge=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
     const uint32_t dmin=(uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
+    // The mode the image runs the flash in: a QIO image is written with a DIO header and the second-stage
+    // bootloader switches the chip to QIO (esptool_py Kconfig), so CONFIG_ESPTOOLPY_FLASHMODE says "dio" there.
+#if defined(CONFIG_ESPTOOLPY_FLASHMODE_QIO)
+    const char* fmode="qio";
+#elif defined(CONFIG_ESPTOOLPY_FLASHMODE_QOUT)
+    const char* fmode="qout";
+#else
+    const char* fmode=CONFIG_ESPTOOLPY_FLASHMODE;
+#endif
 #if defined(CONFIG_PM_ENABLE)
     const int pm=1;
 #else
@@ -2730,7 +2739,7 @@ static void sys_report() {
 #endif
     serial_printf("SYS:cpu_mhz=%d pm=%d flash=%s/%s int_free=%lu int_largest=%lu int_min=%lu dma_free=%lu dma_largest=%lu dma_min=%lu"
         " ready_us=%lld up_us=%lld tasks=%u opt=%d ble=%d net=%d\r\n",
-        (int)(esp_clk_cpu_freq()/1000000),pm,CONFIG_ESPTOOLPY_FLASHMODE,CONFIG_ESPTOOLPY_FLASHFREQ,
+        (int)(esp_clk_cpu_freq()/1000000),pm,fmode,CONFIG_ESPTOOLPY_FLASHFREQ,
         (unsigned long)ifree,(unsigned long)ilarge,(unsigned long)imin,(unsigned long)dfree,(unsigned long)dlarge,(unsigned long)dmin,
         (long long)s_sysReadyUs,(long long)esp_timer_get_time(),(unsigned)uxTaskGetNumberOfTasks(),opt,ble,net);
 }

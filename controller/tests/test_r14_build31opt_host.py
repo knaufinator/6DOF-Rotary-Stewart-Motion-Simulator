@@ -67,6 +67,7 @@ class Build31Opt(unittest.TestCase):
         for bad in ("nvs_", "xTaskCreate", "gpio_set", "malloc(", "heap_caps_malloc", "Lock", "Take", "r14_commission_"):
             self.assertNotIn(bad, body)
         self.assertIn("esp_clk_cpu_freq()", body)
+        self.assertRegex(body, r'#if defined\(CONFIG_ESPTOOLPY_FLASHMODE_QIO\)\s+const char\* fmode="qio";')
         cmd = self.rt[self.rt.index("void controller_profile_command("):]
         self.assertLess(cmd.index('"COM:SYS?"'), cmd.index("r14_commission_command(cmd,source)"))
 
@@ -80,7 +81,7 @@ class Build31Opt(unittest.TestCase):
         if not sc.exists():
             self.skipTest("no build-r14-opt build directory")
         s = settings(sc.read_text(encoding="utf-8"))
-        for k, v in {"CONFIG_BT_ENABLED": "n", "CONFIG_ESPTOOLPY_FLASHMODE_QIO": "y", "CONFIG_ESPTOOLPY_FLASHMODE": '"qio"',
+        for k, v in {"CONFIG_BT_ENABLED": "n", "CONFIG_ESPTOOLPY_FLASHMODE_QIO": "y", "CONFIG_ESPTOOLPY_FLASHMODE": '"dio"',  # the write mode: a QIO image has a DIO header, the bootloader goes quad
                      "CONFIG_ESPTOOLPY_FLASHFREQ": '"80m"', "CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ": "240", "CONFIG_PM_ENABLE": "n",
                      "CONFIG_LOG_MAXIMUM_LEVEL": "3", "CONFIG_ETH_USE_SPI_ETHERNET": "n", "CONFIG_ESP_TASK_WDT_TIMEOUT_S": "5",
                      "CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0": "y", "CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1": "y",

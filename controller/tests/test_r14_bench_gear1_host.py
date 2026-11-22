@@ -36,7 +36,7 @@ class Units(unittest.TestCase):
     def test_gear_of_takes_the_two_gears_only(self):
         self.assertEqual(m0.gear_of(694.44), 2); self.assertEqual(m0.gear_of(694.4445), 2); self.assertEqual(m0.gear_of(1388.889), 1)
         for bad in (500.0, 1000.0, 2777.8, 0.0, 694.444 * 1.01): self.assertIsNone(m0.gear_of(bad), bad)
-        self.assertEqual(m0.PPD_DEFAULT, 694.44)
+        self.assertEqual(m0.PPD_DEFAULT, m0.r14_gear.PULSES_PER_DEG_GEAR2)   # FIX_GUARD: r14_gear is the one source
 
     def test_the_bands_of_the_scale_check_do_not_touch_from_about_400_pulses(self):
         for n in (1389, -1389, 2778, -2778, 1000, 700): self.assertIsNone(m0.scale_check_refusal(n), n)
@@ -83,7 +83,7 @@ class Runs(unittest.TestCase):
         w = dh.Bench(cam_scale=0.95)
         code, rec = self.run_it(w, "--rate", "500000", "--n", "2000", "--cycles", "2", "--hold-ms", "700", "--camera", "--camera-view", "v")
         self.assertEqual(code, 0, self.text)
-        self.assertEqual(rec["pulses_per_deg"], 694.44); self.assertFalse(rec["scale_check"]); self.assertEqual(rec["poll_s"], 0.2)
+        self.assertEqual(rec["pulses_per_deg"], m0.PPD_DEFAULT); self.assertFalse(rec["scale_check"]); self.assertEqual(rec["poll_s"], 0.2)
         self.assertNotIn("scale_check", rec["camera"]["plateau"]); self.assertIn("n/694.44", rec["camera"]["plateau"]["judged"])
 
     def test_gear1_run_judges_against_n_over_1388(self):
@@ -92,7 +92,7 @@ class Runs(unittest.TestCase):
         self.assertEqual(code, 0, self.text + str(rec.get("camera_finding")))
         p = rec["camera"]["plateau"]
         self.assertAlmostEqual(p["expected_deg"], 2000 / G1, places=4); self.assertAlmostEqual(p["far_deg"], 2000 / G1, places=3)
-        self.assertIn("n/1388.889", p["judged"]); self.assertEqual(rec["camera"]["pulses_per_deg"], G1)
+        self.assertIn("n/1388.889", p["judged"]); self.assertAlmostEqual(rec["camera"]["pulses_per_deg"], G1, places=3)
 
     def test_gear1_run_on_a_drive_at_gear2_is_a_finding(self):
         # The run assumes 1:1, the drive is at 2:1: the arm goes twice as far. The guard envelope of gear 1 is passed

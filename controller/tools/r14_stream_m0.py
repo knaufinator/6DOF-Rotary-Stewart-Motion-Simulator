@@ -93,9 +93,9 @@ LIMIT_DEFAULT, LIMIT_CEILING, COUNTER_MAX = 13888, 41000, 41000   # build 29 (as
 RATE_MIN, RATE_MAX, BLOCK_RATE, N_MIN, RAMP_MAX, CYCLES_MAX = 2000, 500000, 2000, 200, 250, 20000000
 EXT_BUILD = (11, 24)                    # --rate-back and --hold-ms
 HOLD_MAX_MS, LONG_MAX_US = 5000, 60000000
-PPD_DEFAULT = 694.44                    # command pulses per degree of the arm at drive gear 2/1
+PPD_DEFAULT = r14_gear.PULSES_PER_DEG_GEAR2   # gear 2/1 when the operator names none (FIX_GUARD: from r14_gear, no figure of its own)
 PULSES_PER_DEG = PPD_DEFAULT            # what this run uses: run() sets it from --pulses-per-deg
-GEAR_PPD = {1: 1388.889, 2: 694.444}    # bench-gear1: pulses per arm degree at drive gear 1/1 and 2/1 (Pn98/Pn102)
+GEAR_PPD = {g: r14_gear.pulses_per_deg(g) for g in (1, 2)}   # pulses per arm degree at drive gear 1/1 and 2/1 (r14_gear)
 PPD_TOLERANCE = 0.005                   # --pulses-per-deg must be one of GEAR_PPD within 0.5 %
 POLL_S_DEFAULT, POLL_S_MAX = 0.2, 1.0   # --poll-s
 ARM_POLL_S = 0.25                       # build 31: COM:STATUS in the arming wait, at most 4 a second
@@ -531,7 +531,7 @@ def run(a):
             if a.pulses_per_deg_given and gear_of(a.pulses_per_deg) != scale["gear"]:
                 raise RuntimeError("--pulses-per-deg %s is gear %s; the board is at gear %d (%.3f pulses/deg): refused" % (
                     a.pulses_per_deg, gear_of(a.pulses_per_deg), scale["gear"], scale["ppd"]))
-            PULSES_PER_DEG = 694.44 if scale["gear"] == 2 else scale["ppd"]
+            PULSES_PER_DEG = scale["ppd"]          # the board's figure (r14_gear.board), at either gear
         gear = gear_of(PULSES_PER_DEG)
         rec["gear"] = gear; rec["pulses_per_deg"] = PULSES_PER_DEG
         guard_ppd = GEAR_PPD[2] if a.scale_check else PULSES_PER_DEG   # scale check: the wider envelope (gear 2/1)

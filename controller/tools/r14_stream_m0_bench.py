@@ -599,7 +599,7 @@ def session(a, d):
             if m0.gear_of(ppd) is None: raise Refused("--pulses-per-deg %s is neither gear" % ppd)
             rec["pulses_per_deg"] = ppd; rec["gear"] = m0.gear_of(ppd); rec["max_poll_hz"] = getattr(a, "max_poll_hz", None); rec["cpu_max"] = getattr(a, "cpu_max", None)
             if m0.gear_of(ppd) != 2 and any(n.app for n in needs.values()): raise Refused("app steps know drive gear 2/1 only: not with --pulses-per-deg %s" % ppd)
-            if getattr(a, "pulses_per_deg", None) is not None: m0.PULSES_PER_DEG = ppd
+            m0.PULSES_PER_DEG = ppd               # FIX_GUARD: the run's figure for every conversion here, given or not
             rec["quiet_python"] = bool(getattr(a, "quiet_python", False)); far_ends = {}
             try: e0 = json.loads(Path(a.engine0_result).read_text(encoding="utf-8"))
             except Exception as e:  # noqa: BLE001

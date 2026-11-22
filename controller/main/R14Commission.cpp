@@ -324,7 +324,7 @@ void pose_tick(const R14CommissionOps* p) {
     static int32_t ik_max=0;
     static int64_t ik_sum=0;
     portENTER_CRITICAL(&track_lock);
-    const bool on=pose_on,fresh=pose_reset;pose_reset=false;
+    const bool on=pose_on,fresh=pose_reset,live=pose_live;pose_reset=false;
     const r14::PoseInput in=pose_in;const r14::PoseTune t=pose_tune;const uint8_t mask=pose_mask;
     int32_t base[6]={};if(fresh)std::memcpy(base,pose_base,sizeof(base));
     portEXIT_CRITICAL(&track_lock);
@@ -332,6 +332,7 @@ void pose_tick(const R14CommissionOps* p) {
     const int64_t now=esp_timer_get_time();
     // A run starts at the counts the axes hold: the reference, or the counts of a held stop.
     if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;ik_sum=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;}
+    stage.live=live;   // build 31css2: LIVE books want as issued (rejoin from the counts given, review R2)
     int32_t cost=-1;
     if(n++%stage.tune.div==0) {
         stage.evaluate(in,now,p->ik,mask);

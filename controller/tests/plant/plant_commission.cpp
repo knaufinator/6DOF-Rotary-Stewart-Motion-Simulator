@@ -1960,6 +1960,15 @@ void live6_css() {
     expect_err("COM:LIVE6CFG foo 1");
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+    // Build 31css2: the app's jump limits (50 mm, 0.5 rad: the COM:TUNE of the live captures). With the default
+    // 2 mm / 0.02 rad the heave steps below are refused as jumps; before 31css2 the rejoin after each then stepped
+    // the counts home in one evaluation (review R2) and that step was what met the lanes' rules here. The rejoin
+    // is eased now, so the steps must reach the lanes as motion.
+    {const long rate=num(query("COM:TUNE?","TUNE:"),"rate");char tune[160];
+     std::snprintf(tune,sizeof(tune),"COM:TUNE %ld 7000 0 707 0 2 0 0 0 0 %d %d 100 50000 500000",rate,kEaseMs,kEaseMs);
+     require(request(tune,7),"tune with the app's jump limits refused");
+     const Fields t=query("COM:TUNE?","TUNE:");
+     require(num(t,"jump_um")==50000 && num(t,"jump_urad")==500000,"jump limits of the tune");}
     // From OFF and from ARMED (no stream open): taken.
     require(request("COM:LIVE6CFG css 1",29),"COM:LIVE6CFG css 1 refused from OFF");
     require(num(fields(last_line("LIVE6CFG:")),"css")==1,"LIVE6CFG reply after css 1");
@@ -1977,17 +1986,21 @@ void live6_css() {
         // While the stream is open the setting is refused and stays.
         require(rejected("COM:LIVE6CFG css "+std::to_string(1-css),29),"COM:LIVE6CFG taken with a stream open");
         {const Fields f=query("COM:LIVE6CFG?","LIVE6CFG:");require(num(f,"css")==css && num(f,"open")==1,"COM:LIVE6CFG? with a stream open");}
-        long moved[6]={};
+        long moved[6]={};long hv=-15000;
         for(uint32_t n=1;n<=300;++n) {
-            // Steps of the heave every 50 frames on top of the part-1 sines: the lanes meet their rules.
+            // Steps of the heave every 50 frames on top of the part-1 sines: the lanes meet their rules. Build 31css2:
+            // each step taken in 3000 a frame (the pose change of a packet stays under the jump limit of 50 mm).
             const long roll=long(lroundf(5000.0f*sinf(float(n)*0.0628f))),pitch=long(lroundf(4000.0f*sinf(float(n)*0.05f)));
-            const long heave=((n/50)%2?15000L:-15000L)+long(lroundf(6000.0f*sinf(float(n)*0.03f)));
+            const long goal=(n/50)%2?15000L:-15000L;hv+=goal>hv?std::min(3000L,goal-hv):-std::min(3000L,hv-goal);
+            const long heave=hv+long(lroundf(6000.0f*sinf(float(n)*0.03f)));
             char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
             command(text);run_ms(10);
             if(num(status(),"state")!=Model::STREAM)require(false,"left the LIVE6 css run: "+reason()+" "+last_line("STREAM:END6 "));
             for(int a=0;a<6;++a)if(std::labs(m0f.linked6[a])>moved[a])moved[a]=std::labs(m0f.linked6[a]);
         }
         for(int a=0;a<6;++a)require(moved[a]>50,"lane "+std::to_string(a)+" did not move at css "+std::to_string(css));
+        {const Fields ps=query("COM:POSE?","POSE:");   // build 31css2: the steps reached the lanes as motion, not through a rejoin
+         require(num(ps,"jumps")==0 && num(ps,"gaps")==0 && num(ps,"rejoins")==0,"pose stage broke the stream: jumps="+ps.at("jumps")+" gaps="+ps.at("gaps"));}
         const uint32_t blocks=m0f.lg6.css_blocks,scaled=m0f.lg6.css_scaled;
         if(css)require(blocks>1000 && scaled>0,"css 1: blocks "+std::to_string(blocks)+" scaled "+std::to_string(scaled));
         else require(blocks==0 && scaled==0,"css 0 ran the shared scale");

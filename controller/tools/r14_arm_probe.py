@@ -30,6 +30,7 @@ without the field). Exit 0 when the record is complete.
 usage (bench): r14_arm_probe.py --out DIR --view VIEW --fw-build 26 --fw-commit <sha> --owner-accepts-six-torque-latch
                [--port COM10] [--hold-s 3] [--armdiag] [--quiet-python]
 usage (spare): r14_arm_probe.py --spare --out DIR --fw-build 26 --fw-commit <sha> [--port /dev/serial/by-id/...]
+usage (read only): r14_arm_probe.py --analyse-events <events.json of the W entry move>   the same arming criteria
 """
 import argparse, json, re, secrets, sys, time
 from pathlib import Path
@@ -328,7 +329,36 @@ def end_in_order(p, a, res, why, arm_id, token, say, t_arm=None):
     return res
 
 
+def analyse_events(events):
+    """The arming of another tool's events.json (the W entry move, r14_pose_run.py: the same {t, tx} / {t, rx} rows):
+    the window runs from COM:ARM to the first COM:POSE / COM:TRACK / COM:MOVE / COM:STOP / COM:DISARM / R14:FIELD=0
+    after it (at most 4 s). -> (timing, failed criteria of the arming alone)."""
+    t_arm = next((e["t"] for e in events if e.get("tx", "").startswith("COM:ARM ")), None)
+    if t_arm is None: return {}, ["no COM:ARM in the events"]
+    ends = ("COM:POSE ", "COM:TRACK ", "COM:MOVE ", "COM:STOP", "COM:DISARM ", "R14:FIELD=0")
+    t_end = next((e["t"] for e in events if e["t"] > t_arm and e.get("tx", "").startswith(ends)), t_arm + 4.0)
+    t_end = min(t_end, t_arm + 4.0)
+    rows = [(e["t"], fields(e["rx"])) for e in events if e.get("rx", "").startswith("COM:state=")]
+    tm = timing(events, rows, t_arm, t_end)
+    tm["window_ms"] = round(1000 * (t_end - t_arm), 1)
+    bad = []
+    a = tm.get("armed_ms_host")
+    if a is None or not (ARMED_MS[0] <= a <= ARMED_MS[1]): bad.append("ARMED %s ms after ARM, wanted %g-%g" % (a, *ARMED_MS))
+    if tm.get("keeps_answered") != tm.get("keeps_sent"): bad.append("KEEP answered %s of %s" % (tm.get("keeps_answered"), tm.get("keeps_sent")))
+    if tm.get("keep_ms_max") is not None and tm["keep_ms_max"] > KEEP_MAX_MS: bad.append("slowest KEEP %s ms > %g" % (tm["keep_ms_max"], KEEP_MAX_MS))
+    if tm.get("board_time_us_gap_max_ms") is None or tm["board_time_us_gap_max_ms"] > BOARD_GAP_MAX_MS: bad.append("board status gap %s ms > %g" % (tm.get("board_time_us_gap_max_ms"), BOARD_GAP_MAX_MS))
+    if tm.get("host_reply_gap_max_ms") is None or tm["host_reply_gap_max_ms"] > HOST_GAP_MAX_MS: bad.append("host reply gap %s ms > %g" % (tm.get("host_reply_gap_max_ms"), HOST_GAP_MAX_MS))
+    if tm.get("host_lost"): bad.append("HOST_LOST")
+    return tm, bad
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--analyse-events"]:
+        # Read only: the arming window of an events.json (the W entry move after the flash). Exit 0 / 1.
+        tm, bad = analyse_events(json.loads(Path(argv[1]).read_text(encoding="utf-8")))
+        print(json.dumps(tm, default=str)); print("ARMING " + ("PASS" if not bad else "FAIL " + "; ".join(bad)))
+        return 0 if not bad else 1
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--port", default=None)

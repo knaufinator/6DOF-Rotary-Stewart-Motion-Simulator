@@ -187,5 +187,36 @@ class ArmProbe(unittest.TestCase):
             ap.main(["--out", "C:/nonexistent-probe-dir-x", "--spare", "--port", "COM10", "--fw-build", "26", "--fw-commit", "31c7a3d"])
 
 
+W_EVENTS = {
+    # The W entry move's own events.json on the bench (outside the repo; skipped where absent).
+    "b25_session2": Path("C:/6dof-soak/game-ai-500k/live/bench-session2/e0/engine0-a/events.json"),
+    "b25_session1": Path("C:/6dof-soak/game-ai-500k/live/bench-session/e0/engine0-a/events.json"),
+    "b26b_live26": Path("C:/6dof-soak/game-ai-500k/live26/bench-session/e0/engine0-a/events.json"),
+}
+
+
+class BenchRecords(unittest.TestCase):
+    """The arming criteria against the real bench records: build 25 armed cleanly, 26b stalled (03:38)."""
+
+    def load(self, key):
+        import json
+        if not W_EVENTS[key].exists(): self.skipTest("bench record absent: %s" % W_EVENTS[key])
+        return json.loads(W_EVENTS[key].read_text(encoding="utf-8"))
+
+    def test_build25_w_arming_passes(self):
+        for key in ("b25_session2", "b25_session1"):
+            tm, bad = ap.analyse_events(self.load(key))
+            self.assertEqual(bad, [], (key, bad))
+            self.assertTrue(320 <= tm["armed_ms_host"] <= 345, tm["armed_ms_host"])
+            self.assertLess(tm["board_time_us_gap_max_ms"], 25)
+
+    def test_build26b_w_arming_fails_on_the_stall(self):
+        tm, bad = ap.analyse_events(self.load("b26b_live26"))
+        self.assertTrue(tm["host_lost"])
+        self.assertGreater(tm["board_time_us_gap_max_ms"], 240)
+        self.assertGreater(tm["keep_ms_max"], 200)
+        self.assertTrue(any(b.startswith("ARMED") for b in bad))
+
+
 if __name__ == "__main__":
     unittest.main()

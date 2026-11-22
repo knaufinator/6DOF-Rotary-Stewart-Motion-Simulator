@@ -24,6 +24,7 @@
 #include "plant_model.h"
 #include "SharedMcpwmStepEngine.h"
 #include "R14Commission.h"
+#include "R14Gear.h"   // build 30
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
@@ -138,7 +139,8 @@ int ik(const float* pose,int32_t* counts) {
     return limited;
 }
 const R14CommissionOps ops_table={
-    [](){return !not_ready && engine.isInitialized() && !engine.stopTimingFault();},
+    // Build 30: as the firmware's ready(): the drive scale is gear 1 or 2 and is the gear in force.
+    [](){const int g=r14gear::from_steps_per_degree(geometry.steps_per_degree);return !not_ready && engine.isInitialized() && !engine.stopTimingFault() && g!=0 && g==r14gear::now();},
     [](){engine.resume();return engine.isRunning();},
     [](){stop_pin47=board.pin47;if(in_stop){const auto hook=in_stop;in_stop=nullptr;hook();}engine.stop();},
     [](){engine.emergencyStop();},
@@ -165,6 +167,12 @@ const R14CommissionOps ops_table={
         if(store_fails || engine.isRunning())return false;
         store[key]=value;++store_writes;return true;},
     [](uint32_t us){if(us)engine.setPulseWidthUs(us);return engine.pulseWidthUs();},
+    // Build 30: COM:GEAR, as StepDirRuntime.cpp's: engine stopped, the store first, then the scale.
+    [](int g)->bool{
+        if(!r14gear::valid(g) || engine.isRunning() || store_fails)return false;
+        StewartConfig next=geometry;next.virtual_gear=float(g);computeStepsPerDegree(&next);
+        if(r14gear::from_steps_per_degree(next.steps_per_degree)!=g)return false;
+        store["drv_gear"]=g;++store_writes;geometry=next;r14gear::slot().store(g);return true;},
 };
 
 // ── Rate watch: STEP edges of each axis per 500 us tick ───────────────────────────────
@@ -1058,7 +1066,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==29,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==30 && num(b,"gear")==2,"build query");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -2000,6 +2008,201 @@ void stream_live6_dry() {
     for(int i=0;i<600 && phase()==Model::STREAM;++i)run_ms(1);
     (void)saved_ids;
     std::printf("stream_live6_dry: dry LIVE6 under sets 1 and 3, the dry zero after a run away, one lane alone counted\n");
+}
+// ---- Build 30: the drive gear (R14Gear.h, COM:GEAR) ----
+Fields gear_q(){return query("COM:GEAR?","GEAR:");}
+// The GEAR: line a kind-27 request printed (the last one).
+Fields gear_reply(){return fields(last_line("GEAR:gear="));}
+bool gear_refused(const std::string& text,int kind,const char* why) {
+    const size_t mark=lines.size();
+    if(!rejected(text,kind))return false;
+    for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind(std::string("GEAR:REFUSED reason=")+why+" ",0)==0)return true;
+    return false;
+}
+// COM:GEAR: grammar, the phase rule, the arm rule, the bounds at gear 1, a LIVE6 run of all six past
+// 41000 at gear 1 through cue + pose + IK with the ordered end walking all six home by engine 0 from
+// there (soft limit 82000), and gear 2 again as build 29.
+void gear_cmd() {
+    live6_up(1);
+    {
+        const Fields g=gear_q();
+        require(num(g,"gear")==2 && num(g,"confirmed")==0 && num(g,"arm_ok")==1 && g.at("why")=="NONE" && num(g,"ppd_milli")==694444 &&
+                num(g,"live_max")==41000 && num(g,"ceiling")==41000 && num(g,"default")==13888 && num(g,"m0_window")==41000 &&
+                num(g,"div_default")==2000 && num(g,"div_max")==21000,"COM:GEAR? at boot: build 29's bounds");
+        require(num(status(),"gear")==2,"COM:STATUS gear");
+        const size_t mark=lines.size();command("COM:BUILD?");
+        require(lines.size()==mark+1 && lines.back().find(" build=30 ")!=std::string::npos && lines.back().find(" gear=2")!=std::string::npos,"COM:BUILD? gear: "+lines.back());
+        lines.pop_back();
+    }
+    for(const char* bad:{"COM:GEAR 0","COM:GEAR 3","COM:GEAR","COM:GEAR CONFIRM 0","COM:GEAR CONFIRM 4","COM:GEAR 1 1","COM:GEAR -1","COM:GEAR CONFIRM"})expect_err(bad);
+    // Armed: refused, nothing changed.
+    require(phase()==Model::ARMED && rejected("COM:GEAR 1",27) && r14gear::now()==2 && num(gear_reply(),"gear")==2,"COM:GEAR while armed");
+    require(rejected("COM:GEAR CONFIRM 1",27) && r14gear::confirmed().load()==0,"COM:GEAR CONFIRM while armed");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+    // Disarmed: gear 1 stored; nothing confirmed, so no arm.
+    const int writes=store_writes;
+    require(request("COM:GEAR 1",27),"COM:GEAR 1 refused disarmed");
+    require(r14gear::now()==1 && store["drv_gear"]==1 && store_writes==writes+1 && std::fabs(geometry.steps_per_degree-1388.8889f)<0.01f,"gear 1 stored and in the scale");
+    {
+        const Fields g=gear_q();
+        require(num(g,"gear")==1 && num(g,"confirmed")==0 && num(g,"arm_ok")==0 && g.at("why")=="GEAR_UNCONFIRMED" && num(g,"ppd_milli")==1388889 &&
+                num(g,"live_max")==82000 && num(g,"ceiling")==82000 && num(g,"default")==27776 && num(g,"m0_window")==82000 &&
+                num(g,"div_default")==4000 && num(g,"div_max")==42000,"COM:GEAR? at gear 1");
+    }
+    require(gear_refused("COM:ARM "+std::to_string(kToken),2,"GEAR_UNCONFIRMED"),"arm at gear 1 unconfirmed");
+    require(request("COM:GEAR CONFIRM 2",27) && r14gear::confirmed().load()==2,"confirm 2");
+    require(gear_refused("COM:ARM "+std::to_string(kToken),2,"GEAR_MISMATCH"),"arm at gear 1 confirmed 2");
+    require(request("COM:GEAR CONFIRM 1",27),"confirm 1");
+    require(num(gear_q(),"arm_ok")==1,"arm_ok at gear 1 confirmed 1");
+    // Bounds of the stream path at gear 1, named as build 29 names them.
+    arm();
+    for(const char* tail:{" 1 82001 500000 3900 7800 0 50 60 63 4000 0 82000"," 1 82000 500000 3900 7800 0 50 60 63 42001"}) {
+        const size_t mark=lines.size();
+        require(r14_commission_command(("COM:STREAM LIVE "+ids()+tail).c_str(),COBS_SRC_SERIAL),"command not taken");
+        require(lines.size()==mark+2 && lines[mark].rfind("STREAM:REFUSED reason=",0)==0,std::string("gear 1 refusal for")+tail);
+        lines.resize(mark);
+    }
+    // A LIVE6 run of all six at gear 1: heave up slowly through cue, pose stage (win 82000) and IK,
+    // the six lanes past 41000 (29.5 degrees here), then the ordered end walks all six home.
+    size_t mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+" 1 82000 500000 3900 7800 0 50 60 63 4000 0 82000",23) && phase()==Model::STREAM,"gear 1 LIVE6 refused: "+reason());
+    live6_wait_open();
+    {auto q=stream_query();require(num(q["state"],"live_max")==82000 && num(q["state"],"ceiling")==82000 && num(q["state"],"win")==82000,"COM:STREAM? at gear 1");}
+    long far[6]={};
+    for(uint32_t n=1;n<=700 && phase()==Model::STREAM;++n) {
+        const long heave=long(n<=350?n*180:(700-n)*180);   // to 63 % and back
+        char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld 0 0 0",ids().c_str(),(unsigned long)n,heave);
+        command(text);run_ms(10);
+        if(num(status(),"state")!=Model::STREAM)require(false,"left the gear 1 LIVE6 run: "+reason()+" "+last_line("STREAM:END6 "));
+        for(int a=0;a<6;++a)if(std::labs(m0f.linked6[a])>far[a])far[a]=std::labs(m0f.linked6[a]);
+    }
+    for(int a=0;a<6;++a)require(far[a]>41000 && far[a]<=82000,"gear 1: lane "+std::to_string(a)+" reached "+std::to_string(far[a])+", not past 41000");
+    // Stop while the lanes are still far out: run the heave back up and stop there.
+    for(uint32_t n=701;n<=1150 && phase()==Model::STREAM;++n) {
+        const long heave=long(std::min<uint32_t>(n-700,350)*180);
+        char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld 0 0 0",ids().c_str(),(unsigned long)n,heave);
+        command(text);run_ms(10);
+    }
+    long before=0;for(int a=0;a<6;++a)before=std::max(before,std::labs(m0f.linked6[a]));
+    require(before>41000,"gear 1: far out at the stop ("+std::to_string(before)+")");
+    const double t_stop=double(now_us())*1e-6;
+    std::printf("gear_cmd: stop at %.3f s with the lanes at %ld\n",t_stop,before);
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,30000);
+    const double t_home=double(now_us())*1e-6-t_stop;
+    std::printf("gear_cmd: home after %.3f s (deadline %.3f s)\n",t_home,double(before)*200e-6+2.0);
+    require(t_home<double(before)*200e-6+2.0,"gear 1: the walk home inside its deadline");
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
+    std::printf("gear_cmd: gear 1 LIVE6 lanes to %ld..%ld, stopped at %ld, walked home exact\n",*std::min_element(far,far+6),*std::max_element(far,far+6),before);
+    // Gear 2 again: the confirmation is cleared and build 29 arms as before, with build 29's bounds.
+    require(request("COM:GEAR 2",27) && r14gear::now()==2 && r14gear::confirmed().load()==0 && store["drv_gear"]==2,"gear 2 again");
+    {
+        const Fields g=gear_q();
+        require(num(g,"arm_ok")==1 && num(g,"live_max")==41000 && num(g,"m0_window")==41000 && num(g,"default")==13888,"gear 2 bounds again");
+    }
+    arm();
+    {
+        const size_t m=lines.size();
+        require(r14_commission_command(("COM:STREAM LIVE "+ids()+" 1 41001 500000 3800 3800 0 50 60 63").c_str(),COBS_SRC_SERIAL),"command not taken");
+        require(lines.size()==m+2 && lines[m].rfind("STREAM:REFUSED reason=LIMIT_OVER_CEILING ",0)==0,"gear 2: 41001 refused again");
+        lines.resize(m);
+    }
+    // A store that fails: nothing changes.
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    store_fails=true;
+    require(rejected("COM:GEAR 1",27) && r14gear::now()==2 && std::fabs(geometry.steps_per_degree-694.4444f)<0.01f,"a failed store changes nothing");
+    store_fails=false;
+    std::printf("gear_cmd: COM:GEAR grammar, phase and arm rules, bounds at gear 1 and 2, the failed store\n");
+}
+// Build 30, a record of build 29 kept at gear 2 (GATE1 G2): an ordered end of a six-lane LIVE run with
+// the lanes past about 13000 pulses walks 20 a 5 ms pass (4000 pps) against a deadline of 100 us a pulse
+// + 2 s, and faults STREAM_HOME_TIMEOUT part way home (the reference dropped, the arms held there). This
+// scenario passes when that happens: it is the known gear-2 behaviour, not a goal. See GEAR1.md.
+void gear2_home_far() {
+    live6_up(1);
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+" 1 41000 500000 3900 7800 0 50 60 63 2000 0 41000",23),"gear 2 LIVE6 refused: "+reason());
+    live6_wait_open();
+    for(uint32_t n=1;n<=700 && phase()==Model::STREAM;++n) {
+        const long heave=long(std::min<uint32_t>(n,350)*180);
+        char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld 0 0 0",ids().c_str(),(unsigned long)n,heave);
+        command(text);run_ms(10);
+    }
+    long before=0;for(int a=0;a<6;++a)before=std::max(before,std::labs(m0f.linked6[a]));
+    require(before>13500,"gear 2: lanes far enough out ("+std::to_string(before)+")");
+    const double t_stop=double(now_us())*1e-6;
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    for(int i=0;i<3000 && phase()==Model::STREAM;++i){if(i%5==0)keep();run_ms(10);}
+    const Fields s=status();
+    std::printf("gear2_home_far: lanes at %ld, end after %.3f s (deadline %.3f s): %s, booked %s\n",before,double(now_us())*1e-6-t_stop,
+                double(before)*100e-6+2.0,s.at("reason").c_str(),axes().at("pos").c_str());
+    require(s.at("reason")=="STREAM_HOME_TIMEOUT" && num(s,"ref")==0,"gear 2 far end: "+s.at("reason"));
+}
+// Gear 1 on the dry board (the spare's way): six lanes by COM:LT6 to +-81000 and across +-30000, an end
+// away (books kept, COM:GEAR refused while they stand), then the way back to 0 (STREAM_DRY_DONE: the
+// walk-home-equivalent end of a dry board), COM:GEAR 2 taken again.
+void gear1_live6_dry() {
+    live6_up(1);
+    // Disarmed at the reference (counts 0): COM:GEAR 1 is taken; then the reference goes (field off).
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(request("COM:GEAR 1",27) && r14gear::now()==1,"COM:GEAR 1");
+    r14_commission_abort();board.field=false;run_ms(100);
+    m0f.dry_ok=true;
+    for(int i=0;i<200 && (phase()!=Model::OFF || num(status(),"ref")!=0);++i)run_ms(5);
+    require(num(status(),"ref")==0,"dry board: "+reason());
+    uint32_t dry_token=11;
+    auto dry_run=[&](const char* tail,int kind)->bool{return request("COM:STREAM LIVE DRY "+std::to_string(dry_token)+tail,kind);};
+    require(gear_refused("COM:STREAM LIVE DRY "+std::to_string(dry_token)+" 0 82000 500000 3900 7800 0 50 60 63 0",24,"GEAR_UNCONFIRMED"),"dry run unconfirmed at gear 1");
+    require(request("COM:GEAR CONFIRM 1",27),"confirm 1");
+    size_t mark=lines.size();
+    require(dry_run(" 0 82000 500000 3900 7800 0 50 60 63 0",24),"dry LIVE6 at gear 1 refused: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    live6_wait_open();
+    auto lt6d=[&](const long c[6]){char text[200];std::snprintf(text,sizeof(text),"COM:LT6 %lu %lu 1 %ld %ld %ld %ld %ld %ld",(unsigned long)dry_token,(unsigned long)arm_id,c[0],c[1],c[2],c[3],c[4],c[5]);command(text);run_ms(10);};
+    {
+        const long far[6]={81000,-81000,76000,-72000,65000,-80000};
+        for(int i=0;i<120;++i)lt6d(far);
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==far[a],"gear 1 dry: lane "+std::to_string(a)+" at "+std::to_string(m0f.linked6[a]));
+        const long back[6]={-60000,50000,-31000,31000,-45000,40000};
+        for(int i=0;i<120;++i)lt6d(back);
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==back[a],"gear 1 dry: lane "+std::to_string(a)+" second set");
+        const size_t m=lines.size();
+        require(r14_commission_command(("COM:LT6 "+std::to_string(dry_token)+" "+std::to_string(arm_id)+" 1 82001 0 0 0 0 0").c_str(),COBS_SRC_SERIAL) &&
+                lines.size()==m+1 && lines.back().rfind("COM:ERR",0)==0,"gear 1: a target past 82000 refused");
+        lines.pop_back();
+    }
+    require(request("COM:STREAM STOP "+std::to_string(dry_token)+" "+std::to_string(arm_id),22),"dry stop");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i){if(i%40==0)command("COM:KEEP "+std::to_string(dry_token)+" "+std::to_string(arm_id));run_ms(1);}
+    {
+        const Fields st=status();
+        require(num(st,"state")==Model::OFF && st.at("reason")=="STREAM_DRY_ENDED_AWAY","gear 1 dry end: "+st.at("reason"));
+        const Fields e=end6(mark);
+        const std::vector<long> b=list(e,"booked");
+        require(b[0]==-60000 && b[1]==50000 && b[2]==-31000 && b[3]==31000,"gear 1 dry: booked at the end "+e.at("booked"));
+        require(list(e,"diff")[0]==0 && list(e,"diff")[1]==0 && list(e,"diff")[2]==0 && list(e,"diff")[3]==0 && e.at("counted")=="0x0f","gear 1 dry end exact "+e.at("diff"));
+    }
+    require(rejected("COM:GEAR 2",27) && r14gear::now()==1,"COM:GEAR refused while the books stand away");
+    // Back to 0 in a new dry run (the dry zero of the books first, as the dry way does), STREAM_DRY_DONE.
+    ++dry_token;mark=lines.size();
+    require(dry_run(" 0 82000 500000 3900 7800 0 50 60 63 0",24),"second dry LIVE6 at gear 1 refused: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    live6_wait_open();
+    {
+        const long far[6]={-81000,81000,-30001,30001,79000,-79000};
+        for(int i=0;i<120;++i)lt6d(far);
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==far[a],"gear 1 dry 2: lane "+std::to_string(a));
+        const long z[6]={0,0,0,0,0,0};
+        for(int i=0;i<120;++i)lt6d(z);
+    }
+    require(request("COM:STREAM STOP "+std::to_string(dry_token)+" "+std::to_string(arm_id),22),"dry stop 2");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i)run_ms(1);
+    require(reason()=="STREAM_DRY_DONE","gear 1 dry back at 0: "+reason());
+    {const Fields e=end6(mark);for(int a=0;a<4;++a)require(list(e,"diff")[a]==0,"gear 1 dry 2 exact");}
+    require(request("COM:GEAR 2",27) && r14gear::now()==2 && r14gear::confirmed().load()==0,"COM:GEAR 2 after the books are 0");
+    std::printf("gear1_live6_dry: dry LIVE6 at gear 1 to +-81000, end away exact, COM:GEAR refused away, back to 0 exact, gear 2 again\n");
 }
 void stream_m0_drive() {
     stream_up();
@@ -6312,6 +6515,9 @@ int main(int argc,char** argv) {
         else if(name=="stream_m0_live")stream_m0_live();
         else if(name=="stream_live6")stream_live6();
         else if(name=="stream_live6_dry")stream_live6_dry();
+        else if(name=="gear_cmd")gear_cmd();
+        else if(name=="gear1_live6_dry")gear1_live6_dry();
+        else if(name=="gear2_home_far")gear2_home_far();
         else if(name.rfind("stream_m0_cut_",0)==0) {
             int tail=-1,wait=-1;
             require(std::sscanf(name.c_str(),"stream_m0_cut_%d_%d",&tail,&wait)==2 && tail>=0 && tail<=8 && wait>=20 && wait<=1000,"stream_m0_cut_<tail>_<wait ms>");

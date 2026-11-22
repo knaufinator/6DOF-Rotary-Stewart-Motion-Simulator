@@ -23,6 +23,8 @@
 #include "R14StreamM0Model.h"
 #include "R14CommissionModel.h"
 #include "R14StreamEngineModel.h"   // build 29: fold_at, the read of a counted lane
+#include "R14Gear.h"                // build 30: the drive gear
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -397,6 +399,67 @@ void wrap_six() {
         q=lp6(13888,500000,3800,3800,0,50,1,4,2000);q.win=13888;require(r14m0::live_bounds(q),"win on one lane k > 0");
     }
 }
+// Build 30: the drive at gear 1 (Pn098=1/Pn102=1). Every position bound is the same arm angle, twice
+// the pulses: LIVE limit and stream ceiling 82000 (59.04 degrees), div bound 42000, default 4000. Six
+// lanes through LiveGen6, the renderer and the pins to +-82000, across the +-30000 register wrap many
+// times (the fold every block and with gaps of up to 18 blocks), steps past the clamp both ways, sines,
+// random far targets, the twins; the rate bounds unchanged (pulses). Then gear 2 again: build 29's
+// bounds bit for bit.
+struct GearAt {int was;explicit GearAt(int g):was(r14gear::now()){r14gear::slot().store(g);} ~GearAt(){r14gear::slot().store(was);}};
+void gear1() {
+    auto why=[](const r14m0::LiveParams& q){const char* w=r14m0::live_refusal(q);return std::string(w?w:"");};
+    require(r14gear::now()==2,"the tests start at gear 2 (the default)");
+    {
+        GearAt g(1);
+        require(r14m0::live_max_now()==82000 && r14m0::ceiling_now()==82000 && r14m0::counter_now()==82000 && r14m0::default_now()==27776,"gear 1 bounds");
+        require(r14m0::div_default_now()==4000 && r14m0::div_max_now()==42000 && r14m0::limit_max()==82000,"gear 1 divergence bounds");
+        require(r14m0::live_bounds(lp6(82000,500000,3900,7800)),"gear 1: LIVE limit 82000 allowed");
+        require(why(lp6(82001))=="LIMIT_OVER_CEILING","gear 1: 82001 refused");
+        {r14m0::LiveParams q=lp6(82000);q.div_max=42000;require(why(q)=="","gear 1: div 42000");q.div_max=42001;require(why(q)=="DIV_MAX","gear 1: div 42001");}
+        {r14m0::LiveParams q=lp6(27776,500000,3800,3800,0,50,0,1,4000);require(why(q)=="","gear 1: axes 1 with the gear-1 default divergence");}
+        {r14m0::LiveParams q=lp6(27776,500000,3800,3800,0,50,0,1,2000);require(why(q)=="AXES","gear 1: axes 1 with the gear-2 default is not the default");}
+        // Rates, windows of time and ramps stay pulses at both gears.
+        require(why(lp6(82000,502000))=="RATE" && why(lp6(82000,500000,3901))=="W20" && why(lp6(82000,500000,3800,7801))=="ACC","gear 1: rate bounds in pulses");
+        {r14m0::LiveParams q=lp6(82000,500000,3800,3800,0,50,1,63,4000);q.win=82000;require(why(q)=="","gear 1: win 82000");q.win=82001;require(why(q)!="","gear 1: win past the limit");}
+        // The pattern stream (COM:STREAM): its ceiling and default follow the gear too.
+        {r14m0::Params q;q.rate=500000;q.n=2000;q.cycles=1;q.limit=82000;require(r14m0::refusal(q)==nullptr,"gear 1: pattern limit 82000");
+         q.limit=82001;require(std::string(r14m0::refusal(q))=="LIMIT_OVER_CEILING","gear 1: pattern limit 82001");}
+        // Steps far past the clamp, both ways, on all six: the far ends at +-82000.
+        {
+            StepsSix st;st.at_b={{0,{82000,-82000,82000,-82000,82000,-82000}},{2000,{-82000,82000,-82000,82000,-82000,82000}},
+                                 {4000,{60000,-60000,30000,-30000,30001,-29999}},{6000,{-30001,29999,-75000,75000,0,0}},{8000,{0,0,0,0,0,0}}};
+            st.every=20;
+            // 164000 pulses a leg at 3900 per 20 ms (195k pps): 0.84 s; 2000 blocks (1 s) a leg.
+            Run r=play6(lp6(82000,500000,3900,7800),st,10000,"gear 1 steps");
+            for(int a=0;a<N;++a)require(r.hi[a]==82000 && r.lo[a]==-82000,"gear 1 steps: lane "+std::to_string(a)+" reach "+std::to_string(r.hi[a])+" "+std::to_string(r.lo[a]));
+            for(int a=0;a<N;++a)require(r.end[a]==0,"gear 1 steps: lane "+std::to_string(a)+" back at 0 (the walk-home-equivalent end)");
+            wrap_check(r,"gear 1 steps",29u);
+        }
+        // Sines of 65000..81000 pulses on all six: many crossings of +-30000 each way.
+        {
+            SineSix w;const double amp[N]={81000,78000,75000,72000,65000,80000},hz[N]={0.25,0.3,0.35,0.22,0.27,0.32};
+            for(int a=0;a<N;++a){w.amp[a]=amp[a];w.hz[a]=hz[a];w.ph[a]=a*1.1;}
+            Run r=play6(lp6(82000,500000,3900,7800),w,60000,"gear 1 sines");
+            int32_t far=0;for(int a=0;a<N;++a){far=std::max(far,std::max(r.hi[a],-r.lo[a]));}
+            require(far>=75000,"gear 1 sines: the lanes went past 75000 ("+std::to_string(far)+")");
+            wrap_check(r,"gear 1 sines",31u);
+            Run t=play6(lp6(82000,500000,3900,7800),w,20000,"gear 1 twins",true);(void)t;
+        }
+        for(uint32_t seed:{51u,52u}) {
+            rng_state=seed;RandomSix s;s.span=82000;s.every=seed%2?2000:400;
+            Run r=play6(lp6(82000,500000,3900,7800),s,60000,"gear 1 random "+std::to_string(seed));
+            wrap_check(r,"gear 1 random "+std::to_string(seed),seed,0);
+        }
+        // The fold margin is per block, not per gear: 18 blocks at 250 is under 15000 at either gear.
+        require(18*250<r14m0::kPinCountLimit/2,"the fold margin");
+    }
+    require(r14gear::now()==2,"gear 2 again");
+    require(r14m0::live_max_now()==41000 && r14m0::ceiling_now()==41000 && r14m0::counter_now()==41000 && r14m0::default_now()==13888 &&
+            r14m0::div_default_now()==2000 && r14m0::div_max_now()==21000 && r14m0::limit_max()==41000,"gear 2: build 29's numbers bit for bit");
+    require(why(lp6(41001))=="LIMIT_OVER_CEILING" && why(lp6(41000))=="","gear 2: 41000 / 41001 as build 29");
+    // Gear 0 (a drive scale that is neither): the bounds fall back to gear 2's (the smaller), nothing arms.
+    {GearAt g(0);require(r14m0::live_max_now()==41000 && std::string(r14gear::arm_refusal())=="GEAR_INVALID","gear 0: smaller bounds, no arm");}
+}
 // Divergence: one lane far from the others. Above div_max every lane holds from the next block.
 void divergence() {
     StepsSix st;st.at_b={{0,{0,0,0,0,0,0}},{40,{10000,0,0,0,0,0}}};
@@ -593,6 +656,8 @@ int main() {
         divergence();
         clamp_all();
         wrap_six();
+        gear1();
+        wrap_six();   // build 30: and once more after gear 1 and back (gear 2 bit for bit)
         reference();
         twins();
         model();

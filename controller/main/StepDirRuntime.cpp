@@ -42,6 +42,7 @@
 #include "R14Hardware.h"
 #if defined(R14_AXIS0_COMMISSION)
 #include "R14Commission.h"
+#include "R14Gear.h"
 #endif
 #endif
 #if defined(R13_BENCH_ONE_AXIS) && defined(R14_FAIL_CLOSED) && PCB_VERSION == 2
@@ -698,13 +699,18 @@ void setupMotorPins() {
         StepDriver_stop();StepDriver_emergencyStop();
         bool limits=StepDriver_setSoftLimits(0,-500,500);
         for(int i=1;i<6;++i)limits=StepDriver_setSoftLimits(i,0,0) && limits;
+        // Build 30: the gear the R14 code bounds by is the drive scale loaded above (NVS drv_gear or 2).
+        r14gear::slot().store(r14gear::from_steps_per_degree(stewartConfig.steps_per_degree));
         if(limits) {
             // IK test mode: counts are relative to the IK angles of the home pose.
             static float commissionHome[6];
             static const float homePose[6]={0,0,0,0,0,0};
             calculateAllServoAngles(homePose,&stewartConfig,commissionHome);
             static const R14CommissionOps commissionOps={
-                [](){return StepDriver_isInitialized() && !SharedMcpwmStepEngine::instance().stopTimingFault() && isfinite(stewartConfig.steps_per_degree) && fabsf(stewartConfig.steps_per_degree-694.44445f)<0.01f;},
+                // Build 30: the drive scale is gear 2 (694.444, every build before) or gear 1 (1388.889), and the
+                // gear the R14 code bounds by (r14gear::slot) is that same gear.
+                [](){const int g=r14gear::from_steps_per_degree(stewartConfig.steps_per_degree);
+                     return StepDriver_isInitialized() && !SharedMcpwmStepEngine::instance().stopTimingFault() && g!=0 && g==r14gear::now();},
                 [](){
                     // Poll mode: core 1 must have been left by the loop task.
                     if(SharedMcpwmStepEngine::instance().pollMode() && g_r14LoopCore!=0)return false;
@@ -791,7 +797,17 @@ void setupMotorPins() {
                     auto& engine=SharedMcpwmStepEngine::instance();
                     if(us)engine.setPulseWidthUs(us);
                     return engine.pulseWidthUs();
-                }
+                },
+                // Build 30: COM:GEAR. The engine stopped; the drive scale in RAM changes only after the
+                // store took it. The soft limits are the R14 code's own (not the 72-degree ones of DRIVE:).
+                [](int g)->bool{
+                    if(!r14gear::valid(g) || SharedMcpwmStepEngine::instance().isRunning())return false;
+                    StewartConfig next=stewartConfig;next.virtual_gear=float(g);computeStepsPerDegree(&next);
+                    if(r14gear::from_steps_per_degree(next.steps_per_degree)!=g)return false;
+                    if(driveSaveToNVS(&next)!=0)return false;
+                    stewartConfig=next;r14gear::slot().store(g);
+                    return true;
+                },
             };
             r14_commission_init(&commissionOps);
         }
@@ -2131,6 +2147,11 @@ void process_data(char * data) {
         char *param = data + 6;
         char *eq = strchr(param, '=');
         if (eq) {
+#if defined(R14_AXIS0_COMMISSION)
+            // Build 30: the R14 profile bounds every stream by the gear (R14Gear.h); its scale is set by
+            // COM:GEAR only (disarmed, counts at 0, owner-confirmed at arm). DRIVE:? still reads it.
+            serial_printf("DRIVE:ERR R14 profile: use COM:GEAR 1|2\r\n"); return;
+#endif
 #if defined(STEP_DRIVER_SHARED_MCPWM)
             if (SharedMcpwmStepEngine::instance().isRunning()) {
                 serial_printf("DRIVE:ERR disarm before changing scale\r\n"); return;

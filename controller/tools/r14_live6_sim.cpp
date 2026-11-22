@@ -18,14 +18,22 @@
 //
 //   r14-live6-sim CAP.log [--preset N] [--gain G] [--lim PCT] [--lp HZ] [--hz HZ] [--rate N] [--window N] [--div N]
 //                 [--in-ms MS] [--out-ms MS] [--gap-ms MS] [--limit N] [--vmax N] [--w20 N] [--acc N] [--w100 N]
-//                 [--stale MS] [--div-max N] [--fk-every N] [--csv FILE]
+//                 [--stale MS] [--div-max N] [--fk-every N] [--csv FILE] [--win N] [--tilt ...]
+//                 [--gear 1|2] [--unbounded]
+// Build 30: --gear sets the drive gear (stewart-core virtual_gear: the IK's pulses per degree, and the bounds
+// of R14Gear.h). Limits and windows given are pulses at that gear. --unbounded skips r14m0::live_refusal (an
+// envelope the board would refuse, e.g. w20 7600 at gear 1: SIMULATION of a what-if only).
+// Speeds: per lane the most pulses in one block (x 2000 = pps), and the most net pulses in any 20 ms, as arm
+// degrees a second at the gear.
 // Defaults are the capture's own COM:CUE / COM:TUNE / COM:STREAM LIVE lines when present.
 // Output: summary lines on stdout. Exit 0 when the simulation ran.
 #include "R14CueStage.h"
 #include "R14PoseStage.h"
 #include "R14StreamM0Model.h"
+#include "R14Gear.h"
 #include "InverseKinematics.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -127,7 +135,7 @@ int main(int argc,char** argv) {
     CueTune ct;ct.preset=2;ct.gain=0.45f;ct.lim_pct=100;ct.in_lp_hz=0;ct.hz=100;
     PoseTune pt;
     r14m0::LiveParams lp;lp.limit=10500;lp.vmax=500000;lp.w20=3800;lp.acc=3800;lp.w100=0;lp.stale_ms=50;lp.max_s=240;lp.src=1;lp.axes=63;lp.div_max=0;
-    int fk_every=1;const char* csv=nullptr;int32_t win=0;
+    int fk_every=1;const char* csv=nullptr;int32_t win=0;int gear=2;bool unbounded=false;
     // The capture's own settings first.
     std::vector<Frame> fr;
     {
@@ -192,6 +200,8 @@ int main(int argc,char** argv) {
         // Build 29: the run's pose window (COM:STREAM LIVE ... win; the COM:TUNE window stays <= 10500) and
         // COM:TILT k_surge_milli k_sway_milli lp_mhz rate_mdps max_mdeg hp_mhz (R14CueStage.h TiltTune).
         else if(k=="--win")win=int32_t(nx());
+        else if(k=="--gear")gear=int(nx());
+        else if(k=="--unbounded")unbounded=true;
         else if(k=="--tilt") {
             TiltTune& t=ct.tilt;t.on=true;t.k_surge=float(nx())/1000.0f;t.k_sway=float(nx())/1000.0f;t.lp_hz=float(nx())/1000.0f;
             t.rate_dps=float(nx())/1000.0f;t.max_deg=float(nx())/1000.0f;t.hp_hz=float(nx())/1000.0f;
@@ -199,12 +209,14 @@ int main(int argc,char** argv) {
         else {std::printf("unknown option %s\n",k.c_str());return 2;}
     }
     if(!ct.valid()){std::printf("cue tune not valid: preset %d gain %f lim %f lp %f hz %d\n",ct.preset,double(ct.gain),double(ct.lim_pct),double(ct.in_lp_hz),ct.hz);return 3;}
-    if(!pt.valid()){std::printf("pose tune not valid\n");return 3;}
+    if(!r14gear::valid(gear)){std::printf("gear %d not supported\n",gear);return 3;}
+    r14gear::slot().store(gear);
+    if(!pt.valid() && !unbounded){std::printf("pose tune not valid\n");return 3;}
     lp.win=win;
     if(win)pt.window=win;   // build 29: as the board's LiveSetup (live_win)
-    if(const char* w=r14m0::live_refusal(lp)){std::printf("LIVE params refused: %s\n",w);return 3;}
+    if(const char* w=r14m0::live_refusal(lp)){if(!unbounded){std::printf("LIVE params refused: %s\n",w);return 3;}std::printf("UNBOUNDED: the board would refuse these LIVE params (%s)\n",w);}
     if(fr.size()<10){std::printf("no COM:RAW in the capture\n");return 2;}
-    initDefaultStewartConfig(&geo);geo.virtual_gear=2.0f;computeStepsPerDegree(&geo);
+    initDefaultStewartConfig(&geo);geo.virtual_gear=float(gear);computeStepsPerDegree(&geo);
     buildPlatformFromConfig(&geo,&plat);
     {const float z[6]={0,0,0,0,0,0};calculateAllServoAngles(z,&geo,home_a);}
     AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geo,0.90f);float scale[6];for(int i=0;i<6;++i)scale[i]=sc.scale[i];
@@ -219,6 +231,7 @@ int main(int argc,char** argv) {
     double fk_max=0,dpos_max=0,dang_max=0,tip_reached=0,ball_reached=0,tip_goal=0,ball_goal=0,fk_goal_max=0;
     long fk_n=0,fk_bad=0,blocks=0,clip=0,limited=0;int32_t emax_all=0,spread_max=0;long over[4]={0,0,0,0};const int32_t ovt[4]={250,500,1000,2000};
     uint64_t n500=0;long n500_k[7]={};
+    int32_t blk_max[6]={},w20_max[6]={};std::vector<std::array<int32_t,6>> ring(40);size_t ri=0;int32_t w20_sum[6]={};
     double pose_prev[6]={0,0,0,0,0,0};
     size_t k=0;uint32_t tick=0;
     int64_t div_end_us=-1,first_clip_us=-1;
@@ -248,7 +261,13 @@ int main(int argc,char** argv) {
         int64_t tgt[6];gen.step(tgt,P,now);
         if(gen.div_end && div_end_us<0)div_end_us=now;
         int fast=0;
-        for(int i=0;i<6;++i){const int64_t d=tgt[i]-P[i];if(d>=250 || d<=-250)++fast;P[i]=tgt[i];}
+        for(int i=0;i<6;++i) {
+            const int64_t d=tgt[i]-P[i];if(d>=250 || d<=-250)++fast;P[i]=tgt[i];
+            blk_max[i]=std::max(blk_max[i],int32_t(d<0?-d:d));
+            w20_sum[i]+=int32_t(d)-ring[ri][i];ring[ri][i]=int32_t(d);
+            w20_max[i]=std::max(w20_max[i],std::abs(w20_sum[i]));
+        }
+        ri=(ri+1)%ring.size();
         ++n500_k[fast];if(fast)++n500;
         ++blocks;
         if(!have)continue;
@@ -302,6 +321,14 @@ int main(int argc,char** argv) {
         gen.sh[0].peak_lo,gen.sh[1].peak_lo,gen.sh[2].peak_lo,gen.sh[3].peak_lo,gen.sh[4].peak_lo,gen.sh[5].peak_lo,
         gen.sh[0].n500,gen.sh[1].n500,gen.sh[2].n500,gen.sh[3].n500,gen.sh[4].n500,gen.sh[5].n500);
     std::printf("blocks with k lanes at 500k at once (k=0..6): %ld %ld %ld %ld %ld %ld %ld\n",n500_k[0],n500_k[1],n500_k[2],n500_k[3],n500_k[4],n500_k[5],n500_k[6]);
+    {
+        const double spd=double(geo.steps_per_degree);
+        std::printf("gear %d: %.4f pulses a degree of the arm; LIVE limit %ld = %.2f deg\n",gear,spd,(long)lp.limit,double(lp.limit)/spd);
+        std::printf("lane top block rate pps:");for(int i=0;i<6;++i)std::printf(" %ld",long(blk_max[i])*2000L);std::printf("\n");
+        std::printf("lane top block rate arm deg/s:");for(int i=0;i<6;++i)std::printf(" %.1f",double(blk_max[i])*2000.0/spd);std::printf("\n");
+        std::printf("lane top 20 ms net pulses:");for(int i=0;i<6;++i)std::printf(" %d",w20_max[i]);std::printf(" (= sustained arm deg/s:");
+        for(int i=0;i<6;++i)std::printf(" %.1f",double(w20_max[i])*50.0/spd);std::printf(")\n");
+    }
     std::printf("max |goal - P| over legs and blocks: %d pulses (%.2f deg of arm)\n",emax_all,double(emax_all)/double(geo.steps_per_degree));
     std::printf("spread (max e - min e): max %d p50 %d p99 %d p99.9 %d; blocks over 250/500/1000/2000: %ld %ld %ld %ld of %zu\n",
         spread_max,pct(0.5),pct(0.99),pct(0.999),over[0],over[1],over[2],over[3],spreads.size());

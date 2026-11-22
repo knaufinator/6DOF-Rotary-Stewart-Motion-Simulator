@@ -170,7 +170,7 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         rate_max_boot rate_max_held peak_edges status_whole probe_hold
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
         stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live
-        stream_live6 stream_live6_dry)
+        stream_live6 stream_live6_dry gear_cmd gear1_live6_dry gear2_home_far)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -327,6 +327,12 @@ add_executable(r14-stream-live6 test_r14_stream_live6.cpp)
 target_include_directories(r14-stream-live6 PRIVATE ../include)
 add_test(NAME commission_stream_live6 COMMAND r14-stream-live6)
 set_tests_properties(commission_stream_live6 PROPERTIES TIMEOUT 600)
+# Build 30: the drive gear (R14Gear.h): the scale of every position bound at gear 1 and 2, the arm
+# rule, the gear of a steps_per_degree from stewart-core's own formula.
+add_executable(r14-gear test_r14_gear.cpp)
+target_include_directories(r14-gear PRIVATE ../include)
+target_link_libraries(r14-gear PRIVATE stewart_math)
+add_test(NAME commission_gear COMMAND r14-gear)
 add_executable(r14-stream-m0-live test_r14_stream_m0_live.cpp)
 target_include_directories(r14-stream-m0-live PRIVATE ../include)
 add_test(NAME commission_stream_m0_live COMMAND r14-stream-m0-live)

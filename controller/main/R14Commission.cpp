@@ -27,6 +27,7 @@
 #include "R14Probe.h"
 #include "R14Burst.h"
 #include "R14StreamEngine.h"
+#include "R14Gear.h"
 #include "R14Hardware.h"
 #include "CobsTransport.h"
 #include "debug_uart.h"
@@ -226,6 +227,8 @@ std::atomic<int64_t> cap_t0{0};
 // above r14m0::kLimitCeiling). It is set back when the run is over (phase OFF or FAULT).
 constexpr int32_t kM0Window=41000;   // build 29 (as build 27): the ceiling, 59.04 degrees; every driven lane of a LIVE6 run
 static_assert(kM0Window>=r14m0::kLimitCeiling,"engine 0 must reach home from every allowed stream position");
+// Build 30: applied as r14gear::scaled(kM0Window), the same 59.04 degrees at the gear in force (gear 1: 82000).
+static_assert(r14gear::at(kM0Window,1)>=r14gear::at(r14m0::kLimitCeiling,1),"and at gear 1");
 struct M0Pub {
     uint32_t seq=0; bool dry=false,have=false,live=false; r14m0::Params p; r14m0::LiveParams lp; int start=0;
     R14StreamM0Result r; const char* end="NONE"; int32_t pos_before=0,pin_before=0,pin_other[6]={}; int pad_axes=0;
@@ -954,6 +957,20 @@ void r14_commission_tick() {
                   !(model.phase==Model::STREAM && model.stream_live && (r.kind==11 || r.kind==25 || r.kind==26))) {
             // Refused: the stream of motor 0 is in hand (or its engine has not given the pads
             // back yet). Only COM:KEEP and COM:STREAM STOP are taken; COM:STOP is no request.
+        } else if((r.kind==2 || r.kind==10 || r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24) && r14gear::arm_refusal()) {
+            // Build 30: no arm and no stream unless the gear is 2 with nothing confirmed (build 29), or the
+            // stored gear is the one the owner confirmed this boot.
+            serial_printf("GEAR:REFUSED reason=%s gear=%d confirmed=%d kind=%d\r\n",r14gear::arm_refusal(),r14gear::now(),r14gear::confirmed().load(),r.kind);
+        } else if(r.kind==27) {
+            // Build 30, COM:GEAR (op 0) / COM:GEAR CONFIRM (op 1): disarmed and still, nothing booked.
+            accepted=model.phase==Model::OFF && !model.active() && books_zero() && r14gear::valid(int(r.n));
+            for(int i=0;i<6 && accepted;++i)accepted=now_pos[i]==0 && now_tgt[i]==0;
+            if(accepted && r.op==0) {
+                accepted=p->set_gear!=nullptr && p->set_gear(int(r.n)) && r14gear::now()==int(r.n);
+                if(accepted)r14gear::confirmed().store(0);
+            } else if(accepted)r14gear::confirmed().store(int(r.n));
+            const int g=r14gear::now(),cf=r14gear::confirmed().load();const char* why=r14gear::arm_refusal(g,cf);
+            serial_printf("GEAR:gear=%d confirmed=%d arm_ok=%d why=%s\r\n",g,cf,why?0:1,why?why:"NONE");
         } else if(r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24) {
             // Build 25: COM:STREAM LIVE (23) / COM:STREAM LIVE DRY (24): the same way in, with the
             // LIVE generator (r14m0::LiveGen) in place of the pattern.
@@ -1000,7 +1017,8 @@ void r14_commission_tick() {
                 // Build 28: the soft limit of every driven axis, for its way home.
                 const uint8_t wide=six?uint8_t(r.lp.axes):uint8_t(1);
                 bool up=p->ready();
-                for(int i=0;i<6 && up;++i)if((wide>>i)&1)up=p->set_limits(i,-kM0Window,kM0Window);
+                const int32_t m0w=r14gear::scaled(kM0Window);   // build 30: 41000 at gear 2, 82000 at gear 1
+                for(int i=0;i<6 && up;++i)if((wide>>i)&1)up=p->set_limits(i,-m0w,m0w);
                 if(up) {
                     m0_wide=true;m0_wide_mask=wide;
                     r14_stream_m0_permit(true);
@@ -1314,13 +1332,13 @@ bool r14_commission_command(const char* command,int source) {
         // of the poll task, taken at sample_us.
         portENTER_CRITICAL(&status_lock);const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         wide_printf("COM:state=%d ready=%d ref=%d token=%lu arm_id=%lu pos=%ld target=%ld pad=%ld mask=%d goal=%ld span=%ld perr=%ld raw_estop=%d reason=%s sample_us=%lld time_us=%lld"
-            " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d\r\n",
+            " eng=%d g=%ld b=%ld parked=%d gaps=%lu jumps=%lu rejoins=%lu away=%d exact=%d gear=%d\r\n",
             c.phase,ready.load(),c.ref,(unsigned long)c.token,(unsigned long)c.arm_id,
             (long)c.pos,(long)c.target,(long)c.pad,c.mask,(long)c.goal,
             (long)c.span,(long)c.perr,gpio_get_level(GPIO_NUM_21),c.reason,
             (long long)c.us,(long long)esp_timer_get_time(),
             s.eng,(long)s.g,(long)s.b,s.parked?1:0,(unsigned long)s.gaps,(unsigned long)s.jumps,(unsigned long)s.rejoins,
-            c.away?1:0,c.exact?1:0);
+            c.away?1:0,c.exact?1:0,r14gear::now());
         return true;
     }
     if(!std::strcmp(command,"COM:AXES?")) {
@@ -1334,10 +1352,33 @@ bool r14_commission_command(const char* command,int source) {
             v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23]);
         return true;
     }
+    if(!std::strcmp(command,"COM:GEAR?")) {
+        // Build 30, read-only, any phase: the drive gear the board scales by (stored, NVS drv_gear
+        // through stewartConfig), the owner's confirmation of this boot (0 none), whether an arm
+        // would be taken for it, pulses a degree of the arm (milli), and the position bounds of the
+        // stream path at that gear. ppd_milli is the one figure the tools convert by.
+        const int g=r14gear::now(),cf=r14gear::confirmed().load();const char* why=r14gear::arm_refusal(g,cf);
+        serial_printf("GEAR:gear=%d confirmed=%d arm_ok=%d why=%s ppd_milli=%ld live_max=%ld ceiling=%ld default=%ld m0_window=%ld div_default=%ld div_max=%ld\r\n",
+            g,cf,why?0:1,why?why:"NONE",long(lround(r14gear::pulses_per_deg(r14gear::valid(g)?g:r14gear::kDefault)*1000.0)),
+            (long)r14m0::live_max_now(),(long)r14m0::ceiling_now(),(long)r14m0::default_now(),(long)r14gear::scaled(kM0Window),
+            (long)r14m0::div_default_now(),(long)r14m0::div_max_now());
+        return true;
+    }
+    if(!std::strncmp(command,"COM:GEAR ",9)) {
+        // Build 30. COM:GEAR <1|2>: the drive gear (Pn098/Pn102 as the owner set them at the drives) is
+        // stored (NVS drv_gear, the IK's steps_per_degree) and the confirmation of this boot is cleared.
+        // COM:GEAR CONFIRM <1|2>: the owner's confirmation for this boot (RAM). A request (kind 27),
+        // taken only disarmed (phase OFF, nothing active), no stream, every count, target and book 0.
+        const char* q=command+9;Request c;c.kind=27;c.op=0;
+        if(!std::strncmp(q,"CONFIRM ",8)){q+=8;c.op=1;}
+        if(!unsigned_value(q,c.n) || !ending(q) || !r14gear::valid(int(c.n))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT);
+        serial_printf("BUILD:rev=11 build=%d commit=%s gear=%d\r\n",kR14CommissionBuild,R14_GIT_COMMIT,r14gear::now());   // build 30: gear
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
@@ -1463,8 +1504,8 @@ bool r14_commission_command(const char* command,int source) {
             " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld live_max=%ld win=%ld\r\n",
             r14_stream_m0_state(),c.phase,int(model.stream_stage),(unsigned long)m.seq,m.have?1:0,m.dry?1:0,m.start,(long)m.p.rate,(long)m.p.n,(unsigned long)m.p.cycles,
             m.p.centred?1:0,(long)m.p.ramp,(long)m.p.limit,m.end,(unsigned long)model.stream_runs,(long)c.pos,(long)c.pad,
-            (long)m.pos_before,(long)m.pin_before,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe,
-            (long)m.p.rate_back,(long)m.p.hold_ms,(long)r14m0::kLiveLimitMax,(long)m.lp.win);
+            (long)m.pos_before,(long)m.pin_before,(long)r14m0::default_now(),(long)r14m0::ceiling_now(),(long)r14m0::counter_now(),
+            (long)m.p.rate_back,(long)m.p.hold_ms,(long)r14m0::live_max_now(),(long)m.lp.win);
         wide_printf("STREAM:RESULT seq=%lu have=%d open_step=%d detail=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d halted=%d cycles=%lu pulses=%llu blocks=%llu"
             " underruns=%lu refused=%lu dropped=%lu stops=%lu halts=%lu bracket_bad=%lu addr_bad=%lu doubt=%lu peak_hi=%ld peak_lo=%ld ms=%lu\r\n",
             (unsigned long)m.seq,m.have?1:0,r.open_step,r.detail,(long)r.linked,(long)r.pin,(long)(r.linked-r.pin),r.fault,r.dead?1:0,r.quiet?1:0,r.done?1:0,r.halted?1:0,
@@ -1550,6 +1591,7 @@ bool r14_commission_command(const char* command,int source) {
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         c.lp.src=v[0];c.lp.limit=v[1];c.lp.vmax=v[2];c.lp.w20=v[3];c.lp.acc=v[4];c.lp.w100=v[5];c.lp.stale_ms=v[6];c.lp.max_s=v[7];
         if(extra>0)c.lp.axes=v[8];
+        c.lp.div_max=r14m0::div_default_now();   // build 30: 2000 at gear 2 (build 29), the same angle at gear 1
         if(extra>1)c.lp.div_max=v[9];
         if(extra>2)c.lp.canary=v[10];
         if(extra>3)c.lp.win=v[11];
@@ -1590,7 +1632,7 @@ bool r14_commission_command(const char* command,int source) {
         // r14m0::refusal, named in STREAM:REFUSED. Answered COM:ACCEPT / COM:REJECT.
         const bool dry=!std::strncmp(command+11,"DRY ",4);
         const char* q=command+(dry?15:11);Request c;c.kind=dry?21:20;c.rx=esp_timer_get_time();
-        uint32_t cycles=0,centred=0;int32_t rate=0,n=0,ramp=0,limit=r14m0::kLimitDefault,rate_back=0,hold_ms=0;
+        uint32_t cycles=0,centred=0;int32_t rate=0,n=0,ramp=0,limit=r14m0::default_now(),rate_back=0,hold_ms=0;
         bool ok=unsigned_value(q,c.token) && c.token && (dry || (unsigned_value(q,c.id) && c.id)) &&
             signed_value(q,rate,0,1000000) && signed_value(q,n,-1000000,1000000) && unsigned_value(q,cycles);
         if(ok && !ending(q))ok=unsigned_value(q,centred) && centred<=1;
@@ -1603,7 +1645,7 @@ bool r14_commission_command(const char* command,int source) {
         c.sp.rate=rate;c.sp.n=n;c.sp.cycles=cycles;c.sp.centred=centred!=0;c.sp.ramp=ramp;c.sp.limit=limit;c.sp.rate_back=rate_back;c.sp.hold_ms=hold_ms;
         if(const char* why=r14m0::refusal(c.sp)) {
             serial_printf("STREAM:REFUSED reason=%s rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld\r\n",why,
-                (long)rate,(long)n,(unsigned long)cycles,centred?1:0,(long)ramp,(long)limit,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe,
+                (long)rate,(long)n,(unsigned long)cycles,centred?1:0,(long)ramp,(long)limit,(long)r14m0::default_now(),(long)r14m0::ceiling_now(),(long)r14m0::counter_now(),
                 (long)rate_back,(long)hold_ms);
             serial_printf("COM:ERR invalid command or bounds\r\n");return true;
         }
@@ -2022,13 +2064,13 @@ bool r14_commission_command(const char* command,int source) {
     if(valid && r.kind==25) {
         // COM:LT token arm_id seq count (build 25): seq is the driver's, count the target of axis 0.
         int32_t c=0;
-        valid=unsigned_value(p,r.n) && signed_value(p,c,-r14m0::kLimitCeiling,r14m0::kLimitCeiling);
+        valid=unsigned_value(p,r.n) && signed_value(p,c,-r14m0::ceiling_now(),r14m0::ceiling_now());
         r.count=int(c);
     }
     if(valid && r.kind==26) {
         // COM:LT6 token arm_id seq c0 c1 c2 c3 c4 c5 (build 28): six count targets, one set.
         valid=unsigned_value(p,r.n);
-        for(int i=0;i<6 && valid;++i)valid=signed_value(p,r.pose[i],-r14m0::kLimitCeiling,r14m0::kLimitCeiling);
+        for(int i=0;i<6 && valid;++i)valid=signed_value(p,r.pose[i],-r14m0::ceiling_now(),r14m0::ceiling_now());
     }
     if(valid && r.kind==4) {
         while(*p==' ')++p;

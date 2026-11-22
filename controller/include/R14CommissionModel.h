@@ -273,6 +273,15 @@ public:
     // same stages with the dry rule in place of the drive permissions.
     enum StreamStage { S_RUN, S_END, S_HOME, S_SETTLE };
     static constexpr int kStreamHomeStep=20;           // 20 000 pulses/s at the 1 ms tick
+    // Build 30, the walk home at the gear in force. Gear 2: 20 a pass and |linked| x 100 us + 2 s, build 29
+    // bit for bit. Gear 1: 40 a pass (the same arm angle a pass) and |linked| x 200 us + 2 s. The poll task
+    // passes every 5-6 ms while engine 0 walks (R14Hardware.cpp: 1 ms only in S_RUN with requests
+    // waiting), so a pass of 20 is about 3300-4000 pps (GATE1 G2) and build 29's 100 us a pulse is short
+    // for any end past about 8000-13000 pulses at gear 2 (STREAM_HOME_TIMEOUT, a fault: plant gear_cmd
+    // shows it at gear 1 with 100 us). Gear 1 takes 40 a pass at 200 us a pulse: 8 ms a pass of budget.
+    // Gear 2 is kept as built (owner ruling to widen it: see GEAR1.md).
+    static int32_t home_step(){return r14gear::scaled(kStreamHomeStep);}
+    static uint64_t home_us_per_pulse(){return r14gear::now()==1?200u:100u;}
     static constexpr uint64_t kStreamEndUs=1000000;    // the engine reports within this of a halt
     r14m0::Params stream_p;
     StreamStage stream_stage=S_RUN;
@@ -366,7 +375,7 @@ public:
         // stopped ends where it stands, with the booked count and the pin count agreed above.
         if(stream_dry && linked!=0) {++stream_runs;phase=OFF;reason="STREAM_DRY_ENDED_AWAY";return STOP;}
         issued=linked;
-        stream_deadline=now+uint64_t(linked<0?-linked:linked)*100+2000000;
+        stream_deadline=now+uint64_t(linked<0?-linked:linked)*home_us_per_pulse()+2000000;
         if(linked==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
         stream_stage=S_HOME;return RESUME;
     }
@@ -398,7 +407,7 @@ public:
         if(stream_dry && any) {++stream_runs;phase=OFF;reason="STREAM_DRY_ENDED_AWAY";return STOP;}
         for(int a=0;a<6;++a) issued6[a]=((stream_axes>>a)&1)?linked[a]:0;
         issued=issued6[0];
-        stream_deadline=now+uint64_t(far)*100+2000000;
+        stream_deadline=now+uint64_t(far)*home_us_per_pulse()+2000000;
         if(!any) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
         stream_stage=S_HOME;return RESUME;
     }
@@ -433,7 +442,8 @@ public:
             if(now>stream_deadline) return fault("STREAM_HOME_TIMEOUT");
             if(in.position==issued) {
                 if(issued==0) {stream_stage=S_SETTLE;stream_t=now;return NONE;}
-                const int32_t d=issued>0?(issued>kStreamHomeStep?kStreamHomeStep:issued):(issued < -kStreamHomeStep?-kStreamHomeStep:issued);
+                const int32_t hs=home_step();
+                const int32_t d=issued>0?(issued>hs?hs:issued):(issued < -hs?-hs:issued);
                 issued-=d;return STEP;
             }
             return NONE;
@@ -494,8 +504,8 @@ public:
                 if(in.pos6[a]!=issued6[a]) {home=false;continue;}
                 if(issued6[a]==0) continue;
                 home=false;step=true;
-                const int32_t v=issued6[a];
-                const int32_t d=v>0?(v>kStreamHomeStep?kStreamHomeStep:v):(v < -kStreamHomeStep?-kStreamHomeStep:v);
+                const int32_t v=issued6[a],hs=home_step();
+                const int32_t d=v>0?(v>hs?hs:v):(v < -hs?-hs:v);
                 issued6[a]=v-d;
             }
             issued=issued6[0];

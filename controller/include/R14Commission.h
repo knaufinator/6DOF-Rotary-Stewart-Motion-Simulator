@@ -52,10 +52,15 @@ struct R14CommissionOps {
     // (SharedMcpwmStepEngine::setPulseWidthUs: only stopped, every gate latched LOW for the
     // counted latch events). Returns the width in force afterwards. Null: COM:WIDTH is refused.
     uint32_t (*engine_width)(uint32_t us);
+    // Build 30: the drive gear (1 or 2) into the drive scale of the firmware (stewartConfig, the IK's
+    // steps_per_degree, NVS drv_gear) and r14gear::slot(); engine stopped only. false: refused or not
+    // stored (nothing changed). Null: COM:GEAR is refused.
+    bool (*set_gear)(int gear);
 };
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
 // Build 28: LIVE6, six-axis LIVE on engine 1 (r14m0::LiveGen6; COM:STREAM LIVE ... axes).
-constexpr int kR14CommissionBuild=29;
+// Build 30: the drive gear as a setting (R14Gear.h, COM:GEAR); every gear-2 bound bit for bit at gear 2.
+constexpr int kR14CommissionBuild=30;
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

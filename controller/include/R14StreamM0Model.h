@@ -18,11 +18,14 @@
 // PC tested: tests/test_r14_stream_m0.cpp, tests/test_r14_stream_m0_live.cpp.
 #pragma once
 #include <cstdint>
+#include "R14Gear.h"
 namespace r14m0 {
 constexpr int kAxes=6;
 constexpr int32_t kBlockRate=2000;            // blocks per second (500 us each)
 constexpr int32_t kRateMax=500000,kRateMin=2000;
-// 694.44 pulses per degree of the arm at drive gear 2/1.
+// 694.44 pulses per degree of the arm at drive gear 2/1. Build 30: these are the gear-2 numbers; every
+// position bound below is applied as r14gear::scaled() of it, the same arm angle at the gear in force
+// (gear 2: the number itself, bit for bit; gear 1: twice it). The compile-time checks hold at both.
 constexpr int32_t kLimitDefault=13888;        // 20 degrees: the bound when none is given
 constexpr int32_t kLimitCeiling=41000;        // 59.04 degrees: compiled in, nothing passes it (owner bound 60 = 41666)
 // Build 29 (build 27's change, on every counted lane): each PCNT register returns to zero at
@@ -44,6 +47,10 @@ static_assert(18*250<kPinCountLimit/2,"the fold of a counted lane cannot be pass
 // position at OPEN, per lane. 41000 = 59.04 degrees of the arm.
 constexpr int32_t kLiveLimitMax=41000;
 static_assert(kLiveLimitMax<=kLimitCeiling && kLiveLimitMax<=kCounterSafe,"LIVE inside the stream ceiling");
+// Build 30: at gear 1 the ceiling is 82000 pulses (59.04 degrees), past the PCNT register (+-30000): the
+// accumulated count and the fold carry it (the fold needs fewer than 15000 pulses between reads, which
+// is per block, not per gear), and every book is 32-bit.
+static_assert(r14gear::at(kLimitCeiling,1)==82000 && r14gear::at(kLimitCeiling,1)>kPinCountLimit,"gear 1 ceiling");
 constexpr int32_t kNMin=200;
 constexpr uint32_t kCyclesMax=20000000;
 constexpr int32_t kRampMax=250;               // pulses per block, per block
@@ -64,7 +71,12 @@ struct Params {
 inline int32_t mag(int32_t v){return v<0?-v:v;}
 // How far from the start the pattern goes.
 inline int32_t excursion(const Params& p){return p.centred?mag(p.n)/2:mag(p.n);}
-inline int32_t limit_max(){return kLimitCeiling<kCounterSafe?kLimitCeiling:kCounterSafe;}
+inline int32_t limit_max(){return r14gear::scaled(kLimitCeiling<kCounterSafe?kLimitCeiling:kCounterSafe);}
+// Build 30: the bounds at the gear in force.
+inline int32_t ceiling_now(){return r14gear::scaled(kLimitCeiling);}
+inline int32_t counter_now(){return r14gear::scaled(kCounterSafe);}
+inline int32_t live_max_now(){return r14gear::scaled(kLiveLimitMax);}
+inline int32_t default_now(){return r14gear::scaled(kLimitDefault);}
 inline int32_t back_rate(const Params& p){return p.rate_back?p.rate_back:p.rate;}
 // The pattern of build 24: another rate back, or a hold. False: the pattern of build 23.
 inline bool extended(const Params& p){return (p.rate_back && p.rate_back!=p.rate) || p.hold_ms;}
@@ -78,8 +90,8 @@ inline uint64_t long_us(const Params& p) {
 // 0: allowed. Else why not (the text of the refusal).
 inline const char* refusal(const Params& p) {
     if(p.rate<kRateMin || p.rate>kRateMax || p.rate%kBlockRate)return "RATE";
-    if(p.limit<1 || p.limit>kLimitCeiling)return "LIMIT_OVER_CEILING";
-    if(p.limit>kCounterSafe)return "LIMIT_OVER_PIN_COUNTER";
+    if(p.limit<1 || p.limit>ceiling_now())return "LIMIT_OVER_CEILING";
+    if(p.limit>counter_now())return "LIMIT_OVER_PIN_COUNTER";
     if(mag(p.n)<kNMin)return "N_TOO_SMALL";
     if(p.centred && (p.n&1))return "N_ODD_CENTRED";
     if(excursion(p)>p.limit)return "N_OVER_LIMIT";
@@ -176,6 +188,9 @@ constexpr int32_t kLiveStaleMin=10,kLiveStaleMax=250;
 constexpr int32_t kLiveMaxS=240;              // the longest LIVE run, s (a lap and its tail; gate item)
 // Build 28: the divergence ceiling of a six-axis LIVE run (LiveGen6), pulses: the default and the bound.
 constexpr int32_t kLiveDivDefault=2000,kLiveDivMax=21000;
+// Build 30: at the gear in force (a divergence is a position).
+inline int32_t div_default_now(){return r14gear::scaled(kLiveDivDefault);}
+inline int32_t div_max_now(){return r14gear::scaled(kLiveDivMax);}
 inline bool live_axes_ok(int32_t axes){return axes==1 || axes==63 || axes==2 || axes==4 || axes==8 || axes==16 || axes==32;}
 inline bool live_canary_ok(int32_t c){return c==0 || ((c/10==1 || c/10==2) && c%10>=0 && c%10<kAxes);}
 struct LiveParams {
@@ -204,8 +219,8 @@ struct LiveParams {
     int32_t win=0;
 };
 inline const char* live_refusal(const LiveParams& p) {
-    if(p.limit<1 || p.limit>kLiveLimitMax)return "LIMIT_OVER_CEILING";
-    if(p.limit>kCounterSafe)return "LIMIT_OVER_PIN_COUNTER";
+    if(p.limit<1 || p.limit>live_max_now())return "LIMIT_OVER_CEILING";
+    if(p.limit>counter_now())return "LIMIT_OVER_PIN_COUNTER";
     if(p.vmax<kRateMin || p.vmax>kRateMax || p.vmax%kBlockRate)return "RATE";
     if(p.w20<1 || p.w20>kLiveW20Max)return "W20";
     if(p.acc<1 || p.acc>kLiveAccMax)return "ACC";
@@ -214,9 +229,9 @@ inline const char* live_refusal(const LiveParams& p) {
     if(p.max_s<1 || p.max_s>kLiveMaxS)return "MAX_S";
     if(p.src<0 || p.src>1)return "SRC";
     if(!live_axes_ok(p.axes))return "AXES";
-    if(p.div_max<0 || p.div_max>kLiveDivMax)return "DIV_MAX";
+    if(p.div_max<0 || p.div_max>div_max_now())return "DIV_MAX";
     if(!live_canary_ok(p.canary))return "CANARY";
-    if(p.axes==1 && (p.canary || p.div_max!=kLiveDivDefault))return "AXES";   // axis 0 alone: build 26c, nothing new
+    if(p.axes==1 && (p.canary || p.div_max!=div_default_now()))return "AXES";   // axis 0 alone: build 26c, nothing new
     if(p.canary && !((p.axes>>(p.canary%10))&1))return "CANARY";
     if(p.win<0 || p.win>p.limit)return "WIN";
     if(p.win && (p.src!=1 || p.axes==1))return "WIN";   // the pose stage only; axis 0 alone stays build 26c

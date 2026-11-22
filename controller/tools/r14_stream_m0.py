@@ -69,6 +69,7 @@ record, do not declare a new reference.
 """
 import argparse, json, re, statistics, sys, time
 from pathlib import Path
+import r14_gear   # build 30: the drive gear of the board
 
 OFF, ARMED, FAULT, HELD, STREAM = 0, 4, 6, 9, 11
 MIN_BUILD = (11, 23)
@@ -430,6 +431,10 @@ def run(a):
         b.pump(0.3)
         build = row(b.ask("COM:BUILD?", "BUILD:"))
         rec["build"] = build
+        # Build 30: pulses per degree from the board's drive gear (no gear field before build 30: gear 2).
+        gear = int(build.get("gear", "2"))
+        globals()["PULSES_PER_DEG"] = 694.44 if gear == 2 else r14_gear.pulses_per_deg(gear)
+        rec["gear"] = gear; rec["pulses_per_deg"] = PULSES_PER_DEG
         if (int(build["rev"]), int(build["build"])) < MIN_BUILD:
             raise RuntimeError("the board is rev %s build %s; this script needs build 23" % (build["rev"], build["build"]))
         if ext and (int(build["rev"]), int(build["build"])) < EXT_BUILD:

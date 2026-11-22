@@ -212,6 +212,7 @@ int main(int argc,char** argv) {
     uint64_t n500=0;long n500_k[7]={};
     double pose_prev[6]={0,0,0,0,0,0};
     size_t k=0;uint32_t tick=0;
+    int64_t div_end_us=-1;
     const int64_t t_end=int64_t((fr.back().t-T0)*1e6)+1000000;
     for(int64_t now=0;now<t_end;now+=500,++tick) {
         // Frames that arrive by now, in order (each at its capture time), through the cue stage.
@@ -235,6 +236,7 @@ int main(int argc,char** argv) {
         }
         // One block of the generator (every 500 us tick is one block).
         int64_t tgt[6];gen.step(tgt,P,now);
+        if(gen.div_end && div_end_us<0)div_end_us=now;
         int fast=0;
         for(int i=0;i<6;++i){const int64_t d=tgt[i]-P[i];if(d>=250 || d<=-250)++fast;P[i]=tgt[i];}
         ++n500_k[fast];if(fast)++n500;
@@ -295,6 +297,7 @@ int main(int argc,char** argv) {
         std::max({gen.sh[0].hit_win,gen.sh[1].hit_win,gen.sh[2].hit_win,gen.sh[3].hit_win,gen.sh[4].hit_win,gen.sh[5].hit_win}),
         std::max({gen.sh[0].hit_w100,gen.sh[1].hit_w100,gen.sh[2].hit_w100,gen.sh[3].hit_w100,gen.sh[4].hit_w100,gen.sh[5].hit_w100}),
         std::max({gen.sh[0].hit_clamp,gen.sh[1].hit_clamp,gen.sh[2].hit_clamp,gen.sh[3].hit_clamp,gen.sh[4].hit_clamp,gen.sh[5].hit_clamp}));
+    std::printf("divergence ceiling %d: %s\n",lp.div_max,div_end_us<0?"never passed":("passed at "+std::to_string(double(div_end_us)*1e-6)+" s of the run: all six hold from there, a board run ends LIVE_DIVERGENCE").c_str());
     std::printf("FK of the reached sets (%ld checked): rod residual max %.6f mm, not closed (>0.01 mm) %ld; pose off the goal pose max %.3f mm %.3f deg\n",
         fk_n,fk_max,fk_bad,dpos_max,dang_max);
     std::printf("FK check of the goal sets (IK's own poses): residual max %.6f mm\n",fk_goal_max);

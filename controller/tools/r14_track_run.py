@@ -103,10 +103,8 @@ class Camera(threading.Thread):
 
     def run(self):
         import cv2
-        c = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
-        c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        c.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        c.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        import r14_camsrc
+        c = r14_camsrc.open_camera(self.index)   # camhub's ring when R14_CAMHUB is set (raises -> CAMERA_ERROR)
         writer = None
         n = 0
         try:

@@ -392,6 +392,25 @@ class Steps(unittest.TestCase):
         if text.exists():
             self.assertEqual([l for l, _ in bench.parse_steps(text.read_text(encoding="utf-8"))], ["B0", "B1", "B2", "B3", "B4"])
 
+    def test_live_app_steps_of_pps_game_live(self):
+        import os
+        self.assertTrue(str(bench.BENCH_APP).endswith("live\\bench_app_live.py"))
+        old = os.environ.pop("R14_CAMHUB", None)
+        try:
+            with self.assertRaises(bench.Refused): bench.parse_steps("L1 app --live --secs 120 --rec --max-s 200")
+            os.environ["R14_CAMHUB"] = "r14cam_v1"
+            steps = bench.parse_steps("L0 app --relay R2.bin --secs 12 --gain 45 --limit 3000 --w100 3800 --max-s 30 --padsel 1\n"
+                                      "L1 app --live --secs 120 --gain 225 --limit 8000 --w100 3800 --max-s 200 --padsel 2 --rec")
+            n = bench.step_needs(steps[1][1])
+            self.assertTrue(n.app and n.live and n.rec); self.assertEqual((n.gain, n.limit, n.w100, n.secs), (225, 8000, 3800, 120.0))
+            self.assertFalse(bench.step_needs(steps[0][1]).rec)
+            text = Path(r"C:\6dof-soak\game-ai-500k\live\game_m0-live.steps")
+            if text.exists():
+                self.assertEqual([l for l, _ in bench.parse_steps(text.read_text(encoding="utf-8"))], ["L0", "L1", "L2"])
+        finally:
+            os.environ.pop("R14_CAMHUB", None)
+            if old is not None: os.environ["R14_CAMHUB"] = old
+
     def test_bounds_are_never_wider_than_the_firmware(self):
         import r14_stream_m0 as m0
         self.assertLessEqual(bench.UNATTENDED["n_max"], m0.LIMIT_DEFAULT)

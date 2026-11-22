@@ -388,6 +388,11 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_stream_m0_drive_host
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(commission_stream_m0_drive_host PROPERTIES TIMEOUT 300)
+    # Build 27, host layer of the slow full swing: --swing steps, --allow-python, the camera hub ring (r14_camsrc.py).
+    add_test(NAME commission_swing_camhub_host
+        COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_swing_camhub_host
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(commission_swing_camhub_host PROPERTIES TIMEOUT 120)
     add_test(NAME engage_scenarios_host_contract
         COMMAND ${Python3_EXECUTABLE} -m unittest -v test_r14_host_stop_contract
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

@@ -44,6 +44,20 @@ the command asks for it, so the ladder of build 23 runs as it did:
                     earlier step L (same n, same hold, at most 250 000 pulses/s, with --camera).
   --quiet-python    on the command: a python process on this PC that is not this session, one of its children
                     or one of its parents counts as "the PC is busy" too.
+Build 27, the slow full swing of motor 0 (C:/6dof-soak/full-swing/MOTION_PATH.md); off unless asked for:
+  --swing           on the command: steps may carry --limit, and every step must be a swing step: one cycle,
+                    not centred, no ramp, no other rate back, --rate at most 20000, --hold-ms 1000 or more,
+                    --limit equal to |n|. |n| at most 28472 (41 degrees) on build 24..26 (the firmware's pin
+                    counter bound is 29000 there) and at most 40972 (59 degrees, 694 pulses inside the owner's 60
+                    degrees = 41666) on build 27 or later. --camera only up to |n| 10417 (15 degrees): further out
+                    the arm leaves what the camera fit can read (view band), and a hold not read is a FINDING.
+  --allow-python P  with --quiet-python (repeatable): a python process whose command line runs exactly the
+                    script P (an absolute path) is not counted as busy: the camera hub and the overlay stream of
+                    the full swing. The pids and command lines allowed are written in session.json.
+  R14_CAMHUB=<ring> in the environment: every camera read of the session and its steps goes through the camera
+                    hub (r14_camsrc.py), which owns the camera; a stale hub raises and stops the step.
+  R14_STATUS_JSON=<file> in the environment: the session and its steps write their state there (atomic replace)
+                    for the overlay stream; a failed write is ignored.
 A step that ends with exit 3 has its counts right and a camera reading beyond the band (r14_stream_m0.CAMERA):
 a FINDING. The session stops there as at any stop (inhibit, rest, field off, STOPPED.txt): no new reference.
 
@@ -51,7 +65,7 @@ Exit code 0: every step passed and the field is off. 1: stopped (STOPPED.txt) - 
 logs, report. 2: not started (nothing but queries was sent, or the field did not come up). 3: ended in order
 before the last step because the PC was busy (no fault; the remaining steps are named in session.json).
 """
-import argparse, json, re, secrets, shlex, subprocess, sys, time
+import argparse, json, os, re, secrets, shlex, subprocess, sys, time
 from pathlib import Path
 
 import r14_stream_m0 as m0
@@ -69,6 +83,10 @@ PLATEAU = {"hold_ms": 500, "fast_n": 3900}
 STEP_OPTIONS = ("--rate", "--n", "--cycles", "--seconds", "--centred", "--ramp", "--pads-set", "--stop", "--stop-after",
                 "--rate-back", "--hold-ms", "--camera", "--drive-status", "--plateau-ref")
 PYTHON = re.compile(r"^(python[\d.]*w?|py)\.exe$", re.I)
+# Build 27 swing (--swing): the slow full swing of motor 0. Never wider than the firmware or the owner's 60 degrees.
+SWING = {"n_max_counter": 28472, "n_max_wide": 40972, "wide_build": (11, 27), "rate_max": 20000, "hold_min_ms": 1000,
+         "camera_n_max": 10417, "owner_bound": 41666}
+SWING_OPTIONS = STEP_OPTIONS + ("--limit",)
 STOPS = (None, "stream")                # the ordered stop only: no hard stop, no heartbeat loss, in a run nobody watches
 ENGINE0_ARGS = ["--manual-reference", "--axis-mask", "1", "--amp-deg", "5", "--hz", "0.5", "--hold", "8", "--rate", "200000",
                 "--interp", "--interval-ms", "15", "--stream-ms", "10", "--lp-hz", "40", "--lead-ms", "0", "--cam-every", "1",
@@ -85,7 +103,10 @@ SIX_LATCH = ("COM:ARM clocks the one torque latch of ALL SIX drives (R14Hardware
 # streams COM:RAW into COM:STREAM LIVE src 1, ends in order, closes COM10), then the session reopens COM10 and
 # makes the checks of every step plus pin_other. The session's own token is handed to the app (it never declares
 # a reference). --padsel 1|2 is sent by the session before the hand-over.
-BENCH_APP = Path(r"C:\6dof-soak\game-ai-500k\bench\bench_app_run.py")
+# pps-game-live: the live runner (C:\6dof-soak\game-ai-500k\live\bench_app_live.py, BUILD-LIVE.md): the same app step plus
+# the LIVE arming gate (plugin LIVE and >= 50 samples/s reaching the app's R14 link for 3 s before r14_arm), LFS with
+# the in-car driver camera, the camhub camera watchdog (R14_CAMHUB) and --rec (raw camera + game recorder).
+BENCH_APP = Path(r"C:\6dof-soak\game-ai-500k\live\bench_app_live.py")
 APP_LIMIT_MAX = 13888                   # the first gate's window for a LIVE run (FW_PATH R3)
 
 
@@ -96,6 +117,7 @@ def app_parser():
     p.add_argument("--preset", default="moderate", choices=["off", "gentle", "moderate", "aggressive", "race_pro"])
     p.add_argument("--limit", type=int, default=10500); p.add_argument("--w100", type=int, default=0)
     p.add_argument("--max-s", type=int, default=120); p.add_argument("--padsel", type=int, choices=[0, 1, 2], default=0)
+    p.add_argument("--rec", action="store_true")       # pps-game-live: raw recorder during the step (needs R14_CAMHUB)
     return p
 
 
@@ -108,6 +130,7 @@ def app_step_args(label, argv):
     if not (0 <= a.gain <= 2000): raise Refused(label + ": --gain out of 0..2000")
     if not (1 <= a.max_s <= 240) or (a.secs and a.secs > a.max_s): raise Refused(label + ": --max-s / --secs")
     if a.w100 < 0 or a.w100 > 3800: raise Refused(label + ": --w100")
+    if a.rec and not os.environ.get("R14_CAMHUB"): raise Refused(label + ": --rec reads the camera through camhub: set R14_CAMHUB")
     return a
 
 
@@ -119,8 +142,34 @@ class Stop(Exception):
     """The session ends here, through the end sequence, with STOPPED.txt."""
 
 
-def parse_steps(text):
-    """[(label, argv)] of a steps file, every line inside the bounds of an unattended run; Refused otherwise."""
+def swing_fault(label, a):
+    """Why a step of a --swing session is not a slow swing step, None when it is (the build is judged later)."""
+    n = abs(a.n)
+    if a.cycles != 1: return "%s: a swing step is one cycle" % label
+    if a.centred or a.ramp: return "%s: a swing step is not centred and has no ramp" % label
+    if a.rate_back and a.rate_back != a.rate: return "%s: a swing step comes back at its own rate" % label
+    if a.rate > SWING["rate_max"]: return "%s: a swing step runs at most %d pulses/s" % (label, SWING["rate_max"])
+    if a.hold_ms < SWING["hold_min_ms"]: return "%s: a swing step holds %d ms or more at each end" % (label, SWING["hold_min_ms"])
+    if a.limit != n: return "%s: --limit %d must equal |n| %d" % (label, a.limit, n)
+    if n > SWING["n_max_wide"] or n >= SWING["owner_bound"]: return "%s: |n| %d over %d (59 degrees)" % (label, n, SWING["n_max_wide"])
+    if a.camera and n > SWING["camera_n_max"]: return "%s: --camera only up to |n| %d (15 degrees)" % (label, SWING["camera_n_max"])
+    if a.stop is not None: return "%s: no stop in a swing step" % label
+    return None
+
+
+def swing_build_fault(needs, build):
+    """Why the board's build cannot play these swing steps, None when it can."""
+    made = (int(build.get("rev", 0)), int(build.get("build", 0)))
+    if made >= SWING["wide_build"]: return None
+    far = [l for l, n in needs.items() if abs(n.n) > SWING["n_max_counter"]]
+    if far: return "steps %s go past |n| %d: they need build 27 (the pin counter of axis 0 past 30000); the board is rev %s build %s" % (
+        far, SWING["n_max_counter"], made[0], made[1])
+    return None
+
+
+def parse_steps(text, swing=False):
+    """[(label, argv)] of a steps file, every line inside the bounds of an unattended run; Refused otherwise.
+    swing: the steps of a --swing session (swing_fault)."""
     steps, seen, shape = [], set(), {}
     for raw in text.splitlines():
         line = raw.strip()
@@ -132,7 +181,7 @@ def parse_steps(text):
         if argv and argv[0] == "app":
             app_step_args(label, argv[1:]); steps.append((label, argv)); continue
         for w in argv:
-            if w.startswith("--") and w not in STEP_OPTIONS: raise Refused("%s: %s is not for an unattended session" % (label, w))
+            if w.startswith("--") and w not in (SWING_OPTIONS if swing else STEP_OPTIONS): raise Refused("%s: %s is not for an unattended session" % (label, w))
         try:
             a = m0.parser().parse_args(["--port", "X", "--out", "X"] + argv)
         except SystemExit:
@@ -141,9 +190,12 @@ def parse_steps(text):
         if a.cycles is None:
             if a.seconds is None: raise Refused(label + ": --cycles or --seconds")
             a.cycles = m0.cycles_for(a.seconds, a.rate, a.n, a.rate_back, a.hold_ms)
-        why = m0.refusal(a.rate, a.n, a.cycles, bool(a.centred), a.ramp, m0.LIMIT_DEFAULT, a.rate_back, a.hold_ms)
+        why = m0.refusal(a.rate, a.n, a.cycles, bool(a.centred), a.ramp, a.limit if swing else m0.LIMIT_DEFAULT, a.rate_back, a.hold_ms)
         if why: raise Refused("%s: the firmware would refuse it (%s)" % (label, why))
-        if abs(a.n) > UNATTENDED["n_max"]: raise Refused(label + ": n above 13888")
+        if swing:
+            why = swing_fault(label, a)
+            if why: raise Refused(why)
+        elif abs(a.n) > UNATTENDED["n_max"]: raise Refused(label + ": n above 13888")
         fast_n = UNATTENDED["fast_n_centred"] if a.centred else UNATTENDED["fast_n"]
         if a.hold_ms >= PLATEAU["hold_ms"]: fast_n = PLATEAU["fast_n"]
         if max(a.rate, a.rate_back) > UNATTENDED["fast_rate"] and abs(a.n) > fast_n:
@@ -200,9 +252,22 @@ def process_table():
     return [(int(r["ProcessId"]), int(r["ParentProcessId"] or 0), r.get("Name") or "", r.get("CommandLine") or "") for r in rows]
 
 
-def other_python(table, me):
+def allowed_python(line, allow):
+    """True when this command line runs exactly one of the allowed scripts (absolute paths, case and slashes free):
+    the script is the first word after the interpreter."""
+    if not allow: return False
+    try: words = shlex.split(line or "", posix=False)
+    except ValueError: return False
+    norm = lambda p: str(p).strip('"').replace("/", "\\").lower()
+    want = {norm(p) for p in allow}
+    return len(words) >= 2 and norm(words[1]) in want
+
+
+def other_python(table, me, allow=(), seen=None):
     """A python process that is not `me`, one of its children (and theirs) or one of its parents (and theirs);
-    None when there is none. A venv python.exe starts the real one as its child: both are family."""
+    None when there is none. A venv python.exe starts the real one as its child: both are family.
+    allow: absolute script paths whose python processes (and their python children) do not count; seen gets
+    {pid: command line} of every process allowed so."""
     parent = {pid: ppid for pid, ppid, _, _ in table}
     if me not in parent: return "this process (%d) is not in the process list" % me
     family = {me}; p = me
@@ -213,13 +278,24 @@ def other_python(table, me):
         for pid, ppid, _, _ in table:
             if ppid in kin and pid not in kin and pid not in family: kin.add(pid); grew = True
     family |= kin
+    ok = {pid for pid, _, name, line in table if PYTHON.match(name) and allowed_python(line, allow)}
+    grew = True
+    while grew:                                  # a venv launcher's real python is its child: allowed with it
+        grew = False
+        for pid, ppid, name, _ in table:
+            if ppid in ok and pid not in ok and PYTHON.match(name): ok.add(pid); grew = True
     for pid, _, name, line in table:
-        if PYTHON.match(name) and pid not in family: return "python process %d: %s" % (pid, " ".join(line.split())[:120])
+        if PYTHON.match(name) and pid not in family:
+            if pid in ok:
+                if seen is not None: seen[pid] = " ".join(line.split())[:200]
+                continue
+            return "python process %d: %s" % (pid, " ".join(line.split())[:120])
     return None
 
 
-def pc_busy(python=False):
-    """The name of a build or test process running on this PC, None when quiet. python: other python processes too."""
+def pc_busy(python=False, allow=(), seen=None):
+    """The name of a build or test process running on this PC, None when quiet. python: other python processes too
+    (except the allowed scripts, see other_python)."""
     try:
         out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=20).stdout
     except Exception as e:  # noqa: BLE001 - not knowing is busy
@@ -228,7 +304,7 @@ def pc_busy(python=False):
     if hit: return hit.group(0)
     if python:
         import os
-        try: return other_python(process_table(), os.getpid())
+        try: return other_python(process_table(), os.getpid(), allow, seen)
         except Exception as e:  # noqa: BLE001 - not knowing is busy
             return "the process list failed: %r" % (e,)
     return None
@@ -236,12 +312,11 @@ def pc_busy(python=False):
 
 def camera_home(view_path, index=1, frames=60):
     """Arm 0 against the view: {deg, noise_deg, seen}; deg is None when the arm is not seen."""
-    import cv2, numpy as np
-    import r14_armcam
+    import numpy as np
+    import r14_armcam, r14_camsrc
     view = json.loads(Path(view_path).read_text())
-    c = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    c = r14_camsrc.open_camera(index)          # camhub's ring when R14_CAMHUB is set, else the camera itself as before
     try:
-        c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")); c.set(cv2.CAP_PROP_FRAME_WIDTH, 1280); c.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         for _ in range(40): c.read()
         got = [c.read() for _ in range(frames)]
     finally:
@@ -353,7 +428,13 @@ class Deps:
         self.a = a
     def open(self, port, log): return m0.Board(port, log)
     def camera(self): return camera_home(self.a.view, self.a.camera_index)
-    def busy(self): return pc_busy(getattr(self.a, "quiet_python", False))
+    def busy(self):
+        allow = getattr(self.a, "allow_python", None) or ()
+        if not allow: return pc_busy(getattr(self.a, "quiet_python", False))     # without --allow-python: exactly as before
+        seen = {}
+        why = pc_busy(getattr(self.a, "quiet_python", False), allow, seen)
+        self.allowed_seen = seen
+        return why
     def step(self, port, out, label, argv): return run_step(port, out, label, argv)
     def app_step(self, out, label, argv, token): return run_app_step(out, label, argv, token)
     def sleep(self, s): time.sleep(s)
@@ -381,7 +462,8 @@ def session(a, d):
             if not a.owner_accepts_six_torque_latch: raise Refused(SIX_LATCH)
             if a.settle < SETTLE_MIN_S: raise Refused("--settle below 1 s")
             if a.band > 0.2: raise Refused("--band above the owner's 0.2 degrees")
-            steps = parse_steps(Path(a.steps).read_text(encoding="utf-8"))
+            swing = bool(getattr(a, "swing", False)); rec["swing"] = swing
+            steps = parse_steps(Path(a.steps).read_text(encoding="utf-8"), swing)
             rec["plan"] = [[l, v] for l, v in steps]
             needs = {l: step_needs(v) for l, v in steps}
             rec["quiet_python"] = bool(getattr(a, "quiet_python", False)); far_ends = {}
@@ -389,6 +471,7 @@ def session(a, d):
             except Exception as e:  # noqa: BLE001
                 raise Refused("no result of the engine-0 move (--engine0-result): %s" % e)
             busy = d.busy()
+            rec["allow_python"] = list(getattr(a, "allow_python", None) or []); rec["allowed_python_seen"] = getattr(d, "allowed_seen", {})
             if busy: raise Refused("the PC is busy (%s): no bench motion" % busy)
             # 2: the board at rest (queries only)
             board = d.open(a.port, log)
@@ -400,6 +483,9 @@ def session(a, d):
             late = [l for l, n in needs.items() if n.rate_back or n.hold_ms]
             if late and (int(build["rev"]), int(build["build"])) < m0.EXT_BUILD:
                 raise Refused("steps %s need build 24 (--rate-back, --hold-ms): the board is rev %s build %s" % (late, build["rev"], build["build"]))
+            if swing:
+                why = swing_build_fault(needs, build)
+                if why: raise Refused(why)
             mode = m0.row(board.ask("COM:ENGMODE?", "ENGMODE:")); rec["engmode"] = mode
             if (mode.get("mode"), mode.get("entry")) != ("1", "20"): raise Refused("engine 0 is not in poll mode (COM:ENGMODE 1 20): " + str(mode))
             # 3: engine 0 of this boot has moved the motor and come back exact
@@ -446,6 +532,8 @@ def session(a, d):
                 rec["not_run"] = [l for l, _ in steps[i:]]; code = 3
                 note("PC busy (%s): ending in order before %s" % (busy, label)); break
             need = needs[label]; argv = list(argv)
+            rec.setdefault("allowed_python_by_step", {})[label] = getattr(d, "allowed_seen", {})
+            m0.status_note({"step": label, "phase": "run", "target_pulses": need.n, "target_deg": round(need.n / m0.PULSES_PER_DEG, 2), "verdict": "RUNNING"})
             if need.camera: argv += ["--camera-view", str(a.view), "--camera-index", str(a.camera_index)]
             if need.plateau_ref is not None:
                 if far_ends.get(need.plateau_ref) is None: raise Stop("step %s: the calibration step %s left no far end" % (label, need.plateau_ref))
@@ -480,9 +568,13 @@ def session(a, d):
             why = camera_fault(cam, a.band)
             if why: raise Stop("after step %s: %s" % (label, why))
             note("  home %+.3f deg, alarms %s, torque %s" % (cam["deg"], drv.get("alarms"), drv.get("torque_q_all")))
+            m0.status_note({"step": label, "phase": "check", "target_pulses": need.n, "home_deg": round(cam["deg"], 3), "state": st.get("state"), "ref": st.get("ref"),
+                            "booked": (srec.get("summary") or {}).get("booked"), "pin0": (srec.get("summary") or {}).get("pin"),
+                            "pin_other": (srec.get("summary") or {}).get("pin_other"), "verdict": "PASS"})
         if code == 0: note("all %d steps passed" % len(steps))
     except Stop as e:
         code = code or 1; rec["stopped"] = str(e); note("STOP: " + str(e))
+        m0.status_note({"phase": "stopped", "verdict": "STOPPED", "why": str(e)[:160]})
     except Exception as e:  # noqa: BLE001 - anything unforeseen is a stop
         code = 1; rec["stopped"] = "error: %r" % (e,); note("STOP: error: %r" % (e,))
     finally:
@@ -524,7 +616,7 @@ def engine0(a):
     if out.exists(): raise SystemExit("%s exists: one engine-0 move, one folder" % out)
     if (Path(a.out) / "STOPPED.txt").exists(): raise SystemExit("STOPPED.txt stands in %s: no retry" % a.out)
     if not a.owner_accepts_six_torque_latch: raise SystemExit(SIX_LATCH)
-    busy = pc_busy(getattr(a, "quiet_python", False))
+    busy = pc_busy(getattr(a, "quiet_python", False), getattr(a, "allow_python", None) or ()) if getattr(a, "allow_python", None) else pc_busy(getattr(a, "quiet_python", False))
     if busy: raise SystemExit("the PC is busy (%s): no bench motion" % busy)
     try: port = find_port(a.port)
     except Refused as e: raise SystemExit(str(e))
@@ -581,9 +673,12 @@ def parser():
     r.add_argument("--engine0-result", required=True, help="result.json of the engine-0 move of this boot (engine0)")
     r.add_argument("--settle", type=float, default=2.0, help="seconds of rest before R14:FIELD=0 (at least 1)")
     r.add_argument("--quiet-wait", type=float, default=300.0, help="seconds to wait for a busy PC before a step")
+    r.add_argument("--swing", action="store_true", help="build 27 slow full swing: steps carry --limit = |n| (see the head)")
     for q in (e, r):
         q.add_argument("--quiet-python", action="store_true",
                        help="a python process that is not this one, its children or its parents counts as a busy PC")
+        q.add_argument("--allow-python", action="append", default=[],
+                       help="with --quiet-python: a python process running exactly this script (absolute path) is not counted (repeatable)")
         q.add_argument("--owner-accepts-six-torque-latch", action="store_true",
                        help="the owner has said that torque on all six drives, with pulses on motor 0 alone, is accepted for this session")
     return p

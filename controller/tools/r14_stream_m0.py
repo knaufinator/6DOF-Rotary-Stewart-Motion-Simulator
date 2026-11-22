@@ -72,7 +72,7 @@ from pathlib import Path
 
 OFF, ARMED, FAULT, HELD, STREAM = 0, 4, 6, 9, 11
 MIN_BUILD = (11, 23)
-LIMIT_DEFAULT, LIMIT_CEILING, COUNTER_MAX = 13888, 34722, 29000
+LIMIT_DEFAULT, LIMIT_CEILING, COUNTER_MAX = 13888, 34722, 29000   # build 25 (build 27: 41000, 41000 on pps-bench-wide)
 RATE_MIN, RATE_MAX, BLOCK_RATE, N_MIN, RAMP_MAX, CYCLES_MAX = 2000, 500000, 2000, 200, 250, 20000000
 EXT_BUILD = (11, 24)                    # --rate-back and --hold-ms
 HOLD_MAX_MS, LONG_MAX_US = 5000, 60000000
@@ -84,7 +84,22 @@ PULSES_PER_DEG = 694.44                 # command pulses per degree of the arm a
 #                   exact (measured on build 12, the + side read 3 to 6 % low), so the allowance grows with the
 #                   angle. A far end judged against its calibration step (--plateau-ref-deg) has stop_deg alone.
 #   skip_s, guard_s the part of a hold that counts as settled: from skip_s after its start to guard_s before its end
+CAMERA_LOST_S = 0.5                     # the camera watchdog: no frame for this long while the stream runs ends it
 CAMERA = {"noise_deg": 0.02, "stop_deg": 0.15, "scale_allow": 0.08, "skip_s": 0.4, "guard_s": 0.1, "min_hold_ms": 700, "min_frames": 5}
+
+
+def status_note(fields):
+    """The state for the overlay stream (R14_STATUS_JSON=<file>), replaced atomically; never raises."""
+    import os
+    path = os.environ.get("R14_STATUS_JSON")
+    if not path: return
+    try:
+        d = dict(fields); d["wall"] = time.time()
+        tmp = path + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(d, f)
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 - the stream is a view, never a reason to stop
+        pass
 
 
 def back_rate(rate, rate_back=0):
@@ -244,24 +259,22 @@ class CameraSampler:
     def __init__(self, view_path, index):
         import threading
         self.view = json.loads(Path(view_path).read_text()); self.index = index
-        self.samples = []; self.frames = 0; self.error = None
+        self.samples = []; self.frames = 0; self.error = None; self.last_frame_t = None
         self.ready = threading.Event(); self.quit = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True); self.thread.start()
 
     def _run(self):
         try:
-            import cv2
-            import r14_armcam
-            c = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
+            import r14_armcam, r14_camsrc
+            c = r14_camsrc.open_camera(self.index)    # camhub's ring when R14_CAMHUB is set (it raises, never returns False)
             try:
-                c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")); c.set(cv2.CAP_PROP_FRAME_WIDTH, 1280); c.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
                 for _ in range(40): c.read()
                 band = tuple(self.view["band"]); home = self.view["home_raw_deg"]; scale = self.view["scale"]
                 self.ready.set()
                 while not self.quit.is_set():
                     ok, frame = c.read(); t = time.monotonic()
                     if not ok: time.sleep(0.005); continue
-                    self.frames += 1
+                    self.frames += 1; self.last_frame_t = t
                     got = r14_armcam.arm_angle(frame, band)
                     if got: self.samples.append((t, float((got[0] - home) / scale)))
             finally:
@@ -501,6 +514,15 @@ def run(a):
                     if a.stop == "stream": b.post("COM:STREAM STOP %d %d" % (token, arm_id))
                     elif a.stop == "estop": b.post("COM:STOP")
                     else: silent = True; b.out("# heartbeat stopped")
+                lost_t = getattr(cam, "last_frame_t", None) if cam else None
+                if cam and not stopped and (getattr(cam, "error", None) or (lost_t is not None and now - lost_t > CAMERA_LOST_S)):
+                    # The camera watchdog: a guard that gets no frame is blind. End the stream in order (as the
+                    # guard does) and fail the run: the camera was lost while the motor ran.
+                    stopped = True
+                    rec["camera_lost"] = {"t": round(now - t0, 3), "error": getattr(cam, "error", None),
+                                          "frame_age_s": None if lost_t is None else round(now - lost_t, 3)}
+                    b.out("# camera lost (%s): COM:STREAM STOP" % rec["camera_lost"])
+                    b.post("COM:STREAM STOP %d %d" % (token, arm_id))
                 if cam and not stopped:
                     # The camera guard: the arm read outside the envelope of the pattern ends the stream in
                     # order (COM:STREAM STOP: what is linked plays out, engine 0 walks the booked count home).
@@ -514,6 +536,8 @@ def run(a):
                     last_poll = now
                     drv = b.peek("R14:STATUS", "R14:iox=") if a.drive_status else None
                     s = row(b.ask("COM:STREAM?", "STREAM:state", 0.5))
+                    status_note({"step": a.label, "phase": "run", "t": round(now - t0, 2), "target_pulses": a.n, "target_deg": round(a.n / PULSES_PER_DEG, 2),
+                                 "booked": num(s.get("pos")), "pin0": num(s.get("pad")), "state": num(s.get("phase")), "verdict": "RUNNING"})
                     if track:
                         p = {"t": round(now - t0, 3), "state": num(s.get("state")), "phase": num(s.get("phase")), "stage": num(s.get("stage")),
                              "pos": num(s.get("pos")), "pad": num(s.get("pad"))}
@@ -575,8 +599,9 @@ def run(a):
     rec["held"] = [l for l in b.lines if l.startswith("COM:HELD")]
     if "error" in rec: ok, why = False, [rec["error"]]
     else:
-        if rec.get("camera_guard"): a.stop = "stream"        # judged as the ordered stop it was
+        if rec.get("camera_guard") or rec.get("camera_lost"): a.stop = "stream"        # judged as the ordered stop it was
         ok, why = verdict(a, res, tim, rec.get("status_before", {}), after, pads_after, refused, rec.get("drive_after"))
+        if rec.get("camera_lost"): ok = False; why = ["the camera was lost while the stream ran: %s" % rec["camera_lost"]] + list(why)
     if a.drive_status and not refused and "error" not in rec:
         bad, taken = drive_faults(polls, a.dry)
         if not a.dry and armed_fault(rec.get("drive_armed")): bad = [armed_fault(rec.get("drive_armed"))] + bad

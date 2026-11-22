@@ -93,6 +93,9 @@ struct R14Live6Result {
     uint32_t updates=0,stale_blocks=0,stales=0,clamped_in=0,div_hits=0,div_over=0;int32_t div_peak=0;bool div_end=false;
     uint32_t n500_k[7]={};                 // blocks with k driven lanes at 250 pulses (500k pps) at once, k = 0..6
     uint32_t gen_max_us=0,hold_max_us=0;   // LiveGen(6)::step inside core.next; the first lock hold of render_one
+    // The engine's own work per core over the run (cycle sums): renders (core 1) and their first lock hold,
+    // service calls (core 0, esp_timer task); means in us, counts, and the run's time from its resume, ms.
+    uint32_t r_n=0,r_avg_us=0,hold_avg_us=0,svc_n=0,svc_avg_us=0,run_ms=0;
     int can_lane=-1,can_mode=0,can_sign=0;bool can_done=false;uint32_t can_block=0,can_tries=0;
 };
 // 0: started. 1 refused (busy, bounds, axes 1, a canary or no divergence ceiling on the motors),

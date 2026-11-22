@@ -178,6 +178,7 @@ std::atomic<bool> pose_live_a{false};
 uint8_t pose_mask=0;
 struct PosePub {
     float u[6]={}; int32_t want[6]={},last[6]={}; int limited=0; uint32_t clamped=0,saturated=0,evals=0; int32_t ik_us=0,ik_max=0;
+    int64_t ik_sum=0;   // build 28: the evaluations' wall time summed, us (preemption included), for the CPU figures
     // Engagement: gain and held-count weight in thousandths, state, at rest on the reference.
     int32_t g=0,b=0; int eng=0; bool parked=false; uint32_t gaps=0,jumps=0,rejoins=0;
 } pose_pub;
@@ -194,7 +195,7 @@ bool cue_set=false,cue_dry_on=false;
 int stream=0;
 // clip: the times a cued run was ended by the firmware because the pose stage clamped an arm at
 // the window or the IK met a servo limit (it eases home as on COM:PARK).
-struct CuePub { bool run=false; uint32_t n=0,frames=0,primes=0,skips=0,soft=0,bound=0,bad=0,dups=0,held=0,clip=0; float peak[6]={}; int32_t cue_us=0; } cue_pub;
+struct CuePub { bool run=false; uint32_t n=0,frames=0,primes=0,skips=0,soft=0,bound=0,bad=0,dups=0,held=0,clip=0; float peak[6]={}; int32_t cue_us=0; int64_t cue_sum=0; uint32_t cue_n=0; } cue_pub;
 // Stop bookkeeping, owned by the poll task: the counts latched at the last stop, how far each
 // may be off, and the positions at the last two ticks that still had pulse permission.
 int32_t now_pos[6]={},now_tgt[6]={},stop_pos[6]={},unc[6]={},snap[2][6]={};
@@ -285,6 +286,7 @@ void pose_tick(const R14CommissionOps* p) {
     static uint32_t n=0,evals=0;
     static int64_t prev=0,cap_prev=0;
     static int32_t ik_max=0;
+    static int64_t ik_sum=0;
     portENTER_CRITICAL(&track_lock);
     const bool on=pose_on,fresh=pose_reset;pose_reset=false;
     const r14::PoseInput in=pose_in;const r14::PoseTune t=pose_tune;const uint8_t mask=pose_mask;
@@ -293,11 +295,11 @@ void pose_tick(const R14CommissionOps* p) {
     if(!on)return;
     const int64_t now=esp_timer_get_time();
     // A run starts at the counts the axes hold: the reference, or the counts of a held stop.
-    if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;}
+    if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;ik_sum=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;}
     int32_t cost=-1;
     if(n++%stage.tune.div==0) {
         stage.evaluate(in,now,p->ik,mask);
-        cost=int32_t(esp_timer_get_time()-now);if(cost>ik_max)ik_max=cost;++evals;
+        cost=int32_t(esp_timer_get_time()-now);if(cost>ik_max)ik_max=cost;++evals;ik_sum+=cost;
     }
     int lowest=0;while(lowest<5 && !((mask>>lowest)&1))++lowest;
     int32_t live_want=0;bool live_put=false,live_six=false;int32_t want6[6]={};
@@ -310,7 +312,7 @@ void pose_tick(const R14CommissionOps* p) {
         for(int i=0;i<6;++i) if((mask>>i)&1) if(!p->set_target(i,stage.step(i,now-prev))) {pose_on=false;track_failed.store(true);break;}
         for(int i=0;i<6;++i){pose_pub.u[i]=stage.u[i];pose_pub.want[i]=stage.want[i];pose_pub.last[i]=stage.last[i];}
         pose_pub.limited=stage.limited;pose_pub.clamped=stage.clamped;pose_pub.saturated=stage.saturated;
-        pose_pub.evals=evals;pose_pub.ik_max=ik_max;if(cost>=0)pose_pub.ik_us=cost;
+        pose_pub.evals=evals;pose_pub.ik_max=ik_max;pose_pub.ik_sum=ik_sum;if(cost>=0)pose_pub.ik_us=cost;
         if(cost>=0) {
             pose_pub.g=milli(stage.g);pose_pub.b=milli(stage.b);pose_pub.eng=stage.eng;
             pose_pub.gaps=stage.gaps;pose_pub.jumps=stage.jumps;pose_pub.rejoins=stage.rejoins;
@@ -708,6 +710,7 @@ void cue_publish(const r14::CueStage& c,bool run,int32_t cost) {
     cue_pub.soft=c.soft;cue_pub.bound=c.bound;cue_pub.bad=c.bad;cue_pub.dups=c.dups;cue_pub.held=c.held;
     for(int i=0;i<6;++i)cue_pub.peak[i]=c.peak_pct[i];
     if(cost>cue_pub.cue_us)cue_pub.cue_us=cost;
+    if(cost>0){cue_pub.cue_sum+=cost;++cue_pub.cue_n;}   // build 28: for the CPU figures
     portEXIT_CRITICAL(&track_lock);
 }
 // Build 26, pose task: the cue stage of one COM:RAW of the LIVE run in hand, then (FORWARD) its pose
@@ -1480,13 +1483,13 @@ bool r14_commission_command(const char* command,int source) {
         // the time of LiveGen(6)::step and of the first lock hold of a render, the canary.
         // con6 is the console's own static copy (the poll task has tick6).
         if(!r14_stream_live6_peek(con6))r14_stream_live6_last(con6);
-        portENTER_CRITICAL(&track_lock);const PosePub pp=pose_pub;portEXIT_CRITICAL(&track_lock);
+        portENTER_CRITICAL(&track_lock);const PosePub pp=pose_pub;const CuePub cp=cue_pub;portEXIT_CRITICAL(&track_lock);
         const R14Live6Result& t=con6;
         long v[36];
         for(int i=0;i<6;++i){v[i]=t.linked[i];v[6+i]=((t.counted>>i)&1)?t.pin[i]:0;v[12+i]=t.peak_hi[i];v[18+i]=t.peak_lo[i];v[24+i]=t.err_max[i];v[30+i]=long(t.n500[i]);}
         wide_printf("LIVE6:have=%d running=%d open=%d,%d axes=%lu counted=0x%02lx booked=%ld,%ld,%ld,%ld,%ld,%ld pin=%ld,%ld,%ld,%ld,%ld,%ld"
             " upd=%lu stale_blocks=%lu stales=%lu clamped_in=%lu div=%ld,%lu,%lu,%d gen_max_us=%lu hold_max_us=%lu fault_axis=%d bad=%lld,%lld,%lld"
-            " canary=%d,%d,%d,%d,%lu,%lu lt=%lu,%lu pose=%lu,%lu evals=%lu ik_max=%ld\r\n",
+            " canary=%d,%d,%d,%d,%lu,%lu lt=%lu,%lu pose=%lu,%lu evals=%lu ik_max=%ld ik_avg=%ld cue=%lu,%ld cpu=%lu,%lu,%lu,%lu,%lu,%lu\r\n",
             t.have?1:0,t.running?1:0,t.open_step,t.open_detail,(unsigned long)t.axes,(unsigned long)t.counted,
             v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],
             (unsigned long)t.updates,(unsigned long)t.stale_blocks,(unsigned long)t.stales,(unsigned long)t.clamped_in,
@@ -1494,7 +1497,9 @@ bool r14_commission_command(const char* command,int source) {
             t.fault_axis,(long long)t.bad_count,(long long)t.bad_lo,(long long)t.bad_hi,
             t.can_lane,t.can_mode,t.can_done?1:0,t.can_sign,(unsigned long)t.can_block,(unsigned long)t.can_tries,
             (unsigned long)live_lt_puts.load(),(unsigned long)live_lt_refused.load(),(unsigned long)live_pose_puts.load(),(unsigned long)live_pose_refused.load(),
-            (unsigned long)pp.evals,(long)pp.ik_max);
+            (unsigned long)pp.evals,(long)pp.ik_max,(long)(pp.evals?pp.ik_sum/int64_t(pp.evals):0),
+            (unsigned long)cp.cue_n,(long)(cp.cue_n?cp.cue_sum/int64_t(cp.cue_n):0),
+            (unsigned long)t.r_n,(unsigned long)t.r_avg_us,(unsigned long)t.hold_avg_us,(unsigned long)t.svc_n,(unsigned long)t.svc_avg_us,(unsigned long)t.run_ms);
         wide_printf("LIVE6:AXES peak_hi=%ld,%ld,%ld,%ld,%ld,%ld peak_lo=%ld,%ld,%ld,%ld,%ld,%ld err_max=%ld,%ld,%ld,%ld,%ld,%ld n500=%ld,%ld,%ld,%ld,%ld,%ld"
             " hit_rate=%lu,%lu,%lu,%lu,%lu,%lu hit_win=%lu,%lu,%lu,%lu,%lu,%lu hit_clamp=%lu,%lu,%lu,%lu,%lu,%lu\r\n",
             v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23],v[24],v[25],v[26],v[27],v[28],v[29],v[30],v[31],v[32],v[33],v[34],v[35],

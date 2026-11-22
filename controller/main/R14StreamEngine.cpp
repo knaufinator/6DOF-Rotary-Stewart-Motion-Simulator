@@ -270,6 +270,7 @@ struct M0 {
     // LiveGen6::step (or LiveGen::step) inside core.next, and the first hold of the lock in
     // render_one (next() and the refusal), longest, cycles. r_max holds render_ram only.
     uint32_t gen_max=0,hold_max=0;
+    uint64_t hold_sum=0,hold_n=0;int64_t run_t0=0;   // the sums for the CPU figures of R14Live6Result
 };
 M0 m0;
 std::atomic<bool> m0_permit{false};
@@ -399,7 +400,7 @@ bool render_one(bool task,bool& any) {
         ++m0.refused;m0_fault_locked(F_FILL);publish(now_us());on=false;
     }
     const bool canary=on && m0.on && m0.six && m0.can_mode && !m0.can_done && m0.dry && core.rendered>=uint64_t(m0.can_block);
-    if(m0.on){const uint32_t h=cycles()-h0;if(h>m0.hold_max)m0.hold_max=h;}
+    if(m0.on){const uint32_t h=cycles()-h0;if(h>m0.hold_max)m0.hold_max=h;if(on){m0.hold_sum+=h;++m0.hold_n;}}
     if(!on){if(task)e.awake=false;portEXIT_CRITICAL(&lock);return false;}
     e.rendering=true;
     portEXIT_CRITICAL(&lock);
@@ -1451,6 +1452,8 @@ int live6_open(bool dry,int& detail) {
 void live6_fill(R14Live6Result& r) {
     r.have=true;r.axes=m0.six?m0.axes:1u;r.counted=m0.six?m0.counted:1u;
     r.gen_max_us=us_of(m0.gen_max);r.hold_max_us=us_of(m0.hold_max);
+    r.r_n=e.r_n;r.r_avg_us=e.r_n?us_of(uint32_t(e.r_sum/e.r_n)):0;r.hold_avg_us=m0.hold_n?us_of(uint32_t(m0.hold_sum/m0.hold_n)):0;
+    r.svc_n=e.svc_n;r.svc_avg_us=e.svc_n?us_of(uint32_t(e.svc_sum/e.svc_n)):0;r.run_ms=m0.run_t0?uint32_t((now_us()-m0.run_t0)/1000):0;
     r.fault_axis=core.bad_axis;r.bad_count=core.bad_count;r.bad_lo=core.bad_lo;r.bad_hi=core.bad_hi;
     for(int a=0;a<kAxes;++a){r.linked[a]=int32_t(core.chain.linked[a]);r.pulses[a]=core.made[a];}
     for(int a=0;a<kAxes;++a)r.pin[a]=a?(m0.six && m0.hw6[a]>=0?int32_t(m0.total6[a]):0):int32_t(m0.total);
@@ -1514,6 +1517,7 @@ void m0_run() {
             if(m0.six)m0.lg6.start(m0_lp,now_us());
             else if(m0.live)m0.lg.start(m0_lp,now_us());
             else m0.gen=r14m0::Gen(m0_params);
+            m0.hold_sum=0;m0.hold_n=0;m0.run_t0=now_us();
             stats_clear();
             on=!e.dead && m0_permit.load() && core.resume(now_us());
             portEXIT_CRITICAL(&lock);

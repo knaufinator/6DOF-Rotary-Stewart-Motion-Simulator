@@ -1131,10 +1131,11 @@ void r14_commission_tick() {
             // Cue settings change only between runs, as the tune does (kind 7).
             r14::CueTune t=cue_tune;
             if(r.cue_what==1)t.preset=r.cue.preset;
+            else if(r.cue_what==3)t.tilt=r.cue.tilt;   // COM:TILT (build 26d); does not set cue_set
             else {t.gain=r.cue.gain;t.lim_pct=r.cue.lim_pct;t.in_lp_hz=r.cue.in_lp_hz;t.hz=r.cue.hz;}
             accepted=!model.active() && t.valid();
             if(accepted) {
-                portENTER_CRITICAL(&track_lock);cue_tune=t;if(r.cue_what!=1)cue_set=true;portEXIT_CRITICAL(&track_lock);
+                portENTER_CRITICAL(&track_lock);cue_tune=t;if(r.cue_what==2)cue_set=true;portEXIT_CRITICAL(&track_lock);
                 if(r.cue_what==1)serial_printf("MCA:preset=%s\r\n",kCuePresets[t.preset]);
             }
         } else if(r.kind==9) {
@@ -1674,6 +1675,45 @@ bool r14_commission_command(const char* command,int source) {
         Request c;c.kind=12;c.cue_what=2;
         c.cue.gain=float(g)/1000.0f;c.cue.lim_pct=lim>=100000?100.0f:float(lim)/1000.0f;c.cue.in_lp_hz=float(lp)/1000.0f;c.cue.hz=hz;   // divided: 100000 gives exactly 100
         if(!ok || !ending(q) || lp>400*hz || !c.cue.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:TILT?")) {
+        // Build 26d: the tilt coordination in force (off = the preset's own tilt).
+        portENTER_CRITICAL(&track_lock);const r14::TiltTune t=cue_tune.tilt;portEXIT_CRITICAL(&track_lock);
+        serial_printf("TILT:on=%d k_surge_milli=%ld k_sway_milli=%ld lp_mhz=%ld rate_mdps=%ld max_mdeg=%ld hp_mhz=%ld fs_fwd_mg=%ld fs_back_mg=%ld fs_side_mg=%ld\r\n",
+            t.on?1:0,lroundf(t.k_surge*1000),lroundf(t.k_sway*1000),lroundf(t.lp_hz*1000),lroundf(t.rate_dps*1000),lroundf(t.max_deg*1000),
+            lroundf(t.hp_hz*1000),lroundf(t.fs_fwd_g*1000),lroundf(t.fs_back_g*1000),lroundf(t.fs_side_g*1000));
+        return true;
+    }
+    if(!std::strncmp(command,"COM:TILT ",9)) {
+        // Build 26d. COM:TILT OFF: the preset's own tilt again.
+        // COM:TILT k_surge_milli k_sway_milli lp_mhz rate_mdps max_mdeg hp_mhz [fs_fwd_mg fs_back_mg fs_side_mg]:
+        // tilt coordination of the cue stage (R14CueStage.h TiltTune): k signed, + = the physical
+        // sense; lp 0 = off; rate 0 = off; hp 0 = held (no washout); full scale of the app's
+        // percent in milli-G, default 1000 / 1500 / 1500 (the LFS plugin's). Between runs only.
+        const char* q=command+9;
+        Request c;c.kind=12;c.cue_what=3;r14::TiltTune& t=c.cue.tilt;
+        if(!std::strcmp(q,"OFF"))t=r14::TiltTune{};
+        else {
+            int32_t v[9]={0,0,0,0,0,0,1000,1500,1500};
+            bool ok=signed_value(q,v[0],-1000,1000) && signed_value(q,v[1],-1000,1000) && signed_value(q,v[2],0,5000) &&
+                    signed_value(q,v[3],0,30000) && signed_value(q,v[4],500,15000) && signed_value(q,v[5],0,1000);
+            if(ok && !ending(q))ok=signed_value(q,v[6],100,5000) && signed_value(q,v[7],100,5000) && signed_value(q,v[8],100,5000);
+            t.on=true;t.k_surge=float(v[0])/1000.0f;t.k_sway=float(v[1])/1000.0f;t.lp_hz=float(v[2])/1000.0f;
+            t.rate_dps=float(v[3])/1000.0f;t.max_deg=float(v[4])/1000.0f;t.hp_hz=float(v[5])/1000.0f;
+            t.fs_fwd_g=float(v[6])/1000.0f;t.fs_back_g=float(v[7])/1000.0f;t.fs_side_g=float(v[8])/1000.0f;
+            // The value at an upper bound is that bound exactly (the float division may land a step above).
+            if(v[0]==1000)t.k_surge=1.0f;
+            if(v[0]==-1000)t.k_surge=-1.0f;
+            if(v[1]==1000)t.k_sway=1.0f;
+            if(v[1]==-1000)t.k_sway=-1.0f;
+            if(v[2]==5000)t.lp_hz=5.0f;
+            if(v[3]==30000)t.rate_dps=30.0f;
+            if(v[4]==15000)t.max_deg=15.0f;
+            if(v[5]==1000)t.hp_hz=1.0f;
+            if(!ok || !ending(q) || !t.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        }
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

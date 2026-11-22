@@ -458,6 +458,122 @@ static void pose_stage_refuses_not_finite(){
  for(int i=0;i<6;++i)require(r14::pose_finite(b.s.u[i]) && r14::pose_finite(float(b.s.want[i])),"a value that is not finite entered the pose chain");
  require(b.s.u[2]==was[2],"the value that is not finite changed the stage's pose on its axis");}
 
+
+// ---- Build 26d: tilt coordination of COM:TILT (R14CueStage.h TiltTune) ----
+static r14::TiltTune tilt_of(float ks,float kw,float lp=0.5f,float rate=3.0f,float mx=8.0f,float hp=0.0f){
+ r14::TiltTune t;t.on=true;t.k_surge=ks;t.k_sway=kw;t.lp_hz=lp;t.rate_dps=rate;t.max_deg=mx;t.hp_hz=hp;return t;}
+static CueTune tilt_tune(int preset,const r14::TiltTune& tt,float gain=1.0f){CueTune t=tune_of(preset,gain);t.tilt=tt;return t;}
+// Frames of a held input after zeros; returns the cue stage after `hold` frames of x.
+static void run_hold(CueStage& c,const float x[6],int zeros,int hold,std::vector<float>* roll=nullptr,std::vector<float>* pitch=nullptr){
+ const float z[6]={0,0,0,0,0,0};float pose[6];uint32_t n=0;
+ for(int k=0;k<zeros;++k)require(c.feed(++n,z,int64_t(n)*10000,pose),"feed zeros");
+ for(int k=0;k<hold;++k){require(c.feed(++n,x,int64_t(n)*10000,pose),"feed hold");
+  if(roll)roll->push_back(pose[3]*57.29578f);if(pitch)pitch->push_back(pose[4]*57.29578f);}}
+
+// 15. Off (the default) is bit for bit the chain of build 26c: the preset's tilt stays.
+static void tilt_off_is_unchanged(){
+ for(int p=0;p<5;++p){
+  CueStage a,b;CueTune ta=tune_of(p,0.8f);CueTune tb=ta;tb.tilt=tilt_of(0.3f,0.3f);tb.tilt.on=false;
+  a.start(ta,scale,100);b.start(tb,scale,100);
+  require(a.mca.tilt.enabled==b.mca.tilt.enabled,"tilt off changed the preset's tilt");
+  float pa[6],pb[6];
+  for(uint32_t n=1;n<=3000;++n){a.feed(n,&lap[size_t(n)*6],0,pa);b.feed(n,&lap[size_t(n)*6],0,pb);
+   require(!std::memcmp(pa,pb,sizeof(pa)),"tilt off: pose differs from the unchanged chain");}}
+ CueTune d;require(!d.tilt.on,"default tilt is off");}
+
+// 16. On: the preset's tilt is replaced; the six other cue outputs are those of the preset with
+// its tilt off (only roll and pitch get the new term).
+static void tilt_on_replaces_preset_tilt(){
+ for(int p=1;p<5;++p){
+  CueStage a,b;a.start(tilt_tune(p,tilt_of(0.0f,0.0f)),scale,100);
+  b.start(tune_of(p,1.0f),scale,100);b.mca.tilt.enabled=0;
+  require(a.mca.tilt.enabled==0,"COM:TILT on did not switch the preset's tilt off");
+  float pa[6],pb[6];
+  for(uint32_t n=1;n<=3000;++n){a.feed(n,&lap[size_t(n)*6],0,pa);b.feed(n,&lap[size_t(n)*6],0,pb);
+   require(!std::memcmp(pa,pb,sizeof(pa)),"k 0: pose differs from the preset with its tilt off");}}}
+
+// 17. Signs and size, preset off with gain 0 (only the tilt moves the pose), lp 0.5 Hz,
+// rate 3 deg/s, max 8 deg, no washout, LFS full scale (-1.5 / +1.0 G surge, 1.5 G sway).
+//   accelerating (surge +)  -> pitch + = nose up      braking (surge -) -> pitch - = nose down
+//   right turn (sway +)     -> roll - = left side down    left turn (sway -) -> roll + = right side down
+static void tilt_signs_and_size(){
+ struct C{float surge,sway;float want_pitch,want_roll;const char* what;};
+ const float k=0.2f;
+ // 40 % surge = 0.4 G forward; -40 % = 0.6 G braking; 30 % sway = 0.45 G (all below max_deg).
+ const C cases[]={{40,0,float(std::asin(k*0.4)*57.29578),0,"accelerating: nose up"},
+                  {-40,0,-float(std::asin(k*0.6)*57.29578),0,"braking: nose down"},
+                  {0,30,0,-float(std::asin(k*0.45)*57.29578),"right turn: left side down"},
+                  {0,-30,0,float(std::asin(k*0.45)*57.29578),"left turn: right side down"}};
+ for(const C& cs:cases){
+  CueStage c;c.start(tilt_tune(0,tilt_of(k,k),0.0f),scale,100);
+  const float x[6]={cs.surge,cs.sway,0,0,0,0};std::vector<float> roll,pitch;
+  run_hold(c,x,50,1500,&roll,&pitch);
+  const float pe=pitch.back(),re=roll.back();
+  require(std::fabs(pe-cs.want_pitch)<0.002f && std::fabs(re-cs.want_roll)<0.002f,std::string("steady tilt wrong: ")+cs.what);
+  // The physical-sense readback: pitch + nose up; roll + left side down = -pose roll.
+  require(std::fabs(c.tilt_deg[0]-pe)<1e-4f && std::fabs(c.tilt_deg[1]+re)<1e-4f,"tilt_deg readback");
+  // Monotone approach from 0, never past the end value.
+  for(size_t i=1;i<pitch.size();++i){
+   require((cs.want_pitch>=0?pitch[i]>=pitch[i-1]-1e-6f && pitch[i]<=cs.want_pitch+1e-4f:pitch[i]<=pitch[i-1]+1e-6f && pitch[i]>=cs.want_pitch-1e-4f),"pitch overshoot");
+   require((cs.want_roll>=0?roll[i]>=roll[i-1]-1e-6f && roll[i]<=cs.want_roll+1e-4f:roll[i]<=roll[i-1]+1e-6f && roll[i]>=cs.want_roll-1e-4f),"roll overshoot");}
+  std::printf("  tilt_signs_and_size %-28s steady pitch %+.3f deg roll %+.3f deg (pose; roll + = right side down)\n",cs.what,double(pe),double(re));}
+ // k < 0 turns a channel round (a seat facing the other way).
+ CueStage c;c.start(tilt_tune(0,tilt_of(-k,-k),0.0f),scale,100);
+ const float x[6]={40,50,0,0,0,0};std::vector<float> roll,pitch;run_hold(c,x,10,1500,&roll,&pitch);
+ require(pitch.back()<0 && roll.back()>0,"negative k did not turn the tilt round");}
+
+// 18. Rate limit and largest angle: no frame moves the tilt more than rate/hz, the angle never
+// passes max_deg, also on a full-scale step and on the real lap.
+static void tilt_rate_and_max(){
+ const float rates[]={1.0f,3.0f,10.0f,30.0f};
+ for(float r:rates){
+  CueStage c;c.start(tilt_tune(0,tilt_of(1.0f,1.0f,0.0f,r,6.0f),0.0f),scale,100);
+  const float x[6]={-100,100,0,0,0,0};std::vector<float> roll,pitch;run_hold(c,x,10,2000,&roll,&pitch);
+  float worst=0,top=0;
+  for(size_t i=1;i<roll.size();++i){worst=std::max(worst,std::max(std::fabs(roll[i]-roll[i-1]),std::fabs(pitch[i]-pitch[i-1])));
+   top=std::max(top,std::max(std::fabs(roll[i]),std::fabs(pitch[i])));}
+  require(worst<=r/100.0f+1e-4f,"tilt rate above the limit");
+  require(top<=6.0f+1e-3f && std::fabs(pitch.back()+6.0f)<1e-3f && std::fabs(roll.back()+6.0f)<1e-3f,"tilt not held at max_deg");
+  std::printf("  tilt_rate_and_max rate %4.1f deg/s: largest step %.4f deg/frame, top %.3f deg\n",double(r),double(worst),double(top));}
+ // Real lap, preset 2, onset and tilt together: tilt steps bounded by the rate limit.
+ CueStage c;c.start(tilt_tune(2,tilt_of(0.25f,0.25f,0.5f,3.0f,8.0f),0.45f),scale,100);float pose[6];
+ float prev[2]={0,0},worst=0,top=0;
+ for(uint32_t n=1;n<lap_frames();++n){require(c.feed(n,&lap[size_t(n)*6],0,pose),"lap feed");
+  for(int j=0;j<2;++j){if(n>1)worst=std::max(worst,std::fabs(c.tilt_deg[j]-prev[j]));top=std::max(top,std::fabs(c.tilt_deg[j]));prev[j]=c.tilt_deg[j];}}
+ require(worst<=0.03f+1e-4f && top<=8.0f+1e-3f,"lap: tilt rate or angle above the limit");
+ std::printf("  tilt_rate_and_max lap preset 2: largest tilt step %.4f deg/frame (limit 0.03), largest tilt %.3f deg\n",double(worst),double(top));}
+
+// 19. Washout (hp on) returns a held tilt to 0; held (hp 0) keeps it.
+static void tilt_washout(){
+ const float x[6]={0,40,0,0,0,0};
+ CueStage held,wash;held.start(tilt_tune(0,tilt_of(0.2f,0.2f,0.5f,0.0f),0.0f),scale,100);
+ wash.start(tilt_tune(0,tilt_of(0.2f,0.2f,0.5f,0.0f,8.0f,0.1f),0.0f),scale,100);
+ run_hold(held,x,10,6000);run_hold(wash,x,10,6000);
+ const float want=float(std::asin(0.2*0.6)*57.29578);
+ require(std::fabs(held.tilt_deg[1]-want)<0.002f,"held tilt did not stay");
+ require(std::fabs(wash.tilt_deg[1])<0.05f*want,"washout did not return the tilt");}
+
+// 20. Prime: a constant frame primes the tilt at its steady value, the next frames stay there.
+static void tilt_prime_steady(){
+ const float x[6]={-30,30,0,0,0,0};
+ CueStage c;c.start(tilt_tune(2,tilt_of(0.25f,0.25f)),scale,100);float pose[6],first[6];
+ require(c.feed(1,x,0,first),"feed");
+ for(uint32_t n=2;n<200;++n){require(c.feed(n,x,0,pose),"feed");
+  for(int i=0;i<6;++i)require(std::fabs(pose[i]-first[i])<2e-5f,"primed tilt not steady");}
+ require(std::fabs(c.tilt_deg[0]+float(std::asin(0.25*0.45)*57.29578))<0.002f && std::fabs(c.tilt_deg[1]-float(std::asin(0.25*0.45)*57.29578))<0.002f,"primed tilt not at its target");}
+
+// 21. TiltTune bounds (COM:TILT refuses what valid() refuses).
+static void tilt_tune_valid(){
+ require(tilt_of(0.25f,0.25f).valid() && tilt_of(-1,1,0,0,15,1).valid() && tilt_of(0,0,5,30,0.5f,0.01f).valid(),"valid tilt refused");
+ require(!tilt_of(1.01f,0).valid() && !tilt_of(0,-1.01f).valid() && !tilt_of(NAN,0).valid(),"k bound");
+ require(!tilt_of(0,0,0.05f).valid() && !tilt_of(0,0,5.1f).valid(),"lp bound");
+ require(!tilt_of(0,0,0.5f,0.4f).valid() && !tilt_of(0,0,0.5f,30.1f).valid(),"rate bound");
+ require(!tilt_of(0,0,0.5f,3,0.4f).valid() && !tilt_of(0,0,0.5f,3,15.1f).valid(),"max bound");
+ require(!tilt_of(0,0,0.5f,3,8,0.005f).valid() && !tilt_of(0,0,0.5f,3,8,1.1f).valid(),"hp bound");
+ r14::TiltTune f=tilt_of(0.2f,0.2f);f.fs_back_g=0.05f;require(!f.valid(),"fs bound");
+ require(tilt_tune(1,tilt_of(0.2f,0.2f)).valid() && !tilt_tune(1,tilt_of(2.0f,0.2f)).valid(),"CueTune takes the tilt bounds");
+ r14::TiltTune off;off.k_surge=99;require(off.valid(),"off is always valid");}
+
 int main(){
  initDefaultStewartConfig(&cfg);cfg.virtual_gear=2.0f;computeStepsPerDegree(&cfg);
  {const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&cfg,home_a);}
@@ -468,7 +584,10 @@ int main(){
   {"prime_triggers",prime_triggers},{"soft_limit",soft_limit},{"mapping",mapping},{"gain_linear",gain_linear},{"tune_valid",tune_valid},
   {"start_clears",start_clears},{"real_lap_all_presets",real_lap_all_presets},{"cue_into_stage",cue_into_stage},
   {"lap_repeated_index",lap_repeated_index},{"prime_inside_run",prime_inside_run},
-  {"pose_stage_refuses_not_finite",pose_stage_refuses_not_finite}};
+  {"pose_stage_refuses_not_finite",pose_stage_refuses_not_finite},
+  {"tilt_off_is_unchanged",tilt_off_is_unchanged},{"tilt_on_replaces_preset_tilt",tilt_on_replaces_preset_tilt},
+  {"tilt_signs_and_size",tilt_signs_and_size},{"tilt_rate_and_max",tilt_rate_and_max},{"tilt_washout",tilt_washout},
+  {"tilt_prime_steady",tilt_prime_steady},{"tilt_tune_valid",tilt_tune_valid}};
  const int count=int(sizeof(tests)/sizeof(tests[0]));
  int failed=0;
  try{load_lap();}catch(const std::exception& e){std::printf("FAIL load_lap: %s\n",e.what());return 1;}

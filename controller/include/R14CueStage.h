@@ -25,12 +25,51 @@ namespace r14 {
 // compiler takes std::isfinite to be always true and removes the check (seen in the rev 11
 // image: the refusal text was not in it). Integer tests are not touched by that option.
 inline bool cue_finite(float v){uint32_t u;std::memcpy(&u,&v,sizeof(u));return (u&0x7f800000u)!=0x7f800000u;}
+// Build 26d: tilt coordination of the R14 cue stage, set by COM:TILT. Off (the default) leaves the
+// preset's own tilt of stewart-core in place, bit for bit. On, it replaces it:
+//   a = surge or sway percent * full scale (G per 100 %, the app's normalisation; surge may be
+//       asymmetric as the LFS plugin's -1.5 / +1.0 G)
+//   -> low-pass (two one-pole stages at lp_hz: the "sustained" part)
+//   -> s = k * a, limited to +-sin(max_deg) -> angle = asin(s)
+//   -> rate limit (rate_dps) -> optional washout (hp_hz, 0 = held while the acceleration lasts)
+//   -> added to pitch and roll AFTER the output stage (the overall gain does not scale it)
+// Sign: k > 0 is the physical sense, with the seat facing +Y and +X on the driver's right:
+//   surge + (speeding up)  -> pitch + (nose up): gravity presses the driver into the seat back
+//   surge - (braking)      -> pitch - (nose down): gravity pushes the driver into the belts
+//   sway + (right turn, acceleration toward +X) -> roll - (left side down): gravity pulls the
+//       driver to the left, where the turn pushes him
+// The preset tilt does the opposite in roll (SIGNS.md section 4). k < 0 turns a channel round
+// (a seat that faces the other way).
+struct TiltTune {
+    bool on=false;
+    float k_surge=0.0f,k_sway=0.0f;   // share of the specific force shown by tilt, -1..1
+    float lp_hz=0.5f;                 // 0 = off, else kLpMin..kLpMax (and at most 0.4 * hz)
+    float rate_dps=3.0f;              // tilt rate limit, deg/s; 0 = off
+    float max_deg=8.0f;               // largest tilt angle, deg
+    float hp_hz=0.0f;                 // washout of the tilt angle, 0 = off (held), else kHpMin..kHpMax
+    float fs_fwd_g=1.0f,fs_back_g=1.5f,fs_side_g=1.5f;   // G at +100 % surge, -100 % surge, +-100 % sway
+    static constexpr float kKMax=1.0f,kLpMin=0.1f,kLpMax=5.0f,kRateMin=0.5f,kRateMax=30.0f;
+    static constexpr float kMaxMin=0.5f,kMaxMax=15.0f,kHpMin=0.01f,kHpMax=1.0f,kFsMin=0.1f,kFsMax=5.0f;
+    bool valid() const {
+        if(!on)return true;
+        const float v[9]={k_surge,k_sway,lp_hz,rate_dps,max_deg,hp_hz,fs_fwd_g,fs_back_g,fs_side_g};
+        for(float x:v)if(!cue_finite(x))return false;
+        return k_surge>=-kKMax && k_surge<=kKMax && k_sway>=-kKMax && k_sway<=kKMax &&
+               (lp_hz==0.0f || (lp_hz>=kLpMin && lp_hz<=kLpMax)) &&
+               (rate_dps==0.0f || (rate_dps>=kRateMin && rate_dps<=kRateMax)) &&
+               max_deg>=kMaxMin && max_deg<=kMaxMax &&
+               (hp_hz==0.0f || (hp_hz>=kHpMin && hp_hz<=kHpMax)) &&
+               fs_fwd_g>=kFsMin && fs_fwd_g<=kFsMax && fs_back_g>=kFsMin && fs_back_g<=kFsMax &&
+               fs_side_g>=kFsMin && fs_side_g<=kFsMax;
+    }
+};
 struct CueTune {
     int preset=0;          // McaPreset 0..4 (off gentle moderate aggressive race_pro)
     float gain=0.0f;       // overall output gain 0..2 (MotionCueingConfig::intensity)
     float lim_pct=100.0f;  // soft limit of the cue output, percent of the axis scale, 10..100
     float in_lp_hz=0.0f;   // input low-pass on every axis, 0 = off, else kLpMin .. 0.4 * hz
     int hz=100;            // frame rate the coefficients are computed for: 50, 100, 125 or 200
+    TiltTune tilt;         // build 26d: COM:TILT; off = the preset's own tilt
     static constexpr float kKnee=0.8f;   // soft limit is exactly linear below kKnee * lim_pct
     static constexpr int kSkipMax=10;    // most frame indices stepped over by interpolation
     static constexpr float kGainMax=2.0f,kLinMax=200.0f,kAngMax=0.7f;  // kLin/kAng: COM:POSE bounds
@@ -43,7 +82,8 @@ struct CueTune {
     bool valid() const {
         return preset>=0 && preset<MCA_PRESET_COUNT && cue_finite(gain) && gain>=0.0f && gain<=kGainMax &&
                cue_finite(lim_pct) && lim_pct>=10.0f && lim_pct<=100.0f && hz>=50 && hz<=200 && 1000%hz==0 &&
-               cue_finite(in_lp_hz) && (in_lp_hz==0.0f || (in_lp_hz>=kLpMin && in_lp_hz<=0.4f*float(hz)));
+               cue_finite(in_lp_hz) && (in_lp_hz==0.0f || (in_lp_hz>=kLpMin && in_lp_hz<=0.4f*float(hz))) &&
+               tilt.valid() && (!tilt.on || tilt.lp_hz<=0.4f*float(hz));
     }
 };
 
@@ -61,12 +101,15 @@ public:
     uint32_t dups=0,held=0;   // frames dropped for an index that did not advance; frames withheld after a prime
     float peak_pct[6]={};   // largest |cue output| per app axis, before the soft limit
     float out_pct[6]={};    // cue output of the last step, app order, after the soft limit
+    float tilt_deg[2]={};   // build 26d, COM:TILT on: tilt of the last step, deg, physical sense:
+                            // [0] pitch from surge (+ nose up), [1] roll from sway (+ left side down)
     bool have=false;
 
     // scale: axis scale at 100 % in mm (x y z) and degrees (roll pitch yaw), device order.
     void start(const CueTune& t,const float scale[6],int32_t gap_ms) {
         tune=t;gap_us=int64_t(gap_ms)*1000;
         initMotionCueing(&mca,float(t.hz));setMotionCueingPreset(&mca,t.preset);
+        if(t.tilt.on)mca.tilt.enabled=0;   // COM:TILT replaces the preset's tilt (build 26d)
         mca.intensity=t.gain;   // the output stage multiplies by this; bounds are CueTune's
         initInputFilter(&filter,float(t.hz));
         if(t.in_lp_hz>0.0f) {
@@ -77,6 +120,12 @@ public:
         for(int i=0;i<6;++i){scales.scale[i]=scale[i];scales.is_angle[i]=i>=3;peak_pct[i]=0;out_pct[i]=0;prev[i]=0;}
         frames=primes=skips=soft=bound=bad=last_n=dups=held=0;last_t=last_fwd=0;have=fwd=hold=false;got=BAD;
         for(int i=0;i<6;++i)last_pose[i]=0;
+        for(int j=0;j<2;++j){tl1[j]=tl2[j]=ang[j]=th[j]=0;tilt_deg[j]=0;}
+        const float fs=float(t.hz);
+        ta_lp=t.tilt.lp_hz>0?1.0f-std::exp(-6.283185307f*t.tilt.lp_hz/fs):1.0f;
+        ta_hp=t.tilt.hp_hz>0?1.0f-std::exp(-6.283185307f*t.tilt.hp_hz/fs):0.0f;
+        tcap=t.tilt.rate_dps>0?t.tilt.rate_dps/fs:0.0f;
+        tsmax=std::sin(t.tilt.max_deg*0.017453292519943295f);
     }
     // One frame. false: the output is not finite (got == BAD). true: pose is set; it goes to the
     // pose stage only when got == FORWARD (see the head of this file).
@@ -119,6 +168,47 @@ public:
     bool holding() const {return hold;}
 private:
     float prev[6]={},last_pose[6]={};
+    // Tilt of COM:TILT (build 26d): two one-pole low-pass states, the rate-limited angle and the
+    // washout's slow state, per channel (0 surge -> pitch, 1 sway -> roll); coefficients of start().
+    float tl1[2]={},tl2[2]={},ang[2]={},th[2]={};
+    float ta_lp=1.0f,ta_hp=0.0f,tcap=0.0f,tsmax=0.0f;
+    // Specific force in G of one surge or sway percent value (the app's full scale per sign).
+    float tilt_g(int j,float pct) const {
+        const TiltTune& t=tune.tilt;
+        return pct*0.01f*(j==1?t.fs_side_g:pct>=0.0f?t.fs_fwd_g:t.fs_back_g);
+    }
+    // The tilt angle (deg, physical sense, before the washout) for a low-passed specific force.
+    float tilt_target(int j,float g) const {
+        float s=(j==0?tune.tilt.k_surge:tune.tilt.k_sway)*g;
+        if(s>tsmax)s=tsmax; else if(s<-tsmax)s=-tsmax;
+        return std::asin(s)*57.29577951308232f;
+    }
+    // One frame of the tilt; x is the filtered input (app order). Adds to o (app order, percent
+    // of the axis scale).
+    void tilt_step(const float x[6],float o[6]) {
+        for(int j=0;j<2;++j) {
+            const float g=tilt_g(j,x[j]);
+            tl1[j]+=ta_lp*(g-tl1[j]);tl2[j]+=ta_lp*(tl1[j]-tl2[j]);
+            const float want=tilt_target(j,tl2[j]);
+            float d=want-ang[j];
+            if(tcap>0){if(d>tcap)d=tcap; else if(d<-tcap)d=-tcap;}
+            ang[j]+=d;
+            float out=ang[j];
+            if(ta_hp>0){th[j]+=ta_hp*(ang[j]-th[j]);out=ang[j]-th[j];}
+            tilt_deg[j]=out;
+        }
+        // pitch + = nose up for surge +; roll - = left side down for sway + (see TiltTune).
+        o[4]+=tilt_deg[0]*100.0f/scales.scale[4];
+        o[3]-=tilt_deg[1]*100.0f/scales.scale[3];
+    }
+    // Steady state of the tilt for the constant filtered frame x: the low-pass at its input, the
+    // angle at its target, the washout (when on) at 0 output.
+    void tilt_prime(const float x[6]) {
+        for(int j=0;j<2;++j) {
+            const float g=tilt_g(j,x[j]);
+            tl1[j]=tl2[j]=g;ang[j]=tilt_target(j,g);th[j]=ang[j];
+        }
+    }
     int64_t last_t=0,last_fwd=0,gap_us=0;
     bool fwd=false,hold=false;
     // State of a direct form II transposed biquad that has had the constant input x for ever
@@ -135,6 +225,7 @@ private:
                 if(filter.axes[i].notch_enabled)settle(filter.axes[i].notch,x[i],x[i]);
             }
         }
+        if(tune.tilt.on)tilt_prime(f);
         if(!mca.enabled)return;
         for(int i=0;i<6;++i) {
             AxisChannelFilter& ch=mca.channels[i];
@@ -154,6 +245,7 @@ private:
         processInputFilter(&filter,x,f);
         processMotionCueing(&mca,f,m);
         mcaApplyOutputStage(&mca,m,o);
+        if(tune.tilt.on)tilt_step(f,o);
         const float knee=CueTune::kKnee*tune.lim_pct;
         for(int i=0;i<6;++i) {
             if(!cue_finite(o[i]))return false;

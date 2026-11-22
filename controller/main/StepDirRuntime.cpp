@@ -2592,7 +2592,13 @@ void controller_profile_run()
     xTaskCreatePinnedToCore(
         InterfaceMonitorTask,    /* Task function. */
         "InterfaceMonitor",      /* name of task. */
+#if defined(R14_AXIS0_COMMISSION)
+        // Build 26b: 10240 (was 8192). Spare, build 26 / 25: 892-1012 / 756 bytes left after console
+        // queries (COM:LIVE?, COM:STREAM?, COM:PRB ENG TASKS?); the gate wants 1 KB or more.
+        10240,
+#else
         8192,                    /* Stack size of task */
+#endif
         NULL,                    /* parameter of the task */
         2,                       /* priority of the task */
         NULL,                    /* Task handle */

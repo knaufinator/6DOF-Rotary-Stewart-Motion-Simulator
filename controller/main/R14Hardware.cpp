@@ -104,7 +104,9 @@ void task(void*) {
 
 void r14_hardware_start() {
     mutex = xSemaphoreCreateMutex();
-    if (!mutex || xTaskCreatePinnedToCore(task,"R14IO",4096,nullptr,4,nullptr,0) != pdPASS)
+    // Build 26b: 6144 (was 4096). Spare, build 26 / 25: 468-500 / 548 bytes left at the deepest (LIVE open,
+    // hard stop); the gate wants 1 KB or more.
+    if (!mutex || xTaskCreatePinnedToCore(task,"R14IO",6144,nullptr,4,nullptr,0) != pdPASS)
         r14_report_transport_reconnect();
 }
 

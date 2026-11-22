@@ -242,6 +242,15 @@ RawGap raw_gaps[kRawGapN];
 std::atomic<uint32_t> d_raw_parsed{0},d_raw_queued{0},d_raw_qfull{0},d_raw_taken{0},d_raw_accepted{0},d_raw_gap_ev{0},d_raw_gap_fr{0},
     d_q_max{0},d_cue_runs{0},d_cue_sum_us{0},d_cue_max_us{0},d_lat_max_us{0},d_lat_sum_us{0};
 uint32_t d_raw_last_n=0;
+// Diag 3 knobs (COM:USBDIAG KNOB): cue stage on core 1, COM:RAW drained per poll pass.
+std::atomic<int> k_cue1{0},k_drain{1};
+// One COM:RAW of a LIVE run for the cue stage in the pose task (k_cue1). The first frame of a run
+// carries what the poll task owns and the start of the cue and pose stages needs.
+struct CueJob { uint32_t run=0; bool first=false; uint32_t n=0,interval=0; float pct[6]={}; int64_t rx=0;
+    float scale[6]={}; r14::CueTune ct; int32_t gap_ms=0; r14::PoseTune tune; uint8_t mask=0; int32_t base[6]={}; };
+QueueHandle_t cue_q=nullptr;
+std::atomic<uint32_t> live_run_id{0},cue_bad_first{0},d_cueq_full{0},d_cue1_runs{0},d_cue1_drop{0},d_drained{0};
+void cue_job(const CueJob& j);
 std::atomic<uint32_t> d_gap_w{0};
 int64_t d_since_us=0;
 // Core load: an idle hook per core that keeps the idle task spinning (returns false) and adds up
@@ -273,6 +282,7 @@ void d_task_snapshot() {
 void d_reset() {
     d_raw_parsed=0;d_raw_queued=0;d_raw_qfull=0;d_raw_taken=0;d_raw_accepted=0;d_raw_gap_ev=0;d_raw_gap_fr=0;d_q_max=0;
     d_cue_runs=0;d_cue_sum_us=0;d_cue_max_us=0;d_lat_max_us=0;d_lat_sum_us=0;d_raw_last_n=0;d_gap_w=0;
+    d_drained=0;d_cueq_full=0;d_cue1_runs=0;d_cue1_drop=0;
     d_idle_us[0]=d_idle_us[1]=0;d_tick_burst=0;d_tick_max_us=0;d_since_us=esp_timer_get_time();
     cobs_reader_diag_reset();d_task_snapshot();
     d_isr0[0]=usj_diag_rx_pkts;d_isr0[1]=usj_diag_rx_bytes;d_isr0[2]=usj_diag_rx_full_pkts;d_isr0[3]=usj_diag_rx_drop_pkts;d_isr0[4]=usj_diag_rx_drop_bytes;
@@ -352,8 +362,10 @@ void pose_tick(const R14CommissionOps* p) {
     prev=now;
 }
 void pose_task(void*) {
+    static CueJob j;
     for(;;) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        if(cue_q)while(xQueueReceive(cue_q,&j,0)==pdTRUE)cue_job(j);
         auto p=ops.load();
         if(p && pose_live_a.load())pose_tick(p);
     }
@@ -685,6 +697,32 @@ void cue_publish(int32_t cost) {
     if(cost>cue_pub.cue_us)cue_pub.cue_us=cost;
     portEXIT_CRITICAL(&track_lock);
 }
+// Diag 3 (k_cue1): the cue stage of one COM:RAW of a LIVE run, in the pose task (core 1). Only the
+// run the job belongs to is fed and published to (live_run_id; pose_live under track_lock).
+void cue_job(const CueJob& j) {
+    if(j.run!=live_run_id.load()){d_cue1_drop.fetch_add(1);return;}
+    if(j.first){cue.start(j.ct,j.scale,j.gap_ms);portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);}
+    float next[6];
+    const int64_t t0=esp_timer_get_time();
+    const bool ok=cue.feed(j.n,j.pct,t0,next);
+    const int32_t cost=int32_t(esp_timer_get_time()-t0);
+    cue_publish(cost);
+    d_cue1_runs.fetch_add(1);d_cue_runs.fetch_add(1);d_cue_sum_us.fetch_add(uint32_t(cost));d_max(d_cue_max_us,uint32_t(cost));
+    if(!ok){if(j.first)cue_bad_first.store(j.run);return;}
+    if(cue.got!=r14::CueStage::FORWARD)return;
+    portENTER_CRITICAL(&track_lock);
+    if(!pose_live || j.run!=live_run_id.load()){portEXIT_CRITICAL(&track_lock);d_cue1_drop.fetch_add(1);return;}
+    if(j.first){pose_tune=j.tune;pose_mask=j.mask;pose_reset=true;pose_pub=PosePub{};std::memcpy(pose_base,j.base,sizeof(pose_base));}
+    for(int i=0;i<6;++i){pose_in.from[i]=pose_pub.u[i];pose_in.in[i]=next[i];}
+    pose_in.t0=esp_timer_get_time();pose_in.dur=int64_t(j.interval)*1000-(pose_in.t0-j.rx);
+    if(pose_in.dur<int64_t(kTrackTickUs))pose_in.dur=int64_t(kTrackTickUs);
+    if(!++pose_seq)++pose_seq;
+    pose_in.seq=pose_seq;pose_in.park=false;
+    pose_on=true;
+    const int64_t t1=pose_in.t0;
+    portEXIT_CRITICAL(&track_lock);
+    cue.forwarded(t1);
+}
 const char* const kCuePresets[MCA_PRESET_COUNT]={"off","gentle","moderate","aggressive","race_pro"};
 bool unsigned_value(const char*& p,uint32_t& value) {
     while(*p==' ')++p;
@@ -710,6 +748,7 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     booked_ops.position=booked_position;booked_ops.target=booked_target;booked_ops.set_axis0=booked_set_axis0;
     booked_ops.set_target=booked_set_target;booked_ops.reset_axis0=booked_reset_axis0;booked_ops.reset_axis=booked_reset_axis;
     requests=xQueueCreate(8,sizeof(Request));
+    cue_q=xQueueCreate(16,sizeof(CueJob));   // diag 3
     if(!requests || !setup_counter())return;
     if(xTaskCreatePinnedToCore(pose_task,"r14pose",4096,nullptr,3,&pose_task_h,1)!=pdPASS)pose_task_h=nullptr;
     // Build 26 diagnostic: core load and late ticks (COM:USBDIAG?).
@@ -732,6 +771,44 @@ void r14_commission_abort() {
     portEXIT_CRITICAL(&permission_lock);
     r14_stream_m0_permit(false);       // the stream of motor 0: its service makes the hard stop within 250 us
     track_off();
+}
+// One COM:RAW into the LIVE run in hand (src 1): the cue stage and the pose stage as for a cued run;
+// the stage's axis-0 count goes to the stream (pose_tick). The first frame of the run starts the cue
+// filters and the stage at the start (0). Diag 3: with k_cue1 the cue stage runs in the pose task.
+static bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
+    d_raw_taken.fetch_add(1);
+    {const uint32_t lat=uint32_t(esp_timer_get_time()-r.rx);d_lat_sum_us.fetch_add(lat);d_max(d_lat_max_us,lat);}
+    bool accepted=cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now);
+    if(!accepted)return false;
+    const bool first=live_first;
+    if(k_cue1.load() && cue_q && pose_task_h) {
+        static CueJob j;
+        j=CueJob{};j.run=live_run_id.load();j.first=first;j.n=r.n;j.rx=r.rx;j.interval=r.interval;
+        for(int i=0;i<6;++i)j.pct[i]=float(r.pose[i])*1e-3f;
+        if(first){p->axis_scales(j.scale);j.ct=cue_tune;j.gap_ms=tune.gap_ms;j.tune=tune;j.mask=uint8_t(model.mask);std::memcpy(j.base,now_pos,sizeof(j.base));}
+        if(xQueueSend(cue_q,&j,0)!=pdTRUE){d_cueq_full.fetch_add(1);return false;}
+        if(first){stream=11;live_first=false;}
+        d_raw_accepted.fetch_add(1);
+        return true;
+    }
+    if(first) {
+        float scale[6];p->axis_scales(scale);
+        cue.start(cue_tune,scale,tune.gap_ms);stream=11;live_first=false;
+        portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);
+    }
+    float pct[6],next[6];
+    for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
+    const int64_t t0=esp_timer_get_time();
+    const bool ok=cue.feed(r.n,pct,t0,next);
+    cue_publish(int32_t(esp_timer_get_time()-t0));
+    {const uint32_t c=uint32_t(esp_timer_get_time()-t0);d_raw_accepted.fetch_add(1);d_cue_runs.fetch_add(1);d_cue_sum_us.fetch_add(c);d_max(d_cue_max_us,c);}
+    if(ok) {
+        if(cue.got==r14::CueStage::FORWARD)cue.forwarded(publish_pose(first,next,r));
+    } else {
+        accepted=false;
+        if(first){bool taken=false;const Model::Action a=model.stream_stop(r.token,r.id,now,taken,"CUE_OUTPUT_INVALID");if(taken)apply(a);}
+    }
+    return accepted;
 }
 void r14_commission_tick() {
     if(!ready.load())return;
@@ -869,6 +946,7 @@ void r14_commission_tick() {
                 if(up && live) {
                     live_lt_puts.store(0);live_lt_refused.store(0);live_pose_puts.store(0);live_pose_refused.store(0);
                     live_first=r.lp.src==1;
+                    live_run_id.fetch_add(1);if(cue_q)xQueueReset(cue_q);   // diag 3
                     portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;portEXIT_CRITICAL(&track_lock);
                     pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);
                 }
@@ -888,32 +966,7 @@ void r14_commission_tick() {
             accepted=model.stream_feed(r.token,r.id,0,now) && r14_stream_m0_live_put(int32_t(r.count));
             if(accepted)live_lt_puts.fetch_add(1); else live_lt_refused.fetch_add(1);
         } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live) {
-            d_raw_taken.fetch_add(1);
-            {const uint32_t lat=uint32_t(esp_timer_get_time()-r.rx);d_lat_sum_us.fetch_add(lat);d_max(d_lat_max_us,lat);}
-            // COM:RAW into the LIVE run in hand (src 1): the cue stage and the pose stage as for
-            // a cued run (kind 11 below); the stage's axis-0 count goes to the stream (pose_tick).
-            // The first frame of the run starts the cue filters and the stage at the start (0).
-            accepted=cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now);
-            if(accepted) {
-                const bool first=live_first;
-                if(first) {
-                    float scale[6];p->axis_scales(scale);
-                    cue.start(cue_tune,scale,tune.gap_ms);stream=11;live_first=false;
-                    portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);
-                }
-                float pct[6],next[6];
-                for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
-                const int64_t t0=esp_timer_get_time();
-                const bool ok=cue.feed(r.n,pct,t0,next);
-                cue_publish(int32_t(esp_timer_get_time()-t0));
-                {const uint32_t c=uint32_t(esp_timer_get_time()-t0);d_raw_accepted.fetch_add(1);d_cue_runs.fetch_add(1);d_cue_sum_us.fetch_add(c);d_max(d_cue_max_us,c);}
-                if(ok) {
-                    if(cue.got==r14::CueStage::FORWARD)cue.forwarded(publish_pose(first,next,r));
-                } else {
-                    accepted=false;
-                    if(first){bool taken=false;const Model::Action a=model.stream_stop(r.token,r.id,now,taken,"CUE_OUTPUT_INVALID");if(taken)apply(a);}
-                }
-            }
+            accepted=live_raw(r,now,p);
         } else if(r.kind==1) {
             in=inputs(board,now,r.mask);
             // A counted axis outside the mask is not declared home by this reference: its pin
@@ -1093,6 +1146,21 @@ void r14_commission_tick() {
         serial_printf("COM:%s kind=%d token=%lu arm_id=%lu\r\n",accepted?"ACCEPT":"REJECT",r.kind,
                       (unsigned long)r.token,(unsigned long)model.arm_id);
     }
+    // Diag 3 (k_drain): more COM:RAW of the LIVE run in hand in this pass.
+    for(int k=1;k<k_drain.load();++k) {
+        if(probe_hold.load() || !(model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN))break;
+        static Request r2;
+        if(xQueuePeek(requests,&r2,0)!=pdTRUE || r2.kind!=11)break;
+        if(xQueueReceive(requests,&r2,0)!=pdTRUE)break;
+        d_drained.fetch_add(1);
+        if(!live_raw(r2,now,p))serial_printf("COM:REJECT kind=11 token=%lu arm_id=%lu\r\n",(unsigned long)r2.token,(unsigned long)model.arm_id);
+    }
+    // Diag 3 (k_cue1): an invalid cue output on the first frame of the run ends the run as before.
+    if(const uint32_t bad=cue_bad_first.exchange(0)) {
+        if(bad==live_run_id.load() && model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN) {
+            bool taken=false;const Model::Action a=model.stream_stop(model.token,model.arm_id,now,taken,"CUE_OUTPUT_INVALID");if(taken)apply(a);
+        }
+    }
     // A stop the firmware decides with the hardware sound and the gate open is taken engine
     // first. Not a fault: whatever went wrong there, the gate closes before anything else.
     // Peak hold of the pad error, on the sample the model judges in this tick.
@@ -1230,6 +1298,15 @@ bool r14_commission_command(const char* command,int source) {
             wide_printf("%s\r\n",line);
             return true;
         }
+        if(!std::strncmp(q," KNOB ",6)) {
+            // COM:USBDIAG KNOB rd cue1 drain (diag 3): only with no stream of motor 0 in hand.
+            const char* v=q+6;int32_t rd=0,c1=0,dr=1;
+            if(!signed_value(v,rd,0,1) || !signed_value(v,c1,0,1) || !signed_value(v,dr,1,8) || !ending(v) || r14_stream_m0_state()!=0)
+                {serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            cobs_reader_set_bulk(rd);k_cue1.store(c1);k_drain.store(dr);
+            serial_printf("USBDIAG:knob rd=%d cue1=%d drain=%d\r\n",cobs_reader_bulk(),k_cue1.load(),k_drain.load());
+            return true;
+        }
         if(std::strcmp(q,"?")){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         cobs_reader_diag_t d;cobs_reader_diag(&d);cobs_link_stats_t l;cobs_link_stats(&l);
         const uint32_t win=uint32_t(esp_timer_get_time()-d_since_us);
@@ -1255,6 +1332,9 @@ bool r14_commission_command(const char* command,int source) {
             (unsigned long)r14io_diag_passes.load(),(unsigned long)r14io_diag_busy_us.load(),(unsigned long)r14io_diag_max_us.load(),
             (unsigned long)r14io_diag_tick_us.load(),(unsigned long)r14io_diag_tick_max_us.load(),
             (unsigned long)d_idle_us[0],(unsigned long)d_idle_us[1],(unsigned long)d_tick_burst,(unsigned long)d_tick_max_us);
+        wide_printf("USBDIAG3:rd=%d cue1=%d drain=%d drained=%lu cueq_full=%lu cue1_runs=%lu cue1_drop=%lu disp_sum_us=%lu disp_max_us=%lu\r\n",
+            cobs_reader_bulk(),k_cue1.load(),k_drain.load(),(unsigned long)d_drained.load(),(unsigned long)d_cueq_full.load(),
+            (unsigned long)d_cue1_runs.load(),(unsigned long)d_cue1_drop.load(),(unsigned long)d.disp_sum_us,(unsigned long)d.disp_max_us);
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {

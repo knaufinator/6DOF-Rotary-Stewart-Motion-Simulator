@@ -97,11 +97,14 @@ typedef struct {
     uint32_t calls, nonempty, bytes, rd_max, backlog_max, backlog_ge1k, backlog_ge2k, backlog_ge3k;
     uint32_t gap_max_us, gap_gt2, gap_gt5, gap_gt10, gap_gt20, gap_gt50;
     uint32_t proc_max_us, proc_sum_us, lines, frames;
+    uint32_t disp_max_us, disp_sum_us;
     uint32_t since_us;
 } cobs_reader_diag_t;
 void cobs_reader_diag(cobs_reader_diag_t *out);
 void cobs_reader_diag_reset(void);
 uint32_t cobs_reader_backlog(void);        // bytes waiting in the RX ring now
+void cobs_reader_set_bulk(int on);        // diag 3: 1 = read the driver's ring in one call, 0 = VFS read()
+int  cobs_reader_bulk(void);
 void *cobs_reader_task(void);              // the read task (TaskHandle_t), NULL before its first call
 
 #ifdef __cplusplus

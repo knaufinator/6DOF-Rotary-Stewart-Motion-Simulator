@@ -296,6 +296,9 @@ static cobs_reader_diag_t s_rd = {};
 static int64_t s_rd_last_us = 0, s_rd_since_us = 0;
 static std::atomic<bool> s_rd_reset{false};
 static void *s_rd_task = NULL;
+static std::atomic<int> s_rd_bulk{0};
+void cobs_reader_set_bulk(int on) { s_rd_bulk.store(on ? 1 : 0); }
+int cobs_reader_bulk(void) { return s_rd_bulk.load(); }
 uint32_t cobs_reader_backlog(void) {
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     return (uint32_t)usb_serial_jtag_get_read_bytes_available();
@@ -338,7 +341,12 @@ int cobs_read_process(int timeout_ms) {
     }
 #endif
     uint8_t buf[128];
-    int len = read(s_stdin_fd, buf, sizeof(buf));
+    int len;
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    if (s_rd_bulk.load()) len = usb_serial_jtag_read_bytes(buf, sizeof(buf), 0);
+    else
+#endif
+    len = read(s_stdin_fd, buf, sizeof(buf));
     if (len <= 0) return 0;
     s_rd.nonempty++;
     s_rd.bytes += (uint32_t)len;
@@ -353,7 +361,11 @@ int cobs_read_process(int timeout_ms) {
                     s_ln_rx++;
                     s_rd.frames++;
                     if (decoded[0] == COBS_CH_CMD) s_rd.lines++;
+                    const int64_t td = esp_timer_get_time();
                     dispatch_frame(decoded, dec_len);
+                    const uint32_t disp = (uint32_t)(esp_timer_get_time() - td);
+                    s_rd.disp_sum_us += disp;
+                    if (disp > s_rd.disp_max_us) s_rd.disp_max_us = disp;
                 } else {
                     s_ln_rxbad++;
                 }

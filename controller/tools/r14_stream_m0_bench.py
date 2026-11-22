@@ -58,6 +58,29 @@ Build 27, the slow full swing of motor 0 (C:/6dof-soak/full-swing/MOTION_PATH.md
                     hub (r14_camsrc.py), which owns the camera; a stale hub raises and stops the step.
   R14_STATUS_JSON=<file> in the environment: the session and its steps write their state there (atomic replace)
                     for the overlay stream; a failed write is ignored.
+Bench gear 1 (branch bench-gear1, 2026-11-22: all six drives Pn98 = 1, electronic gear 1:1, 1388.889 pulses per arm
+degree; the firmware still assumes 694.444 and is NOT told: DRIVE:gear=1 would make R14 refuse every run on 26c):
+  --pulses-per-deg P   on engine0 and run: 694.444 (default, as before) or 1388.889. run hands it to every step
+                    (r14_stream_m0.py --pulses-per-deg), so the camera's expected far end, the guard envelope and
+                    the drift in pulses use it; a step line may not carry it. App steps are refused unless P is
+                    694.444 (the app knows gear 2/1 only). engine0: r14_pose_run.py gets a copy of the view whose
+                    scale is view scale x 694.4445 / P (<out>/<label>.view.json), so its camera supervision
+                    (command deviation, angle limit) expects the arm angle of P; the home checks of this tool
+                    use the view itself.
+  --amp-deg A       on engine0: the amplitude of the engine-0 sine in COMMAND degrees (pulses / 694.4445), 0 < A <= 5,
+                    default 5 (as before). A 2 (1389 pulses) is the gear-neutral entry move: the camera supervision
+                    of r14_pose_run.py (deviation 1.5 image deg, angle limit A x scale + 2) passes a drive at
+                    either gear, and its camera fit (measured.camera.over_command, image deg per command deg)
+                    tells the gear: about 1.21 at gear 2/1 (MEASURED 2026-11-22 05:37), about 0.6 at gear 1/1.
+  --scale-check, --poll-s   in a step (r14_stream_m0.py): see there.
+  --max-poll-hz H   on run: every step's status polls per second, (1 + drive-status) / poll-s, must be H or less
+                    (build 26c: 4). Off by default.
+  --cpu-max PCT     on engine0 and run: the PC is busy too when the whole CPU load, averaged over 2 s, is above PCT
+                    per cent (psutil). Asked wherever the PC is asked (before the engine-0 move, before the session,
+                    before every step). Off by default. Not knowing the load is busy.
+  --allow-python P  (as before) also matches a python process started with a RELATIVE script path whose working
+                    directory makes it P (psutil cwd; the camhub of --mode 60 runs as "camhub.py"); a process
+                    whose working directory cannot be read is not allowed.
 A step that ends with exit 3 has its counts right and a camera reading beyond the band (r14_stream_m0.CAMERA):
 a FINDING. The session stops there as at any stop (inhibit, rest, field off, STOPPED.txt): no new reference.
 
@@ -81,13 +104,14 @@ UNATTENDED = {"n_max": 13888, "fast_rate": 250000, "fast_n": 2000, "fast_n_centr
 # Build 24, a step with holds: the bursts are apart, so above 250000 pulses/s n may go to 3900 (MODEL, see the head).
 PLATEAU = {"hold_ms": 500, "fast_n": 3900}
 STEP_OPTIONS = ("--rate", "--n", "--cycles", "--seconds", "--centred", "--ramp", "--pads-set", "--stop", "--stop-after",
-                "--rate-back", "--hold-ms", "--camera", "--drive-status", "--plateau-ref")
+                "--rate-back", "--hold-ms", "--camera", "--drive-status", "--plateau-ref", "--scale-check", "--poll-s")
 PYTHON = re.compile(r"^(python[\d.]*w?|py)\.exe$", re.I)
 # Build 27 swing (--swing): the slow full swing of motor 0. Never wider than the firmware or the owner's 60 degrees.
 SWING = {"n_max_counter": 28472, "n_max_wide": 40972, "wide_build": (11, 27), "rate_max": 20000, "hold_min_ms": 1000,
          "camera_n_max": 10417, "owner_bound": 41666}
 SWING_OPTIONS = STEP_OPTIONS + ("--limit",)
 STOPS = (None, "stream")                # the ordered stop only: no hard stop, no heartbeat loss, in a run nobody watches
+ENGINE0_AMP_MAX = 5.0                   # bench-gear1 --amp-deg: never above the entry move of before
 ENGINE0_ARGS = ["--manual-reference", "--axis-mask", "1", "--amp-deg", "5", "--hz", "0.5", "--hold", "8", "--rate", "200000",
                 "--interp", "--interval-ms", "15", "--stream-ms", "10", "--lp-hz", "40", "--lead-ms", "0", "--cam-every", "1",
                 "--pads-set", "1"]
@@ -215,9 +239,9 @@ def swing_build_fault(needs, build):
     return None
 
 
-def parse_steps(text, swing=False):
+def parse_steps(text, swing=False, max_poll_hz=None):
     """[(label, argv)] of a steps file, every line inside the bounds of an unattended run; Refused otherwise.
-    swing: the steps of a --swing session (swing_fault)."""
+    swing: the steps of a --swing session (swing_fault). max_poll_hz: the status polls a second of every step."""
     steps, seen, shape = [], set(), {}
     for raw in text.splitlines():
         line = raw.strip()
@@ -236,6 +260,10 @@ def parse_steps(text, swing=False):
         except SystemExit:
             raise Refused("%s: arguments not understood: %s" % (label, " ".join(argv)))
         if a.stop not in STOPS: raise Refused("%s: --stop %s is not for an unattended session (a hard stop drops the reference)" % (label, a.stop))
+        why = m0.gear_args_fault(a)
+        if why: raise Refused("%s: %s" % (label, why))
+        if max_poll_hz is not None and (1 + bool(a.drive_status)) / a.poll_s > max_poll_hz + 1e-9:
+            raise Refused("%s: %.1f status polls a second (--poll-s %s%s), above %s" % (label, (1 + bool(a.drive_status)) / a.poll_s, a.poll_s, " with --drive-status" if a.drive_status else "", max_poll_hz))
         if a.cycles is None:
             if a.seconds is None: raise Refused(label + ": --cycles or --seconds")
             a.cycles = m0.cycles_for(a.seconds, a.rate, a.n, a.rate_back, a.hold_ms)
@@ -308,22 +336,38 @@ def process_table():
     return [(int(r["ProcessId"]), int(r["ParentProcessId"] or 0), r.get("Name") or "", r.get("CommandLine") or "") for r in rows]
 
 
-def allowed_python(line, allow):
+def allowed_python(line, allow, cwd=None):
     """True when this command line runs exactly one of the allowed scripts (absolute paths, case and slashes free):
-    the script is the first word after the interpreter."""
+    the script is the first word after the interpreter. bench-gear1: a relative script counts with cwd (the working
+    directory of the process) in front of it; without cwd it never matches an absolute path."""
     if not allow: return False
     try: words = shlex.split(line or "", posix=False)
     except ValueError: return False
     norm = lambda p: str(p).strip('"').replace("/", "\\").lower()
     want = {norm(p) for p in allow}
-    return len(words) >= 2 and norm(words[1]) in want
+    if len(words) < 2: return False
+    script = words[1].strip('"')
+    if norm(script) in want: return True
+    if cwd and not os.path.isabs(script) and not script.startswith("-"):
+        return norm(os.path.normpath(os.path.join(cwd, script))) in want
+    return False
 
 
-def other_python(table, me, allow=(), seen=None):
+def process_cwd(pid):
+    """The working directory of a process (psutil), None when it cannot be read."""
+    try:
+        import psutil
+        return psutil.Process(pid).cwd()
+    except Exception:  # noqa: BLE001 - not known: not allowed
+        return None
+
+
+def other_python(table, me, allow=(), seen=None, cwd_of=None):
     """A python process that is not `me`, one of its children (and theirs) or one of its parents (and theirs);
     None when there is none. A venv python.exe starts the real one as its child: both are family.
     allow: absolute script paths whose python processes (and their python children) do not count; seen gets
-    {pid: command line} of every process allowed so."""
+    {pid: command line} of every process allowed so. cwd_of(pid): its working directory (process_cwd)."""
+    cwd_of = cwd_of or process_cwd
     parent = {pid: ppid for pid, ppid, _, _ in table}
     if me not in parent: return "this process (%d) is not in the process list" % me
     family = {me}; p = me
@@ -334,7 +378,8 @@ def other_python(table, me, allow=(), seen=None):
         for pid, ppid, _, _ in table:
             if ppid in kin and pid not in kin and pid not in family: kin.add(pid); grew = True
     family |= kin
-    ok = {pid for pid, _, name, line in table if PYTHON.match(name) and allowed_python(line, allow)}
+    ok = {pid for pid, _, name, line in table if PYTHON.match(name) and (allowed_python(line, allow)
+          or (allow and allowed_python(line, allow, cwd_of(pid))))}
     grew = True
     while grew:                                  # a venv launcher's real python is its child: allowed with it
         grew = False
@@ -347,6 +392,17 @@ def other_python(table, me, allow=(), seen=None):
                 continue
             return "python process %d: %s" % (pid, " ".join(line.split())[:120])
     return None
+
+
+def cpu_busy(cpu_max):
+    """'CPU x % over y %' when the whole CPU load over 2 s is above cpu_max, None when not (or cpu_max is None)."""
+    if cpu_max is None: return None
+    try:
+        import psutil
+        load = psutil.cpu_percent(interval=2.0)
+    except Exception as e:  # noqa: BLE001 - not knowing is busy
+        return "the CPU load could not be read: %r" % (e,)
+    return "CPU %.0f %% over %.0f %%" % (load, cpu_max) if load > cpu_max else None
 
 
 def pc_busy(python=False, allow=(), seen=None):
@@ -486,11 +542,11 @@ class Deps:
     def camera(self): return camera_home(self.a.view, self.a.camera_index)
     def busy(self):
         allow = getattr(self.a, "allow_python", None) or ()
-        if not allow: return pc_busy(getattr(self.a, "quiet_python", False))     # without --allow-python: exactly as before
+        if not allow: return pc_busy(getattr(self.a, "quiet_python", False)) or cpu_busy(getattr(self.a, "cpu_max", None))     # without --allow-python: as before
         seen = {}
         why = pc_busy(getattr(self.a, "quiet_python", False), allow, seen)
         self.allowed_seen = seen
-        return why
+        return why or cpu_busy(getattr(self.a, "cpu_max", None))
     def step(self, port, out, label, argv): return run_step(port, out, label, argv)
     def app_step(self, out, label, argv, token): return run_app_step(out, label, argv, token)
     def sleep(self, s): time.sleep(s)
@@ -519,9 +575,14 @@ def session(a, d):
             if a.settle < SETTLE_MIN_S: raise Refused("--settle below 1 s")
             if a.band > 0.2: raise Refused("--band above the owner's 0.2 degrees")
             swing = bool(getattr(a, "swing", False)); rec["swing"] = swing
-            steps = parse_steps(Path(a.steps).read_text(encoding="utf-8"), swing)
+            steps = parse_steps(Path(a.steps).read_text(encoding="utf-8"), swing, getattr(a, "max_poll_hz", None))
             rec["plan"] = [[l, v] for l, v in steps]
             needs = {l: step_needs(v) for l, v in steps}
+            ppd = float(getattr(a, "pulses_per_deg", None) or m0.PPD_DEFAULT)
+            if m0.gear_of(ppd) is None: raise Refused("--pulses-per-deg %s is neither gear" % ppd)
+            rec["pulses_per_deg"] = ppd; rec["gear"] = m0.gear_of(ppd); rec["max_poll_hz"] = getattr(a, "max_poll_hz", None); rec["cpu_max"] = getattr(a, "cpu_max", None)
+            if m0.gear_of(ppd) != 2 and any(n.app for n in needs.values()): raise Refused("app steps know drive gear 2/1 only: not with --pulses-per-deg %s" % ppd)
+            if getattr(a, "pulses_per_deg", None) is not None: m0.PULSES_PER_DEG = ppd
             rec["quiet_python"] = bool(getattr(a, "quiet_python", False)); far_ends = {}
             try: e0 = json.loads(Path(a.engine0_result).read_text(encoding="utf-8"))
             except Exception as e:  # noqa: BLE001
@@ -598,6 +659,7 @@ def session(a, d):
             tgt, tgt_deg = note_target(need)
             m0.status_note({"step": label, "phase": "run", "target_pulses": tgt, "target_deg": tgt_deg, "verdict": "RUNNING"})
             if need.camera: argv += ["--camera-view", str(a.view), "--camera-index", str(a.camera_index)]
+            if not need.app and getattr(a, "pulses_per_deg", None) is not None: argv += ["--pulses-per-deg", "%.3f" % ppd]
             if need.plateau_ref is not None:
                 if far_ends.get(need.plateau_ref) is None: raise Stop("step %s: the calibration step %s left no far end" % (label, need.plateau_ref))
                 argv += ["--plateau-ref-deg", "%.5f" % far_ends[need.plateau_ref]]
@@ -617,7 +679,7 @@ def session(a, d):
             if need.camera:
                 c = srec.get("camera") or {}; p = c.get("plateau") or {}
                 row["camera_step"] = {k: c.get(k) for k in ("min_deg", "max_deg", "home_before_deg", "home_after_deg", "drift_deg", "drift_pulses", "drift_pulses_per_cycle", "findings")}
-                row["plateau"] = {k: p.get(k) for k in ("expected_deg", "far_deg", "far_diff_deg", "far_diff_pulses", "ref_deg", "far_vs_ref_deg", "far_vs_ref_pulses", "home_deg", "home_pulses", "far_read", "home_read", "judged")} if p else None
+                row["plateau"] = {k: p.get(k) for k in ("expected_deg", "far_deg", "far_diff_deg", "far_diff_pulses", "ref_deg", "far_vs_ref_deg", "far_vs_ref_pulses", "home_deg", "home_pulses", "far_read", "home_read", "judged", "scale_check")} if p else None
                 far_ends[label] = p.get("far_deg")
             if need.drive_status: row["drive_stream"] = srec.get("drive_stream"); row["drive_armed"] = srec.get("drive_armed")
             rec["steps"].append(row); save()
@@ -714,7 +776,12 @@ def engine0(a):
     if (Path(a.out) / "STOPPED.txt").exists(): raise SystemExit("STOPPED.txt stands in %s: no retry" % a.out)
     if not a.owner_accepts_six_torque_latch: raise SystemExit(SIX_LATCH)
     busy = pc_busy(getattr(a, "quiet_python", False), getattr(a, "allow_python", None) or ()) if getattr(a, "allow_python", None) else pc_busy(getattr(a, "quiet_python", False))
+    busy = busy or cpu_busy(getattr(a, "cpu_max", None))
     if busy: raise SystemExit("the PC is busy (%s): no bench motion" % busy)
+    amp = getattr(a, "amp_deg", None); amp = float(ENGINE0_AMP_MAX if amp is None else amp)
+    if not 0 < amp <= ENGINE0_AMP_MAX: raise SystemExit("--amp-deg %s: 0 < A <= %.0f" % (amp, ENGINE0_AMP_MAX))
+    ppd = float(getattr(a, "pulses_per_deg", None) or m0.PPD_DEFAULT)
+    if m0.gear_of(ppd) is None: raise SystemExit("--pulses-per-deg %s is neither gear" % ppd)
     try: port = find_port(a.port)
     except Refused as e: raise SystemExit(str(e))
     cam = camera_home(a.view, a.camera_index)
@@ -737,13 +804,30 @@ def engine0(a):
         finally:
             b.close()
     tool = Path(__file__).resolve().parent / "r14_pose_run.py"
-    cmd = [sys.executable, str(tool), "--out", str(out), "--view", a.view, "--camera-index", str(a.camera_index)] + ENGINE0_ARGS
+    view = a.view
+    if m0.gear_of(ppd) != 2:
+        # The pose tool's camera supervision in command degrees (pulses / 694.4445): the view's image degrees per
+        # arm degree x arm degrees per command degree at this gear.
+        v = json.loads(Path(a.view).read_text())
+        v["note"] = "bench-gear1 copy of %s for r14_pose_run.py: scale %.4f x 694.4445 / %.3f (drive gear %d). %s" % (a.view, v["scale"], ppd, m0.gear_of(ppd), v.get("note", ""))
+        v["scale"] = float(v["scale"]) * 694.4445 / ppd
+        for arm in v.get("arms", []):            # templates are read next to the view: give their absolute path
+            if arm.get("template"): arm["template"] = str((Path(a.view).parent / arm["template"]).resolve())
+        view = str(Path(a.out) / (a.label + ".view.json")); Path(view).write_text(json.dumps(v, indent=1), encoding="utf-8")
+        print("engine-0 view for gear %d: %s (scale %.4f)" % (m0.gear_of(ppd), view, v["scale"]), flush=True)
+    args = list(ENGINE0_ARGS); args[args.index("--amp-deg") + 1] = ("%g" % amp)
+    cmd = [sys.executable, str(tool), "--out", str(out), "--view", view, "--camera-index", str(a.camera_index)] + args
     with open(Path(a.out) / (a.label + ".console.log"), "w", encoding="utf-8") as f:
         rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=str(tool.parent)).returncode
     try: result = json.loads((out / "result.json").read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
         result = None; print("no result.json: %s" % e)
     why = engine0_fault(result, time.time(), a.band) or (None if rc == 0 else "r14_pose_run.py exit %d" % rc)
+    try:
+        camfit = (result or {}).get("measured", {}).get("camera") or {}
+        print("engine-0 camera fit: amp %s, over_command %s (image deg per command deg)" % (camfit.get("amp_deg"), camfit.get("over_command")), flush=True)
+    except Exception as e:  # noqa: BLE001 - a print only
+        print("engine-0 camera fit not read: %r" % (e,), flush=True)
     if not why:
         # The pose tool judges the camera against its own reading before the move; home is judged here against the view.
         cam = camera_home(a.view, a.camera_index); print("camera after: %s" % cam, flush=True)
@@ -764,6 +848,7 @@ def parser():
     c = sub.add_parser("camera"); common(c)
     e = sub.add_parser("engine0"); common(e)
     e.add_argument("--out", required=True); e.add_argument("--label", default="engine0"); e.add_argument("--port", default=None)
+    e.add_argument("--amp-deg", type=float, default=ENGINE0_AMP_MAX, help="bench-gear1: amplitude of the engine-0 sine in command degrees (0 < A <= 5)")
     r = sub.add_parser("run"); common(r)
     r.add_argument("--out", required=True); r.add_argument("--port", default=None)
     r.add_argument("--steps", required=True)
@@ -774,7 +859,10 @@ def parser():
     r.add_argument("--fw-build", type=int, default=None, help="pps-game-live26: the build the board must answer (app steps need it)")
     r.add_argument("--fw-commit", default=None, help="pps-game-live26: the commit the board must answer, e.g. c3a2a98 (build 26b)")
     r.add_argument("--stop-check-after", default=None, help="pps-game-live26: after this step's checks, one COM:STOP at rest (reply <= 20 ms, reference kept)")
+    r.add_argument("--max-poll-hz", type=float, default=None, help="bench-gear1: every step's status polls a second at most (26c: 4)")
     for q in (e, r):
+        q.add_argument("--pulses-per-deg", type=float, default=None, help="bench-gear1: 694.444 (gear 2/1, as before) or 1388.889 (gear 1/1)")
+        q.add_argument("--cpu-max", type=float, default=None, help="bench-gear1: the PC is busy above this CPU load in per cent (2 s average)")
         q.add_argument("--quiet-python", action="store_true",
                        help="a python process that is not this one, its children or its parents counts as a busy PC")
         q.add_argument("--allow-python", action="append", default=[],

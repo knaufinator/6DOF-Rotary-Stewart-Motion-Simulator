@@ -44,6 +44,22 @@ command, the run and the record are those of build 23):
   --plateau-ref-deg D   the far end of the calibration step (same n, 100 000 pulses/s): the far end of this
                    step is judged against it, which takes the scale error of the view out.
 
+Bench gear 1 (branch bench-gear1, 2026-11-22: the owner set all six drives to Pn98 = 1, electronic gear 1:1):
+  --pulses-per-deg P   command pulses per degree of arm 0 that every camera figure of the run uses (the expected
+                   far end n/P, the envelope of the camera guard, drift and home holds in pulses). 694.444 (drive
+                   gear 2/1, the default: the run is that of before) or 1388.889 (gear 1/1); nothing else is taken.
+                   The firmware is not told: it counts pulses, never degrees, in a stream.
+  --scale-check    with --camera and --hold-ms of 700 or more, and no --plateau-ref-deg: the far end the camera
+                   reads is judged against BOTH gears, n/1388.889 and n/694.444, each with the band of a far end
+                   without a calibration step (0.15 deg + 8 % of the angle). The record names the gear whose band
+                   holds it (scale_check.verdict_gear, 1 or 2, None when neither or both). |n| must be large enough
+                   that the two bands do not touch. While the stream plays the camera guard takes the WIDER
+                   envelope of the two (that of gear 2/1), so a drive at either gear plays the pattern to its end.
+                   A FINDING (exit 3) when the verdict is not the gear of --pulses-per-deg.
+  --poll-s S       seconds between the status polls of a running stream (COM:STREAM?, and R14:STATUS with
+                   --drive-status): 0.2 (the default, as before) to 1.0. Build 26c: the status polls stay at 4 Hz
+                   or less in all (S 0.25 without --drive-status, 0.5 with it).
+
 Stops, for the tests of the stop paths (--stop-after seconds from the accept):
   --stop stream    COM:STREAM STOP: the ordered end; what is linked plays out, engine 0 walks home.
                    Dry: a stopped stream ends where it stands (STREAM_DRY_ENDED_AWAY, booked == pin); the E-stop
@@ -76,7 +92,11 @@ LIMIT_DEFAULT, LIMIT_CEILING, COUNTER_MAX = 13888, 34722, 29000   # build 25 (bu
 RATE_MIN, RATE_MAX, BLOCK_RATE, N_MIN, RAMP_MAX, CYCLES_MAX = 2000, 500000, 2000, 200, 250, 20000000
 EXT_BUILD = (11, 24)                    # --rate-back and --hold-ms
 HOLD_MAX_MS, LONG_MAX_US = 5000, 60000000
-PULSES_PER_DEG = 694.44                 # command pulses per degree of the arm at drive gear 2/1
+PPD_DEFAULT = 694.44                    # command pulses per degree of the arm at drive gear 2/1
+PULSES_PER_DEG = PPD_DEFAULT            # what this run uses: run() sets it from --pulses-per-deg
+GEAR_PPD = {1: 1388.889, 2: 694.444}    # bench-gear1: pulses per arm degree at drive gear 1/1 and 2/1 (Pn98/Pn102)
+PPD_TOLERANCE = 0.005                   # --pulses-per-deg must be one of GEAR_PPD within 0.5 %
+POLL_S_DEFAULT, POLL_S_MAX = 0.2, 1.0   # --poll-s
 # The bands of the camera, stated before any run and never changed to make one pass.
 #   noise_deg       what the view file's camera resolves at rest (0.02 degrees = 14 pulses): inside it, "agrees"
 #   stop_deg        beyond it a reading is a FINDING (the home band of the bench, 0.15 degrees = 104 pulses)
@@ -170,11 +190,11 @@ def window_median(samples, t0, t1):
     return statistics.median(v), len(v), max(v) - min(v)
 
 
-def camera_report(samples, t_armed, t_cmd, t_open, t_exit, rate, n, cycles, rate_back=0, hold_ms=0, ref_deg=None, frames=0):
+def camera_report(samples, t_armed, t_cmd, t_open, t_exit, rate, n, cycles, rate_back=0, hold_ms=0, ref_deg=None, frames=0, scale_check=False):
     """What the camera saw of one step. samples: (seconds on the clock of the host, degrees of arm 0 from the home
     of the view). t_armed..t_cmd: armed and at rest before the stream command (home before); t_open: the accept
     of the stream; t_exit: the poll that saw the board disarmed again. -> the record, with its findings."""
-    c = CAMERA; out = {"bands": dict(c), "frames": frames, "seen": len(samples), "findings": []}
+    c = CAMERA; out = {"bands": dict(c), "frames": frames, "seen": len(samples), "findings": [], "pulses_per_deg": PULSES_PER_DEG}
     find = out["findings"].append
     run = [d for t, d in samples if t_open <= t < t_exit]
     out["min_deg"] = min(run) if run else None; out["max_deg"] = max(run) if run else None
@@ -224,30 +244,74 @@ def camera_report(samples, t_armed, t_cmd, t_open, t_exit, rate, n, cycles, rate
              home_pulses=ho * PULSES_PER_DEG, home_inside_noise=max(abs(x) for x in homes) <= c["noise_deg"],
              far_repeat_inside_noise=max(far) - min(far) <= 2 * c["noise_deg"])
     if max(far) - min(far) > c["stop_deg"]: find("the far ends of the cycles differ by %.3f deg" % (max(far) - min(far)))
-    if ref_deg is not None:
+    if scale_check:
+        sc = scale_check_report(fo, n, PULSES_PER_DEG); p["scale_check"] = sc
+        p.update(judged="scale check: against n/1388.889 (gear 1) and n/694.444 (gear 2), verdict gear %s" % sc["verdict_gear"])
+        if sc["verdict_gear"] is None:
+            find("scale check: the far end %+.3f deg is inside the band of neither gear (gear 1 %+.3f, gear 2 %+.3f)" % (fo, sc["gears"]["1"]["expected_deg"], sc["gears"]["2"]["expected_deg"]))
+        elif sc["verdict_gear"] != sc["expected_gear"]:
+            find("scale check: the far end %+.3f deg says drive gear %d, the run assumed gear %s (%.3f pulses/deg)" % (fo, sc["verdict_gear"], sc["expected_gear"], PULSES_PER_DEG))
+    elif ref_deg is not None:
         d = fo - ref_deg
         p.update(far_vs_ref_deg=d, far_vs_ref_pulses=d * PULSES_PER_DEG, far_vs_ref_inside_noise=abs(d) <= 2 * c["noise_deg"], judged="against the calibration step, band %.2f deg" % c["stop_deg"])
         if abs(d) > c["stop_deg"]: find("the far end is %+.3f deg (%+.0f pulses) from the far end of the calibration step" % (d, d * PULSES_PER_DEG))
     else:
         band = c["stop_deg"] + c["scale_allow"] * abs(p["expected_deg"])
-        p.update(judged="against n/694.44, band %.3f deg (%.2f and %.0f %% of the angle for the scale of the view)" % (band, c["stop_deg"], 100 * c["scale_allow"]), far_band_deg=band)
-        if abs(fo - p["expected_deg"]) > band: find("the far end is %+.3f deg, n/694.44 is %+.3f: %+.3f beyond the band of %.3f" % (fo, p["expected_deg"], fo - p["expected_deg"], band))
+        p.update(judged="against n/%.3f, band %.3f deg (%.2f and %.0f %% of the angle for the scale of the view)" % (PULSES_PER_DEG, band, c["stop_deg"], 100 * c["scale_allow"]), far_band_deg=band)
+        if abs(fo - p["expected_deg"]) > band: find("the far end is %+.3f deg, n/%.3f is %+.3f: %+.3f beyond the band of %.3f" % (fo, PULSES_PER_DEG, p["expected_deg"], fo - p["expected_deg"], band))
     return out
 
 
-def camera_envelope(n):
+def camera_envelope(n, ppd=None, centred=False):
     """(low, high) degrees from home the arm may be read at while a pattern of legs of n plays: from home to the
-    far end, and the stop band with the scale allowance beyond both."""
-    far = n / PULSES_PER_DEG
+    far end, and the stop band with the scale allowance beyond both. ppd: pulses per degree (PULSES_PER_DEG).
+    bench-gear1, centred: legs of n about the start reach n/2 on both sides of home."""
+    far = n / (ppd or PULSES_PER_DEG)
     g = CAMERA["stop_deg"] + CAMERA["scale_allow"] * abs(far)
+    if centred: return -abs(far) / 2 - g, abs(far) / 2 + g
     return min(0.0, far) - g, max(0.0, far) + g
 
 
-def camera_outside(last, home, n):
+def gear_of(ppd):
+    """The drive gear (1 or 2) of a pulses-per-degree figure, None when it is neither (within PPD_TOLERANCE)."""
+    for g, v in GEAR_PPD.items():
+        if abs(ppd - v) <= PPD_TOLERANCE * v: return g
+    return None
+
+
+def scale_bands(n):
+    """{gear: (expected far end deg, band deg)} of a far end of n pulses without a calibration step."""
+    return {g: (n / v, CAMERA["stop_deg"] + CAMERA["scale_allow"] * abs(n / v)) for g, v in GEAR_PPD.items()}
+
+
+def scale_check_refusal(n):
+    """Why legs of n cannot tell the two gears apart (their bands touch), None when they can."""
+    b = scale_bands(n)
+    (e1, b1), (e2, b2) = b[1], b[2]
+    if abs(e2 - e1) <= b1 + b2: return "|n| %d: the bands of gear 1 (%.3f +- %.3f) and gear 2 (%.3f +- %.3f) touch" % (abs(n), e1, b1, e2, b2)
+    return None
+
+
+def scale_check_report(fo, n, ppd):
+    """The gear verdict of a far end fo (deg from home) of legs of n pulses, judged against both gears."""
+    out = {"far_deg": fo, "n": n, "expected_gear": gear_of(ppd), "gears": {}}
+    hits = []
+    for g, (e, band) in scale_bands(n).items():
+        inside = abs(fo - e) <= band
+        out["gears"][str(g)] = {"pulses_per_deg": GEAR_PPD[g], "expected_deg": e, "band_deg": band, "diff_deg": fo - e, "inside": inside}
+        if inside: hits.append(g)
+    out["verdict_gear"] = hits[0] if len(hits) == 1 else None
+    out["measured_pulses_per_deg"] = (n / fo) if fo else None
+    out["far_over_gear1"] = fo / (n / GEAR_PPD[1]) if n else None
+    return out
+
+
+def camera_outside(last, home, n, ppd=None, centred=False):
     """The reading (degrees from the home read before the stream) when the last three camera samples are ALL
-    outside the envelope of the pattern, None otherwise (one odd frame stops nothing)."""
+    outside the envelope of the pattern, None otherwise (one odd frame stops nothing). At 60.6 camera frames a
+    second (camhub --mode 60) three frames are about 50 ms (30 ms at 101 fps): FLICKER60.md section 6."""
     if home is None or len(last) < 3: return None
-    lo, hi = camera_envelope(n)
+    lo, hi = camera_envelope(n, ppd, centred)
     v = [d - home for _, d in last[-3:]]
     if all(x < lo for x in v) or all(x > hi for x in v): return v[-1]
     return None
@@ -419,11 +483,17 @@ class Board:
 
 
 def run(a):
+    global PULSES_PER_DEG
+    why = gear_args_fault(a)
+    if why: raise SystemExit(why)
+    PULSES_PER_DEG = a.pulses_per_deg       # bench-gear1: every camera figure of this run (694.44 unless asked)
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     log = open(out / (a.label + ".log"), "w", encoding="utf-8")
     rec = {"label": a.label, "started": time.strftime("%Y-%m-%d %H:%M:%S"), "dry": a.dry, "rate": a.rate, "n": a.n, "cycles": a.cycles,
            "centred": a.centred, "ramp": a.ramp, "limit": a.limit, "stop": a.stop, "stop_after": a.stop_after,
-           "pattern_pulses": total_pulses(a.n, a.cycles)}
+           "pattern_pulses": total_pulses(a.n, a.cycles), "pulses_per_deg": PULSES_PER_DEG, "scale_check": bool(a.scale_check),
+           "poll_s": a.poll_s}
+    guard_ppd = GEAR_PPD[2] if a.scale_check else PULSES_PER_DEG   # scale check: the wider envelope (gear 2/1)
     ext = bool(a.rate_back or a.hold_ms)            # the two values of build 24 go on the wire only when asked for
     if ext: rec.update(rate_back=a.rate_back, hold_ms=a.hold_ms)
     track = ext or a.drive_status or a.camera       # the polls of the run are kept in the record
@@ -526,13 +596,13 @@ def run(a):
                 if cam and not stopped:
                     # The camera guard: the arm read outside the envelope of the pattern ends the stream in
                     # order (COM:STREAM STOP: what is linked plays out, engine 0 walks the booked count home).
-                    off = camera_outside(cam.samples[-3:], marks.get("home"), a.n)
+                    off = camera_outside(cam.samples[-3:], marks.get("home"), a.n, guard_ppd, bool(a.centred))
                     if off is not None:
-                        stopped = True; rec["camera_guard"] = {"t": round(now - t0, 3), "deg": off, "envelope_deg": list(camera_envelope(a.n))}
+                        stopped = True; rec["camera_guard"] = {"t": round(now - t0, 3), "deg": off, "envelope_deg": list(camera_envelope(a.n, guard_ppd, bool(a.centred)))}
                         b.out("# camera guard: arm 0 at %+.3f deg, outside the envelope: COM:STREAM STOP" % off)
                         b.post("COM:STREAM STOP %d %d" % (token, arm_id))
                 b.pump(0.01)
-                if now - last_poll >= 0.2:
+                if now - last_poll >= a.poll_s:
                     last_poll = now
                     drv = b.peek("R14:STATUS", "R14:iox=") if a.drive_status else None
                     s = row(b.ask("COM:STREAM?", "STREAM:state", 0.5))
@@ -555,7 +625,7 @@ def run(a):
             samples = cam.stop()
             if "open" in marks:
                 rec["camera"] = camera_report(samples, marks.get("armed", marks["cmd"] - 0.5), marks["cmd"], marks["open"], marks["exit"], a.rate, a.n, a.cycles,
-                                              a.rate_back, a.hold_ms, a.plateau_ref_deg, cam.frames)
+                                              a.rate_back, a.hold_ms, a.plateau_ref_deg, cam.frames, bool(a.scale_check))
                 rec["camera"]["view"] = str(a.camera_view); rec["camera"]["plateau_ref"] = a.plateau_ref
                 if cam.error: rec["camera"]["findings"].append("camera: " + cam.error)
         time.sleep(0.05)
@@ -634,7 +704,8 @@ def run(a):
         f3 = lambda v: "None" if v is None else "%+.3f" % v
         print("  camera %s: min %s max %s home before %s after %s drift %s deg%s%s" % (
             a.label, f3(c.get("min_deg")), f3(c.get("max_deg")), f3(c.get("home_before_deg")), f3(c.get("home_after_deg")), f3(c.get("drift_deg")),
-            " | far end %s (n/694.44 %s, ref %s) home holds %s deg, %s of %s cycles read" % (f3(p.get("far_deg")), f3(p.get("expected_deg")), f3(p.get("ref_deg")), f3(p.get("home_deg")), p.get("far_read"), a.cycles) if p else "",
+            " | far end %s (n/%.3f %s, ref %s) home holds %s deg, %s of %s cycles read%s" % (f3(p.get("far_deg")), PULSES_PER_DEG, f3(p.get("expected_deg")), f3(p.get("ref_deg")), f3(p.get("home_deg")), p.get("far_read"), a.cycles,
+                " | scale check: gear %s (measured %s pulses/deg)" % (p["scale_check"]["verdict_gear"], "%.1f" % p["scale_check"]["measured_pulses_per_deg"] if p["scale_check"].get("measured_pulses_per_deg") else "None") if p.get("scale_check") else "") if p else "",
             " | FINDING: " + "; ".join(finding) if finding else ""), flush=True)
     log.close(); b.s.close()
     if not ok: return 2 if refused else 1
@@ -669,7 +740,23 @@ def parser():
     p.add_argument("--camera-index", type=int, default=1)
     p.add_argument("--plateau-ref", default=None, help="the label of the calibration step this far end is judged against (set by the bench session)")
     p.add_argument("--plateau-ref-deg", type=float, default=None, help="the far end of that calibration step, degrees")
+    p.add_argument("--pulses-per-deg", type=float, default=PPD_DEFAULT, help="bench-gear1: command pulses per arm degree, 694.444 (gear 2/1, default) or 1388.889 (gear 1/1)")
+    p.add_argument("--scale-check", action="store_true", help="bench-gear1: judge the far end against both gears (needs --camera and --hold-ms >= 700)")
+    p.add_argument("--poll-s", type=float, default=POLL_S_DEFAULT, help="bench-gear1: seconds between status polls of a running stream (0.2..1.0)")
     return p
+
+
+def gear_args_fault(a):
+    """Why the bench-gear1 options of a run are not usable, None when they are."""
+    if gear_of(a.pulses_per_deg) is None: return "--pulses-per-deg %s is neither %s" % (a.pulses_per_deg, " nor ".join("%.3f" % v for v in GEAR_PPD.values()))
+    if not POLL_S_DEFAULT <= a.poll_s <= POLL_S_MAX: return "--poll-s %s outside %.1f..%.1f" % (a.poll_s, POLL_S_DEFAULT, POLL_S_MAX)
+    if a.scale_check:
+        if not a.camera: return "--scale-check needs --camera"
+        if a.hold_ms < CAMERA["min_hold_ms"]: return "--scale-check needs --hold-ms of %d or more" % CAMERA["min_hold_ms"]
+        if a.plateau_ref_deg is not None or a.plateau_ref is not None: return "--scale-check judges against n, not against a calibration step"
+        why = scale_check_refusal(a.n)
+        if why: return "--scale-check: " + why
+    return None
 
 
 def cycles_for(seconds, rate, n, rate_back=0, hold_ms=0):
@@ -688,6 +775,8 @@ def main(argv=None):
         a.cycles = cycles_for(a.seconds, a.rate, a.n, a.rate_back, a.hold_ms)
     if a.camera and (a.dry or not a.camera_view):
         raise SystemExit("--camera needs --camera-view, and a motor: not with --dry")
+    why = gear_args_fault(a)
+    if why: raise SystemExit(why)
     if a.label is None:
         a.label = "m0-%s-r%d-n%d-c%d%s%s%s%s%s-%s" % ("dry" if a.dry else "motor", a.rate, a.n, a.cycles, "-centred" if a.centred else "",
                                                "-ramp%d" % a.ramp if a.ramp else "", "-back%d" % a.rate_back if a.rate_back else "",

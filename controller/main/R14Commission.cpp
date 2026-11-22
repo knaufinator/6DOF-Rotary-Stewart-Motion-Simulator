@@ -48,6 +48,11 @@
 #include <cstdio>
 #include <cstdarg>
 #if __has_include("r14_git_commit.h")
+#include "esp_freertos_hooks.h"
+// Build 26 diagnostic counters kept elsewhere: the poll task (R14Hardware.cpp) and the vendored
+// USB-Serial-JTAG driver's RX interrupt (components/esp_driver_usb_serial_jtag).
+extern std::atomic<uint32_t> r14io_diag_passes,r14io_diag_busy_us,r14io_diag_max_us,r14io_diag_tick_us,r14io_diag_tick_max_us;
+extern "C" volatile uint32_t usj_diag_rx_pkts,usj_diag_rx_bytes,usj_diag_rx_full_pkts,usj_diag_rx_drop_pkts,usj_diag_rx_drop_bytes;
 #include "r14_git_commit.h"   // written by the build (main/r14_git_commit.cmake)
 #endif
 #ifndef R14_GIT_COMMIT
@@ -226,6 +231,35 @@ bool m0_wide=false,m0_dry_wanted=false;
 // by COM:LT and by the pose stage (refused ones too), for COM:LIVE?.
 bool live_first=false;
 std::atomic<uint32_t> live_lt_puts{0},live_lt_refused{0},live_pose_puts{0},live_pose_refused{0};
+
+// ---- Build 26 diagnostic: where COM:RAW frames go (COM:USBDIAG?) ----
+// Hops: ISR packets (driver) -> read task bytes/frames -> COM:RAW parsed (command task) -> queued ->
+// taken by the poll task -> accepted (feeds) -> cue runs. raw_gap*: frame-index gaps seen at the parse,
+// before any queue (a gap the host itself sent counts too: the host tool subtracts its own).
+struct RawGap { uint32_t t_ms,n_prev,n,backlog,qwait; };
+constexpr int kRawGapN=48;
+RawGap raw_gaps[kRawGapN];
+std::atomic<uint32_t> d_raw_parsed{0},d_raw_queued{0},d_raw_qfull{0},d_raw_taken{0},d_raw_accepted{0},d_raw_gap_ev{0},d_raw_gap_fr{0},
+    d_q_max{0},d_cue_runs{0},d_cue_sum_us{0},d_cue_max_us{0},d_lat_max_us{0},d_lat_sum_us{0};
+uint32_t d_raw_last_n=0;
+std::atomic<uint32_t> d_gap_w{0};
+int64_t d_since_us=0;
+// Core load: an idle hook per core that keeps the idle task spinning (returns false) and adds up
+// the time between its calls when that is short (the core was idle); longer gaps were other work.
+volatile uint32_t d_idle_us[2]={0,0};volatile int64_t d_idle_last[2]={0,0};
+// Tick hook of core 0: two calls closer than 300 us mean the tick interrupt was late and caught up
+// (interrupts of core 0 held off for more than a tick); the longest interval between calls.
+volatile uint32_t d_tick_burst=0,d_tick_max_us=0;volatile int64_t d_tick_last=0;
+bool IRAM_ATTR d_idle0(){const int64_t t=esp_timer_get_time();const int64_t d=t-d_idle_last[0];if(d<50)d_idle_us[0]+=uint32_t(d);d_idle_last[0]=t;return false;}
+bool IRAM_ATTR d_idle1(){const int64_t t=esp_timer_get_time();const int64_t d=t-d_idle_last[1];if(d<50)d_idle_us[1]+=uint32_t(d);d_idle_last[1]=t;return false;}
+void IRAM_ATTR d_tick0(){const int64_t t=esp_timer_get_time();if(d_tick_last){const int64_t d=t-d_tick_last;if(d<300)++d_tick_burst;if(uint32_t(d)>d_tick_max_us)d_tick_max_us=uint32_t(d);}d_tick_last=t;}
+void d_max(std::atomic<uint32_t>& a,uint32_t v){uint32_t o=a.load();while(v>o && !a.compare_exchange_weak(o,v)){}}
+void d_reset() {
+    d_raw_parsed=0;d_raw_queued=0;d_raw_qfull=0;d_raw_taken=0;d_raw_accepted=0;d_raw_gap_ev=0;d_raw_gap_fr=0;d_q_max=0;
+    d_cue_runs=0;d_cue_sum_us=0;d_cue_max_us=0;d_lat_max_us=0;d_lat_sum_us=0;d_raw_last_n=0;d_gap_w=0;
+    d_idle_us[0]=d_idle_us[1]=0;d_tick_burst=0;d_tick_max_us=0;d_since_us=esp_timer_get_time();
+    cobs_reader_diag_reset();
+}
 
 void inhibit() {
     portENTER_CRITICAL(&permission_lock);
@@ -661,6 +695,9 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     requests=xQueueCreate(8,sizeof(Request));
     if(!requests || !setup_counter())return;
     if(xTaskCreatePinnedToCore(pose_task,"r14pose",4096,nullptr,3,&pose_task_h,1)!=pdPASS)pose_task_h=nullptr;
+    // Build 26 diagnostic: core load and late ticks (COM:USBDIAG?).
+    esp_register_freertos_idle_hook_for_cpu(d_idle0,0);esp_register_freertos_idle_hook_for_cpu(d_idle1,1);
+    esp_register_freertos_tick_hook_for_cpu(d_tick0,0);d_since_us=esp_timer_get_time();
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
     // The saved working maximum of the pose rate, read once; the tune stands under it.
@@ -834,6 +871,8 @@ void r14_commission_tick() {
             accepted=model.stream_feed(r.token,r.id,0,now) && r14_stream_m0_live_put(int32_t(r.count));
             if(accepted)live_lt_puts.fetch_add(1); else live_lt_refused.fetch_add(1);
         } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live) {
+            d_raw_taken.fetch_add(1);
+            {const uint32_t lat=uint32_t(esp_timer_get_time()-r.rx);d_lat_sum_us.fetch_add(lat);d_max(d_lat_max_us,lat);}
             // COM:RAW into the LIVE run in hand (src 1): the cue stage and the pose stage as for
             // a cued run (kind 11 below); the stage's axis-0 count goes to the stream (pose_tick).
             // The first frame of the run starts the cue filters and the stage at the start (0).
@@ -850,6 +889,7 @@ void r14_commission_tick() {
                 const int64_t t0=esp_timer_get_time();
                 const bool ok=cue.feed(r.n,pct,t0,next);
                 cue_publish(int32_t(esp_timer_get_time()-t0));
+                {const uint32_t c=uint32_t(esp_timer_get_time()-t0);d_raw_accepted.fetch_add(1);d_cue_runs.fetch_add(1);d_cue_sum_us.fetch_add(c);d_max(d_cue_max_us,c);}
                 if(ok) {
                     if(cue.got==r14::CueStage::FORWARD)cue.forwarded(publish_pose(first,next,r));
                 } else {
@@ -1122,6 +1162,61 @@ bool r14_commission_command(const char* command,int source) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
         serial_printf("BUILD:rev=11 build=%d commit=%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:USBDIAG",11)) {
+        // Build 26 diagnostic, any phase, moves nothing. COM:USBDIAG? the counters at each hop of the
+        // console input and the core load since the last reset; COM:USBDIAG RESET; COM:USBDIAG GAPS?
+        // the first frame-index gaps at the parse; COM:USBDIAG PRIO n: the read task's priority (1..20).
+        const char* q=command+11;
+        if(!std::strcmp(q," RESET")){d_reset();serial_printf("USBDIAG:reset\r\n");return true;}
+        if(!std::strncmp(q," PRIO ",6)) {
+            const char* v=q+6;int32_t pr=0;
+            if(!signed_value(v,pr,1,20) || !ending(v) || !cobs_reader_task()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            vTaskPrioritySet(static_cast<TaskHandle_t>(cobs_reader_task()),UBaseType_t(pr));
+            serial_printf("USBDIAG:prio=%d\r\n",int(uxTaskPriorityGet(static_cast<TaskHandle_t>(cobs_reader_task()))));
+            return true;
+        }
+        if(!std::strcmp(q," GAPS?")) {
+            const uint32_t w=d_gap_w.load();char line[440];int n=std::snprintf(line,sizeof(line),"USBGAPS:n=%lu",(unsigned long)w);
+            for(uint32_t i=0;i<w && i<12 && n<int(sizeof(line))-48;++i)
+                n+=std::snprintf(line+n,sizeof(line)-n," %lu:%lu>%lu/b%lu/q%lu",(unsigned long)raw_gaps[i].t_ms,(unsigned long)raw_gaps[i].n_prev,
+                    (unsigned long)raw_gaps[i].n,(unsigned long)raw_gaps[i].backlog,(unsigned long)raw_gaps[i].qwait);
+            wide_printf("%s\r\n",line);
+            for(uint32_t k=12;k<w;k+=12) {
+                n=std::snprintf(line,sizeof(line),"USBGAPS+%lu:",(unsigned long)k);
+                for(uint32_t i=k;i<w && i<k+12 && n<int(sizeof(line))-48;++i)
+                    n+=std::snprintf(line+n,sizeof(line)-n," %lu:%lu>%lu/b%lu/q%lu",(unsigned long)raw_gaps[i].t_ms,(unsigned long)raw_gaps[i].n_prev,
+                        (unsigned long)raw_gaps[i].n,(unsigned long)raw_gaps[i].backlog,(unsigned long)raw_gaps[i].qwait);
+                wide_printf("%s\r\n",line);
+            }
+            return true;
+        }
+        if(std::strcmp(q,"?")){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        cobs_reader_diag_t d;cobs_reader_diag(&d);cobs_link_stats_t l;cobs_link_stats(&l);
+        const uint32_t win=uint32_t(esp_timer_get_time()-d_since_us);
+        const TaskHandle_t rt=static_cast<TaskHandle_t>(cobs_reader_task());
+        wide_printf("USBDIAG:win_us=%lu isr_pkts=%lu isr_bytes=%lu isr_full=%lu isr_drop=%lu isr_drop_bytes=%lu backlog_now=%lu"
+            " rd_calls=%lu rd_nonempty=%lu rd_bytes=%lu rd_max=%lu backlog_max=%lu bl1k=%lu bl2k=%lu bl3k=%lu"
+            " gap_max_us=%lu gap2=%lu gap5=%lu gap10=%lu gap20=%lu gap50=%lu proc_max_us=%lu proc_sum_us=%lu frames=%lu lines=%lu"
+            " link_rx=%lu rxbad=%lu rxovf=%lu down=%lu rd_prio=%d\r\n",
+            (unsigned long)win,(unsigned long)usj_diag_rx_pkts,(unsigned long)usj_diag_rx_bytes,(unsigned long)usj_diag_rx_full_pkts,
+            (unsigned long)usj_diag_rx_drop_pkts,(unsigned long)usj_diag_rx_drop_bytes,(unsigned long)cobs_reader_backlog(),
+            (unsigned long)d.calls,(unsigned long)d.nonempty,(unsigned long)d.bytes,(unsigned long)d.rd_max,(unsigned long)d.backlog_max,
+            (unsigned long)d.backlog_ge1k,(unsigned long)d.backlog_ge2k,(unsigned long)d.backlog_ge3k,
+            (unsigned long)d.gap_max_us,(unsigned long)d.gap_gt2,(unsigned long)d.gap_gt5,(unsigned long)d.gap_gt10,(unsigned long)d.gap_gt20,(unsigned long)d.gap_gt50,
+            (unsigned long)d.proc_max_us,(unsigned long)d.proc_sum_us,(unsigned long)d.frames,(unsigned long)d.lines,
+            (unsigned long)l.rx,(unsigned long)l.rxbad,(unsigned long)l.rxovf,(unsigned long)l.down,rt?int(uxTaskPriorityGet(rt)):-1);
+        wide_printf("USBDIAG2:win_us=%lu raw_parsed=%lu raw_queued=%lu raw_qfull=%lu raw_taken=%lu raw_accepted=%lu raw_gap_ev=%lu raw_gap_fr=%lu q_max=%lu"
+            " lat_max_us=%lu lat_sum_us=%lu cue_runs=%lu cue_sum_us=%lu cue_max_us=%lu io_passes=%lu io_busy_us=%lu io_max_us=%lu io_tick_us=%lu io_tick_max_us=%lu"
+            " idle0_us=%lu idle1_us=%lu tick_burst=%lu tick_max_us=%lu\r\n",
+            (unsigned long)win,(unsigned long)d_raw_parsed.load(),(unsigned long)d_raw_queued.load(),(unsigned long)d_raw_qfull.load(),
+            (unsigned long)d_raw_taken.load(),(unsigned long)d_raw_accepted.load(),(unsigned long)d_raw_gap_ev.load(),(unsigned long)d_raw_gap_fr.load(),
+            (unsigned long)d_q_max.load(),(unsigned long)d_lat_max_us.load(),(unsigned long)d_lat_sum_us.load(),
+            (unsigned long)d_cue_runs.load(),(unsigned long)d_cue_sum_us.load(),(unsigned long)d_cue_max_us.load(),
+            (unsigned long)r14io_diag_passes.load(),(unsigned long)r14io_diag_busy_us.load(),(unsigned long)r14io_diag_max_us.load(),
+            (unsigned long)r14io_diag_tick_us.load(),(unsigned long)r14io_diag_tick_max_us.load(),
+            (unsigned long)d_idle_us[0],(unsigned long)d_idle_us[1],(unsigned long)d_tick_burst,(unsigned long)d_tick_max_us);
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
@@ -1727,6 +1822,16 @@ bool r14_commission_command(const char* command,int source) {
     }
     valid=valid && ending(p);
     if(!valid){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
-    if(xQueueSend(requests,&r,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+    if(r.kind==11) {
+        d_raw_parsed.fetch_add(1);
+        if(d_raw_last_n && r.n>d_raw_last_n+1) {
+            d_raw_gap_ev.fetch_add(1);d_raw_gap_fr.fetch_add(r.n-d_raw_last_n-1);
+            const uint32_t w=d_gap_w.load();
+            if(w<uint32_t(kRawGapN)){raw_gaps[w]={uint32_t((esp_timer_get_time()-d_since_us)/1000),d_raw_last_n,r.n,cobs_reader_backlog(),uint32_t(uxQueueMessagesWaiting(requests))};d_gap_w.store(w+1);}
+        }
+        d_raw_last_n=r.n;
+    }
+    if(xQueueSend(requests,&r,0)!=pdTRUE){serial_printf("COM:ERR request queue full\r\n");if(r.kind==11)d_raw_qfull.fetch_add(1);}
+    else if(r.kind==11){d_raw_queued.fetch_add(1);d_max(d_q_max,uint32_t(uxQueueMessagesWaiting(requests)));}
     return true;
 }

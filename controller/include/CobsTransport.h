@@ -89,6 +89,21 @@ typedef struct {
 void cobs_link_stats(cobs_link_stats_t *out);
 void cobs_link_set_rule(int rule);
 
+// Build 26 diagnostic (COM:USBDIAG?): the console read task, from boot or the last reset.
+// gap: time between two calls of cobs_read_process (the read task's own period, includes its 1 tick
+// sleep when empty); backlog: bytes waiting in the driver's RX ring when a read starts; proc: time
+// one call spends in read + decode + dispatch. Written by the read task only; reset by request.
+typedef struct {
+    uint32_t calls, nonempty, bytes, rd_max, backlog_max, backlog_ge1k, backlog_ge2k, backlog_ge3k;
+    uint32_t gap_max_us, gap_gt2, gap_gt5, gap_gt10, gap_gt20, gap_gt50;
+    uint32_t proc_max_us, proc_sum_us, lines, frames;
+    uint32_t since_us;
+} cobs_reader_diag_t;
+void cobs_reader_diag(cobs_reader_diag_t *out);
+void cobs_reader_diag_reset(void);
+uint32_t cobs_reader_backlog(void);        // bytes waiting in the RX ring now
+void *cobs_reader_task(void);              // the read task (TaskHandle_t), NULL before its first call
+
 #ifdef __cplusplus
 }
 #endif

@@ -457,7 +457,9 @@ struct LiveShaper {
 // Owner msg 93: "all six arms share one speed scale, so the shape is kept and only timing stretches".
 // Per fresh block with a target in hand: e[a] = T[a] - P[a] for every lane; s = n/d is the largest
 // fraction in [0,1] with s*e[a] inside lane a's bounds() for every lane (the lane that binds gives
-// n/d = its bound / its e exactly); every lane proposes round(s*e[a]) (nearest, never past e[a]),
+// n/d = its bound / its e exactly). On a reversal the accel floors may allow no s >= 0: then the
+// largest s < 0 that suits every lane (the six step back together along the same line, as far as
+// the floors ask), and if there is none, s = 0. Every lane proposes round(s*e[a]) (nearest),
 // and that proposal still goes through the lane's own chain() as the last word, so every lane keeps
 // every rule exactly as at css 0. The six steps are then one vector along e: the commanded six-count
 // set moves on the straight line to the target set, and whatever is not taken this block stays in
@@ -503,6 +505,8 @@ struct LiveGen6 {
     void css_steps(int32_t st6[kAxes],const int64_t P[kAxes]) {
         int32_t e[kAxes],lo[kAxes],hi[kAxes];
         int32_t n=1,d=1;bool moved=false;
+        // The lower end of s too (ln/ld, ld > 0; none yet), and a lane with no residual that its rules move.
+        int32_t ln=0,ld=0;bool zero_moves=false;
         for(int a=0;a<kAxes;++a) {
             if(!driven(a))continue;
             LiveShaper& h=sh[a];
@@ -513,18 +517,32 @@ struct LiveGen6 {
             h.bounds(p,P[a],lo[a],hi[a]);
             if(e[a])moved=true;
             if(lo[a]>hi[a])continue;                       // its own rules disagree: chain() decides
-            // n/d > bound/e, cross-multiplied in 64 bits (a bound may be far below 0 on a reversal: -15600 x 166667)
-            if(e[a]>0){if(int64_t(hi[a])*d<int64_t(n)*e[a]){n=hi[a];d=e[a];}}
-            else if(e[a]<0){if(-int64_t(lo[a])*d<int64_t(n)*-e[a]){n=-lo[a];d=-e[a];}}
+            // s*e[a] inside [lo, hi]: s <= hi/e and s >= lo/e (e > 0), the other way round for e < 0. The fractions
+            // compared cross-multiplied in 64 bits (a bound may be far below 0 on a reversal: -15600 x 166667).
+            if(e[a]>0) {
+                if(int64_t(hi[a])*d<int64_t(n)*e[a]){n=hi[a];d=e[a];}
+                if(!ld || int64_t(lo[a])*ld>int64_t(ln)*e[a]){ln=lo[a];ld=e[a];}
+            } else if(e[a]<0) {
+                if(-int64_t(lo[a])*d<int64_t(n)*-e[a]){n=-lo[a];d=-e[a];}
+                if(!ld || -int64_t(hi[a])*ld>int64_t(ln)*-e[a]){ln=-hi[a];ld=-e[a];}
+            } else if(lo[a]>0 || hi[a]<0)zero_moves=true;
         }
-        if(n<0)n=0;                                        // a lane must step away from its target: all hold, chain() moves it
+        // s < 0: every lane's accel floor keeps it going away from its target this block (a reversal). If one
+        // s < 0 suits every lane, the six step back together along the line (|n| <= vb: a feasible lane's
+        // bounds hold -vb..vb); else all hold and chain() moves the lanes that must move (forced).
+        if(n<0 && (zero_moves || (ld && int64_t(ln)*d>int64_t(n)*ld)))n=0;
         ++css_blocks;
         if(n<d && moved){++css_scaled;if(n*css_min_d<css_min_n*d){css_min_n=n;css_min_d=d;}if(!n)++css_hold;}
         bool forced=false;
         for(int a=0;a<kAxes;++a) {
             if(!driven(a))continue;
             int32_t x=e[a];
-            if(n!=d && e[a]) {
+            if(n<0 && e[a]) {
+                // A step back along the line: round(|s|*|e|) away from the target, no carry.
+                const int32_t m=e[a]<0?-e[a]:e[a];
+                const int32_t xm=(-n*m+d/2)/d;
+                x=e[a]<0?xm:-xm;carry[a]=0;
+            } else if(n!=d && e[a]) {
                 // s*|e| = q/d: the whole pulses, and the part left (Q12) with the lane's carry, rounded to the
                 // nearest; what is not taken stays in the carry (|carry| <= half a pulse), so a lane's rounding
                 // never builds up along the line. A step that is a whole number takes no carry.

@@ -230,9 +230,15 @@ static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& di
                 for (int a = 0; a < kAxes; ++a) if (e[a] && (m < 0 || std::llabs(e[a]) > std::llabs(e[m]))) m = a;
                 if (m >= 0) {
                     const double sc = double(st[m]) / double(e[m]);
-                    bool on = sc >= -1e-9 && sc <= 1 + 1e-9;
+                    bool on = sc <= 1 + 1e-9;   // s < 0: the six step back together (a reversal), by more than T - P if the accel floors ask it
                     for (int a = 0; a < kAxes; ++a) on = on && std::fabs(double(st[a]) - sc * double(e[a])) <= 2.0 + 1e-9;   // two roundings (lane a and lane m), each with its carry
-                    if (!on) { ++T.off_line; if (!forced) check(false, "css 1 step off the line in an unforced block", run, long(blk)); }
+                    if (!on) {
+                        ++T.off_line;
+                        if (!forced) {
+                            if (fails < 6) { std::printf("  off-line block: sc %.4f", sc); for (int a = 0; a < kAxes; ++a) std::printf(" e%d %lld st%d %d", a, (long long)e[a], a, st[a]); std::printf("\n"); }
+                            check(false, "css 1 step off the line in an unforced block", run, long(blk));
+                        }
+                    }
                 }
             }
             // The divergence the ceiling would judge (default ceiling), fresh blocks.

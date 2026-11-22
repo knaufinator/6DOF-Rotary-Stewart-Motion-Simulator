@@ -98,6 +98,7 @@ PULSES_PER_DEG = PPD_DEFAULT            # what this run uses: run() sets it from
 GEAR_PPD = {1: 1388.889, 2: 694.444}    # bench-gear1: pulses per arm degree at drive gear 1/1 and 2/1 (Pn98/Pn102)
 PPD_TOLERANCE = 0.005                   # --pulses-per-deg must be one of GEAR_PPD within 0.5 %
 POLL_S_DEFAULT, POLL_S_MAX = 0.2, 1.0   # --poll-s
+ARM_POLL_S = 0.25                       # build 31: COM:STATUS in the arming wait, at most 4 a second
 # The bands of the camera, stated before any run and never changed to make one pass.
 #   noise_deg       what the view file's camera resolves at rest (0.02 degrees = 14 pulses): inside it, "agrees"
 #   stop_deg        beyond it a reading is a FINDING (the home band of the bench, 0.15 degrees = 104 pulses)
@@ -564,13 +565,17 @@ def run(a):
             line = b.ask("COM:ARM %d" % token, "COM:", 2.0)
             if "ACCEPT" not in line: raise RuntimeError("COM:ARM: " + line)
             arm_id = int(row(line)["arm_id"])
-            end = time.monotonic() + 3.0
+            # The arming wait: COM:KEEP about every 70 ms (the lease is 250 ms), COM:STATUS at most every ARM_POLL_S
+            # (build 31 spare step: the <= 4 Hz status-poll rule holds in the arming wait too; it was 15-20 Hz).
+            end = time.monotonic() + 3.0; last_q = -1.0
             while True:
                 b.post("COM:KEEP %d %d" % (token, arm_id), quiet=True)
-                st = row(b.ask("COM:STATUS", "COM:state", 0.5))
-                if int(st["state"]) == ARMED: break
-                if int(st["state"]) in (FAULT, OFF) or time.monotonic() > end: raise RuntimeError("did not arm: " + str(st))
-                time.sleep(0.05)
+                if time.monotonic() - last_q >= ARM_POLL_S:
+                    last_q = time.monotonic()
+                    st = row(b.ask("COM:STATUS", "COM:state", 0.5))
+                    if int(st["state"]) == ARMED: break
+                    if int(st["state"]) in (FAULT, OFF) or time.monotonic() > end: raise RuntimeError("did not arm: " + str(st))
+                b.pump(0.07)
             cmd = "COM:STREAM %d %d %s" % (token, arm_id, tail)
             marks["armed"] = time.monotonic()
             if a.camera:

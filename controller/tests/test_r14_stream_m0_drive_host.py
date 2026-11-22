@@ -349,6 +349,46 @@ class Run(unittest.TestCase):
             with self.assertRaises(SystemExit): m0.main(["--port", "X", "--out", self.tmp.name, "--rate", "100000", "--n", "2000", "--cycles", "2"] + argv)
 
 
+class SlowArm(Bench):
+    """Build 31 spare step: a board that takes 0.7 s to arm (COM:ARM taken, state 3 until then), the time of every
+    command kept."""
+    def __init__(self, arm_s=0.7, **kw):
+        super().__init__(**kw); self.arm_s = arm_s; self.arm_t = None; self.times = []
+    def answer(self, cmd):
+        now = time.monotonic(); self.times.append((now, cmd))
+        if cmd == "COM:ARM 77":
+            self.sent.append(cmd); self.state = 3; self.arm_t = now; return ["COM:ACCEPT cmd=ARM arm_id=5"]
+        if self.arm_t is not None and self.state == 3 and now - self.arm_t >= self.arm_s: self.state = 4
+        return super().answer(cmd)
+
+
+class ArmingWait(unittest.TestCase):
+    setUp, tearDown, run_it = Run.setUp, Run.tearDown, Run.run_it
+
+    def test_status_polls_in_the_arming_wait_stay_at_4_hz_and_the_lease_holds(self):
+        w = SlowArm()
+        code, rec = self.run_it(w, "--rate", "500000", "--n", "2000", "--cycles", "4")
+        self.assertEqual(code, 0, self.text)
+        i_arm = next(i for i, (t, c) in enumerate(w.times) if c == "COM:ARM 77")
+        i_open = next(i for i, (t, c) in enumerate(w.times) if c.startswith("COM:STREAM 77 5 "))
+        t_arm, t_open = w.times[i_arm][0], w.times[i_open][0]
+        polls = [t for t, c in w.times[i_arm + 1:i_open] if c == "COM:STATUS"]
+        keeps = [t for t, c in w.times[i_arm + 1:i_open] if c.startswith("COM:KEEP")]
+        self.assertGreaterEqual(len(polls), 3)
+        self.assertGreaterEqual(min(b - a for a, b in zip(polls, polls[1:])), 0.25 - 0.017)   # Windows clock steps of 15.6 ms
+        # every window of 1 s holds at most 4 status polls (5 points span at least 1 s)
+        self.assertTrue(all(polls[i + 4] - polls[i] >= 1.0 - 0.02 for i in range(len(polls) - 4)))
+        gaps = [b - a for a, b in zip([t_arm] + keeps, keeps + [t_open])]
+        self.assertLess(max(gaps), 0.2)            # the heartbeat lease is 250 ms
+
+    def test_a_board_that_does_not_arm_in_3_s_is_refused(self):
+        w = SlowArm(arm_s=10.0)
+        code, rec = self.run_it(w, "--rate", "500000", "--n", "2000", "--cycles", "4")
+        self.assertNotEqual(code, 0)
+        self.assertIn("did not arm", rec.get("error", ""))
+        self.assertFalse([c for c in w.sent if c.startswith("COM:STREAM 77 5 ")])
+
+
 class Report(unittest.TestCase):
     """camera_report on samples made by hand."""
     def samples(self, fn, t0=-2.0, t1=12.0):

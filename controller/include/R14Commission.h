@@ -56,6 +56,10 @@ struct R14CommissionOps {
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
 // Build 28: LIVE6, six-axis LIVE on engine 1 (r14m0::LiveGen6; COM:STREAM LIVE ... axes).
 constexpr int kR14CommissionBuild=29;
+// Build 29b (gate item G7): build 29 with the PCNT interrupt of axis 0's counter made on core 0 (the
+// COM:PADSEL units already were). COM:BUILD? names it with the token mark=b after the commit; the build
+// number stays 29 (the app and the tools key on 29; the commit tells 29 and 29b apart).
+constexpr const char* kR14CommissionMark="b";
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

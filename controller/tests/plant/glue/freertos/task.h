@@ -14,4 +14,8 @@ using TaskFunction_t=void(*)(void*);
 #endif
 int xTaskCreatePinnedToCore(TaskFunction_t fn,const char* name,uint32_t stack,void* arg,unsigned prio,TaskHandle_t* handle,int core);
 void xTaskNotifyGive(TaskHandle_t handle);
+// Build 29b: the core the caller runs on (the plant's board: r14_commission_init on core 1, as
+// StepDirRuntime.cpp calls it; the poll task R14IO on core 0), and the end of a task.
+int xPortGetCoreID();
+void vTaskDelete(TaskHandle_t handle);
 uint32_t ulTaskNotifyTake(int clear,uint32_t wait);

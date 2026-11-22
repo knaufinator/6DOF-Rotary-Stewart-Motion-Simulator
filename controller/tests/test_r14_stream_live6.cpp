@@ -22,6 +22,7 @@
 #include "R14StreamModel.h"
 #include "R14StreamM0Model.h"
 #include "R14CommissionModel.h"
+#include "R14StreamEngineModel.h"   // build 29: fold_at, the read of a counted lane
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -325,6 +326,77 @@ void clamp_all() {
     }
     for(uint32_t seed:{21u,22u,23u}) {rng_state=seed;RandomSix s;s.span=40000;s.every=seed%2?1:20;play6(lp6(seed==21u?29000:10500),s,100000,"clamp fuzz "+std::to_string(seed));}
 }
+// Build 29: six lanes across the wrap of their pin counters. Each lane's register returns to 0 at
+// +-30000 (r14m0::kPinCountLimit) and is read as the engine reads it (fold_at): every block, and
+// with gaps of up to 18 blocks (a hard stop's play-out). The folded total of every lane equals its
+// planned count and the pin count of the words, through the clamp at 41000 and reversals at 500k.
+struct Wrap {
+    int raw=0,last=0;int64_t total=0;
+    void add(int32_t s){while(s>0){--s;if(++raw>=r14m0::kPinCountLimit)raw=0;}while(s<0){++s;if(--raw<=-r14m0::kPinCountLimit)raw=0;}}
+    void read(){total+=r14engine::fold_at(raw,last,r14m0::kPinCountLimit);last=raw;}
+};
+static void wrap_check(const Run& r,const std::string& tag,uint32_t gap_seed,uint64_t min_each=2) {
+    Wrap every[N],gaps[N];int64_t sum[N]={};uint64_t crossings[N]={};
+    uint32_t s=gap_seed;uint64_t next=1;
+    for(uint64_t b=0;b<r.s.size();++b) {
+        for(int a=0;a<N;++a) {
+            const int before=every[a].raw;
+            every[a].add(r.s[b][a]);gaps[a].add(r.s[b][a]);sum[a]+=r.s[b][a];
+            if((before>0 && every[a].raw==0 && r.s[b][a]>0) || (before<0 && every[a].raw==0 && r.s[b][a]<0) ||
+               (r.s[b][a] && std::abs(every[a].raw-before)>250))++crossings[a];
+            every[a].read();
+            require(every[a].total==sum[a],tag+": the folded count of lane "+std::to_string(a)+" at block "+std::to_string(b));
+        }
+        if(b+1>=next) {
+            for(int a=0;a<N;++a){gaps[a].read();require(gaps[a].total==sum[a],tag+": the folded count with gaps, lane "+std::to_string(a));}
+            s=s*1664525u+1013904223u;next=b+1+1+(s>>8)%18u;
+        }
+    }
+    for(int a=0;a<N;++a) {
+        gaps[a].read();
+        require(every[a].total==r.end[a] && gaps[a].total==r.end[a],tag+": lane "+std::to_string(a)+" folded total is not its pin count");
+        require(crossings[a]>=min_each,tag+": lane "+std::to_string(a)+" crossed +-30000 too few times ("+std::to_string(crossings[a])+")");
+    }
+    uint64_t all=0;for(int a=0;a<N;++a)all+=crossings[a];
+    require(all>=6,tag+": too few crossings of +-30000 in all ("+std::to_string(all)+")");
+}
+void wrap_six() {
+    require(r14m0::kLiveLimitMax==41000 && r14m0::live_bounds(lp6(41000)),"LIVE limit 41000 allowed");
+    {r14m0::LiveParams q=lp6(41001);require(std::string(r14m0::live_refusal(q))=="LIMIT_OVER_CEILING","41001 refused");}
+    // Steps far past the clamp, both ways, on all six (out of phase): the far ends at +-41000.
+    {
+        StepsSix st;st.at_b={{0,{41000,-41000,41000,-41000,41000,-41000}},{2000,{-41000,41000,-41000,41000,-41000,41000}},
+                             {4000,{35000,-35000,30000,-30000,30001,-29999}},{6000,{-30001,29999,-35000,35000,0,0}},{8000,{0,0,0,0,0,0}}};
+        st.every=20;
+        Run r=play6(lp6(41000,500000,3900,7800),st,10000,"wrap steps");
+        for(int a=0;a<N;++a)require(r.hi[a]==41000 && r.lo[a]==-41000,"wrap steps: lane "+std::to_string(a)+" reach "+std::to_string(r.hi[a])+" "+std::to_string(r.lo[a]));
+        wrap_check(r,"wrap steps",29u);
+    }
+    // Sines of 32000..40000 pulses on all six (different phases and rates): many crossings each way.
+    {
+        SineSix w;const double amp[N]={40000,38000,36000,34000,32500,39000},hz[N]={0.5,0.6,0.7,0.45,0.55,0.65};
+        for(int a=0;a<N;++a){w.amp[a]=amp[a];w.hz[a]=hz[a];w.ph[a]=a*1.1;}
+        Run r=play6(lp6(41000,500000,3900,7800),w,40000,"wrap sines");
+        wrap_check(r,"wrap sines",31u);
+        // Twins hold past the old ceiling too: lane a of LiveGen6 equals LiveGen (axis 0) block for block.
+        Run t=play6(lp6(41000,500000,3900,7800),w,20000,"wrap twins",true);(void)t;
+    }
+    // Random targets across the whole window, written every block and every 20 blocks.
+    for(uint32_t seed:{41u,42u}) {
+        rng_state=seed;RandomSix s;s.span=41000;s.every=seed%2?2000:400;   // a new far target every 1 s / 200 ms
+        Run r=play6(lp6(41000,500000,3900,7800),s,60000,"wrap random "+std::to_string(seed));
+        wrap_check(r,"wrap random "+std::to_string(seed),seed,0);
+    }
+    // win: the pose window of a COM:RAW run, refused for src 0, for axes 1 and past limit.
+    {
+        r14m0::LiveParams q=lp6(41000,500000,3800,3800,0,50,1,63,2000);q.win=41000;require(r14m0::live_bounds(q),"win 41000 on src 1, six lanes");
+        q.win=41001;require(std::string(r14m0::live_refusal(q))=="WIN" || std::string(r14m0::live_refusal(q))=="LIMIT_OVER_CEILING","win past the limit");
+        q=lp6(20000,500000,3800,3800,0,50,1,63,2000);q.win=20001;require(std::string(r14m0::live_refusal(q))=="WIN","win past the run's limit");
+        q=lp6(41000,500000,3800,3800,0,50,0,63,2000);q.win=1000;require(std::string(r14m0::live_refusal(q))=="WIN","win with src 0");
+        q=lp6(13888,500000,3800,3800,0,50,1,1,r14m0::kLiveDivDefault);q.win=1000;require(std::string(r14m0::live_refusal(q))=="WIN","win with axes 1");
+        q=lp6(13888,500000,3800,3800,0,50,1,4,2000);q.win=13888;require(r14m0::live_bounds(q),"win on one lane k > 0");
+    }
+}
 // Divergence: one lane far from the others. Above div_max every lane holds from the next block.
 void divergence() {
     StepsSix st;st.at_b={{0,{0,0,0,0,0,0}},{40,{10000,0,0,0,0,0}}};
@@ -520,6 +592,7 @@ int main() {
         stale_all();
         divergence();
         clamp_all();
+        wrap_six();
         reference();
         twins();
         model();

@@ -159,11 +159,14 @@ static void bounds() {
     q=p;q.n=13888;require(r14m0::bounds(q),"N at the default limit");
     q=p;q.n=199;no(q,"N_TOO_SMALL");
     q=p;q.n=200;require(r14m0::bounds(q),"the smallest N");
-    q=p;q.limit=34723;no(q,"LIMIT_OVER_CEILING");
+    // Build 29 (as 27): the ceiling is 41000 (59.04 degrees); the pin counters count past 30000.
+    q=p;q.limit=41001;no(q,"LIMIT_OVER_CEILING");
     q=p;q.limit=41666;no(q,"LIMIT_OVER_CEILING");
-    q=p;q.limit=34722;no(q,"LIMIT_OVER_PIN_COUNTER");
-    q=p;q.limit=29001;no(q,"LIMIT_OVER_PIN_COUNTER");
-    q=p;q.limit=29000;q.n=29000;require(r14m0::bounds(q),"the largest N");
+    q=p;q.limit=34722;q.n=34722;require(r14m0::bounds(q),"over the old pin counter bound");
+    q=p;q.limit=29001;q.n=29001;require(r14m0::bounds(q),"over 29000");
+    q=p;q.limit=41000;q.n=41000;require(r14m0::bounds(q),"the largest N");
+    q=p;q.limit=41000;q.n=-41000;require(r14m0::bounds(q),"the largest N down");
+    q=p;q.limit=41000;q.n=41001;no(q,"N_OVER_LIMIT");
     q=p;q.limit=29000;q.n=29001;no(q,"N_OVER_LIMIT");
     q=p;q.centred=true;q.n=2001;no(q,"N_ODD_CENTRED");
     q=p;q.centred=true;q.n=27776;require(r14m0::bounds(q),"centred: N/2 at the limit");
@@ -203,7 +206,11 @@ static void bounds() {
     q=p;q.hold_ms=1000;q.cycles=5;require(r14m0::long_us(q)==5u*(4000u+4000u+2000000u+2000u) && r14m0::budget_us(q)>r14m0::long_us(q),"budget of a plateau");
     // A pattern of build 23 keeps the budget of build 23.
     q=p;q.rate_back=500000;require(r14m0::budget_us(q)==r14m0::budget_us(p) && r14m0::budget_us(p)==uint64_t(40000u*2u+22000u+10000u+2000000u),"budget of build 23");
-    require(r14m0::limit_max()==29000,"the effective ceiling");
+    require(r14m0::limit_max()==41000,"the effective ceiling");
+    require(r14m0::kPinCountLimit==30000 && r14m0::kAxis0CountLimit==30000 && r14m0::kCounterSafe==r14m0::kLimitCeiling,"the pin counters");
+    require(r14m0::kLiveLimitMax==41000,"the LIVE bound of build 29");
+    q=p;q.rate=10000;q.n=40972;q.limit=41000;q.cycles=1;q.hold_ms=2000;require(r14m0::bounds(q),"the swing to 59 degrees");
+    q.n=-40972;require(r14m0::bounds(q),"the swing to -59 degrees");
     require(r14m0::kLimitCeiling<41666,"the ceiling is inside 60 degrees");
     int32_t bad[N]={0,0,1,0,0,0};require(!r14m0::m0_ticket_ok(bad),"a block with a pulse of axis 2 passes");
     int64_t t[N]={0,0,0,0,0,-1};require(!r14m0::m0_target_ok(t,100),"a target of axis 5 passes");
@@ -363,7 +370,7 @@ static void model() {
     {
         Model m=armed(now);
         r14m0::Params q=p;q.n=13889;require(!m.stream(77,m.arm_id,q,now,run),"N over the limit");
-        q=p;q.limit=34723;q.n=30000;require(!m.stream(77,m.arm_id,q,now,run),"limit over the ceiling");
+        q=p;q.limit=41001;q.n=30000;require(!m.stream(77,m.arm_id,q,now,run),"limit over the ceiling");
         Model::Inputs in=run;in.position=1;in.target=1;in.pad_count=1;require(!m.stream(77,m.arm_id,p,now,in),"a stream away from home");
         in=run;in.pad_count=1;require(!m.stream(77,m.arm_id,p,now,in),"a stream with the pin counter off");
         in=run;in.other_axes_zero=false;require(!m.stream(77,m.arm_id,p,now,in),"a stream with another axis off 0");

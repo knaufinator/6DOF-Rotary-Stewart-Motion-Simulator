@@ -106,7 +106,8 @@ bool pcnt_fail=false;
 // counter of that axis cannot be read. pcnt_units: how many units the chip has to give.
 // pads_boot: the set every bring_up() and begin() selects before its reference (a scenario
 // named pads1_... or pads2_... runs unchanged with those counters live).
-struct PadUnit { bool used=false,channel=false,enabled=false,running=false; int axis=-1,high=-1,low=-1,loop=0; int64_t zero=0; } pad_unit[4];
+struct PadUnit { bool used=false,channel=false,enabled=false,running=false; int axis=-1,high=-1,low=-1,loop=0; int64_t zero=0; int watch=0; } pad_unit[4];
+int pcnt_watch_points=0;   // build 29: every unit that counts a lane has its two (+-30000)
 int32_t pin_spoof[6]={};
 int pcnt_fail_axis=-1,pcnt_units=4,pads_boot=0;
 struct PadIo { int inside=0,outside=0,pullups_off=0,made=0,deleted=0,unrestored=0; } pad_io;
@@ -1057,7 +1058,8 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==28,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==29,"build query");
+    require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
     require(l.size()==10,"link query");   // build 26: rxdrop
@@ -1530,7 +1532,7 @@ void stream_m0_run() {
     struct Bad {const char* tail;const char* why;};
     for(const Bad& b:{Bad{" 100000 13889 1","N_OVER_LIMIT"},Bad{" 502000 2000 1","RATE"},Bad{" 99000 2000 1","RATE"},Bad{" 100000 199 1","N_TOO_SMALL"},
                       Bad{" 100000 2000 0","CYCLES"},Bad{" 100000 2001 1 1","N_ODD_CENTRED"},Bad{" 100000 2000 1 0 251","RAMP"},
-                      Bad{" 100000 2000 1 0 0 34723","LIMIT_OVER_CEILING"},Bad{" 100000 2000 1 0 0 29001","LIMIT_OVER_PIN_COUNTER"},
+                      Bad{" 100000 2000 1 0 0 41001","LIMIT_OVER_CEILING"},
                       Bad{" 500000 29001 1 0 0 29000","N_OVER_LIMIT"},Bad{" 500000 41666 1 0 0 41666","LIMIT_OVER_CEILING"}}) {
         const size_t mark=lines.size();
         require(r14_commission_command(("COM:STREAM "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
@@ -1649,7 +1651,7 @@ void stream_m0_live() {
     const std::string lt_run=" 0 13888 500000 3800 3800 0 50 60";
     // Grammar and bounds: refused before anything is queued, the reason named.
     struct Bad {const char* tail;const char* why;};
-    for(const Bad& b:{Bad{" 0 29001 500000 3800 3800 0 50 60","LIMIT_OVER_PIN_COUNTER"},Bad{" 0 34723 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},
+    for(const Bad& b:{Bad{" 0 41001 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},Bad{" 0 41666 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},
                       Bad{" 0 0 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},Bad{" 0 13888 502000 3800 3800 0 50 60","RATE"},
                       Bad{" 0 13888 499000 3800 3800 0 50 60","RATE"},Bad{" 0 13888 500000 3901 3800 0 50 60","W20"},
                       Bad{" 0 13888 500000 3800 0 0 50 60","ACC"},Bad{" 0 13888 500000 3800 3800 3901 50 60","W100"},
@@ -1662,7 +1664,7 @@ void stream_m0_live() {
         lines.resize(mark);
     }
     expect_err("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50");
-    expect_err("COM:STREAM LIVE "+ids()+lt_run+" 1 2000 0 5");   // build 28: up to three more (axes div_max canary)
+    expect_err("COM:STREAM LIVE "+ids()+lt_run+" 1 2000 0 0 5");   // build 29: up to four more (axes div_max canary win)
     expect_err("COM:LT "+ids()+" 1");
     require(rejected("COM:STREAM LIVE "+ids()+lt_run,23),"LIVE while disarmed");
     require(!lt(100),"COM:LT with no LIVE run");
@@ -1810,7 +1812,10 @@ void stream_live6() {
     for(const Bad& b:{Bad{" 1 10500 500000 3800 3800 0 50 60 5","AXES"},Bad{" 1 10500 500000 3800 3800 0 50 60 0","AXES"},
                       Bad{" 1 10500 500000 3800 3800 0 50 60 63 21001","DIV_MAX"},Bad{" 1 10500 500000 3800 3800 0 50 60 63 2000 36","CANARY"},
                       Bad{" 1 10500 500000 3800 3800 0 50 60 4 2000 13","CANARY"},Bad{" 1 10500 500000 3800 3800 0 50 60 1 1000","AXES"},
-                      Bad{" 1 10500 500000 3800 3800 0 50 60 63 2000 13","DRY_ONLY"},Bad{" 1 10500 500000 3800 3800 0 50 60 63 0","DRY_ONLY"}}) {
+                      Bad{" 1 10500 500000 3800 3800 0 50 60 63 2000 13","DRY_ONLY"},Bad{" 1 10500 500000 3800 3800 0 50 60 63 0","DRY_ONLY"},
+                      // build 29: limit up to 41000; win (the pose window of the run) 1..limit, src 1, not axes 1
+                      Bad{" 1 41001 500000 3800 3800 0 50 60 63","LIMIT_OVER_CEILING"},Bad{" 1 10500 500000 3800 3800 0 50 60 63 2000 0 10501","WIN"},
+                      Bad{" 0 10500 500000 3800 3800 0 50 60 63 2000 0 5000","WIN"},Bad{" 1 10500 500000 3800 3800 0 50 60 1 2000 0 5000","WIN"}}) {
         const size_t mark=lines.size();
         require(r14_commission_command(("COM:STREAM LIVE "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
         require(lines.size()==mark+2 && lines[mark].rfind("STREAM:REFUSED reason="+std::string(b.why)+" ",0)==0 && lines[mark+1].rfind("COM:ERR",0)==0,
@@ -1867,6 +1872,26 @@ void stream_live6() {
     for(uint32_t n=1;n<=60;++n){char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 0 %ld 0 0",ids().c_str(),(unsigned long)n,long(n)*400);command(text);run_ms(10);}
     stream_wait(Model::OFF,8000,false);
     live6_home_kept(mark,"HOST_SILENT",0x0f);
+    // 2b. Build 29: the pose window of the run (win) is the pose stage's clamp. The COM:RAW frames of
+    //    part 1 with win 30 (under the COM:TUNE window): the run ends CUE_CLIP with no lane booked
+    //    past 30, and all six walk home with every counted lane exact.
+    {
+        arm();mark=lines.size();
+        require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63 2000 0 30",23) && phase()==Model::STREAM,"LIVE6 with win refused: "+reason());
+        live6_wait_open();
+        {auto q=stream_query();require(num(q["state"],"win")==30 && num(q["state"],"live_max")==41000,"COM:STREAM? win and live_max");}
+        long far=0;uint32_t sent=0;
+        for(uint32_t n=1;n<=300 && phase()==Model::STREAM && r14_stream_m0_state()==2;++n) {
+            const long roll=long(lroundf(5000.0f*sinf(float(n)*0.0628f))),pitch=long(lroundf(4000.0f*sinf(float(n)*0.05f))),heave=long(lroundf(6000.0f*sinf(float(n)*0.03f)));
+            char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
+            command(text);run_ms(10);sent=n;
+            for(int a=0;a<6;++a)if(std::labs(m0f.linked6[a])>far)far=std::labs(m0f.linked6[a]);
+        }
+        require(sent<300,"win 30: the run was not ended by the clip");
+        stream_wait(Model::OFF,8000);
+        require(far>0 && far<=30,"win 30: a lane booked to "+std::to_string(far));
+        live6_home_kept(mark,"CUE_CLIP",0x0f);
+    }
     // 3. A counted lane with a pulse nobody booked, seen only at the end (fault_kind 4): the run
     //    is a fault that names the lane, the reference dropped.
     arm();mark=lines.size();
@@ -1900,7 +1925,7 @@ void stream_live6() {
         require(any,"COM:STOP: nothing had moved");
         require(rejected("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"a LIVE6 run after the hard stop");
     }
-    std::printf("stream_live6: refusals, COM:RAW into six lanes, ordered ends home on all six, a lane mismatch named, COM:STOP\n");
+    std::printf("stream_live6: refusals, COM:RAW into six lanes, ordered ends home on all six, the run's pose window (win), a lane mismatch named, COM:STOP\n");
 }
 // The dry way of LIVE6 (the spare board): COM:LT6 sets, a run that ends away, then a new pad set
 // (the dry zero) and a run under it; one lane alone needs its lane counted.
@@ -1985,7 +2010,7 @@ void stream_m0_drive() {
                       Bad{" 500000 2000 1 0 8 13888 0 10","RAMP_WITH_BACK_OR_HOLD"},Bad{" 500000 2000 1 0 8 13888 100000","RAMP_WITH_BACK_OR_HOLD"},
                       Bad{" 500000 2000 30 0 0 13888 0 1000","TOO_LONG"},Bad{" 500000 2000 2308 0 0 13888 100000","TOO_LONG"},Bad{" 500000 2000 6 0 0 13888 0 5000","TOO_LONG"},
                       Bad{" 500000 13889 1 0 0 13888 100000 10","N_OVER_LIMIT"},Bad{" 502000 2000 1 0 0 13888 100000 10","RATE"},
-                      Bad{" 500000 2000 1 0 0 29001 100000 10","LIMIT_OVER_PIN_COUNTER"}}) {
+                      Bad{" 500000 2000 1 0 0 41001 100000 10","LIMIT_OVER_CEILING"}}) {
         const size_t mark=lines.size();
         require(r14_commission_command(("COM:STREAM "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
         require(lines.size()==mark+2 && lines[mark].rfind("STREAM:REFUSED reason="+std::string(b.why)+" ",0)==0 && lines[mark+1].rfind("COM:ERR",0)==0,
@@ -5829,8 +5854,17 @@ bool r14_hardware_torque_clock(){++torque_clocks;if(!no_clock)board.torque=true;
 // As the driver: the lowest free unit, none when all are taken.
 int pcnt_new_unit(const pcnt_unit_config_t* c,pcnt_unit_handle_t* out) {
     plant::require(c->high_limit==30000 && c->low_limit==-30000,"pad counter limits");
+    // Build 29: every unit that counts a lane (axis 0's and the COM:PADSEL units) accumulates its
+    // limit events, so engine 0's reads count past +-30000.
+    plant::require(c->flags.accum_count==1,"accum_count of a pad unit");
     for(int k=0;k<pcnt_units;++k) if(!pad_unit[k].used){pad_unit[k]=PadUnit{};pad_unit[k].used=true;++pad_io.made;*out=&pad_unit[k];return ESP_OK;}
     return ESP_FAIL;
+}
+// Build 29: the two watch points of a unit, at its limits, before it is enabled.
+int pcnt_unit_add_watch_point(pcnt_unit_handle_t unit,int value) {
+    auto u=static_cast<PadUnit*>(unit);
+    plant::require(u>=pad_unit && u<pad_unit+4 && u->used && !u->enabled && (value==30000 || value==-30000) && u->watch<2,"watch point of a pad unit");
+    ++u->watch;++pcnt_watch_points;return ESP_OK;
 }
 namespace {
 PadUnit& pad_of(void* handle,const char* what) {
@@ -5953,7 +5987,7 @@ int pcnt_channel_set_level_action(pcnt_channel_handle_t channel,int high,int low
                    low==(inverted?PCNT_CHANNEL_LEVEL_ACTION_KEEP:PCNT_CHANNEL_LEVEL_ACTION_INVERSE),"pad counter sign of axis "+std::to_string(u.axis));
     u.high=high;u.low=low;return ESP_OK;
 }
-int pcnt_unit_enable(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"enable");plant::require(u.channel && u.high>=0 && !u.enabled,"pad counter enabled out of order");u.enabled=true;return ESP_OK;}
+int pcnt_unit_enable(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"enable");plant::require(u.channel && u.high>=0 && !u.enabled && u.watch==2,"pad counter enabled out of order (or without its two watch points)");u.enabled=true;return ESP_OK;}
 int pcnt_unit_start(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"start");plant::require(u.enabled && !u.running,"pad counter started out of order");u.running=true;return ESP_OK;}
 int pcnt_unit_stop(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"stop");plant::require(u.running && u.axis>0,"pad counter stopped out of order");u.running=false;return ESP_OK;}
 int pcnt_unit_disable(pcnt_unit_handle_t unit){PadUnit& u=pad_of(unit,"disable");plant::require(u.enabled && !u.running && u.axis>0,"pad counter disabled out of order");u.enabled=false;return ESP_OK;}

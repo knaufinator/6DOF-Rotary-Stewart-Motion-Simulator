@@ -158,6 +158,11 @@ inline int64_t now_us(){return esp_timer_get_time();}
 inline uint32_t cycles(){return uint32_t(esp_cpu_get_cycle_count());}
 // A counter of the chip as it stands: 16 bits, signed.
 inline __attribute__((always_inline)) int raw(int hw){return int(int16_t(PCNT.cnt_unit[hw].pulse_cnt_un));}
+// Build 29: one read of a counted lane of a stream of the motors into its total, folded at the
+// limit where the register returns to zero (+-30000): the count of record past +-30000.
+inline __attribute__((always_inline)) void pin_step(int hw,int& last,int64_t& total) {
+    const int v=raw(hw);total+=fold_at(v,last,r14m0::kPinCountLimit);last=v;
+}
 
 // -- The dry rule ---------------------------------------------------------------------
 inline bool dry_pads() {
@@ -258,8 +263,9 @@ struct M0 {
     // Build 28: a LIVE6 run (axes != 1): lg6 in place of lg, the pads of every lane of axes, and
     // the pin counter of every counted lane (axis 0's unit, and the COM:PADSEL units of the
     // lanes of axes that are counted). hw6[0] is hw. Each counter is read as axis 0's is: the
-    // difference of two raw reads, never folded (the count of a lane stays inside +-29000 of 0,
-    // the units return to 0 at +-30000 only). One counting routine for every lane.
+    // difference of two raw reads folded at the unit's limit (build 29: r14m0::kPinCountLimit, the
+    // register returns to 0 at +-30000, so a lane may go to the LIVE limit, 41000, and back).
+    // One counting routine for every lane (pin_step).
     bool six=false;
     uint32_t axes=1,counted=1;
     int hw6[kAxes]={-1,-1,-1,-1,-1,-1},last6[kAxes]={};int64_t total6[kAxes]={};
@@ -477,8 +483,8 @@ void service_body() {
     if(d<0)d=core.addr;                // nothing read to an end yet
     counters_poll();
     if(m0.on) {
-        {const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}
-        if(m0.six)for(int a=1;a<kAxes;++a)if(m0.hw6[a]>=0){const int v=raw(m0.hw6[a]);m0.total6[a]+=v-m0.last6[a];m0.last6[a]=v;}
+        pin_step(m0.hw,m0.last,m0.total);
+        if(m0.six)for(int a=1;a<kAxes;++a)if(m0.hw6[a]>=0)pin_step(m0.hw6[a],m0.last6[a],m0.total6[a]);
     }
     e.dma|=r14lcd::dma_events();e.lcd|=r14lcd::lcd_events();
     const bool dry=m0.on?(m0.dry?dry_pads() && m0_permit.load(std::memory_order_relaxed):m0_rule()):dry_pads();
@@ -1564,8 +1570,8 @@ void m0_run() {
     } else r.quiet=wait_quiet(300);
     vTaskDelay(2);
     portENTER_CRITICAL(&lock);
-    {const int v=raw(m0.hw);m0.total+=v-m0.last;m0.last=v;}
-    if(m0.six)for(int a=1;a<kAxes;++a)if(m0.hw6[a]>=0){const int v=raw(m0.hw6[a]);m0.total6[a]+=v-m0.last6[a];m0.last6[a]=v;}
+    pin_step(m0.hw,m0.last,m0.total);
+    if(m0.six)for(int a=1;a<kAxes;++a)if(m0.hw6[a]>=0)pin_step(m0.hw6[a],m0.last6[a],m0.total6[a]);
     const auto& c=core.chain;
     r.linked=int32_t(c.linked[0]);r.pin=int32_t(m0.total);r.fault=core.fault;r.dead=e.dead;r.halted=m0.halted;
     r.underruns=core.underruns;r.refused=m0.refused;r.dropped=core.dropped;r.stops=core.stops;r.halts=core.halts;

@@ -172,8 +172,10 @@ void bounds() {
     auto with=[](void(*f)(r14m0::LiveParams&)){r14m0::LiveParams p=lp();f(p);return p;};
     const B bad[]={
         {with([](r14m0::LiveParams& p){p.limit=0;}),"LIMIT_OVER_CEILING"},
-        {with([](r14m0::LiveParams& p){p.limit=34723;}),"LIMIT_OVER_CEILING"},
-        {with([](r14m0::LiveParams& p){p.limit=29001;}),"LIMIT_OVER_PIN_COUNTER"},
+        {with([](r14m0::LiveParams& p){p.limit=41001;}),"LIMIT_OVER_CEILING"},   // build 29: kLiveLimitMax 41000
+        {with([](r14m0::LiveParams& p){p.limit=41666;}),"LIMIT_OVER_CEILING"},
+        {with([](r14m0::LiveParams& p){p.win=100;}),"WIN"},                        // build 29: win is not for axis 0 alone
+        {with([](r14m0::LiveParams& p){p.win=-1;}),"WIN"},
         {with([](r14m0::LiveParams& p){p.vmax=0;}),"RATE"},
         {with([](r14m0::LiveParams& p){p.vmax=502000;}),"RATE"},
         {with([](r14m0::LiveParams& p){p.vmax=3000;}),"RATE"},

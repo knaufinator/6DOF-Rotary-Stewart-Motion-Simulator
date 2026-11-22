@@ -10,11 +10,12 @@ int glue_gpio_set_level(gpio_num_t,int);
 
 using pcnt_unit_handle_t=void*;
 using pcnt_channel_handle_t=void*;
-struct pcnt_unit_config_t {int high_limit=0,low_limit=0;};
+struct pcnt_unit_config_t {int high_limit=0,low_limit=0;struct{int accum_count=0;}flags;};
 struct pcnt_chan_config_t {int edge_gpio_num=0,level_gpio_num=0;struct{int io_loop_back=0;}flags;};
 enum {PCNT_CHANNEL_EDGE_ACTION_HOLD=0,PCNT_CHANNEL_EDGE_ACTION_INCREASE=1,
       PCNT_CHANNEL_LEVEL_ACTION_KEEP=0,PCNT_CHANNEL_LEVEL_ACTION_INVERSE=1};
 int pcnt_new_unit(const pcnt_unit_config_t*,pcnt_unit_handle_t*);
+int pcnt_unit_add_watch_point(pcnt_unit_handle_t,int);
 int pcnt_new_channel(pcnt_unit_handle_t,const pcnt_chan_config_t*,pcnt_channel_handle_t*);
 int pcnt_channel_set_edge_action(pcnt_channel_handle_t,int,int);
 int pcnt_channel_set_level_action(pcnt_channel_handle_t,int,int);

@@ -13,6 +13,7 @@
 // cleared); a counter that disagrees and an address that fits no bound (must raise the
 // fault); the fold of the counters; the targets of the dry runs; the down record; the grammar.
 #include "R14StreamEngineModel.h"
+#include "R14StreamM0Model.h"
 #include <thread>
 #include <climits>
 #include <cstdio>
@@ -609,11 +610,40 @@ static void grammar() {
     require(std::strstr(e::fault_text(e::F_DWELL),"disagreement between booked count and pin pulse counter")!=nullptr,"the words of a count fault");
 }
 
+// Build 29 (build 27's test, now for every counted lane): each pin counter returns to zero at
+// +-30000 (its limits); the stream engine folds its raw reads at that limit. Random walks with up
+// to 14999 pulses between two reads, the swing walks out to +-40972 and back, and the edges.
+static void fold_pin() {
+    const int K=r14m0::kPinCountLimit;
+    require(K==30000,"the limit of the pin counters");
+    // The register as the chip has it: it counts one pulse at a time and returns to zero when it
+    // reaches either limit, so its value depends on the way it went (29999 up, -1 back down).
+    struct Reg {int raw=0;void add(long long s,int K){while(s>0){--s;if(++raw>=K)raw=0;}while(s<0){++s;if(--raw<=-K)raw=0;}}};
+    e::Rng rng(29);
+    for(int span=1;span<=14999;span=span*3+1) {
+        long long truth=0,sum=0;int last=0;Reg reg;
+        for(int i=0;i<20000;++i) {
+            const int s=int(rng.next()%uint32_t(2*span+1))-span;
+            truth+=s;reg.add(s,K);const int raw=reg.raw;
+            sum+=e::fold_at(raw,last,K);last=raw;
+        }
+        require(sum==truth,"fold of a pin counter, span "+std::to_string(span));
+    }
+    for(long long goal:{41000LL,-41000LL,40972LL,-40972LL,31250LL,-31250LL,30000LL,-30000LL,29999LL,30001LL,-30001LL}) for(int step:{1,5,250,4500}) {
+        long long truth=0,sum=0;int last=0;Reg reg;
+        auto go=[&](long long to){while(truth!=to){long long d=to-truth;if(d>step)d=step;if(d<-step)d=-step;truth+=d;reg.add(d,K);const int raw=reg.raw;sum+=e::fold_at(raw,last,K);last=raw;require(sum==truth,"walk");}};
+        go(goal);require(sum==goal,"out to "+std::to_string(goal));go(-goal);require(sum==-goal,"across to "+std::to_string(-goal));go(0);require(sum==0 && last==0,"back home");
+    }
+    require(e::fold_at(0,29999,K)==1 && e::fold_at(29999,0,K)==-1 && e::fold_at(0,-29999,K)==-1 && e::fold_at(-29999,0,K)==1,"fold at the limits");
+    require(e::fold_at(14999,0,K)==14999 && e::fold_at(-14999,0,K)==-14999 && e::fold_at(15001,0,K)==-14999,"half the range");
+    require(e::fold(5,32760)==12,"fold of the dry test-pad counters unchanged");
+}
 int main(int argc,char** argv) {
     long long blocks=40000;
     for(int i=1;i+1<argc;++i)if(!std::strcmp(argv[i],"--long"))blocks=std::atoll(argv[i+1]);
     try {
         fold_counts();
+        fold_pin();
         pattern_targets();
         down_record();
         grammar();

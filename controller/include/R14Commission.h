@@ -55,7 +55,7 @@ struct R14CommissionOps {
 };
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
 // Build 28: LIVE6, six-axis LIVE on engine 1 (r14m0::LiveGen6; COM:STREAM LIVE ... axes).
-constexpr int kR14CommissionBuild=28;
+constexpr int kR14CommissionBuild=29;
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

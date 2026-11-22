@@ -39,12 +39,15 @@ inline uint32_t count_mask(int set){uint32_t m=0;if(set>=1 && set<=2)for(int k=0
 // The step of a counter between two reads. It returns to zero at +-kCountLimit, so a read
 // that is more than half the range from the last one has passed a limit. Right while fewer
 // than 16383 pulses come between two reads (32 ms at 500 kpps).
-inline int32_t fold(int raw,int last) {
+inline int32_t fold_at(int raw,int last,int limit) {
     int d=raw-last;
-    if(d>kCountLimit/2)d-=kCountLimit;
-    else if(d<-(kCountLimit/2))d+=kCountLimit;
+    if(d>limit/2)d-=limit;
+    else if(d<-(limit/2))d+=limit;
     return d;
 }
+inline int32_t fold(int raw,int last){return fold_at(raw,last,kCountLimit);}
+// Build 29: every counted lane of a stream of the motors (axis 0's unit and the COM:PADSEL units)
+// returns to zero at +-30000 and is folded with fold_at(raw,last,r14m0::kPinCountLimit).
 
 // -- The service ----------------------------------------------------------------------
 enum Fault {F_NONE=0,F_UNDERRUN,F_ADDR,F_BRACKET,F_DWELL,F_DRY,F_FILL};

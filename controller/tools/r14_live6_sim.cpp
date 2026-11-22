@@ -127,7 +127,7 @@ int main(int argc,char** argv) {
     CueTune ct;ct.preset=2;ct.gain=0.45f;ct.lim_pct=100;ct.in_lp_hz=0;ct.hz=100;
     PoseTune pt;
     r14m0::LiveParams lp;lp.limit=10500;lp.vmax=500000;lp.w20=3800;lp.acc=3800;lp.w100=0;lp.stale_ms=50;lp.max_s=240;lp.src=1;lp.axes=63;lp.div_max=0;
-    int fk_every=1;const char* csv=nullptr;
+    int fk_every=1;const char* csv=nullptr;int32_t win=0;
     // The capture's own settings first.
     std::vector<Frame> fr;
     {
@@ -189,10 +189,19 @@ int main(int argc,char** argv) {
         else if(k=="--div-max")lp.div_max=int32_t(nx());
         else if(k=="--fk-every")fk_every=std::max(1,int(nx()));
         else if(k=="--csv")csv=argv[++a];
+        // Build 29: the run's pose window (COM:STREAM LIVE ... win; the COM:TUNE window stays <= 10500) and
+        // COM:TILT k_surge_milli k_sway_milli lp_mhz rate_mdps max_mdeg hp_mhz (R14CueStage.h TiltTune).
+        else if(k=="--win")win=int32_t(nx());
+        else if(k=="--tilt") {
+            TiltTune& t=ct.tilt;t.on=true;t.k_surge=float(nx())/1000.0f;t.k_sway=float(nx())/1000.0f;t.lp_hz=float(nx())/1000.0f;
+            t.rate_dps=float(nx())/1000.0f;t.max_deg=float(nx())/1000.0f;t.hp_hz=float(nx())/1000.0f;
+        }
         else {std::printf("unknown option %s\n",k.c_str());return 2;}
     }
     if(!ct.valid()){std::printf("cue tune not valid: preset %d gain %f lim %f lp %f hz %d\n",ct.preset,double(ct.gain),double(ct.lim_pct),double(ct.in_lp_hz),ct.hz);return 3;}
     if(!pt.valid()){std::printf("pose tune not valid\n");return 3;}
+    lp.win=win;
+    if(win)pt.window=win;   // build 29: as the board's LiveSetup (live_win)
     if(const char* w=r14m0::live_refusal(lp)){std::printf("LIVE params refused: %s\n",w);return 3;}
     if(fr.size()<10){std::printf("no COM:RAW in the capture\n");return 2;}
     initDefaultStewartConfig(&geo);geo.virtual_gear=2.0f;computeStepsPerDegree(&geo);
@@ -212,7 +221,7 @@ int main(int argc,char** argv) {
     uint64_t n500=0;long n500_k[7]={};
     double pose_prev[6]={0,0,0,0,0,0};
     size_t k=0;uint32_t tick=0;
-    int64_t div_end_us=-1;
+    int64_t div_end_us=-1,first_clip_us=-1;
     const int64_t t_end=int64_t((fr.back().t-T0)*1e6)+1000000;
     for(int64_t now=0;now<t_end;now+=500,++tick) {
         // Frames that arrive by now, in order (each at its capture time), through the cue stage.
@@ -229,6 +238,7 @@ int main(int argc,char** argv) {
         if(tick%st.tune.div==0) {
             st.evaluate(in,now,ik,63);
             if(st.limited)++limited;
+            if((st.clamped || st.limited) && first_clip_us<0)first_clip_us=now;
             if(st.clamped || st.limited)++clip;
             for(int i=0;i<6;++i)goal[i]=st.want[i];
             for(int i=0;i<6;++i)goal_pose[i]=st.u[i];
@@ -282,7 +292,11 @@ int main(int argc,char** argv) {
     auto pct=[&](double q){return s2.empty()?0:s2[size_t(q*double(s2.size()-1))];};
     std::printf("capture %s: %zu COM:RAW over %.1f s; cue preset %d gain %.3f; tune rate %ld window %ld div %u; LIVE limit %ld vmax %ld w20 %ld acc %ld w100 %ld stale %ld\n",
         argv[1],fr.size(),fr.back().t-T0,ct.preset,double(ct.gain),(long)pt.rate,(long)pt.window,unsigned(pt.div),(long)lp.limit,(long)lp.vmax,(long)lp.w20,(long)lp.acc,(long)lp.w100,(long)lp.stale_ms);
-    std::printf("blocks %ld; pose stage clamped/limited evaluations %ld (IK limit %ld): a board run ends CUE_CLIP at the first\n",blocks,clip,limited);
+    std::printf("blocks %ld; pose stage clamped/limited evaluations %ld (IK limit %ld): a board run ends CUE_CLIP at the first%s\n",blocks,clip,limited,
+        first_clip_us<0?"":(" (at "+std::to_string(double(first_clip_us)*1e-6)+" s)").c_str());
+    std::printf("tilt %s; pose window %ld (win %ld)\n",ct.tilt.on?"on":"off",(long)pt.window,(long)win);
+    {int32_t m=0;for(int i=0;i<6;++i){m=std::max(m,gen.sh[i].peak_hi);m=std::max(m,-gen.sh[i].peak_lo);}
+     std::printf("largest arm count reached %d = %.2f deg of arm\n",m,double(m)/double(geo.steps_per_degree));}
     std::printf("legs: peak counts hi %d %d %d %d %d %d lo %d %d %d %d %d %d; n500 per lane %u %u %u %u %u %u\n",
         gen.sh[0].peak_hi,gen.sh[1].peak_hi,gen.sh[2].peak_hi,gen.sh[3].peak_hi,gen.sh[4].peak_hi,gen.sh[5].peak_hi,
         gen.sh[0].peak_lo,gen.sh[1].peak_lo,gen.sh[2].peak_lo,gen.sh[3].peak_lo,gen.sh[4].peak_lo,gen.sh[5].peak_lo,

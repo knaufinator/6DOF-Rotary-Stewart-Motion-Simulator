@@ -342,6 +342,9 @@ add_test(NAME commission_cue_stage COMMAND r14-cue-stage)
 # PC replay of a cued playback: frames -> cue stage -> IK -> pose stage, JSON out. The host tool
 # runs it before any motion (gain search and limit pre-check).
 # Build 28: the six-axis LIVE simulation of a capture (cue, pose, IK, LiveGen6, forward kinematics). A tool, not a test.
+# Build 29: the 60 degree geometry check (SIMULATION tool, not a test).
+add_executable(r14-geom60 ../tools/r14_geom60.cpp)
+target_link_libraries(r14-geom60 PRIVATE stewart_math)
 add_executable(r14-live6-sim ../tools/r14_live6_sim.cpp)
 target_include_directories(r14-live6-sim PRIVATE ../include)
 target_link_libraries(r14-live6-sim PRIVATE stewart_math)

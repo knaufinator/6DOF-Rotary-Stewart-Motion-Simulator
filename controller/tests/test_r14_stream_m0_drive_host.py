@@ -42,10 +42,10 @@ class Bounds(unittest.TestCase):
         self.assertEqual(m0.HOLD_MAX_MS, constant("kHoldMaxMs")); self.assertEqual(m0.HOLD_MAX_MS, 5000)
         self.assertEqual(m0.LONG_MAX_US, constant("kLongMaxUs")); self.assertEqual(m0.LONG_MAX_US, 60000000)
         self.assertEqual(m0.EXT_BUILD, (11, 24)); self.assertEqual(m0.MIN_BUILD, (11, 23))
-        self.assertIn("kR14CommissionBuild=28", (ROOT / "include" / "R14Commission.h").read_text(encoding="utf-8").replace(" ", ""))
-        # the limits of build 23 stand
-        self.assertEqual((m0.LIMIT_DEFAULT, m0.LIMIT_CEILING, m0.COUNTER_MAX), (13888, 34722, 29000))
-        self.assertEqual((constant("kLimitDefault"), constant("kLimitCeiling"), constant("kCounterSafe")), (13888, 34722, 29000))
+        self.assertIn("kR14CommissionBuild=29", (ROOT / "include" / "R14Commission.h").read_text(encoding="utf-8").replace(" ", ""))
+        # build 29 (as 27): the ceiling is 41000 (59.04 degrees) and the pin counters count past 30000
+        self.assertEqual((m0.LIMIT_DEFAULT, m0.LIMIT_CEILING, m0.COUNTER_MAX), (13888, 41000, 41000))
+        self.assertEqual((constant("kLimitDefault"), constant("kLimitCeiling")), (13888, 41000))   # build 29 (as 27)
 
     def test_refusals_by_name(self):
         r = m0.refusal
@@ -64,7 +64,8 @@ class Bounds(unittest.TestCase):
         # the refusals of build 23 come first, and the travel is the same
         self.assertEqual(r(500000, 13889, 1, rate_back=100000, hold_ms=10), "N_OVER_LIMIT")
         self.assertEqual(r(502000, 2000, 1, rate_back=100000), "RATE")
-        self.assertEqual(r(500000, 2000, 1, limit=29001, hold_ms=10), "LIMIT_OVER_PIN_COUNTER")
+        self.assertEqual(r(500000, 2000, 1, limit=41001, hold_ms=10), "LIMIT_OVER_CEILING")
+        self.assertIsNone(r(500000, 2000, 1, limit=29001, hold_ms=10))   # build 29: past the old pin counter bound
         # the same rate back and no hold is the pattern of build 23: nothing of the new rules
         self.assertFalse(m0.extended(500000, 500000, 0)); self.assertFalse(m0.extended(500000, 0, 0))
         self.assertIsNone(r(500000, 2000, 20000000, rate_back=500000)); self.assertIsNone(r(500000, 400, 1, centred=True, rate_back=500000))

@@ -24,10 +24,26 @@ constexpr int32_t kBlockRate=2000;            // blocks per second (500 us each)
 constexpr int32_t kRateMax=500000,kRateMin=2000;
 // 694.44 pulses per degree of the arm at drive gear 2/1.
 constexpr int32_t kLimitDefault=13888;        // 20 degrees: the bound when none is given
-constexpr int32_t kLimitCeiling=34722;        // 50 degrees: compiled in, nothing passes it
-// The pin counter of axis 0 (R14Commission.cpp setup_counter) returns to zero at +-30000:
-// a stream must stay inside it or the bracket check loses its count.
-constexpr int32_t kCounterSafe=29000;
+constexpr int32_t kLimitCeiling=41000;        // 59.04 degrees: compiled in, nothing passes it (owner bound 60 = 41666)
+// Build 29 (build 27's change, on every counted lane): each PCNT register returns to zero at
+// +-kPinCountLimit, but the driver accumulates its limit events (accum_count and the two watch
+// points, R14Commission.cpp setup_counter and pads_open), so engine 0's reads (pcnt_unit_get_count)
+// count past it, and the stream engine folds every raw read of a counted lane at kPinCountLimit
+// (r14engine::fold_at), so its books count past it too. The counter bound is the ceiling itself;
+// LIMIT_OVER_PIN_COUNTER stays as a refusal that no longer fires alone.
+constexpr int32_t kPinCountLimit=30000;
+constexpr int32_t kAxis0CountLimit=kPinCountLimit;   // build 27's name
+constexpr int32_t kCounterSafe=kLimitCeiling;
+static_assert(kLimitCeiling<41666,"the ceiling is inside 60 degrees of the arm (694.44 pulses a degree)");
+// The fold is right while fewer than kPinCountLimit/2 pulses come between two reads of a lane:
+// the service reads every block (250 pulses a lane at most), and after a hard stop at most 18
+// blocks (4500 pulses) play before the last read.
+static_assert(18*250<kPinCountLimit/2,"the fold of a counted lane cannot be passed between two reads");
+// Build 29: the LIVE bound of its own (MOTION_PATH R5: widening LIVE must be explicit). A LIVE run
+// takes its limit from the command, always (no default); up to this many pulses about the
+// position at OPEN, per lane. 41000 = 59.04 degrees of the arm.
+constexpr int32_t kLiveLimitMax=41000;
+static_assert(kLiveLimitMax<=kLimitCeiling && kLiveLimitMax<=kCounterSafe,"LIVE inside the stream ceiling");
 constexpr int32_t kNMin=200;
 constexpr uint32_t kCyclesMax=20000000;
 constexpr int32_t kRampMax=250;               // pulses per block, per block
@@ -180,9 +196,15 @@ struct LiveParams {
     int32_t axes=1;
     int32_t div_max=kLiveDivDefault;
     int32_t canary=0;
+    // Build 29. win: the pose-stage window of a COM:RAW run (src 1) of more than one lane or of one
+    // lane k > 0, pulses about the reference, per axis: 0 (not given) is the COM:TUNE window (at most
+    // r14::PoseTune::kWindowMax = 10500, build 28 exactly); else 1..limit (at most kLiveLimitMax). The
+    // pose stage clamps the whole IK set at it and the run ends CUE_CLIP (coherent: all six), before
+    // the per-lane clamp at limit is met.
+    int32_t win=0;
 };
 inline const char* live_refusal(const LiveParams& p) {
-    if(p.limit<1 || p.limit>kLimitCeiling)return "LIMIT_OVER_CEILING";
+    if(p.limit<1 || p.limit>kLiveLimitMax)return "LIMIT_OVER_CEILING";
     if(p.limit>kCounterSafe)return "LIMIT_OVER_PIN_COUNTER";
     if(p.vmax<kRateMin || p.vmax>kRateMax || p.vmax%kBlockRate)return "RATE";
     if(p.w20<1 || p.w20>kLiveW20Max)return "W20";
@@ -196,6 +218,8 @@ inline const char* live_refusal(const LiveParams& p) {
     if(!live_canary_ok(p.canary))return "CANARY";
     if(p.axes==1 && (p.canary || p.div_max!=kLiveDivDefault))return "AXES";   // axis 0 alone: build 26c, nothing new
     if(p.canary && !((p.axes>>(p.canary%10))&1))return "CANARY";
+    if(p.win<0 || p.win>p.limit)return "WIN";
+    if(p.win && (p.src!=1 || p.axes==1))return "WIN";   // the pose stage only; axis 0 alone stays build 26c
     return nullptr;
 }
 inline bool live_bounds(const LiveParams& p){return live_refusal(p)==nullptr;}

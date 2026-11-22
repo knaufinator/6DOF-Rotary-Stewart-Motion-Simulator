@@ -41,14 +41,15 @@ class Bounds(unittest.TestCase):
     def test_constants_are_those_of_the_firmware(self):
         self.assertEqual(m0.LIMIT_DEFAULT, constant("kLimitDefault"))
         self.assertEqual(m0.LIMIT_CEILING, constant("kLimitCeiling"))
-        self.assertEqual(m0.COUNTER_MAX, constant("kCounterSafe"))
+        self.assertEqual(m0.COUNTER_MAX, constant("kLimitCeiling"))   # build 29: kCounterSafe=kLimitCeiling
         self.assertEqual(m0.RATE_MAX, constant("kRateMax"))
         self.assertEqual(m0.RATE_MIN, constant("kRateMin"))
         self.assertEqual(m0.N_MIN, constant("kNMin"))
         self.assertEqual(m0.RAMP_MAX, constant("kRampMax"))
         self.assertEqual(m0.CYCLES_MAX, constant("kCyclesMax"))
         self.assertEqual(m0.LIMIT_DEFAULT, 13888)
-        self.assertEqual(m0.LIMIT_CEILING, 34722)
+        self.assertEqual(m0.LIMIT_CEILING, 41000)
+        self.assertEqual(m0.COUNTER_MAX, 41000)
         # 60 degrees of the arm (the owner's bound) is 41666 pulses: the ceiling is inside it.
         self.assertLess(m0.LIMIT_CEILING, 41666)
 
@@ -63,8 +64,9 @@ class Bounds(unittest.TestCase):
         self.assertEqual(m0.refusal(500000, 2001, 1, centred=True), "N_ODD_CENTRED")
         self.assertIsNone(m0.refusal(500000, 27776, 1, centred=True))
         self.assertEqual(m0.refusal(500000, 27778, 1, centred=True), "N_OVER_LIMIT")
-        self.assertEqual(m0.refusal(500000, 2000, 1, limit=34723), "LIMIT_OVER_CEILING")
-        self.assertEqual(m0.refusal(500000, 2000, 1, limit=29001), "LIMIT_OVER_PIN_COUNTER")
+        self.assertEqual(m0.refusal(500000, 2000, 1, limit=41001), "LIMIT_OVER_CEILING")
+        self.assertIsNone(m0.refusal(500000, 2000, 1, limit=29001))
+        self.assertIsNone(m0.refusal(500000, 41000, 1, limit=41000))
         self.assertIsNone(m0.refusal(500000, 29000, 1, limit=29000))
         self.assertEqual(m0.refusal(500000, 2000, 0), "CYCLES")
         self.assertEqual(m0.refusal(500000, 2000, 1, ramp=251), "RAMP")

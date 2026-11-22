@@ -224,7 +224,7 @@ std::atomic<int64_t> cap_t0{0};
 // kM0Window: the soft limit of engine 0 on axis 0 for the way home from wherever a stream
 // was ended (its own count goes to -book0); the model bounds the stream itself (limit, never
 // above r14m0::kLimitCeiling). It is set back when the run is over (phase OFF or FAULT).
-constexpr int32_t kM0Window=35000;
+constexpr int32_t kM0Window=41000;   // build 29 (as build 27): the ceiling, 59.04 degrees; every driven lane of a LIVE6 run
 static_assert(kM0Window>=r14m0::kLimitCeiling,"engine 0 must reach home from every allowed stream position");
 struct M0Pub {
     uint32_t seq=0; bool dry=false,have=false,live=false; r14m0::Params p; r14m0::LiveParams lp; int start=0;
@@ -251,6 +251,8 @@ std::atomic<uint32_t> live_lt_puts{0},live_lt_refused{0},live_pose_puts{0},live_
 // poll task by live_bad_first, which ends the run (CUE_OUTPUT_INVALID) as before.
 struct CueJob { uint32_t run=0; bool first=false; uint32_t n=0,interval=0; int64_t rx=0; float pct[6]={}; };
 struct LiveSetup { uint32_t run=0; r14::CueTune ct; float scale[6]={}; int32_t gap_ms=0; r14::PoseTune tune; uint8_t mask=0; int32_t base[6]={}; } live_setup;
+// Build 29: the pose-stage window of the LIVE run in hand (r14m0::LiveParams::win); 0: the COM:TUNE window.
+std::atomic<int32_t> live_win{0};
 r14::CueStage cue_live;
 QueueHandle_t cue_q=nullptr;
 std::atomic<uint32_t> live_run{0},live_bad_first{0};
@@ -427,9 +429,17 @@ void report_stop() {
         (long)stop_pos[0],(long)stop_pos[1],(long)stop_pos[2],(long)stop_pos[3],(long)stop_pos[4],(long)stop_pos[5],
         (long)unc[0],(long)unc[1],(long)unc[2],(long)unc[3],(long)unc[4],(long)unc[5]);
 }
+// Build 29 (build 27's change, on every unit that counts a lane): the driver adds +-30000 to its
+// own sum at every limit event (accum_count and the two watch points at the limits, ESP-IDF
+// pcnt.rst "compensate overflow loss"), so count() gives the true count past +-30000. The register
+// itself still returns to zero there: the stream engine folds its raw reads at 30000 (fold_at).
+bool pin_watch(pcnt_unit_handle_t unit) {
+    return pcnt_unit_add_watch_point(unit,r14m0::kPinCountLimit)==ESP_OK && pcnt_unit_add_watch_point(unit,-r14m0::kPinCountLimit)==ESP_OK;
+}
 bool setup_counter() {
-    pcnt_unit_config_t unit={};unit.high_limit=30000;unit.low_limit=-30000;
+    pcnt_unit_config_t unit={};unit.high_limit=r14m0::kPinCountLimit;unit.low_limit=-r14m0::kPinCountLimit;unit.flags.accum_count=1;
     if(pcnt_new_unit(&unit,&counter)!=ESP_OK)return false;
+    if(!pin_watch(counter))return false;
     pcnt_chan_config_t cfg={};cfg.edge_gpio_num=4;cfg.level_gpio_num=10;cfg.flags.io_loop_back=1;
     pcnt_channel_handle_t channel=nullptr;
     const auto result=pcnt_new_channel(counter,&cfg,&channel);
@@ -464,11 +474,12 @@ bool pads_open(int set) {
     for(int k=0;k<3;++k) {
         const int axis=kPadSet[set][k];if(!axis)continue;
         PadSlot& s=pad_slot[k];s.axis=axis;
-        pcnt_unit_config_t unit={};unit.high_limit=30000;unit.low_limit=-30000;
+        // Build 29: accumulated past +-30000 as axis 0's unit (setup_counter, pin_watch).
+        pcnt_unit_config_t unit={};unit.high_limit=r14m0::kPinCountLimit;unit.low_limit=-r14m0::kPinCountLimit;unit.flags.accum_count=1;
         pcnt_chan_config_t cfg={};cfg.edge_gpio_num=kStepPad[axis];cfg.level_gpio_num=kDirPad[axis];cfg.flags.io_loop_back=1;
         // A motor the engine drives inverted has its DIR pad low for a step up (stats[15]).
         const bool inv=(stats[15]>>axis)&1;
-        bool ok=pcnt_new_unit(&unit,&s.unit)==ESP_OK && pcnt_new_channel(s.unit,&cfg,&s.channel)==ESP_OK;
+        bool ok=pcnt_new_unit(&unit,&s.unit)==ESP_OK && pin_watch(s.unit) && pcnt_new_channel(s.unit,&cfg,&s.channel)==ESP_OK;
         // As setup_counter(): the input setup can disconnect the output matrix (generator axis%2 of
         // operator axis/2 drives the STEP pad). It also pulls both pads up; they are driven outputs.
         esp_rom_gpio_connect_out_signal(kStepPad[axis],mcpwm_periph_signals.groups[0].operators[axis/2].generators[axis%2].pwm_sig,false,false);
@@ -760,6 +771,7 @@ bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
     for(int i=0;i<6;++i)j.pct[i]=float(r.pose[i])*1e-3f;
     if(j.first) {
         LiveSetup s;s.run=j.run;s.ct=cue_tune;p->axis_scales(s.scale);s.gap_ms=tune.gap_ms;s.tune=tune;s.mask=uint8_t(model.mask);
+        if(const int32_t w=live_win.load())s.tune.window=w;   // build 29: the run's own window (win), else COM:TUNE's
         std::memcpy(s.base,now_pos,sizeof(s.base));
         portENTER_CRITICAL(&track_lock);live_setup=s;portEXIT_CRITICAL(&track_lock);
     }
@@ -998,6 +1010,7 @@ void r14_commission_tick() {
                 }
                 if(up && live) {
                     live_lt_puts.store(0);live_lt_refused.store(0);live_pose_puts.store(0);live_pose_refused.store(0);
+                    live_win.store(r.lp.win);   // build 29, before the first COM:RAW of the run (live_raw)
                     live_first=r.lp.src==1;
                     live_run.fetch_add(1);xQueueReset(cue_q);   // build 26: a new run, before pose_live is set
                     portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;portEXIT_CRITICAL(&track_lock);
@@ -1447,11 +1460,11 @@ bool r14_commission_command(const char* command,int source) {
         portENTER_CRITICAL(&status_lock);const M0Pub m=m0_pub;const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         const R14StreamM0Result& r=m.r;
         wide_printf("STREAM:state=%d phase=%d stage=%d seq=%lu have=%d dry=%d start=%d rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld end=%s runs=%lu pos=%ld pad=%ld"
-            " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld\r\n",
+            " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld live_max=%ld win=%ld\r\n",
             r14_stream_m0_state(),c.phase,int(model.stream_stage),(unsigned long)m.seq,m.have?1:0,m.dry?1:0,m.start,(long)m.p.rate,(long)m.p.n,(unsigned long)m.p.cycles,
             m.p.centred?1:0,(long)m.p.ramp,(long)m.p.limit,m.end,(unsigned long)model.stream_runs,(long)c.pos,(long)c.pad,
             (long)m.pos_before,(long)m.pin_before,(long)r14m0::kLimitDefault,(long)r14m0::kLimitCeiling,(long)r14m0::kCounterSafe,
-            (long)m.p.rate_back,(long)m.p.hold_ms);
+            (long)m.p.rate_back,(long)m.p.hold_ms,(long)r14m0::kLiveLimitMax,(long)m.lp.win);
         wide_printf("STREAM:RESULT seq=%lu have=%d open_step=%d detail=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d halted=%d cycles=%lu pulses=%llu blocks=%llu"
             " underruns=%lu refused=%lu dropped=%lu stops=%lu halts=%lu bracket_bad=%lu addr_bad=%lu doubt=%lu peak_hi=%ld peak_lo=%ld ms=%lu\r\n",
             (unsigned long)m.seq,m.have?1:0,r.open_step,r.detail,(long)r.linked,(long)r.pin,(long)(r.linked-r.pin),r.fault,r.dead?1:0,r.quiet?1:0,r.done?1:0,r.halted?1:0,
@@ -1527,21 +1540,24 @@ bool r14_commission_command(const char* command,int source) {
         const bool dry=!std::strncmp(command+16,"DRY ",4);
         const char* q=command+(dry?20:16);Request c;c.kind=dry?24:23;c.rx=esp_timer_get_time();
         // Build 28: then [axes [div_max [canary]]]: 1 (not given) is build 26c; 63 all six (LiveGen6).
-        int32_t v[11]={};int extra=0;
+        // Build 29: limit up to 41000 (r14m0::kLiveLimitMax, 59.04 degrees), and then [win]: the pose
+        // window of a COM:RAW run of the six (or of one lane k > 0), 0 = the COM:TUNE window; 1..limit.
+        int32_t v[12]={};int extra=0;
         bool ok=unsigned_value(q,c.token) && c.token && (dry || (unsigned_value(q,c.id) && c.id));
         for(int i=0;i<8 && ok;++i)ok=signed_value(q,v[i],0,1000000);
-        for(;ok && extra<3 && !ending(q);++extra)ok=signed_value(q,v[8+extra],0,1000000);
+        for(;ok && extra<4 && !ending(q);++extra)ok=signed_value(q,v[8+extra],0,1000000);
         ok=ok && ending(q);
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         c.lp.src=v[0];c.lp.limit=v[1];c.lp.vmax=v[2];c.lp.w20=v[3];c.lp.acc=v[4];c.lp.w100=v[5];c.lp.stale_ms=v[6];c.lp.max_s=v[7];
         if(extra>0)c.lp.axes=v[8];
         if(extra>1)c.lp.div_max=v[9];
         if(extra>2)c.lp.canary=v[10];
+        if(extra>3)c.lp.win=v[11];
         c.sp=r14m0::Params();c.sp.limit=c.lp.limit;
         if(const char* why=r14m0::live_refusal(c.lp)) {
-            serial_printf("STREAM:REFUSED reason=%s live=1 src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld axes=%ld div_max=%ld canary=%ld\r\n",why,
+            serial_printf("STREAM:REFUSED reason=%s live=1 src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld axes=%ld div_max=%ld canary=%ld win=%ld\r\n",why,
                 (long)c.lp.src,(long)c.lp.limit,(long)c.lp.vmax,(long)c.lp.w20,(long)c.lp.acc,(long)c.lp.w100,(long)c.lp.stale_ms,(long)c.lp.max_s,
-                (long)c.lp.axes,(long)c.lp.div_max,(long)c.lp.canary);
+                (long)c.lp.axes,(long)c.lp.div_max,(long)c.lp.canary,(long)c.lp.win);
             serial_printf("COM:ERR invalid command or bounds\r\n");return true;
         }
         // Build 28: the canary and a six-axis run without its divergence ceiling are for the dry board alone.

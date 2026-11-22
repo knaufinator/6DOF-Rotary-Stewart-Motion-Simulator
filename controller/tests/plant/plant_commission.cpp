@@ -1057,8 +1057,8 @@ void rate_max_setting() {
     const Fields b=query("COM:BUILD?","BUILD:");
     require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==26,"build query");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
-    Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18");
-    require(l.size()==9,"link query");
+    Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
+    require(l.size()==10,"link query");   // build 26: rxdrop
     l=query("COM:LINK 0","LINK:rule=0 rx=11 ");require(num(l,"rule")==0,"link rule not set");
     expect_err("COM:LINK 2");expect_err("COM:LINK -1");expect_err("COM:LINK 1 1");expect_err("COM:LINK ");expect_err("COM:LINK");
     require(num(query("COM:LINK?","LINK:"),"rule")==0,"link rule changed by a refused command");
@@ -5848,7 +5848,7 @@ void cobs_send(uint8_t channel,const uint8_t* payload,int length) {
 }
 // The console link counters as the commissioning side sees them (CobsTransport.cpp is not in this build).
 static int link_rule=1;
-void cobs_link_stats(cobs_link_stats_t* out){*out=cobs_link_stats_t{link_rule,11,12,13,14,15,16,17,18};}
+void cobs_link_stats(cobs_link_stats_t* out){*out=cobs_link_stats_t{link_rule,11,12,13,14,15,16,17,18,19};}
 void cobs_link_set_rule(int rule){link_rule=rule;}
 }
 

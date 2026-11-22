@@ -692,6 +692,23 @@ void live_cue(const CueJob& j) {
     portEXIT_CRITICAL(&track_lock);
     cue_live.forwarded(t1);
 }
+// Build 26: one COM:RAW into the LIVE run in hand (src 1), poll task. Checked and taken
+// (model.stream_feed) as in build 25, then queued for the cue stage in the pose task (live_cue).
+// The first frame of the run carries the values the cue and pose stages start with (live_setup);
+// it stays the first until its job is queued.
+bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
+    if(!(cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now)))return false;
+    CueJob j;j.run=live_run.load();j.first=live_first;j.n=r.n;j.interval=r.interval;j.rx=r.rx;
+    for(int i=0;i<6;++i)j.pct[i]=float(r.pose[i])*1e-3f;
+    if(j.first) {
+        LiveSetup s;s.run=j.run;s.ct=cue_tune;p->axis_scales(s.scale);s.gap_ms=tune.gap_ms;s.tune=tune;s.mask=uint8_t(model.mask);
+        std::memcpy(s.base,now_pos,sizeof(s.base));
+        portENTER_CRITICAL(&track_lock);live_setup=s;portEXIT_CRITICAL(&track_lock);
+    }
+    if(xQueueSend(cue_q,&j,0)!=pdTRUE)return false;   // job queue full: the cue stage skips this index
+    if(j.first){stream=11;live_first=false;}
+    return true;
+}
 const char* const kCuePresets[MCA_PRESET_COUNT]={"off","gentle","moderate","aggressive","race_pro"};
 bool unsigned_value(const char*& p,uint32_t& value) {
     while(*p==' ')++p;
@@ -737,23 +754,6 @@ void r14_commission_abort() {
     portEXIT_CRITICAL(&permission_lock);
     r14_stream_m0_permit(false);       // the stream of motor 0: its service makes the hard stop within 250 us
     track_off();
-}
-// Build 26: one COM:RAW into the LIVE run in hand (src 1), poll task. Checked and taken
-// (model.stream_feed) as in build 25, then queued for the cue stage in the pose task (live_cue).
-// The first frame of the run carries the values the cue and pose stages start with (live_setup);
-// it stays the first until its job is queued.
-static bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
-    if(!(cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now)))return false;
-    CueJob j;j.run=live_run.load();j.first=live_first;j.n=r.n;j.interval=r.interval;j.rx=r.rx;
-    for(int i=0;i<6;++i)j.pct[i]=float(r.pose[i])*1e-3f;
-    if(j.first) {
-        LiveSetup s;s.run=j.run;s.ct=cue_tune;p->axis_scales(s.scale);s.gap_ms=tune.gap_ms;s.tune=tune;s.mask=uint8_t(model.mask);
-        std::memcpy(s.base,now_pos,sizeof(s.base));
-        portENTER_CRITICAL(&track_lock);live_setup=s;portEXIT_CRITICAL(&track_lock);
-    }
-    if(xQueueSend(cue_q,&j,0)!=pdTRUE)return false;   // job queue full: the cue stage skips this index
-    if(j.first){stream=11;live_first=false;}
-    return true;
 }
 void r14_commission_tick() {
     if(!ready.load())return;

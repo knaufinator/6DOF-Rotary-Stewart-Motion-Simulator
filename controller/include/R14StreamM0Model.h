@@ -468,7 +468,8 @@ struct LiveShaper {
 // own rules disagree) is counted css_forced: that block is the only place a lane leaves the line,
 // and the divergence ceiling (unchanged) stays the backstop. Stale, no target, done/quit: css 0 code.
 // Bound on the products (READ-FROM-CODE): |e| <= 2*limit <= 2*r14limit::now_counts() (166,667 at gear 1),
-// |n| <= vb <= 250, so n*e and the cross products fit in int32 (4.2e7).
+// 0 <= n <= vb <= 250 once chosen, so n*|e| fits in int32 (4.2e7); the choice of n/d compares in int64 (a bound
+// may be as low as -15,600 on a reversal).
 constexpr int32_t kCssDefault=0;   // the setting at boot (RAM only); 1 once proven on the rig (owner)
 struct LiveGen6 {
     LiveParams p;
@@ -512,8 +513,9 @@ struct LiveGen6 {
             h.bounds(p,P[a],lo[a],hi[a]);
             if(e[a])moved=true;
             if(lo[a]>hi[a])continue;                       // its own rules disagree: chain() decides
-            if(e[a]>0){if(hi[a]*d<n*e[a]){n=hi[a];d=e[a];}}
-            else if(e[a]<0){if(-lo[a]*d<n*-e[a]){n=-lo[a];d=-e[a];}}
+            // n/d > bound/e, cross-multiplied in 64 bits (a bound may be far below 0 on a reversal: -15600 x 166667)
+            if(e[a]>0){if(int64_t(hi[a])*d<int64_t(n)*e[a]){n=hi[a];d=e[a];}}
+            else if(e[a]<0){if(-int64_t(lo[a])*d<int64_t(n)*-e[a]){n=-lo[a];d=-e[a];}}
         }
         if(n<0)n=0;                                        // a lane must step away from its target: all hold, chain() moves it
         ++css_blocks;

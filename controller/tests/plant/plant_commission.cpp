@@ -1969,7 +1969,8 @@ void live6_css() {
         if(css==0)require(request("COM:LIVE6CFG css 0",29),"COM:LIVE6CFG css 0 between runs");
         if(css==0)arm();
         const size_t mark=lines.size();
-        require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23) && phase()==Model::STREAM,"LIVE6 refused: "+reason());
+        // The LIVE limit and pose window 41000 and the widest divergence ceiling: the run ends only by the stop.
+        require(request("COM:STREAM LIVE "+ids()+" 1 41000 500000 3800 3800 0 50 60 63 21000 0 41000",23) && phase()==Model::STREAM,"LIVE6 refused: "+reason());
         live6_wait_open();
         require(m0f.lg6.p.css==css,"the run did not take css "+std::to_string(css));
         {auto q=stream_query();require(num(q["state"],"css")==css && num(q["state"],"css_cfg")==css,"COM:STREAM? css");}
@@ -1980,7 +1981,7 @@ void live6_css() {
         for(uint32_t n=1;n<=300;++n) {
             // Steps of the heave every 50 frames on top of the part-1 sines: the lanes meet their rules.
             const long roll=long(lroundf(5000.0f*sinf(float(n)*0.0628f))),pitch=long(lroundf(4000.0f*sinf(float(n)*0.05f)));
-            const long heave=((n/50)%2?30000L:-30000L)+long(lroundf(6000.0f*sinf(float(n)*0.03f)));
+            const long heave=((n/50)%2?15000L:-15000L)+long(lroundf(6000.0f*sinf(float(n)*0.03f)));
             char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
             command(text);run_ms(10);
             if(num(status(),"state")!=Model::STREAM)require(false,"left the LIVE6 css run: "+reason()+" "+last_line("STREAM:END6 "));

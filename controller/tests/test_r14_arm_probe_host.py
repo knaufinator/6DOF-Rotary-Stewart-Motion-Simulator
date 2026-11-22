@@ -24,7 +24,7 @@ class SimBoard:
         self.c, self.arm_ms, self.stall_ms, self.field, self.ref_ok, self.build = clock, arm_ms, stall_ms, field, ref_ok, build
         self.out = []; self.sent = []; self.state = "0"; self.reason = "BOOT_LOCKED"; self.ref = "0"; self.token = "0"
         self.arm_id = 0; self.t_arm = None; self.last_keep = None; self.field_on = False; self.stall_until = None
-        self.backlog = []; self.reached = None; self.pin_other = "0,0,0,0,0"
+        self.backlog = []; self.reached = None; self.pin_other = "0,0,0,0,0"; self.armdiag = ("0", 1900)
 
     def us(self): return int(self.c() * 1e6)
 
@@ -89,7 +89,7 @@ class SimBoard:
             self.say("STREAM:state=0 phase=0 runs=0 pos=0 pad=0"); self.say("STREAM:RESULT seq=0 have=0 booked=0 pin=0 diff=0")
             self.say("STREAM:TIMING seq=0 renders=0 pad_axes=0 pin_other=%s heap=31924,25600" % self.pin_other)
         elif cmd == "COM:ARMDIAG RESET": self.say("ARMDIAG:reset now_us=1")
-        elif cmd == "COM:ARMDIAG?": self.say("ARMSPIN:spin_n=0"); self.say("ARMDIAG:con_core=0 con_max_us=1900")
+        elif cmd == "COM:ARMDIAG?": self.say("ARMSPIN:spin_n=0"); self.say("ARMDIAG:con_core=%s con_max_us=%d io_max_us=7900" % self.armdiag)
         else: self.say("COM:ERR unknown " + cmd)
 
     def lines(self):
@@ -173,6 +173,12 @@ class ArmProbe(unittest.TestCase):
         res, b, _ = run(armdiag=True)
         self.assertEqual(res["failed"], [])
         self.assertTrue(res["end"]["armdiag"].startswith("ARMDIAG:con"))
+
+    def test_armdiag_console_on_core_1_or_a_long_gap_fails(self):
+        for ad, word in ((("1", 1900), "core 1"), (("0", 251000), "console gap")):
+            c = Clock(); b = SimBoard(c); b.armdiag = ad; p = ap.Probe(b, clock=c, sleep=c.sleep)
+            res = ap.session(p, args(armdiag=True), 123456, say=lambda s: None)
+            self.assertTrue(any(word in f for f in res["failed"]), res["failed"])
 
     def test_identity_and_rest_rules(self):
         f = ap.fields

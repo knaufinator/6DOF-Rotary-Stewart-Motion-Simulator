@@ -21,7 +21,8 @@ R14IO path); status reply gaps (host) and time_us / sample_us gaps (board) from 
 Pass (all of them): ARMED 250-400 ms after ARM (build 25 armed in about 320 ms); every KEEP answered, the slowest
 <= 25 ms; board time_us gap between status replies <= 50 ms and host reply gap <= 60 ms while armed and arming; no
 HOST_LOST / FAULT / HELD; pos, target and pad 0 in every status row; pin_other 0,0,0,0,0; alarms 0x00; rxdrop 0;
-camera within --band of home before and after.
+camera within --band of home before and after. With --armdiag (26c-diag) also: COM:ARMDIAG? con_core=0, console pass
+gap <= 25 ms and R14IO pass gap <= 15 ms over the whole probe.
 
 --spare: the dry spare on the Voron (by-id port only, never a COM port): no camera, no rest or field checks; every
 command is still sent in the same order and whatever the board answers is recorded (it refuses COM:REF and COM:ARM
@@ -247,6 +248,12 @@ def verdict(tm, end, spare=False):
     if stream.get("pin_other") != "0,0,0,0,0": bad.append("pin_other %s (COM:STREAM? STREAM:TIMING)" % stream.get("pin_other"))
     if link.get("rxdrop") != "0": bad.append("rxdrop %s" % link.get("rxdrop"))
     if drv.get("alarms") != "0x00": bad.append("alarms %s" % drv.get("alarms"))
+    if end.get("armdiag") is not None or end.get("armspin") is not None:
+        # The ARMDIAG image (26c-diag): the console on core 0, no console pass gap over 25 ms, no R14IO gap over 15 ms.
+        ad = fields(end.get("armdiag"))
+        if ad.get("con_core") != "0": bad.append("ARMDIAG console core %s" % ad.get("con_core"))
+        if int(ad.get("con_max_us", "999999999")) > 25000: bad.append("ARMDIAG console gap %s us > 25000" % ad.get("con_max_us"))
+        if int(ad.get("io_max_us", "999999999")) > 15000: bad.append("ARMDIAG R14IO gap %s us > 15000" % ad.get("io_max_us"))
     st = fields(end.get("status"))
     if st.get("state") != OFF or any(st.get(k) != "0" for k in ("pos", "target", "pad")): bad.append("end state %s pos %s target %s pad %s" % (st.get("state"), st.get("pos"), st.get("target"), st.get("pad")))
     return bad

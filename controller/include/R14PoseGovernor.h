@@ -73,6 +73,9 @@ public:
     int64_t (*clock)()=nullptr;
     uint32_t us_last=0,us_max=0;uint64_t us_sum=0;
     float dt_used=0;        // build 34: the period the last run() planned to, s (per, capped; or the nominal dt)
+    // Build 34: the real time between run() starts (the clock's), us: smallest, largest, and how many were shorter
+    // than the period planned to (then the lanes had less time than the budget assumed; the lanes clip, as before).
+    int64_t t_prev=0;uint32_t iv_min=0,iv_max=0,iv_short=0,iv_n=0;
     // Geometry: the stewart-core config the IK runs with; ppd = pulses per arm degree.
     void init(const StewartConfig* cfg,float ppd) {
         static const float DxMul[6]={1,1,1,-1,-1,-1},AngMul[6]={1,-1,1,1,-1,1};
@@ -91,6 +94,7 @@ public:
     // A run starts: the first request is taken as it is.
     void start(const GovTune& tune) {
         t=tune;have=false;evals=held=edge=yielded=0;us_last=us_max=0;us_sum=0;dt_used=0;
+        t_prev=0;iv_min=iv_max=iv_short=iv_n=0;
         for(int g=0;g<GovTune::kGroups;++g){s[g]=1;cut[g]=0;s_min[g]=1;}
     }
     // Not used this evaluation (the stage eases held counts in): the next run() takes the request as it is.
@@ -109,6 +113,16 @@ public:
         int32_t h[6]={};if(held)std::memcpy(h,held,sizeof(h));
         const float dtg=t.per>0.0f?(t.per<2.0f*dt?t.per:2.0f*dt):dt;
         dt_used=dtg;
+        if(clock) {
+            if(t_prev) {
+                const int64_t iv=t0-t_prev;const uint32_t u=uint32_t(iv<0?0:iv>0x7fffffff?0x7fffffff:iv);
+                if(!iv_n || u<iv_min)iv_min=u;
+                if(u>iv_max)iv_max=u;
+                if(float(u)<dtg*1e6f)++iv_short;
+                ++iv_n;
+            }
+            t_prev=t0;
+        }
         step(req,dtg,out,h);
         std::memcpy(hp,h,sizeof(hp));
         if(clock){const int64_t u=clock()-t0;us_last=uint32_t(u<0?0:u);if(us_last>us_max)us_max=us_last;us_sum+=us_last;}

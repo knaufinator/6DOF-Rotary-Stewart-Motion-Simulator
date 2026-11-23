@@ -195,7 +195,18 @@ static void test_exact() {
     require(g.cut[0] == 0 && g.cut[1] == 0 && g.cut[2] == 0 && g.held == 0, "nothing given up");
 }
 
+static int64_t fake_now = 0;
+static int64_t fake_clock() { return fake_now; }
 static void test_period() {
+    // The interval statistics (build 34): run() starts 5000, 6000, 5500, 7000 us apart; per 5.5 ms at div 8.
+    {
+        set_gear(1); PoseGovernor g; g.init(&cfg, cfg.steps_per_degree); g.clock = fake_clock;
+        GovTune t; t.on = true; t.per = 0.0055f; g.start(t); fake_now = 1000;
+        const int64_t gaps[5] = {0, 5000, 6000, 5500, 7000}; float req[6] = {}, out[6];
+        for (int k = 0; k < 5; ++k) { fake_now += gaps[k]; g.run(req, 0.004f, out); int32_t cc[6]; ik(out, cc); g.commit(cc); }
+        require(g.iv_n == 4 && g.iv_min == 5000 && g.iv_max == 7000 && g.iv_short == 1, "interval statistics");
+        g.start(t); require(g.iv_n == 0 && g.iv_min == 0 && g.t_prev == 0, "interval statistics reset at start");
+    }
     // per 0 against per = dt: bit for bit.
     for (int gear = 1; gear <= 2; ++gear) {
         set_gear(gear);

@@ -293,11 +293,12 @@ void gov_reply() {
     const r14::PoseGovernor& g=gov;
     const uint32_t ev=g.evals;
     wide_printf("GOV:on=%d use_pm=%ld rise=%ld tau_ms=%ld groups=%d%d%d%d%d%d edge_md=%ld vmax=%ld per_us=%ld dt_us=%ld armed=%d travel=%ld evals=%lu cut=%lu,%lu,%lu held=%lu edge_n=%lu"
-                " s_min_pm=%ld,%ld,%ld us_last=%lu us_max=%lu us_mean=%lu open=%d\r\n",
+                " s_min_pm=%ld,%ld,%ld us_last=%lu us_max=%lu us_mean=%lu iv_min=%lu iv_max=%lu iv_short=%lu iv_n=%lu open=%d\r\n",
         t.on?1:0,lroundf(t.use*1000.0f),lroundf(t.rise),lroundf(t.ret_tau*1000.0f),t.group[0],t.group[1],t.group[2],t.group[3],t.group[4],t.group[5],
         (long)edge,lroundf(t.vmax),lroundf(t.per*1e6f),lroundf(g.dt_used*1e6f),gov_armed.load(),(long)g.t.travel,(unsigned long)ev,(unsigned long)g.cut[0],(unsigned long)g.cut[1],(unsigned long)g.cut[2],
         (unsigned long)g.held,(unsigned long)g.edge,lroundf(g.s_min[0]*1000.0f),lroundf(g.s_min[1]*1000.0f),lroundf(g.s_min[2]*1000.0f),
-        (unsigned long)g.us_last,(unsigned long)g.us_max,(unsigned long)(ev?g.us_sum/ev:0),r14_stream_m0_state()!=0?1:0);
+        (unsigned long)g.us_last,(unsigned long)g.us_max,(unsigned long)(ev?g.us_sum/ev:0),
+        (unsigned long)g.iv_min,(unsigned long)g.iv_max,(unsigned long)g.iv_short,(unsigned long)g.iv_n,r14_stream_m0_state()!=0?1:0);
 }
 int64_t gov_clock(){return esp_timer_get_time();}
 bool limit_stored=false;

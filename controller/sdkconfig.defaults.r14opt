@@ -1,0 +1,28 @@
+# Build 31opt (owner msg 96: "Give it an optimization pass on the ESP ... disable to save some memory ... Ensure the
+# megahertz are also enabled to the fastest, 240 megahertz"). Loaded after sdkconfig.defaults, sdkconfig.defaults.esp32s3
+# and sdkconfig.defaults.r14test by the top-level CMakeLists.txt when -DR14_TEST_OPT=ON (commissioning test image only).
+# Every safety option (task WDT on both idle tasks, interrupt WDT, brownout, memory protection, stack canary,
+# assertions, panic reboot) comes unchanged from the files before this one; nothing here touches them.
+
+# Bluetooth off. The BLE GATT server (BleTransport.cpp, "StewartPlatform", accepted motion packets) is unused at
+# the bench; with it go the BLE controller, Bluedroid, the PHY/RF calibration and coexistence libraries, their heap
+# and the BTC/BTU/controller/HCI tasks on core 0. main/CMakeLists.txt leaves ENABLE_BLE out for this image.
+CONFIG_BT_ENABLED=n
+
+# Flash stays DIO at 80 MHz (as build 31). QIO (tried in 6de51d1/86f4330) is NOT used: with the quad bootloader and this
+# image, session o (2026-11-22, spare) had 12 of 35 stream starts end in F_BRACKET (pad count 0 against booked pulses) and
+# session p refused every start; the same app on the DIO bootloader (mixA) and the build-31 app on the QIO bootloader
+# (mixB) ran 15/15 clean (C:/6dof-soak/six-motor/opt/OPT.md section 5). Cause not found; QIO stays out until it is.
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# CPU at 240 MHz, pinned: no power management, so no dynamic frequency scaling and no light sleep.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_PM_ENABLE=n
+
+# IDF debug/verbose log calls and their strings compiled out (the console sets every IDF log to NONE at runtime,
+# CobsTransport.cpp; main has no ESP_LOGD/ESP_LOGV).
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
+
+# No TLS in this image: no certificate bundle.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n

@@ -244,6 +244,13 @@ constexpr int kR14NetOn=0;
 #else
 constexpr int kR14NetOn=1;
 #endif
+// Build 31opt (owner msg 96): the optimisation-pass test image (R14_TEST_OPT: BLE off, 240 MHz pinned, flash DIO)
+// adds " opt=1 ble=0" at the end of the COM:BUILD? line; every other image prints the build 31 line unchanged.
+#if defined(R14_TEST_OPT)
+constexpr const char* kR14OptTag=" opt=1 ble=0";
+#else
+constexpr const char* kR14OptTag="";
+#endif
 // Build 31: the store key of the arm travel limit (milli-degrees) and whether the boot value came from it.
 constexpr const char* kLimitKey="arm_lim_md";
 bool limit_stored=false;
@@ -1457,8 +1464,8 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
-            r14gear::now(),(long)r14limit::milli(),kR14NetOn);   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
+            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14OptTag);   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {

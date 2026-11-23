@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "InverseKinematics.h"   // StewartConfig (governor build: R14CommissionOps::geometry)
 struct R14CommissionOps {
     bool (*ready)();
     bool (*resume)();
@@ -56,6 +57,9 @@ struct R14CommissionOps {
     // steps_per_degree, NVS drv_gear) and r14gear::slot(); engine stopped only. false: refused or not
     // stored (nothing changed). Null: COM:GEAR is refused.
     bool (*set_gear)(int gear);
+    // Governor build: the stewart-core config the IK runs with (geometry and steps_per_degree), for the
+    // pose governor's Jacobian (R14PoseGovernor.h). Null: COM:GOV is taken but never armed.
+    const StewartConfig* (*geometry)();
 };
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
 // Build 28: LIVE6, six-axis LIVE on engine 1 (r14m0::LiveGen6; COM:STREAM LIVE ... axes).

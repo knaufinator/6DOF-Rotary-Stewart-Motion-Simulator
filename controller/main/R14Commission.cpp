@@ -59,7 +59,8 @@
 namespace {
 using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
-    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp; };
+    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp;
+    r14::GovTune gt; int32_t gov_edge_md=0; };   // governor build: COM:GOV (kind 29 op 2)
 std::atomic<const R14CommissionOps*> ops{nullptr};
 // Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
 // (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
@@ -270,6 +271,30 @@ void livecfg_reply() {
         (long)c.w20,(long)c.acc,(long)c.w100,(long)d.w20,(long)d.acc,(long)d.w100,
         (long)r14m0::kLiveW20Hard,(long)r14m0::kLiveAccHard,(long)r14m0::kLiveW100Hard,c.is_default()?1:0,r14_stream_m0_state()!=0?1:0);
 }
+// Governor build (owner msgs 111/113/115): the pose governor (R14PoseGovernor.h) between the pose stage's
+// led pose and the IK. COM:GOV sets it (RAM only, off at every boot, so the stage is build 33's until it is
+// sent), taken only with no stream open; the pose task arms it when a run's stage starts (fresh), from
+// the setting then in force: travel = the stage window - edge, geometry and pulses per degree of the gear in
+// force (R14CommissionOps::geometry). gov_tune / gov_edge_md are written under track_lock by the commission
+// task and copied under it by the pose task; the governor itself is the pose task's alone.
+r14::PoseGovernor gov;
+r14::GovTune gov_tune;
+int32_t gov_edge_md=500;
+constexpr int32_t kGovEdgeMaxMd=5000;
+std::atomic<int> gov_armed{0};
+void wide_printf(const char* format,...);   // below (replies longer than serial_printf carries)
+void gov_reply() {
+    portENTER_CRITICAL(&track_lock);const r14::GovTune t=gov_tune;const int32_t edge=gov_edge_md;portEXIT_CRITICAL(&track_lock);
+    const r14::PoseGovernor& g=gov;
+    const uint32_t ev=g.evals;
+    wide_printf("GOV:on=%d use_pm=%ld rise=%ld tau_ms=%ld groups=%d%d%d%d%d%d edge_md=%ld vmax=%ld armed=%d travel=%ld evals=%lu cut=%lu,%lu,%lu held=%lu edge_n=%lu"
+                " s_min_pm=%ld,%ld,%ld us_last=%lu us_max=%lu us_mean=%lu open=%d\r\n",
+        t.on?1:0,lroundf(t.use*1000.0f),lroundf(t.rise),lroundf(t.ret_tau*1000.0f),t.group[0],t.group[1],t.group[2],t.group[3],t.group[4],t.group[5],
+        (long)edge,lroundf(t.vmax),gov_armed.load(),(long)g.t.travel,(unsigned long)ev,(unsigned long)g.cut[0],(unsigned long)g.cut[1],(unsigned long)g.cut[2],
+        (unsigned long)g.held,(unsigned long)g.edge,lroundf(g.s_min[0]*1000.0f),lroundf(g.s_min[1]*1000.0f),lroundf(g.s_min[2]*1000.0f),
+        (unsigned long)g.us_last,(unsigned long)g.us_max,(unsigned long)(ev?g.us_sum/ev:0),r14_stream_m0_state()!=0?1:0);
+}
+int64_t gov_clock(){return esp_timer_get_time();}
 bool limit_stored=false;
 void limit_reply() {
     const int32_t md=r14limit::milli();char deg[12];r14limit::text(md,deg);
@@ -343,13 +368,24 @@ void pose_tick(const R14CommissionOps* p) {
     static int64_t ik_sum=0;
     portENTER_CRITICAL(&track_lock);
     const bool on=pose_on,fresh=pose_reset,live=pose_live;pose_reset=false;
+    r14::GovTune gt;int32_t gedge=0;if(fresh){gt=gov_tune;gedge=gov_edge_md;}   // governor build
     const r14::PoseInput in=pose_in;const r14::PoseTune t=pose_tune;const uint8_t mask=pose_mask;
     int32_t base[6]={};if(fresh)std::memcpy(base,pose_base,sizeof(base));
     portEXIT_CRITICAL(&track_lock);
     if(!on)return;
     const int64_t now=esp_timer_get_time();
     // A run starts at the counts the axes hold: the reference, or the counts of a held stop.
-    if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;ik_sum=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;}
+    if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;ik_sum=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;
+        // Governor build: armed from the setting in force at the start of the run (off: the stage as build 33).
+        stage.gov=nullptr;gov_armed.store(0);
+        const StewartConfig* geo=gt.on && p->geometry?p->geometry():nullptr;
+        if(geo) {
+            gov.init(geo,geo->steps_per_degree);
+            gt.travel=t.window-int32_t(lroundf(float(gedge)*1e-3f*geo->steps_per_degree));
+            if(gt.travel<1)gt.travel=1;
+            gov.clock=gov_clock;gov.start(gt);stage.gov=&gov;gov_armed.store(1);
+        }
+    }
     stage.live=live;   // build 31css2: LIVE books want as issued (rejoin from the counts given, review R2)
     int32_t cost=-1;
     if(n++%stage.tune.div==0) {
@@ -1065,6 +1101,12 @@ void r14_commission_tick() {
             accepted=model.phase!=Model::STREAM && r14_stream_m0_state()==0 && !r14m0::live_caps_refusal(c);
             if(accepted)accepted=r14m0::live_caps_set(c);
             livecfg_reply();
+        } else if(r.kind==29 && r.op==2) {
+            // Governor build, COM:GOV (kind 29 op 2, no new kind on the way to COM:KEEP): the pose governor's
+            // setting, the same rule as COM:LIVECFG (no stream open). The next run's stage takes it at its start.
+            accepted=model.phase!=Model::STREAM && r14_stream_m0_state()==0 && r.gt.valid() && r.gov_edge_md>=0 && r.gov_edge_md<=kGovEdgeMaxMd;
+            if(accepted){portENTER_CRITICAL(&track_lock);gov_tune=r.gt;gov_edge_md=r.gov_edge_md;portEXIT_CRITICAL(&track_lock);}
+            gov_reply();
         } else if(r.kind==29) {
             // Build 31css, COM:LIVE6CFG css 0|1: only with no stream open (while one is in hand the filter
             // above refuses every other request already). The next run of all six takes it at its open.
@@ -1499,6 +1541,46 @@ bool r14_commission_command(const char* command,int source) {
         const char* q=command+17;uint32_t v=0;
         if(!unsigned_value(q,v) || !ending(q) || v>1){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         Request c;c.kind=29;c.count=int(v);
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:GOV?")) {
+        // Governor build, read-only, any phase: the setting in force and what the governor of the last
+        // (or current) run did: evaluations, cuts per group, all-held evaluations, evaluations near the
+        // travel edge, the smallest fraction per group (per mille) and the time of one run() in us.
+        gov_reply();
+        return true;
+    }
+    if(!std::strncmp(command,"COM:GOV on ",11)) {
+        // Governor build. COM:GOV on <0|1> use <100..1000 per mille> rise <1..1000 /s> tau <20..10000 ms>
+        // groups <six digits 0..2: give-up order of x y z roll pitch yaw, 0 first> edge <0..5000 milli-deg>
+        // vmax <2000..500000 pulses/s>: all fields, in this order. A request (kind 29 op 2), taken only with
+        // no stream open; RAM only (boot: off). Answered GOV:... and COM:ACCEPT / COM:REJECT.
+        const char* q=command+11;int32_t on=0,use=0,rise=0,tau=0,edge=0,vmax=0;r14::GovTune gt;
+        bool ok=signed_value(q,on,0,1);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"use ",4);if(ok)q+=4;
+        ok=ok && signed_value(q,use,100,1000);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"rise ",5);if(ok)q+=5;
+        ok=ok && signed_value(q,rise,1,1000);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"tau ",4);if(ok)q+=4;
+        ok=ok && signed_value(q,tau,20,10000);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"groups ",7);if(ok)q+=7;
+        for(int i=0;ok && i<6;++i){if(q[i]<'0' || q[i]>'2')ok=false; else gt.group[i]=uint8_t(q[i]-'0');}
+        if(ok)q+=6;
+        ok=ok && *q==' ';
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"edge ",5);if(ok)q+=5;
+        ok=ok && signed_value(q,edge,0,kGovEdgeMaxMd);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"vmax ",5);if(ok)q+=5;
+        ok=ok && signed_value(q,vmax,2000,r14m0::kRateMax) && ending(q);
+        if(ok){gt.on=on!=0;gt.use=float(use)*1e-3f;gt.rise=float(rise);gt.ret_tau=float(tau)*1e-3f;gt.vmax=float(vmax);ok=gt.valid();}
+        if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=29;c.op=2;c.gt=gt;c.gov_edge_md=edge;
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

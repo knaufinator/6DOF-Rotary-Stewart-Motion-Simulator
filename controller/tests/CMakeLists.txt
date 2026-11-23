@@ -171,7 +171,7 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
         stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live
         stream_live6 stream_live6_dry gear_cmd gear1_live6_dry gear2_home_far
-        limit_cmd limit_boot limit_boot_bad live6_css live_cfg)
+        limit_cmd limit_boot limit_boot_bad live6_css live_cfg gov_cfg)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -287,6 +287,13 @@ add_executable(r14-pose-stage test_r14_pose_stage.cpp)
 target_include_directories(r14-pose-stage PRIVATE ../include)
 target_link_libraries(r14-pose-stage PRIVATE stewart_math)
 add_test(NAME commission_pose_stage COMMAND r14-pose-stage)
+# Governor build: the pose governor (R14PoseGovernor.h) and its hook in the pose stage: the closed-form Jacobian against
+# the IK, off/null = the stage as it was, never the wrong way, the lane budget, travel, the fade, the give-up order,
+# the travel edge (a portion of the sway at the top of heave) and exact following within the budget.
+add_executable(r14-pose-governor test_r14_pose_governor.cpp)
+target_include_directories(r14-pose-governor PRIVATE ../include)
+target_link_libraries(r14-pose-governor PRIVATE stewart_math)
+add_test(NAME commission_pose_governor COMMAND r14-pose-governor)
 
 # Working maximum of the pose rate (COM:RATEMAX): bounds, store keys, boot load, presets.
 add_executable(r14-rate-limit test_r14_rate_limit.cpp)

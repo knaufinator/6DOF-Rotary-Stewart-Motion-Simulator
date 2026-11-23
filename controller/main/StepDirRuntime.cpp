@@ -814,6 +814,8 @@ void setupMotorPins() {
                     stewartConfig=next;r14gear::slot().store(g);
                     return true;
                 },
+                // Governor build: the IK's config, for the pose governor (COM:GOV).
+                []()->const StewartConfig*{return &stewartConfig;},
             };
             r14_commission_init(&commissionOps);
         }

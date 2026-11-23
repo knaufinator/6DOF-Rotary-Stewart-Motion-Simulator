@@ -1899,8 +1899,10 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strncmp(command,"COM:CUE ",8)) {
         // COM:CUE gain_milli lim_mpct in_lp_mhz [hz]: overall gain, soft limit (milli-percent of
         // the axis scale), input low-pass (0 = off) and the frame rate of the stream.
+        // Build 33b (owner msg 109): lim_mpct 0 = no soft limit (pure heave to the travel limit);
+        // otherwise 10000..100000 as before.
         const char* q=command+8;int32_t g=0,lim=0,lp=0,hz=100;
-        bool ok=signed_value(q,g,0,2000) && signed_value(q,lim,10000,100000) && signed_value(q,lp,0,80000);
+        bool ok=signed_value(q,g,0,2000) && signed_value(q,lim,0,100000) && (lim==0 || lim>=10000) && signed_value(q,lp,0,80000);
         if(ok && !ending(q))ok=signed_value(q,hz,50,200);
         Request c;c.kind=12;c.cue_what=2;
         c.cue.gain=float(g)/1000.0f;c.cue.lim_pct=lim>=100000?100.0f:float(lim)/1000.0f;c.cue.in_lp_hz=float(lp)/1000.0f;c.cue.hz=hz;   // divided: 100000 gives exactly 100

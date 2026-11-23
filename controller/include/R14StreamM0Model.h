@@ -298,6 +298,28 @@ inline const char* live_refusal(const LiveParams& p,const LiveCaps& caps=live_ca
     return nullptr;
 }
 inline bool live_bounds(const LiveParams& p,const LiveCaps& caps=live_caps_now()){return live_refusal(p,caps)==nullptr;}
+// Build 33b (REVIEW33 F3): the look-ahead of a window rule. The window rules (w20 over 40 blocks, w100 over 200)
+// were applied to this block's sum alone. When the block that leaves the window next is a full-speed block of the
+// other sign, keeping the sum at the bound now leaves the next block a step of up to 250 against the lane's
+// direction, and the renderer places at most kLiveRevRoom pulses behind a reversal (DIR hold + setup): the
+// delivered window then passed its rule by up to 16 pulses (build 25..33, at every setting below the full windows).
+// The look-ahead also bounds the sum the window will have when its next block leaves (rest = the window's sum
+// without that block, W-2 blocks), so the next block can always mend it with what it can deliver:
+//   rest + st >= -w - (vb - c)   when the lane's direction after this block is not +   (c: the reversal's cut)
+//   rest + st >= -w - vb         when it is + (no reversal ahead to mend upward)
+// and the mirror for the upper side. dir: the sign of the lane's last pulses (0: unknown). Further ahead needs
+// nothing: every later block can mend a full block more than the next departure can take (vb - departure >= 0).
+// It binds only when the departing block is above kLiveRevRoom and the sum is within 16 of the bound; at the full
+// windows (w20 10000 / w100 50000) it never binds (a sum at -w then has no block of the other sign). Where it
+// does not bind, the step is the build 33 step bit for bit (PC test test_r14_live_caps.cpp section 6).
+constexpr int32_t kLiveRevRoom=234;   // R14StreamModel.h: (kBlockWords - kDirHoldWords - kDirSetupWords) / kMinPulseWords
+inline void live_look(int32_t w,int32_t rest,int32_t vb,int dir,int32_t& lo,int32_t& hi) {
+    const int32_t c=vb>kLiveRevRoom?vb-kLiveRevRoom:0;
+    const int32_t A=-w-vb-rest,B=w+vb-rest;
+    const int32_t zlo=dir>0?0:1,zhi=dir<0?0:-1;
+    lo=A+c<=0?A+c:(A>zlo?A:zlo);
+    hi=B-c>=0?B-c:(B<zhi?B:zhi);
+}
 struct LiveGen {
     LiveParams p;
     bool done=true,quit=false;
@@ -306,7 +328,7 @@ struct LiveGen {
     int32_t T=0;uint32_t seen=0;int64_t t_upd=0;bool have=false;
     // The rules' memory: what every block planned (as P shows it a block later), and its sums.
     int16_t ring[256]={};int32_t s40[32]={};
-    int32_t win40=0,win200=0;uint32_t b=0;int64_t last_P=0;int32_t last_s=0;
+    int32_t win40=0,win200=0;uint32_t b=0;int64_t last_P=0;int32_t last_s=0;int8_t dir=0;   // dir: build 33b (live_look)
     // What it did.
     int32_t peak_hi=0,peak_lo=0,err_max=0;
     uint32_t updates=0,stale_blocks=0,stales=0,n500=0,nfast=0,hit_rate=0,hit_acc=0,hit_win=0,hit_w100=0,hit_clamp=0,clamped_in=0;
@@ -318,7 +340,7 @@ struct LiveGen {
         p=lp;done=false;quit=false;mail=0;mail_seq=0;mail_us=0;T=0;seen=0;t_upd=now;have=false;
         for(int i=0;i<256;++i)ring[i]=0;
         for(int i=0;i<32;++i)s40[i]=0;
-        win40=win200=0;b=0;last_P=0;last_s=0;peak_hi=peak_lo=err_max=0;
+        win40=win200=0;b=0;last_P=0;last_s=0;dir=0;peak_hi=peak_lo=err_max=0;
         updates=stale_blocks=stales=n500=nfast=hit_rate=hit_acc=hit_win=hit_w100=hit_clamp=clamped_in=0;was_stale=false;
     }
     void put(int32_t target,int64_t now){mail=target;++mail_seq;mail_us=now;}
@@ -331,6 +353,7 @@ struct LiveGen {
         if(b) {
             const int32_t real=int32_t(P-last_P),d=real-last_s;
             if(d){ring[(b-1u)&255u]=int16_t(real);win40+=d;win200+=d;s40[(b-1u)&31u]+=d;}
+            if(real)dir=int8_t(real>0?1:-1);
         }
         const int32_t old40=b>=40u?ring[(b-40u)&255u]:0,old200=b>=200u?ring[(b-200u)&255u]:0;
         win40-=old40;win200-=old200;              // the sums of the blocks before this one in each window
@@ -356,9 +379,11 @@ struct LiveGen {
                 if(st<alo){st=alo;++hit_acc;} else if(st>ahi){st=ahi;++hit_acc;}
             }
             int32_t hlo=lo2(-vb,-p.w20-win40),hhi=hi2(vb,p.w20-win40);
+            {int32_t l,h;live_look(p.w20,win40-(b>=39u?ring[(b-39u)&255u]:0),vb,dir,l,h);hlo=lo2(hlo,l);hhi=hi2(hhi,h);}   // build 33b
             if(st<hlo){st=hlo;++hit_win;} else if(st>hhi){st=hhi;++hit_win;}
             if(p.w100) {
-                const int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+                int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+                {int32_t l,h;live_look(p.w100,win200-(b>=199u?ring[(b-199u)&255u]:0),vb,dir,l,h);dlo=lo2(dlo,l);dhi=hi2(dhi,h);}   // build 33b
                 if(st<dlo){st=dlo;++hit_w100;} else if(st>dhi){st=dhi;++hit_w100;}
                 if(st<-vb)st=-vb; else if(st>vb)st=vb;
             }
@@ -393,13 +418,13 @@ struct LiveGen {
 // the firmware's bound on how far the legs may leave the IK pose, not a proof that they stay on it.
 struct LiveShaper {
     int16_t ring[256];int32_t s40[32];
-    int32_t win40,win200;uint32_t b;int64_t last_P;int32_t last_s;
+    int32_t win40,win200;uint32_t b;int64_t last_P;int32_t last_s;int8_t dir;   // dir: build 33b (live_look)
     int32_t peak_hi,peak_lo,err_max;
     uint32_t n500,nfast,hit_rate,hit_acc,hit_win,hit_w100,hit_clamp;
     void reset() {
         for(int i=0;i<256;++i)ring[i]=0;
         for(int i=0;i<32;++i)s40[i]=0;
-        win40=win200=0;b=0;last_P=0;last_s=0;peak_hi=peak_lo=err_max=0;
+        win40=win200=0;b=0;last_P=0;last_s=0;dir=0;peak_hi=peak_lo=err_max=0;
         n500=nfast=hit_rate=hit_acc=hit_win=hit_w100=hit_clamp=0;
     }
     static int32_t lo2(int32_t a,int32_t c){return a>c?a:c;}
@@ -409,6 +434,7 @@ struct LiveShaper {
         if(b) {
             const int32_t real=int32_t(P-last_P),d=real-last_s;
             if(d){ring[(b-1u)&255u]=int16_t(real);win40+=d;win200+=d;s40[(b-1u)&31u]+=d;}
+            if(real)dir=int8_t(real>0?1:-1);
         }
         const int32_t old40=b>=40u?ring[(b-40u)&255u]:0,old200=b>=200u?ring[(b-200u)&255u]:0;
         win40-=old40;win200-=old200;
@@ -425,9 +451,11 @@ struct LiveShaper {
                 if(st<alo){st=alo;++hit_acc;} else if(st>ahi){st=ahi;++hit_acc;}
             }
             int32_t hlo=lo2(-vb,-p.w20-win40),hhi=hi2(vb,p.w20-win40);
+            {int32_t l,h;live_look(p.w20,win40-(b>=39u?ring[(b-39u)&255u]:0),vb,dir,l,h);hlo=lo2(hlo,l);hhi=hi2(hhi,h);}   // build 33b
             if(st<hlo){st=hlo;++hit_win;} else if(st>hhi){st=hhi;++hit_win;}
             if(p.w100) {
-                const int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+                int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+                {int32_t l,h;live_look(p.w100,win200-(b>=199u?ring[(b-199u)&255u]:0),vb,dir,l,h);dlo=lo2(dlo,l);dhi=hi2(dhi,h);}   // build 33b
                 if(st<dlo){st=dlo;++hit_w100;} else if(st>dhi){st=dhi;++hit_w100;}
                 if(st<-vb)st=-vb; else if(st>vb)st=vb;
             }
@@ -452,6 +480,7 @@ struct LiveShaper {
         if(b) {
             const int32_t real=int32_t(P-last_P),d=real-last_s;
             if(d){ring[(b-1u)&255u]=int16_t(real);win40+=d;win200+=d;s40[(b-1u)&31u]+=d;}
+            if(real)dir=int8_t(real>0?1:-1);
         }
         const int32_t old40=b>=40u?ring[(b-40u)&255u]:0,old200=b>=200u?ring[(b-200u)&255u]:0;
         win40-=old40;win200-=old200;
@@ -464,7 +493,11 @@ struct LiveShaper {
         const int32_t ref=b>=20u?s40[(b-20u)&31u]:0;
         lo=lo2(lo2(-vb,ref-p.acc-win40),-p.w20-win40);
         hi=hi2(hi2(vb,ref+p.acc-win40),p.w20-win40);
-        if(p.w100){lo=lo2(lo,-p.w100-win200);hi=hi2(hi,p.w100-win200);}
+        {int32_t l,h;live_look(p.w20,win40-(b>=39u?ring[(b-39u)&255u]:0),vb,dir,l,h);lo=lo2(lo,l);hi=hi2(hi,h);}   // build 33b
+        if(p.w100) {
+            lo=lo2(lo,-p.w100-win200);hi=hi2(hi,p.w100-win200);
+            int32_t l,h;live_look(p.w100,win200-(b>=199u?ring[(b-199u)&255u]:0),vb,dir,l,h);lo=lo2(lo,l);hi=hi2(hi,h);   // build 33b
+        }
         lo=lo2(lo,int32_t(-p.limit-P));hi=hi2(hi,int32_t(p.limit-P));
     }
     // The rules of step() applied to a proposed step e (step() gives them goal - P), with their counters.
@@ -478,9 +511,11 @@ struct LiveShaper {
             if(st<alo){st=alo;++hit_acc;} else if(st>ahi){st=ahi;++hit_acc;}
         }
         int32_t hlo=lo2(-vb,-p.w20-win40),hhi=hi2(vb,p.w20-win40);
+        {int32_t l,h;live_look(p.w20,win40-(b>=39u?ring[(b-39u)&255u]:0),vb,dir,l,h);hlo=lo2(hlo,l);hhi=hi2(hhi,h);}   // build 33b
         if(st<hlo){st=hlo;++hit_win;} else if(st>hhi){st=hhi;++hit_win;}
         if(p.w100) {
-            const int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+            int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+            {int32_t l,h;live_look(p.w100,win200-(b>=199u?ring[(b-199u)&255u]:0),vb,dir,l,h);dlo=lo2(dlo,l);dhi=hi2(dhi,h);}   // build 33b
             if(st<dlo){st=dlo;++hit_w100;} else if(st>dhi){st=dhi;++hit_w100;}
             if(st<-vb)st=-vb; else if(st>vb)st=vb;
         }

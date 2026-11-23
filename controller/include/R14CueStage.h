@@ -66,7 +66,10 @@ struct TiltTune {
 struct CueTune {
     int preset=0;          // McaPreset 0..4 (off gentle moderate aggressive race_pro)
     float gain=0.0f;       // overall output gain 0..2 (MotionCueingConfig::intensity)
-    float lim_pct=100.0f;  // soft limit of the cue output, percent of the axis scale, 10..100
+    float lim_pct=100.0f;  // soft limit of the cue output, percent of the axis scale, 10..100; 0 = no soft limit
+                           // (build 33b, owner msg 109: COM:CUE lim 0 removes the cap that held pure heave at
+                           // 52.47 deg; the output is then linear up to the pose bounds kLinMax / kAngMax and the
+                           // travel clamp of the pose stage, which still end a run as before)
     float in_lp_hz=0.0f;   // input low-pass on every axis, 0 = off, else kLpMin .. 0.4 * hz
     int hz=100;            // frame rate the coefficients are computed for: 50, 100, 125 or 200
     TiltTune tilt;         // build 26d: COM:TILT; off = the preset's own tilt
@@ -81,7 +84,7 @@ struct CueTune {
     bool interval_ok(uint32_t interval_ms) const {return hz>0 && interval_ms*uint32_t(hz)==1000u;}
     bool valid() const {
         return preset>=0 && preset<MCA_PRESET_COUNT && cue_finite(gain) && gain>=0.0f && gain<=kGainMax &&
-               cue_finite(lim_pct) && lim_pct>=10.0f && lim_pct<=100.0f && hz>=50 && hz<=200 && 1000%hz==0 &&
+               cue_finite(lim_pct) && (lim_pct==0.0f || (lim_pct>=10.0f && lim_pct<=100.0f)) && hz>=50 && hz<=200 && 1000%hz==0 &&
                cue_finite(in_lp_hz) && (in_lp_hz==0.0f || (in_lp_hz>=kLpMin && in_lp_hz<=0.4f*float(hz))) &&
                tilt.valid() && (!tilt.on || tilt.lp_hz<=0.4f*float(hz));
     }
@@ -247,12 +250,15 @@ private:
         mcaApplyOutputStage(&mca,m,o);
         if(tune.tilt.on)tilt_step(f,o);
         const float knee=CueTune::kKnee*tune.lim_pct;
+        const bool soft_on=tune.lim_pct!=0.0f;   // build 33b: lim 0 = no soft limit (owner msg 109)
         for(int i=0;i<6;++i) {
             if(!cue_finite(o[i]))return false;
             const float a=std::fabs(o[i]);
             if(a>peak_pct[i])peak_pct[i]=a;
-            if(a>knee)++soft;
-            o[i]=mcaSoftLimit(o[i],tune.lim_pct,CueTune::kKnee);
+            if(soft_on) {
+                if(a>knee)++soft;
+                o[i]=mcaSoftLimit(o[i],tune.lim_pct,CueTune::kKnee);
+            }
             out_pct[i]=o[i];
         }
         const float tmp=o[0];o[0]=o[1];o[1]=tmp;   // surge<->sway: app order to device order

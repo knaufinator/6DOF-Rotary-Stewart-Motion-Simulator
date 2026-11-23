@@ -171,7 +171,7 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
         stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live
         stream_live6 stream_live6_dry gear_cmd gear1_live6_dry gear2_home_far
-        limit_cmd limit_boot limit_boot_bad live6_css)
+        limit_cmd limit_boot limit_boot_bad live6_css live_cfg)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -334,6 +334,13 @@ add_executable(r14-live6-css test_r14_live6_css.cpp)
 target_include_directories(r14-live6-css PRIVATE ../include)
 add_test(NAME live6_css COMMAND r14-live6-css)
 set_tests_properties(live6_css PROPERTIES TIMEOUT 600)
+# Build 33: the LIVE ceilings of w20 / acc / w100 as board settings (LiveCaps, COM:LIVECFG): the defaults are build
+# 32's refusal bit for bit (frozen copy), the setting's bounds, the generators never read it, and 500k sustained
+# on motor 0 and on all six at the new limits (renderer + pins, every rule every block, books exact).
+add_executable(r14-live-caps test_r14_live_caps.cpp)
+target_include_directories(r14-live-caps PRIVATE ../include)
+add_test(NAME live_caps COMMAND r14-live-caps)
+set_tests_properties(live_caps PROPERTIES TIMEOUT 900)
 # Build 30: the drive gear (R14Gear.h): the scale of every position bound at gear 1 and 2, the arm
 # rule, the gear of a steps_per_degree from stewart-core's own formula.
 add_executable(r14-gear test_r14_gear.cpp)

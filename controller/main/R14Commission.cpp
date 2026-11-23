@@ -259,6 +259,17 @@ std::atomic<int> live6_css{r14m0::kCssDefault};
 void live6cfg_reply() {
     serial_printf("LIVE6CFG:css=%d default=%d open=%d\r\n",live6_css.load(),int(r14m0::kCssDefault),r14_stream_m0_state()!=0?1:0);
 }
+// Build 33 (owner msg 107): the ceilings of a LIVE run's w20 / acc / w100 (r14m0::LiveCaps, COM:LIVECFG).
+// RAM only: every boot starts at build 32's bounds. Read by the console check of COM:STREAM LIVE and again
+// when the open is taken (the commissioning task); written there too, only with no stream open.
+// The slot is r14m0::live_cap_slots(): the model's and the engine's own bound checks read it too.
+using r14m0::live_caps_now;
+void livecfg_reply() {
+    const r14m0::LiveCaps c=live_caps_now(),d;
+    serial_printf("LIVECFG:w20=%ld acc=%ld w100=%ld default=%ld,%ld,%ld hard=%ld,%ld,%ld is_default=%d open=%d\r\n",
+        (long)c.w20,(long)c.acc,(long)c.w100,(long)d.w20,(long)d.acc,(long)d.w100,
+        (long)r14m0::kLiveW20Hard,(long)r14m0::kLiveAccHard,(long)r14m0::kLiveW100Hard,c.is_default()?1:0,r14_stream_m0_state()!=0?1:0);
+}
 bool limit_stored=false;
 void limit_reply() {
     const int32_t md=r14limit::milli();char deg[12];r14limit::text(md,deg);
@@ -1047,6 +1058,13 @@ void r14_commission_tick() {
             if(accepted)accepted=p->setting_set!=nullptr && p->setting_set(kLimitKey,r.count);
             if(accepted){r14limit::slot().store(r.count);limit_stored=true;}
             limit_reply();
+        } else if(r.kind==29 && r.op==1) {
+            // Build 33, COM:LIVECFG (kind 29 op 1, so no new kind is compared on the way to COM:KEEP): the
+            // ceilings of w20 / acc / w100, the same rule as COM:LIVE6CFG (no stream open). All three or none.
+            r14m0::LiveCaps c;c.w20=r.lp.w20;c.acc=r.lp.acc;c.w100=r.lp.w100;
+            accepted=model.phase!=Model::STREAM && r14_stream_m0_state()==0 && !r14m0::live_caps_refusal(c);
+            if(accepted)accepted=r14m0::live_caps_set(c);
+            livecfg_reply();
         } else if(r.kind==29) {
             // Build 31css, COM:LIVE6CFG css 0|1: only with no stream open (while one is in hand the filter
             // above refuses every other request already). The next run of all six takes it at its open.
@@ -1083,6 +1101,14 @@ void r14_commission_tick() {
             const uint32_t expect=six?(1u|(uint32_t(pads_axes())&uint32_t(r.lp.axes))):1u;
             if(ok && six && r.lp.axes!=63 && !(expect&uint32_t(r.lp.axes))) {
                 serial_printf("STREAM:REFUSED reason=LANE_NOT_COUNTED axes=%ld padsel=%d\r\n",(long)r.lp.axes,pad_set);ok=false;
+            }
+            // Build 33: the LIVE bounds again against the ceilings in force now (COM:LIVECFG is taken only
+            // with no stream open, so they are the ones this run keeps). With the build 32 ceilings this
+            // never refuses: the console check before it was the same.
+            if(ok && live) {
+                if(const char* why=r14m0::live_refusal(r.lp,live_caps_now())) {
+                    serial_printf("STREAM:REFUSED reason=%s live=1 at=open w20=%ld acc=%ld w100=%ld\r\n",why,(long)r.lp.w20,(long)r.lp.acc,(long)r.lp.w100);ok=false;
+                }
             }
             if(live && r.lp.src==1 && !pose_task_h)ok=false;   // no task for the pose stage: no COM:RAW run
             if(live)ok=ok && (dry?model.stream_live_dry_start(r.token,r.lp,now,in):model.stream_live_start(r.token,r.id,r.lp,now,in));
@@ -1476,6 +1502,29 @@ bool r14_commission_command(const char* command,int source) {
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
+    if(!std::strcmp(command,"COM:LIVECFG?")) {
+        // Build 33, read-only, any phase: the LIVE ceilings in force, the build 32 defaults, the hard maxima.
+        livecfg_reply();
+        return true;
+    }
+    if(!std::strncmp(command,"COM:LIVECFG w20 ",16)) {
+        // Build 33. COM:LIVECFG w20 <1..10000> acc <1..10000> w100 <1..50000>: the ceilings of the w20, acc
+        // and w100 fields of COM:STREAM LIVE (r14m0::LiveCaps), all three, in this order. A request (kind 29
+        // op 1), taken only with no stream open; RAM only (boot: build 32's 3900 / 7800 / 3900).
+        // Answered LIVECFG:... and COM:ACCEPT / COM:REJECT.
+        const char* q=command+16;int32_t w20=0,acc=0,w100=0;
+        bool ok=signed_value(q,w20,1,r14m0::kLiveW20Hard);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"acc ",4);if(ok)q+=4;
+        ok=ok && signed_value(q,acc,1,r14m0::kLiveAccHard);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"w100 ",5);if(ok)q+=5;
+        ok=ok && signed_value(q,w100,1,r14m0::kLiveW100Hard) && ending(q);
+        if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=29;c.op=1;c.lp.w20=w20;c.lp.acc=acc;c.lp.w100=w100;
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
     if(!std::strcmp(command,"COM:LIMIT?")) {
         // Build 31, read-only, any phase: the arm travel limit (degrees and milli-degrees from home), its
         // bounds and default, whether it came from the store, and the pulses it is at the gear in force.
@@ -1699,6 +1748,7 @@ bool r14_commission_command(const char* command,int source) {
         // (cue -> pose -> IK on the board). limit: clamp of target and count, pulses (<= 29000);
         // vmax: pulses/s, 2000..500000 in steps of 2000; w20: net pulses in any 20 ms (1..3900);
         // acc: |S40_b - S40_(b-20)| (1..7800); w100: net pulses in any 100 ms (0 off, ..3900);
+        // build 33: w20 / acc / w100 up to the COM:LIVECFG ceilings (at boot the three bounds above).
         // stale_ms: 10..250; max_s: 1..240. r14m0::live_refusal, named in STREAM:REFUSED.
         const bool dry=!std::strncmp(command+16,"DRY ",4);
         const char* q=command+(dry?20:16);Request c;c.kind=dry?24:23;c.rx=esp_timer_get_time();
@@ -1718,7 +1768,7 @@ bool r14_commission_command(const char* command,int source) {
         if(extra>2)c.lp.canary=v[10];
         if(extra>3)c.lp.win=v[11];
         c.sp=r14m0::Params();c.sp.limit=c.lp.limit;
-        if(const char* why=r14m0::live_refusal(c.lp)) {
+        if(const char* why=r14m0::live_refusal(c.lp,live_caps_now())) {
             serial_printf("STREAM:REFUSED reason=%s live=1 src=%ld limit=%ld vmax=%ld w20=%ld acc=%ld w100=%ld stale_ms=%ld max_s=%ld axes=%ld div_max=%ld canary=%ld win=%ld\r\n",why,
                 (long)c.lp.src,(long)c.lp.limit,(long)c.lp.vmax,(long)c.lp.w20,(long)c.lp.acc,(long)c.lp.w100,(long)c.lp.stale_ms,(long)c.lp.max_s,
                 (long)c.lp.axes,(long)c.lp.div_max,(long)c.lp.canary,(long)c.lp.win);

@@ -2016,6 +2016,76 @@ void live6_css() {
     {const Fields f=query("COM:LIVE6CFG?","LIVE6CFG:");require(num(f,"css")==0 && num(f,"open")==0,"COM:LIVE6CFG? at the end");}
     std::printf("live6_css: setting refused by grammar and with a stream open, taken by the next six-axis run, shown in COM:STREAM? and STREAM:END6, both settings home exact\n");
 }
+// Build 33: COM:LIVECFG w20 <n> acc <n> w100 <n> (RAM, default build 32's 3900 / 7800 / 3900), taken only with no
+// stream open; the console refusal of COM:STREAM LIVE follows it; a six-axis run at w20 10000 / acc 10000 / w100
+// 50000 plays and ends home exact; back at the default the build 32 refusals return.
+// Build 33: a COM:STREAM LIVE the console refuses on its bounds: STREAM:REFUSED reason=<why> then COM:ERR (taken out).
+void expect_live_refused(const std::string& text,const std::string& why) {
+    const size_t before=lines.size();
+    require(r14_commission_command(text.c_str(),COBS_SRC_SERIAL),"command not taken: "+text);
+    require(lines.size()==before+2 && lines[before].rfind("STREAM:REFUSED reason="+why+" ",0)==0 && lines.back().rfind("COM:ERR",0)==0,
+            "no STREAM:REFUSED reason="+why+" + COM:ERR for: "+text);
+    lines.pop_back();lines.pop_back();
+}
+void live_cfg() {
+    live6_up(1);
+    {const Fields f=query("COM:LIVECFG?","LIVECFG:");
+     require(num(f,"w20")==3900 && num(f,"acc")==7800 && num(f,"w100")==3900 && num(f,"is_default")==1 && num(f,"open")==0,"COM:LIVECFG? at boot");
+     require(f.at("hard")=="10000,10000,50000" && f.at("default")=="3900,7800,3900","COM:LIVECFG? hard / default");}
+    expect_err("COM:LIVECFG w20 10001 acc 10000 w100 50000");
+    expect_err("COM:LIVECFG w20 0 acc 10000 w100 50000");
+    expect_err("COM:LIVECFG w20 10000 acc 10001 w100 50000");
+    expect_err("COM:LIVECFG w20 10000 acc 10000 w100 50001");
+    expect_err("COM:LIVECFG w20 10000 acc 10000 w100 0");
+    expect_err("COM:LIVECFG w20 10000 w100 50000 acc 10000");
+    expect_err("COM:LIVECFG w20 10000 acc 10000");
+    expect_err("COM:LIVECFG w20 10000 acc 10000 w100 50000 1");
+    expect_err("COM:LIVECFG w20 -1 acc 10000 w100 50000");
+    {const Fields f=query("COM:LIVECFG?","LIVECFG:");require(num(f,"is_default")==1,"a refused COM:LIVECFG changed the setting");}
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
+    {const long rate=num(query("COM:TUNE?","TUNE:"),"rate");char tune[160];
+     std::snprintf(tune,sizeof(tune),"COM:TUNE %ld 7000 0 707 0 2 0 0 0 0 %d %d 100 50000 500000",rate,kEaseMs,kEaseMs);
+     require(request(tune,7),"tune with the app's jump limits refused");}
+    arm();
+    const std::string fast=" 1 41000 500000 10000 10000 50000 50 60 63 21000 0 41000";
+    // At the default the new values are refused at the console, as on build 32.
+    expect_live_refused("COM:STREAM LIVE "+ids()+fast,"W20");
+    require(phase()!=Model::STREAM,"a w20 10000 run opened at the default setting");
+    // Taken while armed (no stream open).
+    require(request("COM:LIVECFG w20 10000 acc 10000 w100 50000",29),"COM:LIVECFG refused while armed");
+    {const Fields f=fields(last_line("LIVECFG:"));require(num(f,"w20")==10000 && num(f,"acc")==10000 && num(f,"w100")==50000 && num(f,"is_default")==0,"LIVECFG reply after the setting");}
+    // One past the setting is still refused.
+    expect_live_refused("COM:STREAM LIVE "+ids()+" 1 41000 500000 10001 10000 50000 50 60 63 21000 0 41000","W20");
+    const size_t mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+fast,23) && phase()==Model::STREAM,"LIVE6 at the new limits refused: "+reason());
+    live6_wait_open();
+    require(m0f.lg6.p.w20==10000 && m0f.lg6.p.acc==10000 && m0f.lg6.p.w100==50000,"the run did not take the new limits");
+    // While the stream is open the setting is refused and stays.
+    require(rejected("COM:LIVECFG w20 3900 acc 7800 w100 3900",29),"COM:LIVECFG taken with a stream open");
+    {const Fields f=query("COM:LIVECFG?","LIVECFG:");require(num(f,"w20")==10000 && num(f,"open")==1,"COM:LIVECFG? with a stream open");}
+    long moved[6]={};long hv=-15000;
+    for(uint32_t n=1;n<=300;++n) {
+        const long roll=long(lroundf(5000.0f*sinf(float(n)*0.0628f))),pitch=long(lroundf(4000.0f*sinf(float(n)*0.05f)));
+        const long goal=(n/50)%2?15000L:-15000L;hv+=goal>hv?std::min(3000L,goal-hv):-std::min(3000L,hv-goal);
+        const long heave=hv+long(lroundf(6000.0f*sinf(float(n)*0.03f)));
+        char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
+        command(text);run_ms(10);
+        if(num(status(),"state")!=Model::STREAM)require(false,"left the LIVE6 run at the new limits: "+reason()+" "+last_line("STREAM:END6 "));
+        for(int a=0;a<6;++a)if(std::labs(m0f.linked6[a])>moved[a])moved[a]=std::labs(m0f.linked6[a]);
+    }
+    for(int a=0;a<6;++a)require(moved[a]>50,"lane "+std::to_string(a)+" did not move at the new limits");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,8000);
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
+    // Back to the default: build 32's refusals return.
+    require(request("COM:LIVECFG w20 3900 acc 7800 w100 3900",29),"COM:LIVECFG back to the default");
+    {const Fields f=query("COM:LIVECFG?","LIVECFG:");require(num(f,"is_default")==1 && num(f,"open")==0,"COM:LIVECFG? at the end");}
+    arm();
+    expect_live_refused("COM:STREAM LIVE "+ids()+fast,"W20");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm at the end");
+    std::printf("live_cfg: grammar and bounds refused, the console refusal follows the setting, refused with a stream open, a six-axis run at w20 10000 / acc 10000 / w100 50000 home exact, the default restores build 32\n");
+}
 // The dry way of LIVE6 (the spare board): COM:LT6 sets, a run that ends away, then a new pad set
 // (the dry zero) and a run under it; one lane alone needs its lane counted.
 void stream_live6_dry() {
@@ -6754,6 +6824,7 @@ int main(int argc,char** argv) {
         else if(name=="stream_m0_live")stream_m0_live();
         else if(name=="stream_live6")stream_live6();
         else if(name=="live6_css")live6_css();          // build 31css
+        else if(name=="live_cfg")live_cfg();            // build 33
         else if(name=="stream_live6_dry")stream_live6_dry();
         else if(name=="gear_cmd")gear_cmd();
         else if(name=="gear1_live6_dry")gear1_live6_dry();

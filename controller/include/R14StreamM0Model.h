@@ -17,6 +17,7 @@
 // Build 25: LIVE (LiveGen below), a live target in place of the pattern; off unless COM:STREAM LIVE.
 // PC tested: tests/test_r14_stream_m0.cpp, tests/test_r14_stream_m0_live.cpp.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include "R14Gear.h"
 namespace r14m0 {
@@ -194,6 +195,51 @@ struct Gen {
 // Integer work only, no loop: it runs under the engine lock in render_one.
 constexpr int32_t kLiveW20Max=3900;           // the window rule's ceiling (drive proof 2: N up to 3800)
 constexpr int32_t kLiveAccMax=7800;
+// Build 33 (owner msg 107, "we need to get to our maximum speed"): the ceilings of w20, acc and w100 are
+// board settings (COM:LIVECFG w20 <n> acc <n> w100 <n>, RAM only, taken only with no stream open). At
+// boot, and whenever COM:LIVECFG has not been sent, they are the build 32 bounds above (w20 and w100 at
+// kLiveW20Max, acc at kLiveAccMax), so every arm line is taken or refused exactly as on build 32. The
+// setting itself is bounded by the hard maxima below: 500k held without end (250 pulses in every block).
+//   w20  10000 = 40 blocks x 250: 500 000 pulses/s for a whole 20 ms window (the window rule then
+//        never binds below the rate rule);
+//   w100 50000 = 200 blocks x 250: 500 000 pulses/s for a whole 100 ms;
+//   acc  10000 = 2 x 20 blocks x 250: the metric's own range (an instant reversal +500k -> -500k).
+//        The drive's 20 ms moving average turns acc A into at most 5000*A pulses/s/s at the motor:
+//        5000 is an instant start 0 -> 500k (25M pulses/s/s), proven count-exact on the rig at 1:1
+//        for 250k instant reversals (bench-g31 sustain b15/b16/b23, acc 5000); 10000 (50M) is the
+//        pattern stream's own 500k reversal and is for RIG33's staged steps only (BUILD33.md).
+// The bounds are checked at the console (COM:ERR, as build 32) and again when the open is taken.
+constexpr int32_t kLiveW20Hard=10000,kLiveAccHard=10000,kLiveW100Hard=50000;
+static_assert(kLiveW20Hard==40*(kRateMax/kBlockRate) && kLiveW100Hard==200*(kRateMax/kBlockRate),"500k held for the whole window");
+static_assert(kLiveAccHard==40*(kRateMax/kBlockRate),"acc: the metric's own range at the rate bound");
+static_assert(kLiveW20Max<=kLiveW20Hard && kLiveAccMax<=kLiveAccHard && kLiveW20Max<=kLiveW100Hard,"the build 32 bounds inside the hard maxima");
+// The w100 sum of 200 blocks and every rule's sum stay inside int32_t; a block's step inside the int16_t ring.
+static_assert(int64_t(kLiveW100Hard)+200*(kRateMax/kBlockRate)<int64_t(INT32_MAX/2) && kRateMax/kBlockRate<32767,"the rules' sums");
+struct LiveCaps {
+    int32_t w20=kLiveW20Max,acc=kLiveAccMax,w100=kLiveW20Max;   // build 32 exactly
+    bool is_default() const {return w20==kLiveW20Max && acc==kLiveAccMax && w100==kLiveW20Max;}
+};
+// 0: a valid setting. Each ceiling is 1..its hard maximum.
+inline const char* live_caps_refusal(const LiveCaps& c) {
+    if(c.w20<1 || c.w20>kLiveW20Hard)return "W20";
+    if(c.acc<1 || c.acc>kLiveAccHard)return "ACC";
+    if(c.w100<1 || c.w100>kLiveW100Hard)return "W100";
+    return nullptr;
+}
+// The setting in force (one slot per board, as r14limit's): written only by COM:LIVECFG with no stream
+// open, read by every LIVE bound check (the console, the model's open, the engine's start).
+inline std::atomic<int32_t>* live_cap_slots() {
+    static std::atomic<int32_t> s[3]={{kLiveW20Max},{kLiveAccMax},{kLiveW20Max}};
+    return s;
+}
+inline LiveCaps live_caps_now() {
+    std::atomic<int32_t>* s=live_cap_slots();LiveCaps c;c.w20=s[0].load();c.acc=s[1].load();c.w100=s[2].load();return c;
+}
+// False (and nothing changed) unless the setting is valid.
+inline bool live_caps_set(const LiveCaps& c) {
+    if(live_caps_refusal(c))return false;
+    std::atomic<int32_t>* s=live_cap_slots();s[0].store(c.w20);s[1].store(c.acc);s[2].store(c.w100);return true;
+}
 constexpr int32_t kLiveStaleMin=10,kLiveStaleMax=250;
 constexpr int32_t kLiveMaxS=240;              // the longest LIVE run, s (a lap and its tail; gate item)
 // Build 28: the divergence ceiling of a six-axis LIVE run (LiveGen6), pulses: the default and the bound.
@@ -231,13 +277,13 @@ struct LiveParams {
     // scale for all six lanes. Set at the open from COM:LIVE6CFG css, only for a run of all six (axes 63).
     int32_t css=0;
 };
-inline const char* live_refusal(const LiveParams& p) {
+inline const char* live_refusal(const LiveParams& p,const LiveCaps& caps=live_caps_now()) {
     if(p.limit<1 || p.limit>live_max_now())return "LIMIT_OVER_CEILING";
     if(p.limit>counter_now())return "LIMIT_OVER_PIN_COUNTER";
     if(p.vmax<kRateMin || p.vmax>kRateMax || p.vmax%kBlockRate)return "RATE";
-    if(p.w20<1 || p.w20>kLiveW20Max)return "W20";
-    if(p.acc<1 || p.acc>kLiveAccMax)return "ACC";
-    if(p.w100<0 || p.w100>kLiveW20Max)return "W100";
+    if(p.w20<1 || p.w20>caps.w20)return "W20";
+    if(p.acc<1 || p.acc>caps.acc)return "ACC";
+    if(p.w100<0 || p.w100>caps.w100)return "W100";
     if(p.stale_ms<kLiveStaleMin || p.stale_ms>kLiveStaleMax)return "STALE";
     if(p.max_s<1 || p.max_s>kLiveMaxS)return "MAX_S";
     if(p.src<0 || p.src>1)return "SRC";
@@ -251,7 +297,7 @@ inline const char* live_refusal(const LiveParams& p) {
     if(p.css<0 || p.css>1 || (p.css && p.axes!=63))return "CSS";   // build 31css: all six lanes only
     return nullptr;
 }
-inline bool live_bounds(const LiveParams& p){return live_refusal(p)==nullptr;}
+inline bool live_bounds(const LiveParams& p,const LiveCaps& caps=live_caps_now()){return live_refusal(p,caps)==nullptr;}
 struct LiveGen {
     LiveParams p;
     bool done=true,quit=false;

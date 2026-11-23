@@ -574,6 +574,28 @@ static void tilt_tune_valid(){
  require(tilt_tune(1,tilt_of(0.2f,0.2f)).valid() && !tilt_tune(1,tilt_of(2.0f,0.2f)).valid(),"CueTune takes the tilt bounds");
  r14::TiltTune off;off.k_surge=99;require(off.valid(),"off is always valid");}
 
+// 22. Build 33b (owner msg 109): lim 0 = no soft limit. Valid; the output is the linear output stage past
+// the knee (pure heave above 100 % of the scale, so the arm can reach the travel limit); the default lim
+// 100 is bit for bit the soft limit as before (the reference: mcaSoftLimit on the same output).
+static void soft_off(){
+ require(tune_of(0,1.5f,0.0f).valid() && tune_of(2,2.0f,0.0f,0.0f,100).valid(),"lim 0 refused");
+ require(!tune_of(0,1.5f,-0.001f).valid() && !tune_of(0,1.5f,0.5f).valid() && !tune_of(0,1.5f,9.99f).valid(),"only 0 or 10..100");
+ const float amps[]={10.0f,50.0f,74.6f,80.0f,100.0f};
+ for(float amp:amps){
+  CueStage off,on;off.start(tune_of(0,1.5f,0.0f),scale,100);on.start(tune_of(0,1.5f,100.0f),scale,100);
+  float x[6]={0,0,amp,0,0,0},po[6],pn[6];
+  for(int n=1;n<=50;++n){require(off.feed(uint32_t(n),x,int64_t(n)*10000,po) && on.feed(uint32_t(n),x,int64_t(n)*10000,pn),"feed");}
+  const float lin=1.5f*amp;
+  require(off.soft==0 && std::fabs(off.out_pct[2]-lin)<1e-4f,"lim 0: the output is gain * input past the knee");
+  const float ref=mcaSoftLimit(lin,100.0f,CueTune::kKnee);
+  require(on.out_pct[2]==ref,"lim 100: the soft limit as before");
+  if(lin>80.0f)require(on.soft>0 && on.out_pct[2]<lin && off.out_pct[2]>on.out_pct[2],"knee reached at lim 100 only");
+  // heave in mm: linear in the output (the pose bound kLinMax 200 mm still clamps above it)
+  const float mm=std::min(lin*0.01f*scale[2],CueTune::kLinMax);
+  require(std::fabs(po[2]-mm)<1e-2f*scale[2],"lim 0: heave is the linear output (bounded by kLinMax)");}
+ std::printf("  soft_off: heave scale %.1f mm, 74.6 %% x 1.5 -> %.1f mm off vs %.1f mm at lim 100\n",double(scale[2]),
+  double(std::min(1.5f*74.6f*0.01f*scale[2],CueTune::kLinMax)),double(mcaSoftLimit(1.5f*74.6f,100.0f,CueTune::kKnee)*0.01f*scale[2]));}
+
 int main(){
  initDefaultStewartConfig(&cfg);cfg.virtual_gear=2.0f;computeStepsPerDegree(&cfg);
  {const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&cfg,home_a);}
@@ -587,7 +609,7 @@ int main(){
   {"pose_stage_refuses_not_finite",pose_stage_refuses_not_finite},
   {"tilt_off_is_unchanged",tilt_off_is_unchanged},{"tilt_on_replaces_preset_tilt",tilt_on_replaces_preset_tilt},
   {"tilt_signs_and_size",tilt_signs_and_size},{"tilt_rate_and_max",tilt_rate_and_max},{"tilt_washout",tilt_washout},
-  {"tilt_prime_steady",tilt_prime_steady},{"tilt_tune_valid",tilt_tune_valid}};
+  {"tilt_prime_steady",tilt_prime_steady},{"tilt_tune_valid",tilt_tune_valid},{"soft_off",soft_off}};
  const int count=int(sizeof(tests)/sizeof(tests[0]));
  int failed=0;
  try{load_lap();}catch(const std::exception& e){std::printf("FAIL load_lap: %s\n",e.what());return 1;}

@@ -263,6 +263,13 @@ void fuzz() {
 }
 // The rules against a reference of GAME_MAP.md sim.py plan(shape='chase') for a target per
 // block, with no renderer (P is what the generator planned). Exact integers both sides.
+// Build 33b (REVIEW33 F3): plus the window look-ahead, written here from its rule: the sum of a window without
+// the block that leaves next must stay within what the next block can mend (vb, or 234 behind a reversal).
+static void ref_look(int64_t w,int64_t rest,int64_t vb,int dir,int64_t& lo,int64_t& hi){
+    const int64_t room=vb<234?vb:234;
+    if(-w-rest-room<=0)lo=-w-rest-room; else {lo=-w-rest-vb;const int64_t z=dir>0?0:1;if(lo<z)lo=z;}
+    if(w-rest+room>=0)hi=w-rest+room; else {hi=w-rest+vb;const int64_t z=dir<0?0:-1;if(hi>z)hi=z;}
+}
 void reference() {
     for(uint32_t seed:{11u,12u,13u}) {
         rng_state=seed;
@@ -270,7 +277,7 @@ void reference() {
         r14m0::LiveParams p=lp(xenv,500000,wenv,acc,seed==13u?3800:0,250);
         r14m0::LiveGen gen(p,0);
         std::vector<int32_t> s_ref;std::vector<double> mref;
-        int64_t P=0,Pr=0;int32_t win=0,win2=0;double mprev=0;
+        int64_t P=0,Pr=0;int32_t win=0,win2=0;double mprev=0;int dir=0;
         int32_t tgt=0;uint64_t mism=0;uint64_t nb=60000;
         for(uint64_t b=0;b<nb;++b) {
             if(b%20==0)tgt=int32_t(rnd()%30001u)-15000;
@@ -293,12 +300,15 @@ void reference() {
             int64_t hlo=-vb,hhi=vb;
             if(-wenv-win>hlo)hlo=-wenv-win;
             if(wenv-win<hhi)hhi=wenv-win;
+            {int64_t l,h;ref_look(wenv,win-(b>=39?s_ref[b-39]:0),vb,dir,l,h);if(l>hlo)hlo=l;if(h<hhi)hhi=h;}   // build 33b
             if(r<hlo)r=hlo;
             if(r>hhi)r=hhi;
-            if(p.w100){const int64_t dlo=-p.w100-win2,dhi=p.w100-win2;if(r<dlo)r=dlo;if(r>dhi)r=dhi;if(r<-vb)r=-vb;if(r>vb)r=vb;}
+            if(p.w100){int64_t dlo=-p.w100-win2,dhi=p.w100-win2;
+                {int64_t l,h;ref_look(p.w100,win2-(b>=199?s_ref[b-199]:0),vb,dir,l,h);if(l>dlo)dlo=l;if(h<dhi)dhi=h;}   // build 33b
+                if(r<dlo)r=dlo;if(r>dhi)r=dhi;if(r<-vb)r=-vb;if(r>vb)r=vb;}
             if(r< -xenv-Pr)r=-xenv-Pr;
             if(r>xenv-Pr)r=xenv-Pr;
-            s_ref.push_back(int32_t(r));Pr+=r;win+=int32_t(r);win2+=int32_t(r);
+            s_ref.push_back(int32_t(r));Pr+=r;win+=int32_t(r);win2+=int32_t(r);if(r)dir=r>0?1:-1;
             mprev=mprev+double(int32_t(r)-old)/40.0;mref.push_back(mprev);
             if(st!=int32_t(r))++mism;
         }

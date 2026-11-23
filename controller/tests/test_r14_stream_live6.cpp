@@ -234,6 +234,13 @@ void twins() {
 }
 // The reference of GAME_MAP.md sim.py plan(shape='chase') per lane, six independent target
 // streams, no renderer (P is what the generator planned), exact integers both sides.
+// Build 33b (REVIEW33 F3): plus the window look-ahead, written here from its rule: the sum of a window without
+// the block that leaves next must stay within what the next block can mend (vb, or 234 behind a reversal).
+static void ref_look(int64_t w,int64_t rest,int64_t vb,int dir,int64_t& lo,int64_t& hi){
+    const int64_t room=vb<234?vb:234;
+    if(-w-rest-room<=0)lo=-w-rest-room; else {lo=-w-rest-vb;const int64_t z=dir>0?0:1;if(lo<z)lo=z;}
+    if(w-rest+room>=0)hi=w-rest+room; else {hi=w-rest+vb;const int64_t z=dir<0?0:-1;if(hi>z)hi=z;}
+}
 void reference() {
     for(uint32_t seed:{11u,12u,13u}) {
         rng_state=seed;
@@ -241,7 +248,7 @@ void reference() {
         r14m0::LiveParams p=lp6(xenv,500000,wenv,acc,seed==13u?3800:0,250);
         r14m0::LiveGen6 gen;gen.start(p,0);
         std::vector<int32_t> s_ref[N];std::vector<double> mref[N];
-        int64_t P[N]={},Pr[N]={};int32_t win[N]={},win2[N]={};double mprev[N]={};
+        int64_t P[N]={},Pr[N]={};int32_t win[N]={},win2[N]={};double mprev[N]={};int dir[N]={};
         int32_t tgt[N]={};uint64_t mism=0;const uint64_t nb=40000;
         for(uint64_t b=0;b<nb;++b) {
             if(b%20==0)for(int a=0;a<N;++a)tgt[a]=int32_t(rnd()%30001u)-15000;
@@ -264,12 +271,15 @@ void reference() {
                 int64_t hlo=-vb,hhi=vb;
                 if(-wenv-win[a]>hlo)hlo=-wenv-win[a];
                 if(wenv-win[a]<hhi)hhi=wenv-win[a];
+                {int64_t l,h;ref_look(wenv,win[a]-(b>=39?s_ref[a][b-39]:0),vb,dir[a],l,h);if(l>hlo)hlo=l;if(h<hhi)hhi=h;}   // build 33b
                 if(r<hlo)r=hlo;
                 if(r>hhi)r=hhi;
-                if(p.w100){const int64_t dlo=-p.w100-win2[a],dhi=p.w100-win2[a];if(r<dlo)r=dlo;if(r>dhi)r=dhi;if(r<-vb)r=-vb;if(r>vb)r=vb;}
+                if(p.w100){int64_t dlo=-p.w100-win2[a],dhi=p.w100-win2[a];
+                    {int64_t l,h;ref_look(p.w100,win2[a]-(b>=199?s_ref[a][b-199]:0),vb,dir[a],l,h);if(l>dlo)dlo=l;if(h<dhi)dhi=h;}   // build 33b
+                    if(r<dlo)r=dlo;if(r>dhi)r=dhi;if(r<-vb)r=-vb;if(r>vb)r=vb;}
                 if(r< -xenv-Pr[a])r=-xenv-Pr[a];
                 if(r>xenv-Pr[a])r=xenv-Pr[a];
-                s_ref[a].push_back(int32_t(r));Pr[a]+=r;win[a]+=int32_t(r);win2[a]+=int32_t(r);
+                s_ref[a].push_back(int32_t(r));Pr[a]+=r;win[a]+=int32_t(r);win2[a]+=int32_t(r);if(r)dir[a]=r>0?1:-1;
                 mprev[a]=mprev[a]+double(int32_t(r)-old)/40.0;mref[a].push_back(mprev[a]);
                 if(st!=int32_t(r))++mism;
             }

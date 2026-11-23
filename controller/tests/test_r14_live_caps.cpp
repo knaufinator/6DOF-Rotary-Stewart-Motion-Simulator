@@ -16,9 +16,17 @@
 //     at 250 pulses (500k sustained) and the blocks with all six at 250.
 //  5. Random six-lane streams at the new limits and at w20 6000 / w100 20000 / acc 5000: the hard rules
 //     every block, accel where it does not meet a hard rule, the pins exact.
+//  Build 33b (REVIEW33 F3): the window rules hold on the DELIVERED steps in every block at every setting (the
+//  window look-ahead, R14StreamM0Model.h live_look): no window/rate conflict and no window past its rule by any
+//  pulse, asserted in every run of sections 3-6 (build 33 counted them as conflicts and passed by up to 16).
+//  6. Build 33 bit for bit where it was correct: the frozen build 33 generators (r14_live_b33.h, from 917fd50)
+//     against build 33b on the same sources, whole delivered streams, at the full windows (identical required),
+//     at build 32's own values, the app default (3800/3800/0), RIG33's fallback (7600/5000/38000) and others:
+//     the runs where build 33 kept every rule and the stream changed are counted and reported.
 // Exit 0 when every check holds.
 #include "R14StreamModel.h"
 #include "R14StreamM0Model.h"
+#include "r14_live_b33.h"
 #include "R14Gear.h"
 #include <algorithm>
 #include <array>
@@ -237,19 +245,34 @@ struct RandomSrc : Source {
 
 // One run on the board's loop: the generator (LiveGen for axes 1, LiveGen6 otherwise), plan(), render, the pins.
 // Returns the planned steps per lane (for test 3) and fills the tally.
-static std::vector<std::array<int32_t, N>> play(const r14m0::LiveParams& p, Source& src, uint64_t blocks, const std::string& tag, Tally& T) {
+// Build 33b: the window look-ahead as the checker reckons it (independent of R14StreamM0Model.h live_look): the
+// next block must be able to mend the window when its oldest block leaves, with at most room = 234 pulses behind a
+// reversal (vb otherwise). rest: the delivered sum of the window less the block that leaves next; dir: the sign of
+// the lane's last delivered pulses (0 none yet). The hard rule; accel (soft) is judged only where it meets it.
+static void look_ck(int32_t w, int32_t rest, int32_t vb, int dir, int32_t& lo, int32_t& hi) {
+    const int32_t room = std::min(vb, int32_t(234));
+    // st >= -w - rest - (dir after the block is + ? vb : room); a positive st makes the direction +.
+    const int32_t lo_any = -w - rest - room, lo_pos = -w - rest - vb;
+    lo = lo_any <= 0 ? lo_any : std::max(lo_pos, dir > 0 ? 0 : 1);
+    const int32_t hi_any = w - rest + room, hi_neg = w - rest + vb;
+    hi = hi_any >= 0 ? hi_any : std::min(hi_neg, dir < 0 ? 0 : -1);
+}
+static_assert(r14m0::kLiveRevRoom == (kBlockWords - kDirHoldWords - kDirSetupWords) / kMinPulseWords, "build 33b: the room behind a reversal");
+template<class G6 = r14m0::LiveGen6, class G1 = r14m0::LiveGen>
+static std::vector<std::array<int32_t, N>> play(const r14m0::LiveParams& p, Source& src, uint64_t blocks, const std::string& tag, Tally& T, bool strict = true) {
     require(r14m0::live_bounds(p), tag + ": bounds " + str(r14m0::live_refusal(p)));
     const bool six = p.axes != 1;
     Renderer<N> ren; ren.reset(rest_word());
     Chain<N> chain; for (int a = 0; a < N; ++a) chain.planned[a] = 0;
     Pins pins(rest_word());
-    r14m0::LiveGen6* g6 = new r14m0::LiveGen6(); r14m0::LiveGen* g1 = new r14m0::LiveGen();
+    G6* g6 = new G6(); G1* g1 = new G1();
     if (six) g6->start(p, 0); else g1->start(p, 0);
     std::vector<uint16_t> block(kBlockWords);
     std::vector<std::array<int32_t, N>> out; out.reserve(size_t(blocks));
     Rules R[N];
     const int32_t vb = p.vmax / r14m0::kBlockRate;
     uint64_t run250[N] = {}, run_all6 = 0;
+    int dirck[N] = {};   // build 33b: the sign of each lane's last delivered pulses
     for (uint64_t b = 0; b < blocks; ++b) {
         const int64_t now = int64_t(b) * 500;
         int32_t t[N] = {};
@@ -306,6 +329,11 @@ static std::vector<std::array<int32_t, N>> play(const r14m0::LiveParams& p, Sour
                     const int32_t alo = ref - p.acc - win40, ahi = ref + p.acc - win40;
                     int32_t hlo = std::max(-vb, -p.w20 - win40), hhi = std::min(vb, p.w20 - win40);
                     if (p.w100) { const int32_t w200 = s200 - n[a]; hlo = std::max(hlo, -p.w100 - w200); hhi = std::min(hhi, p.w100 - w200); }
+                    {   // build 33b: the look-ahead of both windows (hard rules)
+                        int32_t l, h; const int32_t r40 = bb ? R[a].S(bb - 1, 38) : 0, r200 = bb ? R[a].S(bb - 1, 198) : 0;
+                        look_ck(p.w20, r40, vb, dirck[a], l, h); hlo = std::max(hlo, l); hhi = std::min(hhi, h);
+                        if (p.w100) { look_ck(p.w100, r200, vb, dirck[a], l, h); hlo = std::max(hlo, l); hhi = std::min(hhi, h); }
+                    }
                     hlo = std::max(hlo, int32_t(-p.limit - P[a])); hhi = std::min(hhi, int32_t(p.limit - P[a]));
                     if (alo > hhi || ahi < hlo) ++T.acc_conflict;
                     else { if (T.acc < 3) std::printf("  accel: %s lane %d block %llu st %d n %d d %d acc %d\n", tag.c_str(), a, (unsigned long long)b, st, n[a], d, p.acc); ++T.acc; }
@@ -315,6 +343,7 @@ static std::vector<std::array<int32_t, N>> play(const r14m0::LiveParams& p, Sour
             if (full) { ++T.at250; ++run250[a]; T.longest250 = std::max(T.longest250, run250[a]); } else { run250[a] = 0; all6 = false; }
             T.pulses += uint64_t(std::abs(n[a]));
             row[a] = n[a];
+            if (n[a]) dirck[a] = n[a] > 0 ? 1 : -1;
         }
         if (all6) { ++T.all6_250; ++run_all6; T.longest_all6 = std::max(T.longest_all6, run_all6); } else run_all6 = 0;
         out.push_back(row);
@@ -327,6 +356,9 @@ static std::vector<std::array<int32_t, N>> play(const r14m0::LiveParams& p, Sour
         if (!((p.axes >> a) & 1)) require(pins.rises[a] == 0 && pins.dir_changes[a] == 0, tag + ": a pin of a lane outside axes moved");
     }
     if (p.w20 >= 40 * vb && (p.w100 == 0 || p.w100 >= 200 * vb)) require(T.win_conflict == 0 && T.over <= 0, tag + ": a window past its rule at the full windows");
+    // Build 33b (F3): at every setting, no conflict and no delivered window past its rule by any pulse.
+    if (strict) require(T.win_conflict == 0 && T.over <= 0 && T.st_over_rate == 0, tag + ": w20 " + std::to_string(p.w20) + " w100 " + std::to_string(p.w100) +
+                        ": window/rate conflicts " + std::to_string(T.win_conflict) + ", a delivered window past its rule by " + std::to_string(std::max(T.over, 0)));
     delete g6; delete g1;
     return out;
 }
@@ -406,7 +438,8 @@ void random_streams() {
     GearAt g(1); LimitAt l(60000);
     CapsAt cap(10000, 10000, 50000);
     struct Set { int32_t w20, acc, w100; };
-    const Set sets[] = {{10000, 10000, 50000}, {10000, 5000, 50000}, {6000, 5000, 20000}, {10000, 10000, 0}, {3800, 3800, 3800}};
+    const Set sets[] = {{10000, 10000, 50000}, {10000, 5000, 50000}, {6000, 5000, 20000}, {10000, 10000, 0}, {3800, 3800, 3800},
+                        {7600, 5000, 38000}, {3900, 7800, 3900}, {3800, 3800, 0}};   // build 33b: RIG33's fallback, build 32's own values, the app default
     Tally all; uint64_t runs = 0;
     for (const Set& s : sets) for (int css : {0, 1}) for (int axes : {63, 1}) {
         if (axes == 1 && css) continue;
@@ -421,8 +454,48 @@ void random_streams() {
             all.longest250 = std::max(all.longest250, T.longest250);
         }
     }
-    std::printf("5. random six-lane / motor-0 streams at 5 settings (css 0/1): %llu runs, %llu blocks, %llu lane-blocks at 250, longest %llu, accel conflicts %llu, renderer cuts %llu, window/rate conflicts %llu, largest planned window past its rule %d, hard 0, accel 0, pins exact\n",
+    std::printf("5. random six-lane / motor-0 streams at 8 settings (css 0/1): %llu runs, %llu blocks, %llu lane-blocks at 250, longest %llu, accel conflicts %llu, renderer cuts %llu, window/rate conflicts %llu (required 0), largest delivered window past its rule %d (required 0), hard 0, accel 0, pins exact\n",
                 (unsigned long long)runs, (unsigned long long)all.blocks, (unsigned long long)all.at250, (unsigned long long)all.longest250, (unsigned long long)all.acc_conflict, (unsigned long long)all.cut, (unsigned long long)all.win_conflict, std::max(all.over, 0));
+}
+
+// ---- 6. build 33 bit for bit where it was correct (build 33b, F3) ----
+// Whole runs of the frozen build 33 generators (b33::, own renderer and pins) and of build 33b on the same source.
+static bool tall_ok(const Tally& T) { return T.win_conflict == 0 && T.over <= 0; }
+void bit_identical() {
+    GearAt g(1); LimitAt l(60000);
+    CapsAt cap(10000, 10000, 50000);
+    struct Set { int32_t w20, acc, w100; const char* name; };
+    const Set sets[] = {{10000, 10000, 50000, "full windows"}, {10000, 5000, 50000, "full windows acc 5000"}, {10000, 10000, 0, "w20 full, no w100"},
+                        {3900, 7800, 3900, "build 32 values"}, {3900, 7800, 0, "build 32 values, no w100"}, {3800, 3800, 0, "app default"},
+                        {3800, 3800, 3800, "3800 x3"}, {7600, 5000, 38000, "RIG33 fallback"}, {6000, 5000, 20000, "6000/5000/20000"}};
+    std::printf("6. build 33 (frozen, 917fd50) against build 33b, whole delivered streams (random targets, squares, early reversals):\n");
+    uint64_t all_runs = 0, all_blocks = 0;
+    for (const Set& s : sets) {
+        const bool full = s.w20 >= 10000 && (s.w100 == 0 || s.w100 >= 50000);
+        uint64_t runs = 0, same = 0, changed_bad = 0, changed_ok = 0, lane_blocks_diff = 0, blocks = 0, old_bad = 0; int32_t old_over = 0;
+        for (int css : {0, 1}) for (int axes : {63, 1}) for (int k = 0; k < 8; ++k) {
+            if (axes == 1 && css) continue;
+            const r14m0::LiveParams p = lp(83333, s.w20, s.acc, s.w100, axes, css);
+            const uint32_t seed = 5100 + uint32_t(k) * 7 + uint32_t(css) * 101 + uint32_t(axes);
+            std::vector<std::array<int32_t, N>> a, b; Tally Ta, Tb;
+            const uint64_t ph[N] = {0, 0, 0, 0, 0, 0}, ph2[N] = {0, 37, 74, 111, 148, 185};
+            if (k < 5) { RandomSrc s0(seed, 83333), s1(seed, 83333); a = play<b33::LiveGen6, b33::LiveGen>(p, s0, 20000, "b33 oracle", Ta, false); b = play(p, s1, 20000, "b33b", Tb); }
+            else { const uint64_t hp = k == 5 ? 600 : k == 6 ? 41 : 97; const int32_t amp = k == 5 ? 80000 : k == 6 ? 9000 : 30000;
+                   Square q0(amp, hp, k == 7 ? ph2 : ph), q1(amp, hp, k == 7 ? ph2 : ph);
+                   a = play<b33::LiveGen6, b33::LiveGen>(p, q0, 12000, "b33 oracle", Ta, false); b = play(p, q1, 12000, "b33b", Tb); }
+            ++runs; blocks += a.size();
+            old_over = std::max(old_over, Ta.over); if (!tall_ok(Ta)) ++old_bad;
+            if (a == b) { ++same; continue; }
+            for (size_t i = 0; i < a.size(); ++i) for (int x = 0; x < N; ++x) if (a[i][x] != b[i][x]) ++lane_blocks_diff;
+            if (tall_ok(Ta)) ++changed_ok; else ++changed_bad;
+        }
+        if (full) require(same == runs, std::string(s.name) + ": build 33b changed a stream at the full windows");
+        std::printf("   %-26s w20 %5d acc %5d w100 %5d: %3llu runs, %llu blocks; identical %llu; build 33 broke a window in %llu runs (by up to %d); changed %llu of those, and %llu runs where build 33 kept every rule (lane-blocks differing %llu)\n",
+                    s.name, s.w20, s.acc, s.w100, (unsigned long long)runs, (unsigned long long)blocks, (unsigned long long)same, (unsigned long long)old_bad, std::max(old_over, 0),
+                    (unsigned long long)changed_bad, (unsigned long long)changed_ok, (unsigned long long)lane_blocks_diff);
+        all_runs += runs; all_blocks += blocks;
+    }
+    std::printf("6. %llu runs, %llu blocks: build 33b identical at the full windows; every build 33b run kept every window on the delivered steps\n", (unsigned long long)all_runs, (unsigned long long)all_blocks);
 }
 
 int main() {
@@ -432,6 +505,7 @@ int main() {
         slot_not_read();
         sustained();
         random_streams();
+        bit_identical();
         require(r14m0::live_caps_now().is_default(), "the slot left at the default");
     } catch (const std::exception& x) {
         std::printf("FAIL: %s\n", x.what()); return 1;

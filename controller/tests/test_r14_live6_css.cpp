@@ -2,6 +2,9 @@
 //  1. css 0 is build 31 bit for bit: LiveGen6 against the frozen build-31 copy (r14_live6_b31.h, from
 //     9a68a03) on random six-lane target streams (sines, steps, jumps past the limit, host silence, land,
 //     the divergence ceiling, renderer cuts), every target and every counter, every block.
+//     Build 33b (REVIEW33 F3): up to the first block where the window look-ahead (live_look) binds; there the
+//     build-31 step of some lane must lie outside the look-ahead interval (the step that led to a window past
+//     its rule), and the run ends (the histories differ from there). Counted and printed.
 //  2. LiveShaper pre() + chain() + post() is step() of an active block (the parts css 1 uses).
 //  3. css 1: the books exact (every step a whole number, P + step booked, no target past the limit);
 //     every lane inside its rules every block, judged by an independent checker on the steps alone
@@ -104,7 +107,7 @@ static bool same_gen(const r14m0::LiveGen6& a, const b31::LiveGen6& b) {
 }
 static void off_is_build31() {
     std::mt19937 rng(31);
-    uint64_t blocks = 0;
+    uint64_t blocks = 0, same_runs = 0, look_runs = 0, look_blocks = 0;
     for (int run = 0; run < 400; ++run) {
         LiveParams p = params(rng, 0);
         if (run % 7 == 0) p.axes = 1 << (run % 6);   // single-lane runs (the bench ladder B1)
@@ -117,15 +120,45 @@ static void off_is_build31() {
         const uint32_t n = 4000 + uint32_t(u(rng) * 8000);
         const uint32_t land_at = run % 5 == 0 ? n / 2 : n + 1;
         bool same = true;
+        r14m0::LiveGen6* before = new r14m0::LiveGen6();
         for (uint32_t blk = 0; blk < n && same; ++blk) {
             const int64_t now = int64_t(blk) * 500;
             int32_t t[kAxes];
             if (s.next(blk, t)) { g->put6(t, now); o->put6(t, now); }
             if (blk == land_at) { g->land(); o->land(); }
+            *before = *g;
             int64_t ta[kAxes], tb[kAxes];
             g->step(ta, P, now); o->step(tb, P, now);
             for (int a = 0; a < kAxes; ++a) same = same && ta[a] == tb[a];
             same = same && same_gen(*g, *o);
+            if (!same) {
+                // Build 33b: the first difference must be the look-ahead: some lane's build-31 step outside it.
+                // Every lane that differs (step or hit counters) is explained by the look-ahead: its build-31 step lies
+                // outside it, or the step is the same and only the hit counters differ where the look-ahead interval was
+                // narrower than the window's own (a later rule, the dwell or the clamp, gave the same step).
+                bool look = true, any = false;
+                for (int a = 0; a < kAxes; ++a) {
+                    if (!((p.axes >> a) & 1)) continue;
+                    const bool hits = g->sh[a].hit_win != o->sh[a].hit_win || g->sh[a].hit_w100 != o->sh[a].hit_w100;
+                    if (ta[a] == tb[a] && !hits) continue;
+                    any = true;
+                    r14m0::LiveShaper c = before->sh[a]; c.pre(P[a]);
+                    const int32_t vb = p.vmax / r14m0::kBlockRate, so = int32_t(tb[a] - P[a]);
+                    int32_t l, h, l2 = 0, h2 = 0;
+                    r14m0::live_look(p.w20, c.win40 - (c.b >= 39u ? c.ring[(c.b - 39u) & 255u] : 0), vb, c.dir, l, h);
+                    bool out = so < l || so > h, narrower = l > std::max(-vb, -p.w20 - c.win40) || h < std::min(vb, p.w20 - c.win40);
+                    if (p.w100) {
+                        r14m0::live_look(p.w100, c.win200 - (c.b >= 199u ? c.ring[(c.b - 199u) & 255u] : 0), vb, c.dir, l2, h2);
+                        out = out || so < l2 || so > h2; narrower = narrower || l2 > -p.w100 - c.win200 || h2 < p.w100 - c.win200;
+                    }
+                    const bool ok = out || (ta[a] == tb[a] && narrower);
+                    if (!ok) { look = false; std::printf("  lane %d blk %u: new st %lld old st %d look20 [%d,%d] look100 [%d,%d] win40 %d win200 %d dir %d\n", a, blk,
+                                                     (long long)(ta[a] - P[a]), so, l, h, l2, h2, c.win40, c.win200, int(c.dir)); }
+                }
+                look = look && any;
+                check(look, "css 0 differs from build 31 where the look-ahead does not bind", run, long(blk));
+                if (look) { ++look_runs; look_blocks += blk; }
+            }
             // The renderer may cut a reversal block short: P a pulse or two behind the plan, now and then.
             for (int a = 0; a < kAxes; ++a) {
                 int64_t st = ta[a] - P[a];
@@ -134,11 +167,12 @@ static void off_is_build31() {
             }
             ++blocks;
         }
-        check(same, "css 0 is not build 31 bit for bit", run);
+        if (same) ++same_runs;
         check(g->css_blocks == 0, "css 0 ran the shared scale", run);
-        delete g; delete o;
+        delete g; delete o; delete before;
     }
-    std::printf("1. css 0 against build 31 (9a68a03): 400 runs, %llu blocks, every target and counter identical\n", (unsigned long long)blocks);
+    std::printf("1. css 0 against build 31 (9a68a03): 400 runs, %llu blocks, %llu runs identical (every target and counter) to the end, %llu ended at the first block where build 33b's window look-ahead binds (build 31's step outside it; at block %llu on average)\n",
+                (unsigned long long)blocks, (unsigned long long)same_runs, (unsigned long long)look_runs, (unsigned long long)(look_runs ? look_blocks / look_runs : 0));
 }
 
 // ---- 2. pre + chain + post == step ----
@@ -167,6 +201,14 @@ static void parts_are_step() {
     std::printf("2. LiveShaper pre()+chain()+post() == step(): 200 runs, %llu blocks\n", (unsigned long long)n);
 }
 
+// Build 33b: the window look-ahead as the checker reckons it (from its rule, not from live_look).
+static void look_ck(int32_t w, int32_t rest, int32_t vb, int dir, int32_t& lo, int32_t& hi) {
+    const int32_t room = std::min(vb, int32_t(234));
+    const int32_t lo_any = -w - rest - room, lo_pos = -w - rest - vb;
+    lo = lo_any <= 0 ? lo_any : std::max(lo_pos, dir > 0 ? 0 : 1);
+    const int32_t hi_any = w - rest + room, hi_neg = w - rest + vb;
+    hi = hi_any >= 0 ? hi_any : std::min(hi_neg, dir < 0 ? 0 : -1);
+}
 // ---- 3. css 1 properties ----
 // The independent checker of one lane: the steps alone.
 struct Rules {
@@ -193,6 +235,7 @@ static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& di
         bool div_seen = false;
         const uint32_t n = 6000 + uint32_t(rng() % 6000);
         uint64_t forced_before = 0;
+        int dirck[kAxes] = {};   // build 33b: the sign of each lane's last pulses
         for (uint32_t blk = 0; blk < n; ++blk) {
             const int64_t now = int64_t(blk) * 500;
             int32_t t[kAxes];
@@ -222,9 +265,16 @@ static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& di
                     const int32_t alo = ref - p.acc - win40, ahi = ref + p.acc - win40;
                     int32_t hlo = std::max(-vb, -p.w20 - win40), hhi = std::min(vb, p.w20 - win40);
                     if (p.w100) { const int32_t w200 = R[a].S200(b) - st[a]; hlo = std::max(hlo, -p.w100 - w200); hhi = std::min(hhi, p.w100 - w200); }
+                    {   // build 33b: the look-ahead of both windows (hard rules)
+                        int32_t l, h; const int32_t r40 = win40 - (b >= 39 ? R[a].st[b - 39] : 0);
+                        look_ck(p.w20, r40, vb, dirck[a], l, h); hlo = std::max(hlo, l); hhi = std::min(hhi, h);
+                        if (p.w100) { const int32_t r200 = R[a].S200(b) - st[a] - (b >= 199 ? R[a].st[b - 199] : 0);
+                                      look_ck(p.w100, r200, vb, dirck[a], l, h); hlo = std::max(hlo, l); hhi = std::min(hhi, h); }
+                    }
                     hlo = std::max(hlo, int32_t(-p.limit - P[a])); hhi = std::min(hhi, int32_t(p.limit - P[a]));
                     if (std::abs(s40 - ref) > p.acc) { if (alo > hhi || ahi < hlo) ++T.acc_conflict; else ++T.acc; }
                 }
+                if (st[a]) dirck[a] = st[a] > 0 ? 1 : -1;
             }
             ++T.blocks;
             if (fresh) {

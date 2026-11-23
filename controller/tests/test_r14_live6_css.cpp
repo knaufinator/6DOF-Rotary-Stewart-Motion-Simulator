@@ -174,7 +174,10 @@ struct Rules {
     int32_t S40(size_t b) const { int32_t s = 0; for (size_t i = b >= 39 ? b - 39 : 0; i <= b; ++i) s += st[i]; return s; }
     int32_t S200(size_t b) const { int32_t s = 0; for (size_t i = b >= 199 ? b - 199 : 0; i <= b; ++i) s += st[i]; return s; }
 };
-struct Tally { uint64_t blocks = 0, hard = 0, acc = 0, acc_conflict = 0, off_line = 0, forced = 0, scaled = 0; };
+// Build 32c (css review F1): drag = a lane-block on a fresh block that steps against its target (e * step < 0) although
+// its own bounds() include 0 (it could hold); reversal = a fresh block where some lane's bounds forbid every step toward
+// its target or holding (e > 0 with hi < 0, e < 0 with lo > 0): the case where 31css stepped the six back along the line.
+struct Tally { uint64_t blocks = 0, hard = 0, acc = 0, acc_conflict = 0, off_line = 0, forced = 0, scaled = 0, drag = 0, reversal = 0, neg_min = 0; };
 static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& div_runs) {
     std::mt19937 rng(93);
     for (int run = 0; run < 300; ++run) {
@@ -196,6 +199,8 @@ static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& di
             if (s.next(blk, t)) g->put6(t, now);
             int64_t e[kAxes];
             for (int a = 0; a < kAxes; ++a) e[a] = int64_t(g->T[a]) - P[a];   // T as of the last block (updated in step)
+            int32_t blo[kAxes], bhi[kAxes];   // each lane's bounds() of this block, on a copy of its shaper (before the step)
+            for (int a = 0; a < kAxes; ++a) { r14m0::LiveShaper c = g->sh[a]; c.pre(P[a]); c.bounds(g->p, P[a], blo[a], bhi[a]); }
             int64_t tg[kAxes];
             g->step(tg, P, now);
             for (int a = 0; a < kAxes; ++a) e[a] = int64_t(g->T[a]) - P[a];   // the T this block used
@@ -222,6 +227,15 @@ static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& di
                 }
             }
             ++T.blocks;
+            if (fresh) {
+                bool rev = false;
+                for (int a = 0; a < kAxes; ++a) {
+                    if (blo[a] > bhi[a]) continue;
+                    if ((e[a] > 0 && bhi[a] < 0) || (e[a] < 0 && blo[a] > 0)) rev = true;
+                    if (e[a] * st[a] < 0 && blo[a] <= 0 && 0 <= bhi[a]) ++T.drag;
+                }
+                if (rev) ++T.reversal;
+            }
             // Coherence (css 1, fresh blocks): one fraction s for all six within a pulse.
             if (css && fresh) {
                 const bool forced = g->css_forced != forced_before;
@@ -230,7 +244,7 @@ static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& di
                 for (int a = 0; a < kAxes; ++a) if (e[a] && (m < 0 || std::llabs(e[a]) > std::llabs(e[m]))) m = a;
                 if (m >= 0) {
                     const double sc = double(st[m]) / double(e[m]);
-                    bool on = sc <= 1 + 1e-9;   // s < 0: the six step back together (a reversal), by more than T - P if the accel floors ask it
+                    bool on = sc <= 1 + 1e-9;   // s = 0 on a reversal (build 32c): the lanes that may hold hold
                     for (int a = 0; a < kAxes; ++a) on = on && std::fabs(double(st[a]) - sc * double(e[a])) <= 2.0 + 1e-9;   // two roundings (lane a and lane m), each with its carry
                     if (!on) {
                         ++T.off_line;
@@ -256,6 +270,7 @@ static void css_properties(int css, Tally& T, uint64_t& div_events, uint64_t& di
             check(sum == P[a], "books: the steps do not sum to the count", run, a);
         }
         T.forced += g->css_forced; T.scaled += g->css_scaled;
+        if (g->css_min_pm() < 0) ++T.neg_min;
         if (css) check(g->css_blocks > 0, "css 1 never ran", run);
         delete g;
     }
@@ -375,12 +390,20 @@ int main() {
     check(t1.acc == 0, "css 1: accel broken where the intervals meet", long(t1.acc));
     check(t0.acc == 0, "css 0: accel broken where the intervals meet", long(t0.acc));
     check(t1.off_line <= t1.forced, "css 1: off-line blocks beyond the forced ones", long(t1.off_line), long(t1.forced));
+    // Build 32c (css review F1): no lane that could hold is stepped against its target, at either setting; the streams
+    // do reach the reversal case (where 31css stepped the six back along the line); the smallest scale is never negative.
+    check(t0.drag == 0, "css 0: a lane dragged against its target", long(t0.drag));
+    check(t1.drag == 0, "css 1: a lane dragged against its target (review F1)", long(t1.drag));
+    check(t1.reversal > 1000, "css 1: the streams reach too few reversals to test F1", long(t1.reversal));
+    check(t1.neg_min == 0, "css 1: a negative smallest scale", long(t1.neg_min));
     std::printf("3. css 0: %llu blocks, hard rule breaks %llu, accel breaks %llu (+%llu where accel and window do not meet), divergence>2000 blocks %llu in %llu of 300 runs\n",
                 (unsigned long long)t0.blocks, (unsigned long long)t0.hard, (unsigned long long)t0.acc, (unsigned long long)t0.acc_conflict,
                 (unsigned long long)d0, (unsigned long long)r0);
     std::printf("   css 1: %llu blocks, hard rule breaks %llu, accel breaks %llu (+%llu where accel and window do not meet), scaled %llu, forced %llu, off the line %llu, divergence>2000 blocks %llu in %llu of 300 runs\n",
                 (unsigned long long)t1.blocks, (unsigned long long)t1.hard, (unsigned long long)t1.acc, (unsigned long long)t1.acc_conflict,
                 (unsigned long long)t1.scaled, (unsigned long long)t1.forced, (unsigned long long)t1.off_line, (unsigned long long)d1, (unsigned long long)r1);
+    std::printf("   F1 (build 32c): dragged lane-blocks css 0 %llu, css 1 %llu; reversal blocks css 0 %llu, css 1 %llu; runs with a negative smallest scale %llu\n",
+                (unsigned long long)t0.drag, (unsigned long long)t1.drag, (unsigned long long)t0.reversal, (unsigned long long)t1.reversal, (unsigned long long)t1.neg_min);
     std::printf("4. fixed targets:\n");
     fixed_target();
     css_is_off_when_holding();

@@ -457,9 +457,12 @@ struct LiveShaper {
 // Owner msg 93: "all six arms share one speed scale, so the shape is kept and only timing stretches".
 // Per fresh block with a target in hand: e[a] = T[a] - P[a] for every lane; s = n/d is the largest
 // fraction in [0,1] with s*e[a] inside lane a's bounds() for every lane (the lane that binds gives
-// n/d = its bound / its e exactly). On a reversal the accel floors may allow no s >= 0: then the
-// largest s < 0 that suits every lane (the six step back together along the same line, as far as
-// the floors ask), and if there is none, s = 0. Every lane proposes round(s*e[a]) (nearest),
+// n/d = its bound / its e exactly). On a reversal the accel floors may allow no s >= 0: then s = 0
+// (build 32c, css review F1): every lane that may hold holds, and only a lane whose own accel floor
+// forbids stopping moves, by chain() from the proposal 0, which is the least step its floor allows
+// (the step css 0 takes on that lane too). Build 31css took the largest s < 0 there, which stepped
+// every lane with a residual back along the line, also lanes at rest or able to stop (the drag of
+// review F1; its smallest scale printed negative, e.g. -546 permille). Every lane proposes round(s*e[a]) (nearest),
 // and that proposal still goes through the lane's own chain() as the last word, so every lane keeps
 // every rule exactly as at css 0. The six steps are then one vector along e: the commanded six-count
 // set moves on the straight line to the target set, and whatever is not taken this block stays in
@@ -469,9 +472,10 @@ struct LiveShaper {
 // Books: each step is a whole number booked as P + step, as at css 0. A proposal that chain() moved (the lane's accel floor forbids stopping that fast, or its
 // own rules disagree) is counted css_forced: that block is the only place a lane leaves the line,
 // and the divergence ceiling (unchanged) stays the backstop. Stale, no target, done/quit: css 0 code.
-// Bound on the products (READ-FROM-CODE): |e| <= 2*limit <= 2*r14limit::now_counts() (166,667 at gear 1),
+// Bound on the products (READ-FROM-CODE): |e| <= 2*limit <= 2*live_max_now() (at most 2 x 83,334 at gear 1, R14Gear.h),
 // 0 <= n <= vb <= 250 once chosen, so n*|e| fits in int32 (4.2e7); the choice of n/d compares in int64 (a bound
-// may be as low as -15,600 on a reversal).
+// may be as low as -15,600 on a reversal). css_min_pm is the smallest s of the run in [0, 1] (never negative
+// from build 32c; 1000: never below 1).
 constexpr int32_t kCssDefault=0;   // the setting at boot (RAM only); 1 once proven on the rig (owner)
 struct LiveGen6 {
     LiveParams p;
@@ -486,7 +490,8 @@ struct LiveGen6 {
     uint32_t n500_k[kAxes+1]={};
     bool was_stale=false;
     // Build 31css (p.css 1): blocks shaped by the shared scale, of them with s < 1, with s = 0 while a
-    // lane had a residual, with a proposal chain() moved (a lane off the line); the smallest s < 1 as n/d.
+    // lane had a residual, with a proposal chain() moved (a lane off the line); the smallest s < 1 as n/d
+    // (0 <= s from build 32c: a reversal holds, s = 0, and is counted in css_hold).
     uint32_t css_blocks=0,css_scaled=0,css_hold=0,css_forced=0;int32_t css_min_n=1,css_min_d=1;
     int32_t carry[kAxes]={};     // per lane, Q12 pulses toward its target: the rounding left over (css_steps)
     LiveGen6(){for(int a=0;a<kAxes;++a)sh[a].reset();}
@@ -505,8 +510,6 @@ struct LiveGen6 {
     void css_steps(int32_t st6[kAxes],const int64_t P[kAxes]) {
         int32_t e[kAxes],lo[kAxes],hi[kAxes];
         int32_t n=1,d=1;bool moved=false;
-        // The lower end of s too (ln/ld, ld > 0; none yet), and a lane with no residual that its rules move.
-        int32_t ln=0,ld=0;bool zero_moves=false;
         for(int a=0;a<kAxes;++a) {
             if(!driven(a))continue;
             LiveShaper& h=sh[a];
@@ -517,32 +520,23 @@ struct LiveGen6 {
             h.bounds(p,P[a],lo[a],hi[a]);
             if(e[a])moved=true;
             if(lo[a]>hi[a])continue;                       // its own rules disagree: chain() decides
-            // s*e[a] inside [lo, hi]: s <= hi/e and s >= lo/e (e > 0), the other way round for e < 0. The fractions
-            // compared cross-multiplied in 64 bits (a bound may be far below 0 on a reversal: -15600 x 166667).
-            if(e[a]>0) {
-                if(int64_t(hi[a])*d<int64_t(n)*e[a]){n=hi[a];d=e[a];}
-                if(!ld || int64_t(lo[a])*ld>int64_t(ln)*e[a]){ln=lo[a];ld=e[a];}
-            } else if(e[a]<0) {
-                if(-int64_t(lo[a])*d<int64_t(n)*-e[a]){n=-lo[a];d=-e[a];}
-                if(!ld || -int64_t(hi[a])*ld>int64_t(ln)*-e[a]){ln=-hi[a];ld=-e[a];}
-            } else if(lo[a]>0 || hi[a]<0)zero_moves=true;
+            // s*e[a] inside [lo, hi]: s <= hi/e (e > 0), s <= -lo/-e (e < 0). The fractions compared
+            // cross-multiplied in 64 bits (a bound may be far below 0 on a reversal: -15600 x 166668).
+            if(e[a]>0){if(int64_t(hi[a])*d<int64_t(n)*e[a]){n=hi[a];d=e[a];}}
+            else if(e[a]<0){if(-int64_t(lo[a])*d<int64_t(n)*-e[a]){n=-lo[a];d=-e[a];}}
         }
-        // s < 0: every lane's accel floor keeps it going away from its target this block (a reversal). If one
-        // s < 0 suits every lane, the six step back together along the line (|n| <= vb: a feasible lane's
-        // bounds hold -vb..vb); else all hold and chain() moves the lanes that must move (forced).
-        if(n<0 && (zero_moves || (ld && int64_t(ln)*d>int64_t(n)*ld)))n=0;
+        // Build 32c (css review F1): s < 0 means a lane's accel floor keeps it going away from its target this
+        // block (a reversal). Then s = 0: the lanes that may hold hold, and chain() moves only the lanes that must
+        // move, each by the least step its floor allows (forced). No lane is ever stepped against its target
+        // unless its own rules ask it.
+        if(n<0)n=0;
         ++css_blocks;
         if(n<d && moved){++css_scaled;if(n*css_min_d<css_min_n*d){css_min_n=n;css_min_d=d;}if(!n)++css_hold;}
         bool forced=false;
         for(int a=0;a<kAxes;++a) {
             if(!driven(a))continue;
             int32_t x=e[a];
-            if(n<0 && e[a]) {
-                // A step back along the line: round(|s|*|e|) away from the target, no carry.
-                const int32_t m=e[a]<0?-e[a]:e[a];
-                const int32_t xm=(-n*m+d/2)/d;
-                x=e[a]<0?xm:-xm;carry[a]=0;
-            } else if(n!=d && e[a]) {
+            if(n!=d && e[a]) {
                 // s*|e| = q/d: the whole pulses, and the part left (Q12) with the lane's carry, rounded to the
                 // nearest; what is not taken stays in the carry (|carry| <= half a pulse), so a lane's rounding
                 // never builds up along the line. A step that is a whole number takes no carry.

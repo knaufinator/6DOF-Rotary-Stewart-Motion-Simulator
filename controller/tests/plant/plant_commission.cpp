@@ -2112,7 +2112,7 @@ void gear_cmd() {
                 num(g,"div_default")==2000 && num(g,"div_max")==21000,"COM:GEAR? at boot: build 29's bounds");
         require(num(status(),"gear")==2,"COM:STATUS gear");
         const size_t mark=lines.size();command("COM:BUILD?");
-        require(lines.size()==mark+1 && lines.back().find(" build=31 ")!=std::string::npos && lines.back().find(" gear=2")!=std::string::npos,"COM:BUILD? gear: "+lines.back());
+        require(lines.size()==mark+1 && lines.back().find(" build="+std::to_string(kR14CommissionBuild)+" ")!=std::string::npos && lines.back().find(" gear=2")!=std::string::npos,"COM:BUILD? gear: "+lines.back());
         lines.pop_back();
     }
     for(const char* bad:{"COM:GEAR 0","COM:GEAR 3","COM:GEAR","COM:GEAR CONFIRM 0","COM:GEAR CONFIRM 4","COM:GEAR 1 1","COM:GEAR -1","COM:GEAR CONFIRM"})expect_err(bad);
@@ -2253,7 +2253,7 @@ void limit_cmd() {
                 num(g,"div_default")==2000 && num(g,"div_max")==21000,"COM:GEAR? at 60 degrees, gear 2");
         require(num(status(),"limit_md")==60000,"COM:STATUS limit_md");
         const size_t mark=lines.size();command("COM:BUILD?");
-        require(lines.size()==mark+1 && lines.back().find(" build=31 ")!=std::string::npos && lines.back().find(" limit_md=60000")!=std::string::npos &&
+        require(lines.size()==mark+1 && lines.back().find(" build="+std::to_string(kR14CommissionBuild)+" ")!=std::string::npos && lines.back().find(" limit_md=60000")!=std::string::npos &&
                 lines.back().find(" mark=b ")!=std::string::npos,"COM:BUILD? limit: "+lines.back());
         lines.pop_back();
         auto q=stream_query();

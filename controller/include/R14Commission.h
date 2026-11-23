@@ -73,6 +73,9 @@ struct R14CommissionOps {
 // RAM, default build 32's bounds, so every arm line is taken or refused as on build 32 until it is sent).
 // Build 34: build 33b (4b38d28) + the pose governor (973735c, COM:GOV, off at boot) with its budget sized
 // from the measured pose evaluation period (COM:GOV per, default 5500 us; GOV REVIEW F1).
+// Build 34b (GATE_FEAT D1): build 34 + the governor's budget of the lanes' accel rule (COM:GOV ause, per mille of
+// the LIVE run's acc, default 950, 0 = off). The build number stays 34 (the COM:BUILD? commit names it); a 34b
+// board's GOV: reply carries ause_pm= and acc=, a 34 board's does not and refuses an ause field.
 constexpr int kR14CommissionBuild=34;
 // Build 29b (gate item G7): build 29 with the PCNT interrupt of axis 0's counter made on core 0 (the
 // COM:PADSEL units already were). COM:BUILD? names it with the token mark=b after the commit; builds 30

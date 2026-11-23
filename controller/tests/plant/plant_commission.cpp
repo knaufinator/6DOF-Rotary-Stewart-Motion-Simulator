@@ -2097,7 +2097,8 @@ void gov_cfg() {
     {const Fields f=query("COM:GOV?","GOV:");
      require(num(f,"on")==0 && num(f,"armed")==0 && num(f,"open")==0 && num(f,"use_pm")==950 && num(f,"rise")==25 && num(f,"tau_ms")==30,"COM:GOV? at boot");
      require(f.at("groups")=="110222","COM:GOV? groups at boot");
-     require(num(f,"per_us")==5500,"COM:GOV? per at boot: the measured default (build 34)");}
+     require(num(f,"per_us")==5500,"COM:GOV? per at boot: the measured default (build 34)");
+     require(num(f,"ause_pm")==950 && num(f,"acc")==0 && num(f,"acc_bind")==0 && num(f,"acc_inf")==0,"COM:GOV? accel budget at boot (build 34b): ause 950, no run");}
     const std::string good="COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000";
     expect_err("COM:GOV on 2 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000");
     expect_err("COM:GOV on 1 use 99 rise 25 tau 30 groups 110222 edge 500 vmax 500000");
@@ -2119,6 +2120,15 @@ void gov_cfg() {
     expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per");
     expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 1");
     expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 pe 5500");
+    // build 34b: ause <0 | 100..1000>, after per (per may be left off), last
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 ause 99");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 ause 1001");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 ause -1");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 ause");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 ause 950 1");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 ause 950 per 5500");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 aus 950");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 ause 50");
     {const Fields f=query("COM:GOV?","GOV:");require(num(f,"on")==0,"a refused COM:GOV changed the setting");}
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
@@ -2135,6 +2145,14 @@ void gov_cfg() {
     require(request(good+" per 4000",29),"COM:GOV per 4000 refused");
     require(request(good+" per 5500",29),"COM:GOV per 5500 refused");
     {const Fields f=fields(last_line("GOV:"));require(num(f,"per_us")==5500,"GOV reply per 5500");}
+    require(request(good+" per 5500 ause 0",29),"COM:GOV ause 0 refused");
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"ause_pm")==0 && num(f,"per_us")==5500,"GOV reply ause 0");}
+    require(request(good+" ause 1000",29),"COM:GOV ause without per refused");
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"ause_pm")==1000 && num(f,"per_us")==5500,"GOV reply ause 1000, per left off: 5500");}
+    require(request(good+" per 4000 ause 100",29),"COM:GOV per 4000 ause 100 refused");
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"ause_pm")==100 && num(f,"per_us")==4000,"GOV reply per 4000 ause 100");}
+    require(request(good+" per 5500 ause 950",29),"COM:GOV per 5500 ause 950 refused");
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"ause_pm")==950 && num(f,"per_us")==5500,"GOV reply per 5500 ause 950");}
     const std::string run=" 1 41000 500000 3800 3800 0 50 60 63 21000 0 41000";
     const size_t mark=lines.size();
     require(request("COM:STREAM LIVE "+ids()+run,23) && phase()==Model::STREAM,"LIVE6 with the governor refused: "+reason());
@@ -2156,7 +2174,11 @@ void gov_cfg() {
      require(num(f,"armed")==1 && evals>100 && num(f,"open")==1,"the governor was not armed in the run");
      require(num(f,"travel")==41000L-long(lroundf(0.5f*geometry.steps_per_degree)),"travel = the run's window (41000) - edge");
      // this run's COM:TUNE has div 2 (nominal 1 ms): per 5500 is used as at most 2 x 1 ms (GovTune::per)
-     require(num(f,"per_us")==5500 && num(f,"dt_us")==2000,"build 34: the run planned to min(per, 2 x the nominal dt)");}
+     require(num(f,"per_us")==5500 && num(f,"dt_us")==2000,"build 34: the run planned to min(per, 2 x the nominal dt)");
+     // build 34b: the accel budget plans to this run's LIVE acc (3800 in the arm line) at ause 950
+     require(num(f,"ause_pm")==950 && num(f,"acc")==3800,"build 34b: the governor's acc is the run's LIVE acc");
+     require(f.count("acc_bind") && f.count("acc_inf"),"build 34b: acc_bind / acc_inf in the reply");
+     std::printf("gov_cfg: build 34b run acc=%ld acc_bind=%ld acc_inf=%ld us_max=%ld\n",num(f,"acc"),num(f,"acc_bind"),num(f,"acc_inf"),num(f,"us_max"));}
     require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     stream_wait(Model::OFF,8000);
     live6_home_kept(mark,"CONSOLE_STOP",0x0f);

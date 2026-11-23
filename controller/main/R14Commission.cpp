@@ -172,6 +172,8 @@ bool pose_live=false;
 // Build 28: the LIVE run in hand drives more than axis 0: the pose stage's six counts of one
 // evaluation go to the stream as one set (r14_stream_live6_put). Under track_lock, with pose_live.
 bool pose_live6=false;
+// Build 34b: the LIVE run's acc (LiveParams::acc) for the governor's accel budget, set with pose_live; 0: no LIVE run.
+int32_t pose_live_acc=0;
 // In a LIVE run the stream engine's service runs in the esp_timer task every 250 us (runner_tick), the
 // task that also runs track_tick. The pose stage's filters and IK must not run there: on the spare the
 // esp_timer task then held core 0 for 336 ms after the open (no reply, no poll pass; HOST_SILENT). In a
@@ -282,7 +284,11 @@ r14::PoseGovernor gov;
 // period with the governor on (sGOVa + sGATE, 4,714 windows of ~250 ms: median 6.01 ms, 5th percentile 5.58,
 // 1st 5.40), rounded down to 5.5 ms; 0 = the nominal div x 500 us (the governor build as it was).
 constexpr int32_t kGovPerDefaultUs=5500,kGovPerMinUs=4000,kGovPerMaxUs=8000;
-r14::GovTune gov_default(){r14::GovTune t;t.per=float(kGovPerDefaultUs)*1e-6f;return t;}
+// Build 34b (GATE_FEAT D1): the share of the LIVE run's acc the governor plans to, per mille (GovTune::acc_use).
+// 950 (SIMULATION, FIX34B.md: at 1000 the lanes still clip on the accel rule a few hundred times a lap, float
+// against whole pulses; at 950 none, on 12 laps at gains 0.45-1.5, acc 5000 and 10000); 0 = off (build 34).
+constexpr int32_t kGovAccUseDefaultPm=950,kGovAccUseMinPm=100;
+r14::GovTune gov_default(){r14::GovTune t;t.per=float(kGovPerDefaultUs)*1e-6f;t.acc_use=float(kGovAccUseDefaultPm)*1e-3f;return t;}
 r14::GovTune gov_tune=gov_default();
 int32_t gov_edge_md=500;
 constexpr int32_t kGovEdgeMaxMd=5000;
@@ -292,13 +298,16 @@ void gov_reply() {
     portENTER_CRITICAL(&track_lock);const r14::GovTune t=gov_tune;const int32_t edge=gov_edge_md;portEXIT_CRITICAL(&track_lock);
     const r14::PoseGovernor& g=gov;
     const uint32_t ev=g.evals;
-    wide_printf("GOV:on=%d use_pm=%ld rise=%ld tau_ms=%ld groups=%d%d%d%d%d%d edge_md=%ld vmax=%ld per_us=%ld dt_us=%ld armed=%d travel=%ld evals=%lu cut=%lu,%lu,%lu held=%lu edge_n=%lu"
-                " s_min_pm=%ld,%ld,%ld us_last=%lu us_max=%lu us_mean=%lu iv_min=%lu iv_max=%lu iv_short=%lu iv_n=%lu open=%d\r\n",
+    // Build 34b: ause_pm (the setting), acc (the LIVE acc the last run's governor planned to; 0: not applied), acc_bind
+    // (evaluations the accel budget narrowed), acc_inf (leg-evaluations with no step inside it). At most 442 characters.
+    wide_printf("GOV:on=%d use_pm=%ld rise=%ld tau_ms=%ld groups=%d%d%d%d%d%d edge_md=%ld vmax=%ld per_us=%ld ause_pm=%ld dt_us=%ld armed=%d travel=%ld evals=%lu cut=%lu,%lu,%lu held=%lu edge_n=%lu"
+                " s_min_pm=%ld,%ld,%ld us_last=%lu us_max=%lu us_mean=%lu iv_min=%lu iv_max=%lu iv_short=%lu iv_n=%lu acc=%ld acc_bind=%lu acc_inf=%lu open=%d\r\n",
         t.on?1:0,lroundf(t.use*1000.0f),lroundf(t.rise),lroundf(t.ret_tau*1000.0f),t.group[0],t.group[1],t.group[2],t.group[3],t.group[4],t.group[5],
-        (long)edge,lroundf(t.vmax),lroundf(t.per*1e6f),lroundf(g.dt_used*1e6f),gov_armed.load(),(long)g.t.travel,(unsigned long)ev,(unsigned long)g.cut[0],(unsigned long)g.cut[1],(unsigned long)g.cut[2],
+        (long)edge,lroundf(t.vmax),lroundf(t.per*1e6f),lroundf(t.acc_use*1000.0f),lroundf(g.dt_used*1e6f),gov_armed.load(),(long)g.t.travel,(unsigned long)ev,(unsigned long)g.cut[0],(unsigned long)g.cut[1],(unsigned long)g.cut[2],
         (unsigned long)g.held,(unsigned long)g.edge,lroundf(g.s_min[0]*1000.0f),lroundf(g.s_min[1]*1000.0f),lroundf(g.s_min[2]*1000.0f),
         (unsigned long)g.us_last,(unsigned long)g.us_max,(unsigned long)(ev?g.us_sum/ev:0),
-        (unsigned long)g.iv_min,(unsigned long)g.iv_max,(unsigned long)g.iv_short,(unsigned long)g.iv_n,r14_stream_m0_state()!=0?1:0);
+        (unsigned long)g.iv_min,(unsigned long)g.iv_max,(unsigned long)g.iv_short,(unsigned long)g.iv_n,
+        lroundf(g.t.acc_on()?g.t.acc:0.0f),(unsigned long)g.acc_bind,(unsigned long)g.acc_inf,r14_stream_m0_state()!=0?1:0);
 }
 int64_t gov_clock(){return esp_timer_get_time();}
 bool limit_stored=false;
@@ -374,7 +383,7 @@ void pose_tick(const R14CommissionOps* p) {
     static int64_t ik_sum=0;
     portENTER_CRITICAL(&track_lock);
     const bool on=pose_on,fresh=pose_reset,live=pose_live;pose_reset=false;
-    r14::GovTune gt;int32_t gedge=0;if(fresh){gt=gov_tune;gedge=gov_edge_md;}   // governor build
+    r14::GovTune gt;int32_t gedge=0,gacc=0;if(fresh){gt=gov_tune;gedge=gov_edge_md;gacc=pose_live_acc;}   // governor build (34b: + the LIVE acc)
     const r14::PoseInput in=pose_in;const r14::PoseTune t=pose_tune;const uint8_t mask=pose_mask;
     int32_t base[6]={};if(fresh)std::memcpy(base,pose_base,sizeof(base));
     portEXIT_CRITICAL(&track_lock);
@@ -389,6 +398,7 @@ void pose_tick(const R14CommissionOps* p) {
             gov.init(geo,geo->steps_per_degree);
             gt.travel=t.window-int32_t(lroundf(float(gedge)*1e-3f*geo->steps_per_degree));
             if(gt.travel<1)gt.travel=1;
+            gt.acc=float(gacc);   // build 34b: the accel budget plans to this run's LIVE acc (0: no LIVE run, not applied)
             gov.clock=gov_clock;gov.start(gt);stage.gov=&gov;gov_armed.store(1);
         }
     }
@@ -458,7 +468,7 @@ void track_tick(void*) {
     portEXIT_CRITICAL(&track_lock);
 }
 void track_off() {
-    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;pose_live6=false;portEXIT_CRITICAL(&track_lock);
+    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;pose_live6=false;pose_live_acc=0;portEXIT_CRITICAL(&track_lock);
     pose_live_a.store(false);
 }
 // Inhibit first: for a stop the firmware did not choose (COM:STOP, E-stop, lost permission).
@@ -1189,7 +1199,7 @@ void r14_commission_tick() {
                     live_win.store(r.lp.win);   // build 29, before the first COM:RAW of the run (live_raw)
                     live_first=r.lp.src==1;
                     live_run.fetch_add(1);xQueueReset(cue_q);   // build 26: a new run, before pose_live is set
-                    portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;portEXIT_CRITICAL(&track_lock);
+                    portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;pose_live_acc=r.lp.src==1?r.lp.acc:0;portEXIT_CRITICAL(&track_lock);
                     pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);
                 }
                 portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
@@ -1560,11 +1570,12 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strncmp(command,"COM:GOV on ",11)) {
         // Governor build. COM:GOV on <0|1> use <100..1000 per mille> rise <1..1000 /s> tau <20..10000 ms>
         // groups <six digits 0..2: give-up order of x y z roll pitch yaw, 0 first> edge <0..5000 milli-deg>
-        // vmax <2000..500000 pulses/s> [per <0 | 4000..8000 us>]: all fields, in this order; per may be left
-        // off (build 34: then the measured default kGovPerDefaultUs; 0 = the nominal div x 500 us). A request
+        // vmax <2000..500000 pulses/s> [per <0 | 4000..8000 us>] [ause <0 | 100..1000 per mille>]: all fields, in this
+        // order; per may be left off (build 34: then the measured default kGovPerDefaultUs; 0 = the nominal div x 500
+        // us); ause may be left off (build 34b: then kGovAccUseDefaultPm; 0 = no accel budget, build 34). A request
         // (kind 29 op 2), taken only with no stream open; RAM only (boot: off). Answered GOV:... and
         // COM:ACCEPT / COM:REJECT.
-        const char* q=command+11;int32_t on=0,use=0,rise=0,tau=0,edge=0,vmax=0,per=kGovPerDefaultUs;r14::GovTune gt;
+        const char* q=command+11;int32_t on=0,use=0,rise=0,tau=0,edge=0,vmax=0,per=kGovPerDefaultUs,ause=kGovAccUseDefaultPm;r14::GovTune gt;
         bool ok=signed_value(q,on,0,1);
         while(ok && *q==' ')++q;
         ok=ok && !std::strncmp(q,"use ",4);if(ok)q+=4;
@@ -1587,12 +1598,19 @@ bool r14_commission_command(const char* command,int source) {
         ok=ok && !std::strncmp(q,"vmax ",5);if(ok)q+=5;
         ok=ok && signed_value(q,vmax,2000,r14m0::kRateMax);
         if(ok && !ending(q)) {
+            const char* p0=q;while(*p0==' ')++p0;
+            if(!std::strncmp(p0,"per ",4)) {
+                q=p0+4;
+                ok=signed_value(q,per,0,kGovPerMaxUs) && (per==0 || per>=kGovPerMinUs);
+            }
+        }
+        if(ok && !ending(q)) {   // build 34b
             while(*q==' ')++q;
-            ok=!std::strncmp(q,"per ",4);if(ok)q+=4;
-            ok=ok && signed_value(q,per,0,kGovPerMaxUs) && (per==0 || per>=kGovPerMinUs);
+            ok=!std::strncmp(q,"ause ",5);if(ok)q+=5;
+            ok=ok && signed_value(q,ause,0,1000) && (ause==0 || ause>=kGovAccUseMinPm);
         }
         ok=ok && ending(q);
-        if(ok){gt.on=on!=0;gt.use=float(use)*1e-3f;gt.rise=float(rise);gt.ret_tau=float(tau)*1e-3f;gt.vmax=float(vmax);gt.per=float(per)*1e-6f;ok=gt.valid();}
+        if(ok){gt.on=on!=0;gt.use=float(use)*1e-3f;gt.rise=float(rise);gt.ret_tau=float(tau)*1e-3f;gt.vmax=float(vmax);gt.per=float(per)*1e-6f;gt.acc_use=float(ause)*1e-3f;ok=gt.valid();}
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         Request c;c.kind=29;c.op=2;c.gt=gt;c.gov_edge_md=edge;
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");

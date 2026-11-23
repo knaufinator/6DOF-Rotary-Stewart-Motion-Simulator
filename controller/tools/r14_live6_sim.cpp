@@ -19,7 +19,8 @@
 //   r14-live6-sim CAP.log [--preset N] [--gain G] [--lim PCT] [--lp HZ] [--hz HZ] [--rate N] [--window N] [--div N]
 //                 [--in-ms MS] [--out-ms MS] [--gap-ms MS] [--limit N] [--vmax N] [--w20 N] [--acc N] [--w100 N]
 //                 [--stale MS] [--div-max N] [--fk-every N] [--csv FILE] [--win N] [--tilt ...]
-//                 [--gear 1|2] [--unbounded]
+//                 [--gear 1|2] [--unbounded] [--css 0|1]
+// Build 31css: --css 1 runs LiveGen6 with the coherent speed scale (LiveParams::css, COM:LIVE6CFG css 1).
 // Build 30: --gear sets the drive gear (stewart-core virtual_gear: the IK's pulses per degree, and the bounds
 // of R14Gear.h). Limits and windows given are pulses at that gear. --unbounded skips r14m0::live_refusal (an
 // envelope the board would refuse, e.g. w20 7600 at gear 1: SIMULATION of a what-if only).
@@ -202,6 +203,7 @@ int main(int argc,char** argv) {
         else if(k=="--win")win=int32_t(nx());
         else if(k=="--gear")gear=int(nx());
         else if(k=="--unbounded")unbounded=true;
+        else if(k=="--css")lp.css=int(nx());
         else if(k=="--tilt") {
             TiltTune& t=ct.tilt;t.on=true;t.k_surge=float(nx())/1000.0f;t.k_sway=float(nx())/1000.0f;t.lp_hz=float(nx())/1000.0f;
             t.rate_dps=float(nx())/1000.0f;t.max_deg=float(nx())/1000.0f;t.hp_hz=float(nx())/1000.0f;
@@ -338,6 +340,7 @@ int main(int argc,char** argv) {
         std::max({gen.sh[0].hit_win,gen.sh[1].hit_win,gen.sh[2].hit_win,gen.sh[3].hit_win,gen.sh[4].hit_win,gen.sh[5].hit_win}),
         std::max({gen.sh[0].hit_w100,gen.sh[1].hit_w100,gen.sh[2].hit_w100,gen.sh[3].hit_w100,gen.sh[4].hit_w100,gen.sh[5].hit_w100}),
         std::max({gen.sh[0].hit_clamp,gen.sh[1].hit_clamp,gen.sh[2].hit_clamp,gen.sh[3].hit_clamp,gen.sh[4].hit_clamp,gen.sh[5].hit_clamp}));
+    std::printf("css %d: blocks %u scaled %u hold %u forced %u smallest scale %d permille\n",int(lp.css),gen.css_blocks,gen.css_scaled,gen.css_hold,gen.css_forced,gen.css_min_pm());
     std::printf("divergence ceiling %d: %s\n",lp.div_max,div_end_us<0?"never passed":("passed at "+std::to_string(double(div_end_us)*1e-6)+" s of the run: all six hold from there, a board run ends LIVE_DIVERGENCE").c_str());
     std::printf("FK of the reached sets (%ld checked): rod residual max %.6f mm, not closed (>0.01 mm) %ld; pose off the goal pose max %.3f mm %.3f deg\n",
         fk_n,fk_max,fk_bad,dpos_max,dang_max);

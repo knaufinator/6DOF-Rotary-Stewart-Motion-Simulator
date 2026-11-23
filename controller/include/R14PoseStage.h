@@ -95,6 +95,14 @@ public:
     Eng eng=PARKED;
     bool frozen=false;              // pose held and filter skipped: stream lost or a jump refused
     uint32_t gaps=0,jumps=0,rejoins=0;
+    // Build 31css2: LIVE. The stream takes want of every evaluation as the counts of the axes and
+    // shapes the rate itself; step() is never called, so last would stay at the start counts. With
+    // live set, every evaluation books want as issued (last = want, share = 0), so a rejoin after a
+    // stale gap, a refused jump or a park re-bases on the counts the stream was last given and the
+    // engagement ease (in_ms, its speed and acceleration limits) carries them to the live pose.
+    // Before, B was 0 there and the counts stepped home in one evaluation (review R2, L2 lap).
+    // Set by the owner after start(); start() and reset() leave it as it is. false: as before.
+    bool live=false;
     // Start at the given counts of the driven axes: PARKED, holding them (b = 1) unless all are 0.
     void start(const PoseTune& t,const int32_t pos[6],uint8_t mask) {
         tune=t;limited=0;clamped=saturated=0;
@@ -216,6 +224,7 @@ public:
                 else if(c[i] < -bound){c[i]=-bound;hit=true;}
             }
             want[i]=c[i];
+            if(live && ((mask>>i)&1)){last[i]=c[i];share[i]=0;continue;}   // LIVE: given to the stream
             // One stage period of travel is issued evenly over its ticks.
             const int32_t d=c[i]>last[i]?c[i]-last[i]:last[i]-c[i];
             share[i]=(d+int32_t(tune.div)-1)/int32_t(tune.div);

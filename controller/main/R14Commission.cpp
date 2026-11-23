@@ -253,6 +253,12 @@ constexpr const char* kR14OptTag="";
 #endif
 // Build 31: the store key of the arm travel limit (milli-degrees) and whether the boot value came from it.
 constexpr const char* kLimitKey="arm_lim_md";
+// Build 31css: the coherent speed scale of a six-axis LIVE run (r14m0::LiveParams::css, COM:LIVE6CFG css
+// 0|1). RAM only: every boot starts at r14m0::kCssDefault. Read at the open of a run of all six (axes 63).
+std::atomic<int> live6_css{r14m0::kCssDefault};
+void live6cfg_reply() {
+    serial_printf("LIVE6CFG:css=%d default=%d open=%d\r\n",live6_css.load(),int(r14m0::kCssDefault),r14_stream_m0_state()!=0?1:0);
+}
 bool limit_stored=false;
 void limit_reply() {
     const int32_t md=r14limit::milli();char deg[12];r14limit::text(md,deg);
@@ -325,7 +331,7 @@ void pose_tick(const R14CommissionOps* p) {
     static int32_t ik_max=0;
     static int64_t ik_sum=0;
     portENTER_CRITICAL(&track_lock);
-    const bool on=pose_on,fresh=pose_reset;pose_reset=false;
+    const bool on=pose_on,fresh=pose_reset,live=pose_live;pose_reset=false;
     const r14::PoseInput in=pose_in;const r14::PoseTune t=pose_tune;const uint8_t mask=pose_mask;
     int32_t base[6]={};if(fresh)std::memcpy(base,pose_base,sizeof(base));
     portEXIT_CRITICAL(&track_lock);
@@ -333,6 +339,7 @@ void pose_tick(const R14CommissionOps* p) {
     const int64_t now=esp_timer_get_time();
     // A run starts at the counts the axes hold: the reference, or the counts of a held stop.
     if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;ik_sum=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;}
+    stage.live=live;   // build 31css2: LIVE books want as issued (rejoin from the counts given, review R2)
     int32_t cost=-1;
     if(n++%stage.tune.div==0) {
         stage.evaluate(in,now,p->ik,mask);
@@ -686,10 +693,12 @@ void live6_end_line(uint32_t seq,const char* end) {
         }
     }
     wide_printf("STREAM:END6 seq=%lu axes=%lu counted=0x%02lx booked=%s pin=%s diff=%s end=%s reason=%s open=%d,%d fault_axis=%d"
-        " div=%ld,%lu,%lu,%d gen_max_us=%lu hold_max_us=%lu canary=%d,%d,%d,%d,%lu\r\n",
+        " div=%ld,%lu,%lu,%d gen_max_us=%lu hold_max_us=%lu canary=%d,%d,%d,%d,%lu css=%d,%lu,%lu,%lu,%lu,%ld\r\n",
         (unsigned long)seq,(unsigned long)t.axes,(unsigned long)t.counted,booked,pin,diff,end,model.reason,t.open_step,t.open_detail,t.fault_axis,
         (long)t.div_peak,(unsigned long)t.div_over,(unsigned long)t.div_hits,t.div_end?1:0,(unsigned long)t.gen_max_us,(unsigned long)t.hold_max_us,
-        t.can_lane,t.can_mode,t.can_done?1:0,t.can_sign,(unsigned long)t.can_block);
+        t.can_lane,t.can_mode,t.can_done?1:0,t.can_sign,(unsigned long)t.can_block,
+        // build 31css: css on, blocks under it, of them scaled (s < 1), held (s = 0), forced (a lane off the line), smallest s permille
+        t.css,(unsigned long)t.css_blocks,(unsigned long)t.css_scaled,(unsigned long)t.css_hold,(unsigned long)t.css_forced,(long)t.css_min_pm);
 }
 // hard: how a STOP action is carried out (see stopped()).
 void apply(Model::Action action,bool hard=false) {
@@ -1038,6 +1047,12 @@ void r14_commission_tick() {
             if(accepted)accepted=p->setting_set!=nullptr && p->setting_set(kLimitKey,r.count);
             if(accepted){r14limit::slot().store(r.count);limit_stored=true;}
             limit_reply();
+        } else if(r.kind==29) {
+            // Build 31css, COM:LIVE6CFG css 0|1: only with no stream open (while one is in hand the filter
+            // above refuses every other request already). The next run of all six takes it at its open.
+            accepted=model.phase!=Model::STREAM && r14_stream_m0_state()==0 && (r.count==0 || r.count==1);
+            if(accepted)live6_css.store(r.count);
+            live6cfg_reply();
         } else if(r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24) {
             // Build 25: COM:STREAM LIVE (23) / COM:STREAM LIVE DRY (24): the same way in, with the
             // LIVE generator (r14m0::LiveGen) in place of the pattern.
@@ -1048,6 +1063,8 @@ void r14_commission_tick() {
             const bool dry=r.kind==21 || r.kind==24,live=r.kind==23 || r.kind==24;
             // Build 28: a LIVE run of more than axis 0 (r.lp.axes != 1, LiveGen6).
             const bool six=live && r.lp.axes!=1;
+            // Build 31css: the shared speed scale of a run of all six, as COM:LIVE6CFG left it (0: build 31).
+            r.lp.css=six && r.lp.axes==63?live6_css.load():0;
             bool ok=r14_stream_m0_can() && (dry || (six?books_zero():book0.load()==0));  // the dry way zeroes its own count below
             if(ok && dry) {
                 m0_dry_wanted=true;
@@ -1443,6 +1460,22 @@ bool r14_commission_command(const char* command,int source) {
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
+    if(!std::strcmp(command,"COM:LIVE6CFG?")) {
+        // Build 31css, read-only, any phase: the coherent speed scale setting (css), its boot default,
+        // and whether a stream is open (the setting is taken only with none).
+        live6cfg_reply();
+        return true;
+    }
+    if(!std::strncmp(command,"COM:LIVE6CFG css ",17)) {
+        // Build 31css. COM:LIVE6CFG css <0|1>: 1 one speed scale for all six lanes of a six-axis LIVE run
+        // (r14m0::LiveGen6::css_steps), 0 build 31's per-lane shaping. A request (kind 29), taken only
+        // with no stream open; RAM only. Answered LIVE6CFG:... and COM:ACCEPT / COM:REJECT.
+        const char* q=command+17;uint32_t v=0;
+        if(!unsigned_value(q,v) || !ending(q) || v>1){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=29;c.count=int(v);
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
     if(!std::strcmp(command,"COM:LIMIT?")) {
         // Build 31, read-only, any phase: the arm travel limit (degrees and milli-degrees from home), its
         // bounds and default, whether it came from the store, and the pulses it is at the gear in force.
@@ -1588,11 +1621,11 @@ bool r14_commission_command(const char* command,int source) {
         portENTER_CRITICAL(&status_lock);const M0Pub m=m0_pub;const StatusPub c=status_pub;portEXIT_CRITICAL(&status_lock);
         const R14StreamM0Result& r=m.r;
         wide_printf("STREAM:state=%d phase=%d stage=%d seq=%lu have=%d dry=%d start=%d rate=%ld n=%ld cycles=%lu centred=%d ramp=%ld limit=%ld end=%s runs=%lu pos=%ld pad=%ld"
-            " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld live_max=%ld win=%ld\r\n",
+            " pos_before=%ld pin_before=%ld default=%ld ceiling=%ld counter_max=%ld rate_back=%ld hold_ms=%ld live_max=%ld win=%ld css=%ld css_cfg=%d\r\n",
             r14_stream_m0_state(),c.phase,int(model.stream_stage),(unsigned long)m.seq,m.have?1:0,m.dry?1:0,m.start,(long)m.p.rate,(long)m.p.n,(unsigned long)m.p.cycles,
             m.p.centred?1:0,(long)m.p.ramp,(long)m.p.limit,m.end,(unsigned long)model.stream_runs,(long)c.pos,(long)c.pad,
             (long)m.pos_before,(long)m.pin_before,(long)r14m0::default_now(),(long)r14m0::ceiling_now(),(long)r14m0::counter_now(),
-            (long)m.p.rate_back,(long)m.p.hold_ms,(long)r14m0::live_max_now(),(long)m.lp.win);
+            (long)m.p.rate_back,(long)m.p.hold_ms,(long)r14m0::live_max_now(),(long)m.lp.win,(long)m.lp.css,live6_css.load());   // build 31css: the run's css, the setting now
         wide_printf("STREAM:RESULT seq=%lu have=%d open_step=%d detail=%d booked=%ld pin=%ld diff=%ld fault=%d dead=%d quiet=%d done=%d halted=%d cycles=%lu pulses=%llu blocks=%llu"
             " underruns=%lu refused=%lu dropped=%lu stops=%lu halts=%lu bracket_bad=%lu addr_bad=%lu doubt=%lu peak_hi=%ld peak_lo=%ld ms=%lu\r\n",
             (unsigned long)m.seq,m.have?1:0,r.open_step,r.detail,(long)r.linked,(long)r.pin,(long)(r.linked-r.pin),r.fault,r.dead?1:0,r.quiet?1:0,r.done?1:0,r.halted?1:0,
@@ -1650,11 +1683,13 @@ bool r14_commission_command(const char* command,int source) {
             (unsigned long)t.hit_rate[0],(unsigned long)t.hit_rate[1],(unsigned long)t.hit_rate[2],(unsigned long)t.hit_rate[3],(unsigned long)t.hit_rate[4],(unsigned long)t.hit_rate[5],
             (unsigned long)t.hit_win[0],(unsigned long)t.hit_win[1],(unsigned long)t.hit_win[2],(unsigned long)t.hit_win[3],(unsigned long)t.hit_win[4],(unsigned long)t.hit_win[5],
             (unsigned long)t.hit_clamp[0],(unsigned long)t.hit_clamp[1],(unsigned long)t.hit_clamp[2],(unsigned long)t.hit_clamp[3],(unsigned long)t.hit_clamp[4],(unsigned long)t.hit_clamp[5]);
-        wide_printf("LIVE6:PULSES pulses=%llu,%llu,%llu,%llu,%llu,%llu hit_acc=%lu,%lu,%lu,%lu,%lu,%lu hit_w100=%lu,%lu,%lu,%lu,%lu,%lu n500_k=%lu,%lu,%lu,%lu,%lu,%lu,%lu\r\n",
+        wide_printf("LIVE6:PULSES pulses=%llu,%llu,%llu,%llu,%llu,%llu hit_acc=%lu,%lu,%lu,%lu,%lu,%lu hit_w100=%lu,%lu,%lu,%lu,%lu,%lu n500_k=%lu,%lu,%lu,%lu,%lu,%lu,%lu"
+            " css=%d,%lu,%lu,%lu,%lu,%ld\r\n",
             (unsigned long long)t.pulses[0],(unsigned long long)t.pulses[1],(unsigned long long)t.pulses[2],(unsigned long long)t.pulses[3],(unsigned long long)t.pulses[4],(unsigned long long)t.pulses[5],
             (unsigned long)t.hit_acc[0],(unsigned long)t.hit_acc[1],(unsigned long)t.hit_acc[2],(unsigned long)t.hit_acc[3],(unsigned long)t.hit_acc[4],(unsigned long)t.hit_acc[5],
             (unsigned long)t.hit_w100[0],(unsigned long)t.hit_w100[1],(unsigned long)t.hit_w100[2],(unsigned long)t.hit_w100[3],(unsigned long)t.hit_w100[4],(unsigned long)t.hit_w100[5],
-            (unsigned long)t.n500_k[0],(unsigned long)t.n500_k[1],(unsigned long)t.n500_k[2],(unsigned long)t.n500_k[3],(unsigned long)t.n500_k[4],(unsigned long)t.n500_k[5],(unsigned long)t.n500_k[6]);
+            (unsigned long)t.n500_k[0],(unsigned long)t.n500_k[1],(unsigned long)t.n500_k[2],(unsigned long)t.n500_k[3],(unsigned long)t.n500_k[4],(unsigned long)t.n500_k[5],(unsigned long)t.n500_k[6],
+            t.css,(unsigned long)t.css_blocks,(unsigned long)t.css_scaled,(unsigned long)t.css_hold,(unsigned long)t.css_forced,(long)t.css_min_pm);   // build 31css
         return true;
     }
     if(!std::strncmp(command,"COM:STREAM LIVE ",16)) {

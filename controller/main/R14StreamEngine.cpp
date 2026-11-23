@@ -1477,6 +1477,7 @@ void live6_fill(R14Live6Result& r) {
         r.div_hits=g.div_hits;r.div_over=g.div_over;r.div_peak=g.div_peak;r.div_end=g.div_end;
         for(int k=0;k<=kAxes;++k)r.n500_k[k]=g.n500_k[k];
         r.can_lane=m0.can_lane;r.can_mode=m0.can_mode;r.can_done=m0.can_done;r.can_sign=m0.can_sign;r.can_block=m0.can_block;r.can_tries=m0.can_tries;
+        r.css=g.p.css;r.css_blocks=g.css_blocks;r.css_scaled=g.css_scaled;r.css_hold=g.css_hold;r.css_forced=g.css_forced;r.css_min_pm=g.css_min_pm();   // build 31css
     }
 }
 // The canary (build 28, dry only, design review change 3): one STEP rise of lane can_lane that no

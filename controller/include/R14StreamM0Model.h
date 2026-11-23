@@ -227,6 +227,9 @@ struct LiveParams {
     // pose stage clamps the whole IK set at it and the run ends CUE_CLIP (coherent: all six), before
     // the per-lane clamp at limit is met.
     int32_t win=0;
+    // Build 31css: the coherent speed scale (LiveGen6::css_steps): 0 build 31 per-lane shaping, 1 one
+    // scale for all six lanes. Set at the open from COM:LIVE6CFG css, only for a run of all six (axes 63).
+    int32_t css=0;
 };
 inline const char* live_refusal(const LiveParams& p) {
     if(p.limit<1 || p.limit>live_max_now())return "LIMIT_OVER_CEILING";
@@ -245,6 +248,7 @@ inline const char* live_refusal(const LiveParams& p) {
     if(p.canary && !((p.axes>>(p.canary%10))&1))return "CANARY";
     if(p.win<0 || p.win>p.limit)return "WIN";
     if(p.win && (p.src!=1 || p.axes==1))return "WIN";   // the pose stage only; axis 0 alone stays build 26c
+    if(p.css<0 || p.css>1 || (p.css && p.axes!=63))return "CSS";   // build 31css: all six lanes only
     return nullptr;
 }
 inline bool live_bounds(const LiveParams& p){return live_refusal(p)==nullptr;}
@@ -394,7 +398,81 @@ struct LiveShaper {
         if(t<peak_lo)peak_lo=int32_t(t);
         return st;
     }
+    // ---- Build 31css: step() above in three parts, for the coherent speed scale (LiveGen6::css_steps).
+    // step() itself is not touched: css 0 runs it as build 31 did. pre() + chain() + post() is step()
+    // of an active block, line for line (PC test: test_r14_live6_css.cpp checks it against step()).
+    // pre: the rules' memory of the blocks before this one (step()'s first lines).
+    void pre(int64_t P) {
+        if(b) {
+            const int32_t real=int32_t(P-last_P),d=real-last_s;
+            if(d){ring[(b-1u)&255u]=int16_t(real);win40+=d;win200+=d;s40[(b-1u)&31u]+=d;}
+        }
+        const int32_t old40=b>=40u?ring[(b-40u)&255u]:0,old200=b>=200u?ring[(b-200u)&255u]:0;
+        win40-=old40;win200-=old200;
+    }
+    // The steps this block may take untouched by any rule of a fresh block (after pre()): the
+    // intersection of the rate, accel, window, dwell and clamp intervals of chain(). lo > hi: the
+    // lane's own rules disagree this block (chain() then decides, the later rule winning).
+    void bounds(const LiveParams& p,int64_t P,int32_t& lo,int32_t& hi) const {
+        const int32_t vb=p.vmax/kBlockRate;
+        const int32_t ref=b>=20u?s40[(b-20u)&31u]:0;
+        lo=lo2(lo2(-vb,ref-p.acc-win40),-p.w20-win40);
+        hi=hi2(hi2(vb,ref+p.acc-win40),p.w20-win40);
+        if(p.w100){lo=lo2(lo,-p.w100-win200);hi=hi2(hi,p.w100-win200);}
+        lo=lo2(lo,int32_t(-p.limit-P));hi=hi2(hi,int32_t(p.limit-P));
+    }
+    // The rules of step() applied to a proposed step e (step() gives them goal - P), with their counters.
+    int32_t chain(const LiveParams& p,bool stale,int64_t e,int64_t P) {
+        const int32_t vb=p.vmax/kBlockRate;
+        int32_t st=int32_t(e>vb?vb:e<-vb?-vb:e);
+        if(int64_t(st)!=e)++hit_rate;
+        if(!stale) {
+            const int32_t ref=b>=20u?s40[(b-20u)&31u]:0;
+            const int32_t alo=ref-p.acc-win40,ahi=ref+p.acc-win40;
+            if(st<alo){st=alo;++hit_acc;} else if(st>ahi){st=ahi;++hit_acc;}
+        }
+        int32_t hlo=lo2(-vb,-p.w20-win40),hhi=hi2(vb,p.w20-win40);
+        if(st<hlo){st=hlo;++hit_win;} else if(st>hhi){st=hhi;++hit_win;}
+        if(p.w100) {
+            const int32_t dlo=-p.w100-win200,dhi=p.w100-win200;
+            if(st<dlo){st=dlo;++hit_w100;} else if(st>dhi){st=dhi;++hit_w100;}
+            if(st<-vb)st=-vb; else if(st>vb)st=vb;
+        }
+        const int32_t clo=int32_t(-p.limit-P),chi=int32_t(p.limit-P);
+        if(st<clo){st=clo;++hit_clamp;} else if(st>chi){st=chi;++hit_clamp;}
+        return st;
+    }
+    // post: the block's step into the rules' memory and the counters (step()'s last lines).
+    void post(int32_t st,int64_t P) {
+        ring[b&255u]=int16_t(st);win40+=st;win200+=st;s40[b&31u]=win40;++b;last_P=P;last_s=st;
+        const int64_t t=P+st;
+        const int32_t m=st<0?-st:st;
+        if(m>=250)++n500;
+        if(m>125)++nfast;
+        if(t>peak_hi)peak_hi=int32_t(t);
+        if(t<peak_lo)peak_lo=int32_t(t);
+    }
 };
+// Build 31css: the coherent speed scale of a six-axis run (LiveParams::css 1, COM:LIVE6CFG css 1).
+// Owner msg 93: "all six arms share one speed scale, so the shape is kept and only timing stretches".
+// Per fresh block with a target in hand: e[a] = T[a] - P[a] for every lane; s = n/d is the largest
+// fraction in [0,1] with s*e[a] inside lane a's bounds() for every lane (the lane that binds gives
+// n/d = its bound / its e exactly). On a reversal the accel floors may allow no s >= 0: then the
+// largest s < 0 that suits every lane (the six step back together along the same line, as far as
+// the floors ask), and if there is none, s = 0. Every lane proposes round(s*e[a]) (nearest),
+// and that proposal still goes through the lane's own chain() as the last word, so every lane keeps
+// every rule exactly as at css 0. The six steps are then one vector along e: the commanded six-count
+// set moves on the straight line to the target set, and whatever is not taken this block stays in
+// T - P (the residual) for the next. Rounding: per lane a carry (Q12, at most half a pulse) of the
+// fraction not taken, so a lane's rounding does not build up along the line (without it a lane at
+// 0.488 of the binding lane's speed ran 17 pulses ahead over a 41,000-pulse move, PC test 4).
+// Books: each step is a whole number booked as P + step, as at css 0. A proposal that chain() moved (the lane's accel floor forbids stopping that fast, or its
+// own rules disagree) is counted css_forced: that block is the only place a lane leaves the line,
+// and the divergence ceiling (unchanged) stays the backstop. Stale, no target, done/quit: css 0 code.
+// Bound on the products (READ-FROM-CODE): |e| <= 2*limit <= 2*r14limit::now_counts() (166,667 at gear 1),
+// 0 <= n <= vb <= 250 once chosen, so n*|e| fits in int32 (4.2e7); the choice of n/d compares in int64 (a bound
+// may be as low as -15,600 on a reversal).
+constexpr int32_t kCssDefault=0;   // the setting at boot (RAM only); 1 once proven on the rig (owner)
 struct LiveGen6 {
     LiveParams p;
     bool done=true,quit=false,div_end=false;
@@ -407,6 +485,10 @@ struct LiveGen6 {
     // How many driven lanes ran at 250 pulses (500k pps) in a block: n500_k[k] blocks with k lanes at 500k at once.
     uint32_t n500_k[kAxes+1]={};
     bool was_stale=false;
+    // Build 31css (p.css 1): blocks shaped by the shared scale, of them with s < 1, with s = 0 while a
+    // lane had a residual, with a proposal chain() moved (a lane off the line); the smallest s < 1 as n/d.
+    uint32_t css_blocks=0,css_scaled=0,css_hold=0,css_forced=0;int32_t css_min_n=1,css_min_d=1;
+    int32_t carry[kAxes]={};     // per lane, Q12 pulses toward its target: the rounding left over (css_steps)
     LiveGen6(){for(int a=0;a<kAxes;++a)sh[a].reset();}
     // In place (the firmware's stack is small): every field as a new generator has it.
     void start(const LiveParams& lp,int64_t now) {
@@ -414,6 +496,76 @@ struct LiveGen6 {
         for(int a=0;a<kAxes;++a){mail[a]=0;T[a]=0;sh[a].reset();}
         updates=stale_blocks=stales=clamped_in=div_hits=div_over=0;div_peak=0;was_stale=false;
         for(int k=0;k<=kAxes;++k)n500_k[k]=0;
+        css_blocks=css_scaled=css_hold=css_forced=0;css_min_n=css_min_d=1;
+        for(int a=0;a<kAxes;++a)carry[a]=0;
+    }
+    // The smallest scale of the run, permille (1000: never below 1).
+    int32_t css_min_pm() const {return int32_t((int64_t(css_min_n)*1000)/css_min_d);}
+    // Build 31css: the six steps of a fresh block with a target in hand under the shared scale (see above).
+    void css_steps(int32_t st6[kAxes],const int64_t P[kAxes]) {
+        int32_t e[kAxes],lo[kAxes],hi[kAxes];
+        int32_t n=1,d=1;bool moved=false;
+        // The lower end of s too (ln/ld, ld > 0; none yet), and a lane with no residual that its rules move.
+        int32_t ln=0,ld=0;bool zero_moves=false;
+        for(int a=0;a<kAxes;++a) {
+            if(!driven(a))continue;
+            LiveShaper& h=sh[a];
+            h.pre(P[a]);
+            const int64_t e64=int64_t(T[a])-P[a];
+            {const int64_t m=e64<0?-e64:e64;if(m>h.err_max)h.err_max=int32_t(m);}
+            e[a]=int32_t(e64);
+            h.bounds(p,P[a],lo[a],hi[a]);
+            if(e[a])moved=true;
+            if(lo[a]>hi[a])continue;                       // its own rules disagree: chain() decides
+            // s*e[a] inside [lo, hi]: s <= hi/e and s >= lo/e (e > 0), the other way round for e < 0. The fractions
+            // compared cross-multiplied in 64 bits (a bound may be far below 0 on a reversal: -15600 x 166667).
+            if(e[a]>0) {
+                if(int64_t(hi[a])*d<int64_t(n)*e[a]){n=hi[a];d=e[a];}
+                if(!ld || int64_t(lo[a])*ld>int64_t(ln)*e[a]){ln=lo[a];ld=e[a];}
+            } else if(e[a]<0) {
+                if(-int64_t(lo[a])*d<int64_t(n)*-e[a]){n=-lo[a];d=-e[a];}
+                if(!ld || -int64_t(hi[a])*ld>int64_t(ln)*-e[a]){ln=-hi[a];ld=-e[a];}
+            } else if(lo[a]>0 || hi[a]<0)zero_moves=true;
+        }
+        // s < 0: every lane's accel floor keeps it going away from its target this block (a reversal). If one
+        // s < 0 suits every lane, the six step back together along the line (|n| <= vb: a feasible lane's
+        // bounds hold -vb..vb); else all hold and chain() moves the lanes that must move (forced).
+        if(n<0 && (zero_moves || (ld && int64_t(ln)*d>int64_t(n)*ld)))n=0;
+        ++css_blocks;
+        if(n<d && moved){++css_scaled;if(n*css_min_d<css_min_n*d){css_min_n=n;css_min_d=d;}if(!n)++css_hold;}
+        bool forced=false;
+        for(int a=0;a<kAxes;++a) {
+            if(!driven(a))continue;
+            int32_t x=e[a];
+            if(n<0 && e[a]) {
+                // A step back along the line: round(|s|*|e|) away from the target, no carry.
+                const int32_t m=e[a]<0?-e[a]:e[a];
+                const int32_t xm=(-n*m+d/2)/d;
+                x=e[a]<0?xm:-xm;carry[a]=0;
+            } else if(n!=d && e[a]) {
+                // s*|e| = q/d: the whole pulses, and the part left (Q12) with the lane's carry, rounded to the
+                // nearest; what is not taken stays in the carry (|carry| <= half a pulse), so a lane's rounding
+                // never builds up along the line. A step that is a whole number takes no carry.
+                const int32_t m=e[a]<0?-e[a]:e[a];
+                const int32_t q=n*m,whole=q/d,rem=q-whole*d;
+                if(rem) {
+                    const int32_t y=(whole<<12)+((rem<<12)+d/2)/d+(e[a]<0?-carry[a]:carry[a]);
+                    int32_t xm=(y+2048)>>12;                  // y >= -2048: floor of y + 1/2
+                    if(xm>m)xm=m;
+                    const int32_t left=y-(xm<<12);
+                    carry[a]=e[a]<0?-left:left;
+                    x=e[a]<0?-xm:xm;
+                } else {x=e[a]<0?-whole:whole;carry[a]=0;}
+            } else carry[a]=0;
+            // Inside the lane's bounds the rules leave x as it is (rounded s*e is within half a pulse of
+            // them); outside, only when the bounds of another lane or its own forbid the line this block.
+            if(lo[a]<=hi[a]){if(x<lo[a]){x=lo[a];carry[a]=0;forced=true;} else if(x>hi[a]){x=hi[a];carry[a]=0;forced=true;}}
+            const int32_t st=sh[a].chain(p,false,x,P[a]);
+            if(st!=x){forced=true;carry[a]=0;}
+            sh[a].post(st,P[a]);
+            st6[a]=st;
+        }
+        if(forced)++css_forced;
     }
     void put6(const int32_t t[kAxes],int64_t now){for(int a=0;a<kAxes;++a)mail[a]=t[a];++mail_seq;mail_us=now;}
     void land(){quit=true;}
@@ -436,10 +588,15 @@ struct LiveGen6 {
             was_stale=stale;
         }
         int64_t emax=-1,emin=-1;int fast=0;
+        // Build 31css: the shared scale on a fresh block with a target in hand; every other block
+        // (and every block at css 0) is build 31's per-lane step().
+        int32_t st6[kAxes];
+        const bool css=p.css && active && !stale && have;
+        if(css)css_steps(st6,P); else for(int a=0;a<kAxes;++a)carry[a]=0;   // a carry lives over css blocks only
         for(int a=0;a<kAxes;++a) {
             if(!driven(a)){target[a]=P[a];continue;}
             const int64_t goal=(stale || !have)?P[a]:int64_t(T[a]);
-            const int32_t st=sh[a].step(p,active,stale,goal,P[a]);
+            const int32_t st=css?st6[a]:sh[a].step(p,active,stale,goal,P[a]);
             target[a]=P[a]+st;
             if(st>=250 || st<=-250)++fast;
             int64_t e=goal-target[a];if(e<0)e=-e;

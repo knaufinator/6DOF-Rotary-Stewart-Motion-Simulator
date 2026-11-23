@@ -177,6 +177,29 @@ static bool ease_ok(const Ease& e,const Ease& was,float a,float top,float dt){
  if((e.x==0 || e.r==0) && e.v==0 && pv!=0){const float sp=m/dt;return sp<=std::fabs(pv)+tol && std::fabs(pv)<=2*kv+tol;}
  return std::fabs(e.v-pv)<=kv+tol;}
 static int32_t peak(const float* p){int32_t c[6];ik(p,c);int32_t m=0;for(int i=0;i<6;++i)m=std::max(m,std::abs(c[i]));return m;}
+// Build 31css2: the board's LIVE pose task, a host pose every 10 ms through evaluate() alone (no step()).
+// A host pose every 10 ms through evaluate() alone: the board's LIVE pose task.
+struct LiveSim {
+ PoseStage s;PoseInput in;int64_t now=0,phase=0;uint32_t n=0;uint8_t mask=0x3f;
+ std::vector<std::array<int32_t,6>> log;int visited=0;
+ std::vector<std::array<float,3>> ev;   // eng, g, b of every evaluation (diagnostics)
+ LiveSim(const PoseTune& t,bool live){const int32_t zero[6]={};s.start(t,zero,mask);s.live=live;}
+ void send(const float* p){for(int i=0;i<6;++i){in.from[i]=s.u[i];in.in[i]=p[i];}in.t0=now;in.dur=10000;++in.seq;}
+ void tick(){
+  if(n%s.tune.div==0){s.evaluate(in,now,ik,mask);visited|=1<<s.eng;
+   std::array<int32_t,6> w{};for(int i=0;i<6;++i)w[i]=s.want[i];log.push_back(w);ev.push_back({float(s.eng),s.g.x,s.b.x});}
+  ++n;now+=PoseTune::kTickUs;}
+ template<class F> void run(int ms,F pose){
+  for(const int64_t end=now+int64_t(ms)*1000;now<end;){
+   if((now-phase)%10000==0){float p[6]={};if(pose(now*1e-6,p))send(p);}
+   tick();}}
+ void quiet(int ms){run(ms,[](double,float*){return false;});}
+ int32_t step(size_t a=0) const {
+  int32_t m=0;
+  for(size_t k=a?a:1;k<log.size();++k)for(int i=0;i<6;++i)m=std::max(m,std::abs(log[k][i]-log[k-1][i]));
+  return m;}
+ bool on(const float* p) const {int32_t c[6];ik(p,c);for(int i=0;i<6;++i)if(s.want[i]!=c[i])return false;return s.eng==PoseStage::RUN;}
+};
 int main(){try{
  initDefaultStewartConfig(&cfg);cfg.virtual_gear=2.0f;computeStepsPerDegree(&cfg);
  require(std::fabs(cfg.steps_per_degree-694.4445f)<0.01f,"steps per degree");
@@ -605,6 +628,103 @@ int main(){try{
   require(total_gaps>10000 && total_jumps>5000 && total_rejoins>5000,"fuzz did not exercise gaps, jumps and rejoins");
   std::printf("fuzz: 10000 sequences, %ld gaps, %ld jumps, %ld rejoins; walk %d counts per packet\n",total_gaps,total_jumps,total_rejoins,walk);}
 
+ // ---- Build 31css2 (review R2): LIVE. The stream takes want of every evaluation as the counts and
+ // step() is never called (R14Commission.cpp pose_tick). Before 31css2, last stayed at the start
+ // counts there, so a rejoin re-based on B = 0 and the counts stepped home in one evaluation (the
+ // L2 lap: a 110 ms plugin stall, roll -3.3 deg to 0 in one evaluation). With live set, the
+ // counts given are booked as issued: the rejoin starts from them and the ease carries them.
+ {
+  // The L2 pose before the stall: roll -3.3 deg, some heave and pitch, a 1.5 Hz sway on top.
+  const float roll=-3.3f*0.017453292f;
+  const auto lap=[&](double s,float* q){q[1]=4.0f*float(std::sin(6.283185307*1.5*s));q[2]=6.0f;q[3]=roll;q[4]=0.01f;return true;};
+  // After the stall the game is somewhere else: roll 0, heave -4 (a pose step of 3.3 deg and 10 mm).
+  const auto after=[&](double s,float* q){q[1]=4.0f*float(std::sin(6.283185307*1.5*s));q[2]=-4.0f;q[3]=0;q[4]=0.01f;return true;};
+  for(uint32_t div:{8u,2u}){
+   PoseTune t;t.div=div;t.window=PoseTune::kWindowMax;t.jump_lin=50;t.jump_ang=0.5f;t.interp=true;t.lp_hz=40;
+   int32_t step_live=0,step_old=0;
+   for(int live=0;live<2;++live){
+    LiveSim m(t,live!=0);
+    m.run(5000,lap);
+    require(m.s.eng==PoseStage::RUN,"LIVE lap did not reach RUN");
+    const size_t at=m.log.size();
+    const int32_t run_step=m.step(at>200?at-200:1);
+    m.quiet(110);m.phase=m.now;
+    require(m.s.eng==PoseStage::RAMP_OUT && m.s.gaps==1 && m.s.frozen,"110 ms stall did not start a ramp out");
+    m.run(30+t.out_ms/2+t.in_ms+100,after);
+    require(m.s.rejoins==1 && m.s.gaps==1 && m.s.jumps==0 && (m.visited&(1<<PoseStage::BRAKE)),"LIVE rejoin accounting");
+    require(m.s.eng==PoseStage::RUN && m.s.g.x==1.0f && m.s.b.x==0,"LIVE rejoin did not end in RUN");
+    const int32_t s=m.step(at);
+    // The ease of the held and the live counts (speed 2/T on each share per evaluation), plus
+    // the lap's own motion, half as much again for the IK.
+    int32_t pb[6],pa[6];float p0[6]={0,0,6.0f,roll,0.01f,0},p1[6]={0,4.0f,-4.0f,0,0.01f,0};
+    ik(p0,pb);ik(p1,pa);int32_t big=0;for(int i=0;i<6;++i)big=std::max(big,std::abs(pb[i])+std::abs(pa[i]));
+    const int32_t bound=run_step+int32_t(std::ceil(2.0*big/(t.in_ms*1e-3)*div*PoseTune::kTickUs*1e-6*1.5))+2;
+    if(live){step_live=s;require(s<=bound,"LIVE: the rejoin after a 110 ms stall stepped the counts");}
+    else step_old=s;
+    std::printf("LIVE div %u live %d: largest change of one evaluation after the 110 ms stall %d counts (lap itself %d, bound %d)\n",div,live,s,run_step,bound);}
+   // The defect the change removes: without live the counts stepped home in one evaluation.
+   require(step_old>4*step_live && step_old>1500,"LIVE: the old stall step is not seen without live (test not sharp)");}
+  // Transparency: with no break in the stream, live changes nothing the stream is given.
+  {PoseTune t;t.div=8;t.window=PoseTune::kWindowMax;t.lp_hz=40;t.interp=true;t.jump_lin=50;t.jump_ang=0.5f;
+   LiveSim a(t,false),b(t,true);
+   const auto sine=[](double s,float* q){q[0]=8.0f*float(std::sin(6.283185307*0.7*s));q[2]=12.0f*float(std::sin(6.283185307*2.1*s));
+    q[3]=0.05f*float(std::sin(6.283185307*1.3*s));q[5]=0.04f*float(std::cos(6.283185307*0.4*s));return true;};
+   a.run(20000,sine);b.run(20000,sine);
+   require(a.log==b.log && a.s.eng==PoseStage::RUN && b.s.gaps==0 && b.s.jumps==0,"LIVE: live changed an unbroken stream");}
+  // A refused jump in LIVE: the counts do not move with the jump, and the rejoin is eased.
+  {PoseTune t;t.div=8;LiveSim m(t,true);
+   float p[6]={0,0,10.0f,-0.04f,0,0},j[6]={0,0,10.0f,0.02f,0,0};
+   m.run(4000,[&](double,float* q){std::memcpy(q,p,sizeof(p));return true;});
+   require(m.on(p),"LIVE jump case did not reach RUN");
+   const size_t at=m.log.size();
+   m.run(30+t.out_ms/2+t.in_ms+100,[&](double,float* q){std::memcpy(q,j,sizeof(j));return true;});
+   require(m.on(j) && m.s.jumps==1 && m.s.rejoins==1,"LIVE jump did not rejoin by cross-fade");
+   require(m.step(at)<=(peak(p)+peak(j))*2*8/(2*3000)+3,"LIVE jump stepped the counts");}
+  // Park in LIVE with the stream alive: home exactly, parked, from any point.
+  {PoseTune t;t.div=8;LiveSim m(t,true);const float p[6]={0,0,10.0f,-0.04f,0,0};
+   m.run(4000,[&](double,float* q){std::memcpy(q,p,sizeof(p));return true;});
+   m.in.park=true;m.run(t.out_ms+200,[&](double,float* q){std::memcpy(q,p,sizeof(p));return true;});
+   require(m.s.parked(m.mask),"LIVE park did not end parked");
+   for(int i=0;i<6;++i)require(m.s.want[i]==0 && m.s.last[i]==0,"LIVE park is not at home");}
+  // LIVE fuzz: gaps, stalls, jumps and parks; no evaluation changes a count beyond the ease bound.
+  // The same sequences without live are counted too: the bound is sharp enough to see the old step.
+  {const float lim6[6]={5.0f,5.0f,5.0f,0.008f,0.008f,0.008f};
+   const float walk6[6]={0.1f,0.1f,0.1f,0.0002f,0.0002f,0.0002f};
+   int32_t pk=0,pw=0;
+   for(int sg=0;sg<64;++sg){float q[6],w[6];for(int i=0;i<6;++i){q[i]=((sg>>i)&1)?lim6[i]:-lim6[i];w[i]=((sg>>i)&1)?walk6[i]:-walk6[i];}
+    pk=std::max(pk,peak(q));pw=std::max(pw,peak(w));}
+   long rejoins=0,gaps=0,jumps=0,old_over=0;
+   for(int k=0;k<1500;++k)for(int live=1;live>=0;--live){
+    std::mt19937 rng(31002+k);auto pick=[&](int a,int b){return std::uniform_int_distribution<int>(a,b)(rng);};
+    PoseTune t;t.div=uint32_t(pick(0,1)?8:2);t.in_ms=t.out_ms=pick(500,3000);
+    LiveSim m(t,live!=0);float p[6]={};double silent_until=-1;
+    // 2/T on the held and on the live share, both at most pk; one packet's walk (pw), half as much again for the IK.
+    const int32_t bound=int32_t(std::ceil((2.0*2*pk/(t.in_ms*1e-3)*t.div*PoseTune::kTickUs*1e-6+pw)*1.5))+4;
+    const auto host=[&](double s,float* q){
+     if(s<silent_until)return false;
+     const int r=pick(0,999);
+     if(r<12){silent_until=s+pick(20,600)*1e-3;return false;}
+     if(r<16)m.in.park=!m.in.park;
+     for(int i=0;i<6;++i){const float d=(i<3?0.1f:0.0002f)*float(pick(-100,100))*0.01f;
+      p[i]+=d;if(p[i]>lim6[i])p[i]=lim6[i];if(p[i] < -lim6[i])p[i]=-lim6[i];}
+     std::memcpy(q,p,sizeof(p));
+     // A jump: one packet beyond the guard (3 mm or 0.03 rad), and the host back on its walk after it.
+     if(r>=20 && r<26){const int i=pick(0,5);q[i]+=(i<3?3.0f:0.03f)*(p[i]>0?-1.0f:1.0f);}
+     return true;};
+    m.run(6000,host);
+    const int32_t s=m.step();
+    if(!live){if(s>bound)++old_over;continue;}
+    if(s>bound){
+     std::fprintf(stderr,"LIVE fuzz %d: step %d bound %d div %u T %d\n",k,s,bound,t.div,t.in_ms);
+     for(size_t e=1;e<m.log.size();++e){int32_t d=0;for(int i=0;i<6;++i)d=std::max(d,std::abs(m.log[e][i]-m.log[e-1][i]));
+      if(d>bound)for(size_t z=e>3?e-3:0;z<=e+1 && z<m.log.size();++z)std::fprintf(stderr,"  eval %zu eng %g g %g b %g want0 %d want3 %d\n",z,m.ev[z][0],m.ev[z][1],m.ev[z][2],m.log[z][0],m.log[z][3]);
+      if(d>bound)break;}throw std::runtime_error("LIVE fuzz: an evaluation stepped beyond the bound");}
+    ++checks;rejoins+=m.s.rejoins;gaps+=m.s.gaps;jumps+=m.s.jumps;}
+   require(rejoins>500 && gaps>500 && jumps>200,"LIVE fuzz did not exercise rejoins");
+   require(old_over>200,"LIVE fuzz: the bound does not see the old step");
+   std::printf("LIVE fuzz: 1500 sequences, %ld gaps, %ld jumps, %ld rejoins, every evaluation inside the ease bound (without live: %ld of 1500 over it)\n",gaps,jumps,rejoins,old_over);}
+ }
+
  // Held counts outside the window (a tune changed between the stop and the start): the way in
  // is still the eased one. The window never pulls an arm to its edge in one period.
  for(int way=0;way<2;++way){
@@ -627,5 +747,5 @@ int main(){try{
   else require(m.s.parked(m.mask) && m.zero(),"park from held counts outside the window did not end at home");}
 
  std::printf("PASS R14 pose stage: %d checks; hold, interpolation, even issue, low-pass, slew, lead, window, rate cap, driven-axis mask, "
-             "ease, start, transparency, gap, rejoin, jump, held start, park, fuzz\n",checks);return 0;
+             "ease, start, transparency, gap, rejoin, jump, held start, park, fuzz, LIVE rejoin (31css2)\n",checks);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

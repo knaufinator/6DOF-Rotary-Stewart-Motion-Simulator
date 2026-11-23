@@ -433,7 +433,8 @@ class Camera:
     """Stands where r14_track_run.Camera stands in main(): a steady arm, and a record of the supervision set."""
     every, band, extra, preset = 2, None, (), {}
 
-    def __init__(self, out, index, on_abort):
+    def __init__(self, out, index, on_abort, ppd):
+        self.ppd = ppd                 # the run's pulses per degree, as main() hands it to the guard
         self.started = threading.Event()
         self.started.set()
         self.error, self.on_abort = None, on_abort
@@ -462,12 +463,12 @@ class MainRuns(unittest.TestCase):
         b = bench()
         tool, fw, clock = b.tool, b.fw, b.clock
         nodes = [node for node in ast.parse(POSE).body if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Assign))]
-        nodes = pieces(TRACK, "PULSES_PER_DEG", "USB_SERIAL", "sine_profile", "fit_sine") + nodes
+        nodes = pieces(TRACK, "USB_SERIAL", "sine_profile", "fit_sine") + nodes   # PULSES_PER_DEG: the pose tool's own None
         import argparse, csv, hashlib, secrets  # noqa: E401
         cams, at_park, analysed = [], [], []
 
-        def camera(out, index, on_abort):
-            cams.append(Camera(out, index, on_abort))
+        def camera(out, index, on_abort, ppd):
+            cams.append(Camera(out, index, on_abort, ppd))
             return cams[-1]
         tool.update(argparse=argparse, csv=csv, hashlib=hashlib, json=json, secrets=secrets, Path=Path, Camera=Camera,
                     r14_m6p=types.SimpleNamespace(CUE_PRESETS=("off",), CUE_LABEL=""), r14_armcam=None, r14_pads=r14_pads,

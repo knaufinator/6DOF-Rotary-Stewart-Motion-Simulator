@@ -53,7 +53,12 @@ import r14_cue
 import r14_m6p
 import r14_pads
 from r14_commission_run import fields
-from r14_track_run import PULSES_PER_DEG, USB_SERIAL, Camera, Link, fit_sine, sine_profile
+from r14_track_run import USB_SERIAL, Camera, Link, fit_sine, sine_profile
+
+# The run's pulses per arm degree: main() sets it from r14_gear.pulses_per_deg(--gear) and hands the same figure to
+# the camera guard (Camera(..., ppd)). None until then, so nothing can convert with a figure of its own
+# (build 31, FIX_GUARD: the guard of W1 divided by r14_track_run's 694.4445 while this run was at gear 1).
+PULSES_PER_DEG = None
 import r14_gear   # build 31: pulses per degree at the drive gear (--gear), checked against the board
 
 AMP_MAX_DEG = 10.0            # prescribed travel of arm 0 about the reference
@@ -1414,7 +1419,7 @@ def main():
             # Preset and cue settings to the board; COM:CUE? and COM:CUEDRY have to be the replay. Still no motion.
             result["cue"]["setup"] = cue_begin(link, built)
 
-        cam = Camera(out, a.camera_index, link.abort)
+        cam = Camera(out, a.camera_index, link.abort, PULSES_PER_DEG)
         link.camera = cam
         if not cam.started.wait(timeout=8) or cam.error:
             raise RuntimeError("camera unavailable: " + str(cam.error))

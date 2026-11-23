@@ -24,12 +24,15 @@ import serial
 from serial.tools.list_ports import comports
 
 import r14_armcam
+import r14_gear
 import r14_pads
 from r14_commission_run import fields
 from r14_preflight import decode, encode
 
-PULSES_PER_DEG = 694.4445   # build 31: gear 2 only. This tool takes COM_CONFIG rev 2..10 (no gear setting before rev 11
-                            # build 30), so every board it accepts is at gear 2 (r14_gear.PULSES_PER_DEG_GEAR2).
+# No pulses-per-degree figure of this module's own (build 31, FIX_GUARD): every conversion takes the run's value.
+# Camera is given it by its caller (r14_gear.pulses_per_deg(gear) of that run); this tool's own runs take
+# TRACK_GEAR, because it accepts COM_CONFIG rev 2..10 only (no gear setting before rev 11 build 30: gear 2).
+TRACK_GEAR = 2
 AMP_MAX_DEG = 15.0            # prescribed test amplitude; the firmware window is 10500 pulses
 PAD_SETTLE = 16               # counted pulses may differ this much from the count at the end of a move (six axes)
 UNATTENDED_MASK = 0b100001    # axes 0 and 5 are in the camera view (2026-11-18)
@@ -73,8 +76,13 @@ class Camera(threading.Thread):
     extra = ()                 # (name, band, "blob" | "patch") of arms whose image position is recorded as well
     preset = {}                # name -> rest image of a patch arm from an earlier run at the reference
 
-    def __init__(self, out, index, on_abort):
+    def __init__(self, out, index, on_abort, ppd):
         super().__init__(daemon=True)
+        # The run's pulses per arm degree (r14_gear.pulses_per_deg(gear)): the guard compares the camera with
+        # profile(t) / ppd. Required, no default (build 31: a module constant of 694.4445 judged gear-1 runs at twice
+        # the real angle and stopped W1 of bench-g31 with a false CAMERA_COMMAND_DEVIATION).
+        r14_gear.check_ppd(ppd)
+        self.ppd = float(ppd)
         self.out, self.index, self.on_abort = out, index, on_abort
         # R14_CAM_RT=0: the camera records and still enforces the travel limits, but tracking is not judged in real
         # time (a stalled feed gives false stops); the caller checks the arms at home after the run instead.
@@ -163,8 +171,8 @@ class Camera(threading.Thread):
         self.missing = 0
         angle = self.relative(r[0])
         tt = t - sup["t0"] - sup["lag"]
-        command = sup["profile"](tt) / PULSES_PER_DEG * sup["scale"]
-        rate = (sup["profile"](tt + 0.01) - sup["profile"](tt - 0.01)) / 0.02 / PULSES_PER_DEG
+        command = sup["profile"](tt) / self.ppd * sup["scale"]
+        rate = (sup["profile"](tt + 0.01) - sup["profile"](tt - 0.01)) / 0.02 / self.ppd
         self.over = self.over + 1 if abs(angle) > sup["limit"] else 0
         # A stalled camera feed delivers its frames late: after a gap of more than 50 ms the next 6 frames do not
         # count towards the deviation (the angle limit above still does).
@@ -203,8 +211,8 @@ class Camera(threading.Thread):
         if gain is None:
             return
         tt = t - sup["t0"] - sup["lag"]
-        command = sup["profile"](tt) / PULSES_PER_DEG
-        rate = (sup["profile"](tt + 0.01) - sup["profile"](tt - 0.01)) / 0.02 / PULSES_PER_DEG
+        command = sup["profile"](tt) / self.ppd
+        rate = (sup["profile"](tt + 0.01) - sup["profile"](tt - 0.01)) / 0.02 / self.ppd
         allowed = tol + rel * abs(gain * command) + 0.12 * abs(gain * rate)
         self.blob_bad[name] = self.blob_bad.get(name, 0) + 1 if abs(dy - gain * command) > allowed else 0
         if self.blob_bad[name] >= 4:
@@ -436,6 +444,7 @@ def best_period(t, y, period):
 
 
 def analyse(out, link, cam, a, profile, t0, baseline, amp_pulses, ramp, hold):
+    PULSES_PER_DEG = cam.ppd                 # the run's figure (the one the guard used)
     """Write the CSV evidence and return measured amplitude, period, lag and rate."""
     summary = {}
     status = [r for r in link.statuses if "sample_us" in r]
@@ -544,6 +553,7 @@ def main():
                          "COM:PADSEL after the reference: 1 = axes 1 2 3, 2 = axes 4 5, 0 = none. The chip counts four "
                          "pins at a time. Not given: the selection of the board is left as it is")
     a = ap.parse_args()
+    PULSES_PER_DEG = r14_gear.pulses_per_deg(TRACK_GEAR)   # the run's figure; COM_CONFIG rev <= 10 is gear 2
     if not a.manual_reference:
         ap.error("explicit --manual-reference required")
     if not 0 <= a.amp_deg <= AMP_MAX_DEG:
@@ -643,7 +653,7 @@ def main():
         if board.get("alarms") != "0x00" or board.get("pulse_enable") != "0":
             raise RuntimeError("drive alarm or pulses not inhibited at start")
 
-        cam = Camera(out, a.camera_index, link.abort)
+        cam = Camera(out, a.camera_index, link.abort, PULSES_PER_DEG)
         link.camera = cam
         if not cam.started.wait(timeout=8) or cam.error:
             raise RuntimeError("camera unavailable: " + str(cam.error))

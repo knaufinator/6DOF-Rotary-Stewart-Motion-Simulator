@@ -142,6 +142,12 @@ BENCH_APP = Path(r"C:\6dof-soak\game-ai-500k\live26\bench_app_live.py")
 # board's scale and limit, camera guard through camhub). A session at gear 1 (--pulses-per-deg 1388.889) runs its app
 # steps with it, and only on a board named --fw-build 31 or later; gear 2 sessions keep BENCH_APP as before.
 BENCH_APP_G1 = Path(r"C:\6dof-soak\bench-g31\game-g31\bench_app_g31.py")
+# Build 33 (owner msg 107): the gear-1 game runner of build 33 (app-g33, COM:LIVECFG), made by
+# six-motor\g33\rig\make_rig_runner_g33.py from bench_app_g31.py; a session named --fw-build 33 or later runs its app steps with it.
+BENCH_APP_G33 = Path(r"C:\6dof-soak\six-motor\g33\rig\bench_app_g33.py")
+LIVECFG_HARD = (10000, 10000, 50000)    # build 33 r14m0::kLiveW20Hard / kLiveAccHard / kLiveW100Hard
+# Build 33, RIG33 (--sustain33, owner present): the sustained legs of motor 0 at gear 1. Never wider than the firmware.
+SUSTAIN33 = {"n_max": 41666, "seconds_max": 30.0, "early_cycles_n_max": 76000}
 APP_RUNNER = {"gear": 2}                # set by session(): the drive gear of the session's app steps
 APP_LIMIT_MAX = 13888                   # the first gate's window for a LIVE run (FW_PATH R3)
 LINK_BUILD = (11, 26)                   # COM:LINK? carries rxdrop from build 26 on
@@ -154,6 +160,8 @@ def app_parser():
     p.add_argument("--secs", type=float, default=0.0); p.add_argument("--gain", type=int, default=450)
     p.add_argument("--preset", default="moderate", choices=["off", "gentle", "moderate", "aggressive", "race_pro"])
     p.add_argument("--limit", type=int, default=10500); p.add_argument("--w100", type=int, default=0)
+    p.add_argument("--w20", type=int, default=3800); p.add_argument("--acc", type=int, default=3800)   # build 33
+    p.add_argument("--livecfg", default="")      # build 33: "W20,ACC,W100", COM:LIVECFG before the arm (g33 runner)
     p.add_argument("--max-s", type=int, default=120); p.add_argument("--padsel", type=int, choices=[0, 1, 2], default=0)
     p.add_argument("--rec", action="store_true")       # pps-game-live: raw recorder during the step (needs R14_CAMHUB)
     # pps-game-live26: set by the session from --fw-build / --fw-commit, never by a steps file
@@ -203,7 +211,14 @@ def app_step_args(label, argv):
     if not (1 <= a.limit <= APP_LIMIT_MAX): raise Refused(label + ": --limit above %d" % APP_LIMIT_MAX)
     if not (0 <= a.gain <= 2000): raise Refused(label + ": --gain out of 0..2000")
     if not (1 <= a.max_s <= 240) or (a.secs and a.secs > a.max_s): raise Refused(label + ": --max-s / --secs")
-    if a.w100 < 0 or a.w100 > 3800: raise Refused(label + ": --w100")
+    cap = (3800, 3800, 3800)
+    if a.livecfg:
+        try: cap = tuple(int(x) for x in a.livecfg.split(","))
+        except ValueError: raise Refused(label + ": --livecfg W20,ACC,W100")
+        if len(cap) != 3 or not all(1 <= c <= h for c, h in zip(cap, LIVECFG_HARD)): raise Refused(label + ": --livecfg outside 1..10000 / 1..10000 / 1..50000")
+    if a.w100 < 0 or a.w100 > cap[2]: raise Refused(label + ": --w100")
+    if a.w20 < 1 or a.w20 > cap[0]: raise Refused(label + ": --w20")
+    if a.acc < 1 or a.acc > cap[1]: raise Refused(label + ": --acc")
     if a.rec and not os.environ.get("R14_CAMHUB"): raise Refused(label + ": --rec reads the camera through camhub: set R14_CAMHUB")
     return a
 
@@ -258,7 +273,7 @@ def swing_build_fault(needs, build):
     return None
 
 
-def parse_steps(text, swing=False, max_poll_hz=None, gear=2):
+def parse_steps(text, swing=False, max_poll_hz=None, gear=2, sustain=False):
     """[(label, argv)] of a steps file, every line inside the bounds of an unattended run; Refused otherwise.
     swing: the steps of a --swing session (swing_fault). max_poll_hz: the status polls a second of every step."""
     steps, seen, shape = [], set(), {}
@@ -273,7 +288,7 @@ def parse_steps(text, swing=False, max_poll_hz=None, gear=2):
             if swing: raise Refused("%s: a --swing session takes swing steps only, not app steps" % label)
             app_step_file_args(label, argv[1:]); steps.append((label, argv)); continue
         for w in argv:
-            if w.startswith("--") and w not in (SWING_OPTIONS if swing else STEP_OPTIONS): raise Refused("%s: %s is not for an unattended session" % (label, w))
+            if w.startswith("--") and w not in (SWING_OPTIONS if (swing or sustain) else STEP_OPTIONS): raise Refused("%s: %s is not for an unattended session" % (label, w))
         try:
             a = m0.parser().parse_args(["--port", "X", "--out", "X"] + argv)
         except SystemExit:
@@ -287,19 +302,28 @@ def parse_steps(text, swing=False, max_poll_hz=None, gear=2):
             if a.seconds is None: raise Refused(label + ": --cycles or --seconds")
             a.cycles = m0.cycles_for(a.seconds, a.rate, a.n, a.rate_back, a.hold_ms)
         # Build 31: against the largest ceiling a build-31 board takes at this gear (60 degrees); the board refuses past its own.
-        why = m0.refusal(a.rate, a.n, a.cycles, bool(a.centred), a.ramp, a.limit if swing else m0.LIMIT_DEFAULT, a.rate_back, a.hold_ms,
-                         ceiling=r14_gear.limit_counts(r14_gear.LIMIT_MILLI_MAX, gear) if swing else None)
+        why = m0.refusal(a.rate, a.n, a.cycles, bool(a.centred), a.ramp, a.limit if (swing or sustain) else m0.LIMIT_DEFAULT, a.rate_back, a.hold_ms,
+                         ceiling=r14_gear.limit_counts(r14_gear.LIMIT_MILLI_MAX, gear) if (swing or sustain) else None)
         if why: raise Refused("%s: the firmware would refuse it (%s)" % (label, why))
         if swing:
             why = swing_fault(label, a, gear)
             if why: raise Refused(why)
+        elif sustain:
+            # build 33 RIG33 (owner present, gear 1): sustained legs above 250k
+            if gear != 1: raise Refused(label + ": --sustain33 is for drive gear 1/1 only")
+            if abs(a.n) > SUSTAIN33["n_max"]: raise Refused("%s: n above %d (--sustain33)" % (label, SUSTAIN33["n_max"]))
+            if a.ramp: raise Refused(label + ": --sustain33 steps have no ramp")
+            if not a.hold_ms and max(a.rate, a.rate_back) > UNATTENDED["fast_rate"] and a.cycles * abs(a.n) > SUSTAIN33["early_cycles_n_max"]:
+                raise Refused("%s: an early-reversal step above 250k keeps cycles x n <= %d (+-60 deg even if a direction were lost)" % (label, SUSTAIN33["early_cycles_n_max"]))
         elif abs(a.n) > UNATTENDED["n_max"]: raise Refused(label + ": n above 13888")
         fast_n = UNATTENDED["fast_n_centred"] if a.centred else UNATTENDED["fast_n"]
         if a.hold_ms >= PLATEAU["hold_ms"]: fast_n = PLATEAU["fast_n"]
+        if sustain and not swing: fast_n = SUSTAIN33["n_max"]
         if max(a.rate, a.rate_back) > UNATTENDED["fast_rate"] and abs(a.n) > fast_n:
             raise Refused("%s: above 250000 pulses/s the motor does not follow: n at most 2000, centred 4000, with holds of 500 ms or more 3900" % label)
         seconds = m0.expected_seconds(a.rate, a.n, a.cycles, a.ramp, a.rate_back, a.hold_ms)
-        if seconds > UNATTENDED["seconds_max"]: raise Refused("%s: %.1f s, a run is at most 20 s" % (label, seconds))
+        smax = SUSTAIN33["seconds_max"] if (sustain and not swing) else UNATTENDED["seconds_max"]
+        if seconds > smax: raise Refused("%s: %.1f s, a run is at most %d s" % (label, seconds, smax))
         if a.plateau_ref is not None:
             ref = shape.get(a.plateau_ref)
             if not a.camera or a.hold_ms < m0.CAMERA["min_hold_ms"]: raise Refused("%s: --plateau-ref needs --camera and --hold-ms of %d or more" % (label, m0.CAMERA["min_hold_ms"]))
@@ -331,7 +355,9 @@ def note_target(need):
 
 
 def app_runner():
-    """The runner of the session's app steps: BENCH_APP at gear 2 (as before), BENCH_APP_G1 at gear 1 (FIX5)."""
+    """The runner of the session's app steps: BENCH_APP at gear 2 (as before), BENCH_APP_G1 at gear 1 (FIX5);
+    build 33: BENCH_APP_G33 at gear 1 when the session names --fw-build 33 or later."""
+    if APP_RUNNER.get("gear") == 1 and APP_RUNNER.get("fw_build", 0) >= 33: return BENCH_APP_G33
     return BENCH_APP_G1 if APP_RUNNER.get("gear") == 1 else BENCH_APP
 
 
@@ -606,7 +632,9 @@ def session(a, d):
             swing = bool(getattr(a, "swing", False)); rec["swing"] = swing
             ppd0 = float(getattr(a, "pulses_per_deg", None) or m0.PPD_DEFAULT)
             if m0.gear_of(ppd0) is None: raise Refused("--pulses-per-deg %s is neither gear" % ppd0)
-            steps = parse_steps(Path(a.steps).read_text(encoding="utf-8"), swing, getattr(a, "max_poll_hz", None), m0.gear_of(ppd0))
+            sustain = bool(getattr(a, "sustain33", False)); rec["sustain33"] = sustain
+            if sustain and swing: raise Refused("--sustain33 and --swing are separate sessions")
+            steps = parse_steps(Path(a.steps).read_text(encoding="utf-8"), swing, getattr(a, "max_poll_hz", None), m0.gear_of(ppd0), sustain)
             rec["plan"] = [[l, v] for l, v in steps]
             needs = {l: step_needs(v) for l, v in steps}
             ppd = float(getattr(a, "pulses_per_deg", None) or m0.PPD_DEFAULT)
@@ -619,8 +647,11 @@ def session(a, d):
                 fwb = getattr(a, "fw_build", None)
                 if m0.gear_of(ppd) != 1 or fwb is None or fwb < 31:
                     raise Refused("app steps at drive gear %s need build 31 or later named with --fw-build (the gear-1 runner): not --fw-build %s" % (m0.gear_of(ppd), fwb))
-                if not BENCH_APP_G1.exists(): raise Refused("app steps at gear 1: the runner %s is not there" % BENCH_APP_G1)
-                rec["app_runner"] = str(BENCH_APP_G1)
+                APP_RUNNER["fw_build"] = fwb
+                if not app_runner().exists(): raise Refused("app steps at gear 1: the runner %s is not there" % app_runner())
+                rec["app_runner"] = str(app_runner())
+            if has_app and any(getattr(n, "livecfg", "") for n in needs.values() if n.app) and (getattr(a, "fw_build", None) or 0) < 33:
+                raise Refused("app steps with --livecfg need build 33 or later named with --fw-build (COM:LIVECFG)")
             m0.PULSES_PER_DEG = ppd               # FIX_GUARD: the run's figure for every conversion here, given or not
             rec["quiet_python"] = bool(getattr(a, "quiet_python", False)); far_ends = {}
             try: e0 = json.loads(Path(a.engine0_result).read_text(encoding="utf-8"))
@@ -897,6 +928,7 @@ def parser():
     r.add_argument("--settle", type=float, default=2.0, help="seconds of rest before R14:FIELD=0 (at least 1)")
     r.add_argument("--quiet-wait", type=float, default=300.0, help="seconds to wait for a busy PC before a step")
     r.add_argument("--swing", action="store_true", help="build 27 slow full swing: steps carry --limit = |n| (see the head)")
+    r.add_argument("--sustain33", action="store_true", help="build 33 RIG33 (owner present, gear 1): sustained legs above 250k up to n 41666, 30 s")
     r.add_argument("--fw-build", type=int, default=None, help="pps-game-live26: the build the board must answer (app steps need it)")
     r.add_argument("--fw-commit", default=None, help="pps-game-live26: the commit the board must answer, e.g. c3a2a98 (build 26b)")
     r.add_argument("--stop-check-after", default=None, help="pps-game-live26: after this step's checks, one COM:STOP at rest (reply <= 20 ms, reference kept)")

@@ -62,7 +62,10 @@ struct R14CommissionOps {
 // Build 30: the drive gear as a setting (R14Gear.h, COM:GEAR); every gear-2 bound bit for bit at gear 2.
 // Build 31: build 30 merged onto 29b; the arm travel limit as a setting in degrees (R14Limit.h, COM:LIMIT);
 // walk home paced by the poll pass at both gears; CapSample int32; WiFi/Ethernet off in the test image.
-constexpr int kR14CommissionBuild=31;
+// Build 32: build 31 + the opt configuration (8a8c32f: BLE off, flash DIO 80 MHz, 240 MHz pinned, COM:SYS?,
+// with -DR14_TEST_OPT=ON) + the coherent speed scale of six-axis LIVE (css2 6a4e50b: COM:LIVE6CFG css 0|1,
+// default 0, so six-axis LIVE is build 31's unless css 1 is asked for) + the keeper-thread host tools.
+constexpr int kR14CommissionBuild=32;
 // Build 29b (gate item G7): build 29 with the PCNT interrupt of axis 0's counter made on core 0 (the
 // COM:PADSEL units already were). COM:BUILD? names it with the token mark=b after the commit; builds 30
 // and 31 contain 29b and keep mark=b.

@@ -278,7 +278,12 @@ void livecfg_reply() {
 // force (R14CommissionOps::geometry). gov_tune / gov_edge_md are written under track_lock by the commission
 // task and copied under it by the pose task; the governor itself is the pose task's alone.
 r14::PoseGovernor gov;
-r14::GovTune gov_tune;
+// Build 34 (GOV-2): the evaluation period the governor plans to, us (GovTune::per). Default: the MEASURED
+// period with the governor on (sGOVa + sGATE, 4,714 windows of ~250 ms: median 6.01 ms, 5th percentile 5.58,
+// 1st 5.40), rounded down to 5.5 ms; 0 = the nominal div x 500 us (the governor build as it was).
+constexpr int32_t kGovPerDefaultUs=5500,kGovPerMinUs=4000,kGovPerMaxUs=8000;
+r14::GovTune gov_default(){r14::GovTune t;t.per=float(kGovPerDefaultUs)*1e-6f;return t;}
+r14::GovTune gov_tune=gov_default();
 int32_t gov_edge_md=500;
 constexpr int32_t kGovEdgeMaxMd=5000;
 std::atomic<int> gov_armed{0};
@@ -287,10 +292,10 @@ void gov_reply() {
     portENTER_CRITICAL(&track_lock);const r14::GovTune t=gov_tune;const int32_t edge=gov_edge_md;portEXIT_CRITICAL(&track_lock);
     const r14::PoseGovernor& g=gov;
     const uint32_t ev=g.evals;
-    wide_printf("GOV:on=%d use_pm=%ld rise=%ld tau_ms=%ld groups=%d%d%d%d%d%d edge_md=%ld vmax=%ld armed=%d travel=%ld evals=%lu cut=%lu,%lu,%lu held=%lu edge_n=%lu"
+    wide_printf("GOV:on=%d use_pm=%ld rise=%ld tau_ms=%ld groups=%d%d%d%d%d%d edge_md=%ld vmax=%ld per_us=%ld dt_us=%ld armed=%d travel=%ld evals=%lu cut=%lu,%lu,%lu held=%lu edge_n=%lu"
                 " s_min_pm=%ld,%ld,%ld us_last=%lu us_max=%lu us_mean=%lu open=%d\r\n",
         t.on?1:0,lroundf(t.use*1000.0f),lroundf(t.rise),lroundf(t.ret_tau*1000.0f),t.group[0],t.group[1],t.group[2],t.group[3],t.group[4],t.group[5],
-        (long)edge,lroundf(t.vmax),gov_armed.load(),(long)g.t.travel,(unsigned long)ev,(unsigned long)g.cut[0],(unsigned long)g.cut[1],(unsigned long)g.cut[2],
+        (long)edge,lroundf(t.vmax),lroundf(t.per*1e6f),lroundf(g.dt_used*1e6f),gov_armed.load(),(long)g.t.travel,(unsigned long)ev,(unsigned long)g.cut[0],(unsigned long)g.cut[1],(unsigned long)g.cut[2],
         (unsigned long)g.held,(unsigned long)g.edge,lroundf(g.s_min[0]*1000.0f),lroundf(g.s_min[1]*1000.0f),lroundf(g.s_min[2]*1000.0f),
         (unsigned long)g.us_last,(unsigned long)g.us_max,(unsigned long)(ev?g.us_sum/ev:0),r14_stream_m0_state()!=0?1:0);
 }
@@ -1554,9 +1559,11 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strncmp(command,"COM:GOV on ",11)) {
         // Governor build. COM:GOV on <0|1> use <100..1000 per mille> rise <1..1000 /s> tau <20..10000 ms>
         // groups <six digits 0..2: give-up order of x y z roll pitch yaw, 0 first> edge <0..5000 milli-deg>
-        // vmax <2000..500000 pulses/s>: all fields, in this order. A request (kind 29 op 2), taken only with
-        // no stream open; RAM only (boot: off). Answered GOV:... and COM:ACCEPT / COM:REJECT.
-        const char* q=command+11;int32_t on=0,use=0,rise=0,tau=0,edge=0,vmax=0;r14::GovTune gt;
+        // vmax <2000..500000 pulses/s> [per <0 | 4000..8000 us>]: all fields, in this order; per may be left
+        // off (build 34: then the measured default kGovPerDefaultUs; 0 = the nominal div x 500 us). A request
+        // (kind 29 op 2), taken only with no stream open; RAM only (boot: off). Answered GOV:... and
+        // COM:ACCEPT / COM:REJECT.
+        const char* q=command+11;int32_t on=0,use=0,rise=0,tau=0,edge=0,vmax=0,per=kGovPerDefaultUs;r14::GovTune gt;
         bool ok=signed_value(q,on,0,1);
         while(ok && *q==' ')++q;
         ok=ok && !std::strncmp(q,"use ",4);if(ok)q+=4;
@@ -1577,8 +1584,14 @@ bool r14_commission_command(const char* command,int source) {
         ok=ok && signed_value(q,edge,0,kGovEdgeMaxMd);
         while(ok && *q==' ')++q;
         ok=ok && !std::strncmp(q,"vmax ",5);if(ok)q+=5;
-        ok=ok && signed_value(q,vmax,2000,r14m0::kRateMax) && ending(q);
-        if(ok){gt.on=on!=0;gt.use=float(use)*1e-3f;gt.rise=float(rise);gt.ret_tau=float(tau)*1e-3f;gt.vmax=float(vmax);ok=gt.valid();}
+        ok=ok && signed_value(q,vmax,2000,r14m0::kRateMax);
+        if(ok && !ending(q)) {
+            while(*q==' ')++q;
+            ok=!std::strncmp(q,"per ",4);if(ok)q+=4;
+            ok=ok && signed_value(q,per,0,kGovPerMaxUs) && (per==0 || per>=kGovPerMinUs);
+        }
+        ok=ok && ending(q);
+        if(ok){gt.on=on!=0;gt.use=float(use)*1e-3f;gt.rise=float(rise);gt.ret_tau=float(tau)*1e-3f;gt.vmax=float(vmax);gt.per=float(per)*1e-6f;ok=gt.valid();}
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         Request c;c.kind=29;c.op=2;c.gt=gt;c.gov_edge_md=edge;
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");

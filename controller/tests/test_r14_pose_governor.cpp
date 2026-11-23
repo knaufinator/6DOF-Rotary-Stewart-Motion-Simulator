@@ -18,6 +18,11 @@
 //  4. Heaved to the top and asked to sway: the governor holds the legs inside travel and gives a portion
 //     of the sway; the stage window is never reached (no CUE_CLIP).
 //  5. A request within the budget is followed exactly (the governor gives up nothing).
+//  6. Build 34 (GOV REVIEW F1, GOV-2): the period setting GovTune::per. per 0 and per = the nominal dt give
+//     the same output bit for bit; with per set the request is sampled at irregular real intervals
+//     (4 to 8 ms, as the board's pose task) and every leg's step stays within vmax * min(per, 2 dt) (+2),
+//     the fraction rises at most rise * per, never the wrong way; the budget is really larger than the
+//     nominal one (steps above vmax * dt occur); at div 2 a per of 8 ms is held to 2 x dt.
 // Exit 0 when every check holds.
 #include "R14PoseGovernor.h"
 #include "R14PoseStage.h"
@@ -190,6 +195,68 @@ static void test_exact() {
     require(g.cut[0] == 0 && g.cut[1] == 0 && g.cut[2] == 0 && g.held == 0, "nothing given up");
 }
 
+static void test_period() {
+    // per 0 against per = dt: bit for bit.
+    for (int gear = 1; gear <= 2; ++gear) {
+        set_gear(gear);
+        PoseGovernor a, b; a.init(&cfg, cfg.steps_per_degree); b.init(&cfg, cfg.steps_per_degree);
+        GovTune t; t.on = true; t.vmax = 500000; t.travel = int32_t(lroundf(55.0f * cfg.steps_per_degree));
+        const float dt = 0.004f; GovTune tb = t; tb.per = dt; require(t.valid() && tb.valid(), "per tune valid");
+        a.start(t); b.start(tb);
+        std::mt19937 rng(700 + gear); std::uniform_real_distribution<float> U(-1, 1);
+        float f[6], ph[6]; for (int i = 0; i < 6; ++i) { f[i] = 1.0f + 10.0f * std::fabs(U(rng)); ph[i] = 3.0f * U(rng); }
+        for (int k = 0; k < 20000; ++k) {
+            float req[6]; const float tt = float(k) * dt;
+            for (int i = 0; i < 6; ++i) req[i] = (i < 3 ? 50.0f : 0.1f) * sinf(6.2831853f * f[i] * tt + ph[i]);
+            float oa[6], ob[6]; a.run(req, dt, oa); b.run(req, dt, ob);
+            int32_t ca[6], cb[6]; ik(oa, ca); ik(ob, cb); a.commit(ca); b.commit(cb);
+            for (int i = 0; i < 6; ++i) require(std::memcmp(&oa[i], &ob[i], sizeof(float)) == 0 && ca[i] == cb[i], "per = dt is per 0, bit for bit");
+        }
+        require(a.cut[0] > 100 && a.cut[0] == b.cut[0], "the identity run cut");
+    }
+    GovTune bad; bad.per = 0.0081f; require(!bad.valid(), "per above 8 ms refused"); bad.per = -0.001f; require(!bad.valid(), "negative per refused");
+    // per set, the request sampled at irregular real intervals.
+    struct Case { int gear, div; float per; };
+    for (const Case cs : {Case{1, 8, 0.0055f}, Case{2, 8, 0.0055f}, Case{1, 8, 0.008f}, Case{1, 2, 0.008f}}) {
+        set_gear(cs.gear);
+        PoseGovernor g; g.init(&cfg, cfg.steps_per_degree);
+        GovTune t; t.on = true; t.vmax = 500000; t.per = cs.per; t.travel = int32_t(lroundf(55.0f * cfg.steps_per_degree));
+        g.start(t);
+        const float dt = float(PoseTune::kTickUs * cs.div) * 1e-6f, dtg = std::min(cs.per, 2.0f * dt);
+        const int32_t lim = int32_t(t.vmax * dtg) + 2;
+        std::mt19937 rng(900 + cs.gear * 10 + cs.div + int(cs.per * 1e4f)); std::uniform_real_distribution<float> U(-1, 1), I(0.004f, 0.008f);
+        float req[6] = {}, f[6], ph[6], amp[6];
+        for (int i = 0; i < 6; ++i) { f[i] = 0.5f + 12.0f * std::fabs(U(rng)); ph[i] = 3.0f * U(rng); amp[i] = i < 3 ? 40.0f : 0.08f; }
+        float qprev[6] = {}; int32_t cprev[6] = {}; float sprev[3] = {1, 1, 1}; bool first = true; float tt = 0;
+        long long cuts = 0, over_nominal = 0; int32_t step_max = 0;
+        for (int k = 0; k < 40000; ++k) {
+            if (k % 3000 == 0) for (int i = 0; i < 6; ++i) { f[i] = 0.5f + 14.0f * std::fabs(U(rng)); amp[i] = (i < 3 ? 60.0f : 0.12f) * std::fabs(U(rng)); }
+            float rq_prev[6]; std::memcpy(rq_prev, req, sizeof(req));
+            tt += cs.div == 8 ? I(rng) : 0.25f * I(rng);   // the real interval of this evaluation
+            for (int i = 0; i < 6; ++i) req[i] = amp[i] * sinf(6.2831853f * f[i] * tt + ph[i]) + (i == 2 ? 30.0f * sinf(0.3f * tt) : 0.0f);
+            float out[6]; g.run(req, dt, out); int32_t cc[6]; ik(out, cc); g.commit(cc);
+            require(std::fabs(g.dt_used - dtg) < 1e-9f, "the period planned to: min(per, 2 dt)");
+            if (!first) {
+                for (int j = 0; j < 6; ++j) {
+                    const float dr = req[j] - rq_prev[j], still = (j < 3 ? t.still_lin : t.still_ang) * dtg, mv = out[j] - qprev[j];
+                    if (dr > still || dr < -still) require(mv * dr >= 0.0f, "per: never the wrong way");
+                }
+                for (int i = 0; i < 6; ++i) {
+                    const int32_t st = std::abs(cc[i] - cprev[i]); step_max = std::max(step_max, st);
+                    require(st <= lim, "per: leg budget vmax * min(per, 2 dt)");
+                    if (st > int32_t(t.vmax * dt) + 2) ++over_nominal;
+                    if (std::abs(cprev[i]) <= t.travel) require(std::abs(cc[i]) <= t.travel + 2, "per: travel");
+                }
+                for (int h = 0; h < 3; ++h) { require(g.s[h] <= sprev[h] + t.rise * dtg + 1e-5f, "per: fraction rise"); if (g.s[h] < std::min(1.0f, sprev[h] + t.rise * dtg) - 1e-6f) ++cuts; }
+            }
+            first = false; std::memcpy(qprev, out, sizeof(out)); std::memcpy(cprev, cc, sizeof(cc)); std::memcpy(sprev, g.s, sizeof(sprev));
+        }
+        require(cuts > 500, "per: the requests make the governor work");
+        require(over_nominal > 100, "per: the budget is larger than the nominal one");
+        printf("period gear %d div %d per %.1f ms: plan %.1f ms, step max %d of %d, steps over vmax*dt %lld, cuts %lld\n", cs.gear, cs.div, cs.per * 1e3, dtg * 1e3, step_max, lim, over_nominal, cuts);
+    }
+}
+
 int main() {
     try {
         test_jacobian();
@@ -197,6 +264,7 @@ int main() {
         test_random();
         test_edge();
         test_exact();
+        test_period();
     } catch (const std::exception& e) {
         printf("FAIL: %s (after %lld checks)\n", e.what(), checks);
         return 1;

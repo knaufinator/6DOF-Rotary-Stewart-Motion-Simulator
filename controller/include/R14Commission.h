@@ -71,7 +71,9 @@ struct R14CommissionOps {
 // default 0, so six-axis LIVE is build 31's unless css 1 is asked for) + the keeper-thread host tools.
 // Build 33: build 32c (881a60d) + the LIVE ceilings of w20 / acc / w100 as board settings (COM:LIVECFG,
 // RAM, default build 32's bounds, so every arm line is taken or refused as on build 32 until it is sent).
-constexpr int kR14CommissionBuild=33;
+// Build 34: build 33b (4b38d28) + the pose governor (973735c, COM:GOV, off at boot) with its budget sized
+// from the measured pose evaluation period (COM:GOV per, default 5500 us; GOV REVIEW F1).
+constexpr int kR14CommissionBuild=34;
 // Build 29b (gate item G7): build 29 with the PCNT interrupt of axis 0's counter made on core 0 (the
 // COM:PADSEL units already were). COM:BUILD? names it with the token mark=b after the commit; builds 30
 // and 31 contain 29b and keep mark=b.

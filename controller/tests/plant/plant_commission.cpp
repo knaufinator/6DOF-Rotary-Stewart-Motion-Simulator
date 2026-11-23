@@ -1080,7 +1080,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==33 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==34 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -2096,7 +2096,8 @@ void gov_cfg() {
     live6_up(1);
     {const Fields f=query("COM:GOV?","GOV:");
      require(num(f,"on")==0 && num(f,"armed")==0 && num(f,"open")==0 && num(f,"use_pm")==950 && num(f,"rise")==25 && num(f,"tau_ms")==30,"COM:GOV? at boot");
-     require(f.at("groups")=="110222","COM:GOV? groups at boot");}
+     require(f.at("groups")=="110222","COM:GOV? groups at boot");
+     require(num(f,"per_us")==5500,"COM:GOV? per at boot: the measured default (build 34)");}
     const std::string good="COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000";
     expect_err("COM:GOV on 2 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000");
     expect_err("COM:GOV on 1 use 99 rise 25 tau 30 groups 110222 edge 500 vmax 500000");
@@ -2110,6 +2111,14 @@ void gov_cfg() {
     expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500");
     expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 1");
     expect_err("COM:GOV on 1 rise 25 use 950 tau 30 groups 110222 edge 500 vmax 500000");
+    // build 34: per <0 | 4000..8000 us>, optional, last
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 3999");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 8001");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 1");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per -1");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 per 5500 1");
+    expect_err("COM:GOV on 1 use 950 rise 25 tau 30 groups 110222 edge 500 vmax 500000 pe 5500");
     {const Fields f=query("COM:GOV?","GOV:");require(num(f,"on")==0,"a refused COM:GOV changed the setting");}
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
@@ -2118,7 +2127,14 @@ void gov_cfg() {
      require(request(tune,7),"tune with the app's jump limits refused");}
     arm();
     require(request(good,29),"COM:GOV refused while armed");
-    {const Fields f=fields(last_line("GOV:"));require(num(f,"on")==1 && num(f,"edge_md")==500 && num(f,"vmax")==500000,"GOV reply after the setting");}
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"on")==1 && num(f,"edge_md")==500 && num(f,"vmax")==500000 && num(f,"per_us")==5500,"GOV reply after the setting (per left off: the default)");}
+    require(request(good+" per 0",29),"COM:GOV per 0 refused");
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"per_us")==0,"GOV reply per 0");}
+    require(request(good+" per 8000",29),"COM:GOV per 8000 refused");
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"per_us")==8000,"GOV reply per 8000");}
+    require(request(good+" per 4000",29),"COM:GOV per 4000 refused");
+    require(request(good+" per 5500",29),"COM:GOV per 5500 refused");
+    {const Fields f=fields(last_line("GOV:"));require(num(f,"per_us")==5500,"GOV reply per 5500");}
     const std::string run=" 1 41000 500000 3800 3800 0 50 60 63 21000 0 41000";
     const size_t mark=lines.size();
     require(request("COM:STREAM LIVE "+ids()+run,23) && phase()==Model::STREAM,"LIVE6 with the governor refused: "+reason());
@@ -2138,7 +2154,9 @@ void gov_cfg() {
     long evals=0;
     {const Fields f=query("COM:GOV?","GOV:");evals=num(f,"evals");
      require(num(f,"armed")==1 && evals>100 && num(f,"open")==1,"the governor was not armed in the run");
-     require(num(f,"travel")==41000L-long(lroundf(0.5f*geometry.steps_per_degree)),"travel = the run's window (41000) - edge");}
+     require(num(f,"travel")==41000L-long(lroundf(0.5f*geometry.steps_per_degree)),"travel = the run's window (41000) - edge");
+     // this run's COM:TUNE has div 2 (nominal 1 ms): per 5500 is used as at most 2 x 1 ms (GovTune::per)
+     require(num(f,"per_us")==5500 && num(f,"dt_us")==2000,"build 34: the run planned to min(per, 2 x the nominal dt)");}
     require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     stream_wait(Model::OFF,8000);
     live6_home_kept(mark,"CONSOLE_STOP",0x0f);

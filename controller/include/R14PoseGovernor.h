@@ -39,11 +39,18 @@ struct GovTune {
     // speed, cuts a later group, the axes of the first give-up group whose request is still ease back toward
     // neutral at most this fast, making room; mm/s, rad/s; 0: off.
     float yield_lin=40.0f,yield_ang=0.035f;
+    // Build 34 (GOV REVIEW F1 / GOV-2): the evaluation period the budget, the rise and the return are sized
+    // from, s. 0: the stage's nominal dt (div x 500 us), the governor build as it was. On the board the pose
+    // task folds the 500 us notifications that arrive during an evaluation, so with the governor on an
+    // evaluation comes every ~6.0 ms, not 4 ms (MEASURED, sGOVa + sGATE); the firmware's COM:GOV default is
+    // the measured 5.5 ms (the 5th percentile, below the median of every run: FIX34.md). Used as at most
+    // twice the nominal dt, so a period meant for div 8 never hands a short-div stage an oversized step.
+    float per=0.0f;
     static constexpr int kGroups=3;
     bool valid() const {
         for(int i=0;i<6;++i)if(group[i]>=kGroups)return false;
         return vmax>=1000.0f && vmax<=500000.0f && use>0.1f && use<=1.0f && travel>=0 &&
-               rise>0.0f && rise<=1000.0f && ret_tau>=0.02f && ret_tau<=10.0f &&
+               rise>0.0f && rise<=1000.0f && ret_tau>=0.02f && ret_tau<=10.0f && per>=0.0f && per<=0.008f &&
                still_lin>=0 && still_ang>=0 && ret_lin>=0 && ret_ang>=0 && yield_lin>=0 && yield_ang>=0;
     }
 };
@@ -65,6 +72,7 @@ public:
     // Optional clock (microseconds; the firmware gives esp_timer_get_time): the time of each run().
     int64_t (*clock)()=nullptr;
     uint32_t us_last=0,us_max=0;uint64_t us_sum=0;
+    float dt_used=0;        // build 34: the period the last run() planned to, s (per, capped; or the nominal dt)
     // Geometry: the stewart-core config the IK runs with; ppd = pulses per arm degree.
     void init(const StewartConfig* cfg,float ppd) {
         static const float DxMul[6]={1,1,1,-1,-1,-1},AngMul[6]={1,-1,1,1,-1,1};
@@ -82,7 +90,7 @@ public:
     }
     // A run starts: the first request is taken as it is.
     void start(const GovTune& tune) {
-        t=tune;have=false;evals=held=edge=yielded=0;us_last=us_max=0;us_sum=0;
+        t=tune;have=false;evals=held=edge=yielded=0;us_last=us_max=0;us_sum=0;dt_used=0;
         for(int g=0;g<GovTune::kGroups;++g){s[g]=1;cut[g]=0;s_min[g]=1;}
     }
     // Not used this evaluation (the stage eases held counts in): the next run() takes the request as it is.
@@ -91,14 +99,17 @@ public:
     void follow(){have=false;for(int g=0;g<GovTune::kGroups;++g)s[g]=1;}
     // The IK's counts for the pose run() gave (call after every run()).
     void commit(const int32_t counts[6]){std::memcpy(c,counts,sizeof(c));}
-    // One evaluation: req -> out (the pose for the IK). dt in seconds (the stage period).
+    // One evaluation: req -> out (the pose for the IK). dt in seconds (the stage's nominal period, div x 500 us);
+    // build 34: the governor plans to t.per instead when it is set, at most 2 x dt (see GovTune::per).
     // held: the counts the stage adds to the IK's this evaluation (round(b * B) of a re-engagement; null: none).
     // Their change since the last evaluation is taken out of each leg's step budget, and travel is judged on
     // the counts the leg will get (IK + held).
     void run(const float req[6],float dt,float out[6],const int32_t* held=nullptr) {
         const int64_t t0=clock?clock():0;
         int32_t h[6]={};if(held)std::memcpy(h,held,sizeof(h));
-        step(req,dt,out,h);
+        const float dtg=t.per>0.0f?(t.per<2.0f*dt?t.per:2.0f*dt):dt;
+        dt_used=dtg;
+        step(req,dtg,out,h);
         std::memcpy(hp,h,sizeof(hp));
         if(clock){const int64_t u=clock()-t0;us_last=uint32_t(u<0?0:u);if(us_last>us_max)us_max=us_last;us_sum+=us_last;}
     }

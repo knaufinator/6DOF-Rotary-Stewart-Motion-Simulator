@@ -23,6 +23,7 @@
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
+#include "R14CueAxes.h"
 #include "R14RateLimit.h"
 #include "R14Probe.h"
 #include "R14Burst.h"
@@ -194,6 +195,10 @@ uint32_t pose_seq=0;
 r14::CueStage cue,cue_dry;
 r14::CueTune cue_tune,cue_dry_tune;
 bool cue_set=false,cue_dry_on=false;
+// Build 35, COM:CUEAX: what the settings store held at boot or after the last COM:CUEAX SAVE
+// (r14::cueax::NONE / OK / BAD) and those values; the poll task writes them, under track_lock.
+int cueax_stored=r14::cueax::NONE;
+r14::CueAxes cueax_saved;
 int stream=0;
 // clip: the times a cued run was ended by the firmware because the pose stage clamped an arm at
 // the window or the IK met a servo limit (it eases home as on COM:PARK).
@@ -887,6 +892,9 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     if(xTaskCreatePinnedToCore(pose_task,"r14pose",4096,nullptr,3,&pose_task_h,1)!=pdPASS)pose_task_h=nullptr;
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
+    // Build 35: the per-axis cue settings (COM:CUEAX SAVE), read once; nothing or a cut-short store = unset (33b).
+    {r14::CueAxes a;const int st=r14::cueax::load(callbacks->setting_get,a);
+     portENTER_CRITICAL(&track_lock);cue_tune.ax=a;cueax_stored=st;cueax_saved=a;portEXIT_CRITICAL(&track_lock);}
     // The saved working maximum of the pose rate, read once; the tune stands under it.
     rate_limit.load(callbacks->setting_get);tune.rate=rate_limit.bound(tune.rate);rate_pub=rate_limit;
     // Build 31: the arm travel limit, read once (out of 1..60 degrees or none: the default, 60).
@@ -1273,9 +1281,23 @@ void r14_commission_tick() {
             r14::CueTune t=cue_tune;
             if(r.cue_what==1)t.preset=r.cue.preset;
             else if(r.cue_what==3)t.tilt=r.cue.tilt;   // COM:TILT (build 26d); does not set cue_set
-            else {t.gain=r.cue.gain;t.lim_pct=r.cue.lim_pct;t.in_lp_hz=r.cue.in_lp_hz;t.hz=r.cue.hz;}
+            else if(r.cue_what==4) {
+                // Build 35, COM:CUEAX <axis> g lp (op = axis) or RESET (op 6); does not set cue_set.
+                if(r.op>=0 && r.op<6){t.ax.gain_milli[r.op]=r.cue.ax.gain_milli[r.op];t.ax.lp_mhz[r.op]=r.cue.ax.lp_mhz[r.op];}
+                else t.ax=r14::CueAxes{};
+            }
+            else if(r.cue_what!=5){t.gain=r.cue.gain;t.lim_pct=r.cue.lim_pct;t.in_lp_hz=r.cue.in_lp_hz;t.hz=r.cue.hz;}
             accepted=!model.active() && t.valid();
-            if(accepted) {
+            if(accepted && r.cue_what==5) {
+                // Build 35, COM:CUEAX SAVE: the values in force to the store (a flash write: disarmed, as
+                // COM:LIMIT; the store call itself refuses while the engine runs). The tune is unchanged.
+                accepted=model.phase==Model::OFF && p->setting_set!=nullptr && r14::cueax::save(p->setting_set,t.ax);
+                portENTER_CRITICAL(&track_lock);
+                if(accepted){cueax_stored=r14::cueax::OK;cueax_saved=t.ax;}
+                else if(model.phase==Model::OFF && p->setting_set)cueax_stored=r14::cueax::BAD;   // a write was tried: the store may be cut short
+                portEXIT_CRITICAL(&track_lock);
+                serial_printf("CUEAX:saved=%d stored=%s\r\n",accepted?1:0,r14::cueax::stored_name(cueax_stored));
+            } else if(accepted) {
                 portENTER_CRITICAL(&track_lock);cue_tune=t;if(r.cue_what==2)cue_set=true;portEXIT_CRITICAL(&track_lock);
                 if(r.cue_what==1)serial_printf("MCA:preset=%s\r\n",kCuePresets[t.preset]);
             }
@@ -1907,6 +1929,34 @@ bool r14_commission_command(const char* command,int source) {
         Request c;c.kind=12;c.cue_what=2;
         c.cue.gain=float(g)/1000.0f;c.cue.lim_pct=lim>=100000?100.0f:float(lim)/1000.0f;c.cue.in_lp_hz=float(lp)/1000.0f;c.cue.hz=hz;   // divided: 100000 gives exactly 100
         if(!ok || !ending(q) || lp>400*hz || !c.cue.valid()){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:CUEAX?")) {
+        // Build 35: per axis (app order surge sway heave roll pitch yaw) the gain and corner set (-1 = follow
+        // COM:CUE), the corner in force (eff, 0 = off), and what the store holds (loaded at boot).
+        portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;const int st=cueax_stored;const r14::CueAxes sv=cueax_saved;portEXIT_CRITICAL(&track_lock);
+        long e[6];for(int i=0;i<6;++i)e[i]=lroundf(t.ax.lp_hz(i,t.in_lp_hz)*1000);
+        wide_printf("CUEAX:gain_milli=%ld,%ld,%ld,%ld,%ld,%ld lp_mhz=%ld,%ld,%ld,%ld,%ld,%ld eff_lp_mhz=%ld,%ld,%ld,%ld,%ld,%ld in_lp_mhz=%ld default=%d"
+            " stored=%s saved_gain_milli=%ld,%ld,%ld,%ld,%ld,%ld saved_lp_mhz=%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+            (long)t.ax.gain_milli[0],(long)t.ax.gain_milli[1],(long)t.ax.gain_milli[2],(long)t.ax.gain_milli[3],(long)t.ax.gain_milli[4],(long)t.ax.gain_milli[5],
+            (long)t.ax.lp_mhz[0],(long)t.ax.lp_mhz[1],(long)t.ax.lp_mhz[2],(long)t.ax.lp_mhz[3],(long)t.ax.lp_mhz[4],(long)t.ax.lp_mhz[5],
+            e[0],e[1],e[2],e[3],e[4],e[5],lroundf(t.in_lp_hz*1000),t.ax.is_default()?1:0,r14::cueax::stored_name(st),
+            (long)sv.gain_milli[0],(long)sv.gain_milli[1],(long)sv.gain_milli[2],(long)sv.gain_milli[3],(long)sv.gain_milli[4],(long)sv.gain_milli[5],
+            (long)sv.lp_mhz[0],(long)sv.lp_mhz[1],(long)sv.lp_mhz[2],(long)sv.lp_mhz[3],(long)sv.lp_mhz[4],(long)sv.lp_mhz[5]);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CUEAX ",10)) {
+        // Build 35. COM:CUEAX <axis> <gain_milli> <lp_mhz> | RESET | SAVE (R14CueAxes.h). Between runs only,
+        // as COM:CUE (request kind 12): the next run's start() takes it.
+        const char* q=command+10;Request c;c.kind=12;
+        if(!std::strcmp(q,"SAVE"))c.cue_what=5;
+        else if(!std::strcmp(q,"RESET")){c.cue_what=4;c.op=6;}
+        else {
+            int a=-1;int32_t g=0,lp=0;
+            if(!r14::cueax::parse_set(q,a,g,lp)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            c.cue_what=4;c.op=a;c.cue.ax.gain_milli[a]=g;c.cue.ax.lp_mhz[a]=lp;
+        }
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

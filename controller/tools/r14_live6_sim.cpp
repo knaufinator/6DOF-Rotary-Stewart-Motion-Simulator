@@ -19,7 +19,9 @@
 //   r14-live6-sim CAP.log [--preset N] [--gain G] [--lim PCT] [--lp HZ] [--hz HZ] [--rate N] [--window N] [--div N]
 //                 [--in-ms MS] [--out-ms MS] [--gap-ms MS] [--limit N] [--vmax N] [--w20 N] [--acc N] [--w100 N]
 //                 [--stale MS] [--div-max N] [--fk-every N] [--csv FILE] [--win N] [--tilt ...]
-//                 [--gear 1|2] [--unbounded] [--css 0|1]
+//                 [--gear 1|2] [--unbounded] [--css 0|1] [--ax AXIS GAIN_MILLI LP_MHZ]... [--ax-reset]
+// Build 35: --ax sets one axis's COM:CUEAX values (R14CueAxes.h parser, axis 0..5 or surge..yaw; lp -1 = follow
+// --lp / COM:CUE), after the capture's own COM:CUEAX lines (taken as the board takes them); --ax-reset = unset all.
 // Build 31css: --css 1 runs LiveGen6 with the coherent speed scale (LiveParams::css, COM:LIVE6CFG css 1).
 // Build 30: --gear sets the drive gear (stewart-core virtual_gear: the IK's pulses per degree, and the bounds
 // of R14Gear.h). Limits and windows given are pulses at that gear. --unbounded skips r14m0::live_refusal (an
@@ -29,6 +31,7 @@
 // Defaults are the capture's own COM:CUE / COM:TUNE / COM:STREAM LIVE lines when present.
 // Output: summary lines on stdout. Exit 0 when the simulation ran.
 #include "R14CueStage.h"
+#include "R14CueAxes.h"
 #include "R14PoseStage.h"
 #include "R14StreamM0Model.h"
 #include "R14Gear.h"
@@ -153,6 +156,12 @@ int main(int argc,char** argv) {
             } else if((c=std::strstr(line,"MCA:preset:"))) {
                 const char* names[5]={"off","gentle","moderate","aggressive","race_pro"};
                 for(int i=0;i<5;++i)if(!std::strncmp(c+11,names[i],std::strlen(names[i])))ct.preset=i;
+            } else if((c=std::strstr(line,"COM:CUEAX "))) {
+                // Build 35: as the board's request kind 12 (cue_what 4): one axis, or RESET.
+                char b[256];std::snprintf(b,sizeof(b),"%s",c+10);b[std::strcspn(b,"\r\n")]=0;
+                int a;int32_t g,l;
+                if(!std::strcmp(b,"RESET"))ct.ax=CueAxes{};
+                else if(cueax::parse_set(b,a,g,l)){ct.ax.gain_milli[a]=g;ct.ax.lp_mhz[a]=l;}
             } else if((c=std::strstr(line,"COM:CUE "))) {
                 long g,l,lpf,hz=100;const int k=std::sscanf(c+8,"%ld %ld %ld %ld",&g,&l,&lpf,&hz);
                 if(k>=3){ct.gain=float(g)/1000.0f;ct.lim_pct=l==100000?100.0f:float(l)/1000.0f;ct.in_lp_hz=float(lpf)*1e-3f;if(k==4)ct.hz=int(hz);}
@@ -204,6 +213,14 @@ int main(int argc,char** argv) {
         else if(k=="--gear")gear=int(nx());
         else if(k=="--unbounded")unbounded=true;
         else if(k=="--css")lp.css=int(nx());
+        else if(k=="--ax-reset")ct.ax=CueAxes{};
+        else if(k=="--ax") {
+            if(a+3>=argc){std::printf("--ax needs AXIS GAIN_MILLI LP_MHZ\n");return 2;}
+            std::string b=std::string(argv[a+1])+" "+argv[a+2]+" "+argv[a+3];a+=3;
+            int ax;int32_t g,l;
+            if(!cueax::parse_set(b.c_str(),ax,g,l)){std::printf("--ax out of bounds: %s\n",b.c_str());return 3;}
+            ct.ax.gain_milli[ax]=g;ct.ax.lp_mhz[ax]=l;
+        }
         else if(k=="--tilt") {
             TiltTune& t=ct.tilt;t.on=true;t.k_surge=float(nx())/1000.0f;t.k_sway=float(nx())/1000.0f;t.lp_hz=float(nx())/1000.0f;
             t.rate_dps=float(nx())/1000.0f;t.max_deg=float(nx())/1000.0f;t.hp_hz=float(nx())/1000.0f;
@@ -316,6 +333,11 @@ int main(int argc,char** argv) {
     std::printf("blocks %ld; pose stage clamped/limited evaluations %ld (IK limit %ld): a board run ends CUE_CLIP at the first%s\n",blocks,clip,limited,
         first_clip_us<0?"":(" (at "+std::to_string(double(first_clip_us)*1e-6)+" s)").c_str());
     std::printf("tilt %s; pose window %ld (win %ld)\n",ct.tilt.on?"on":"off",(long)pt.window,(long)win);
+    std::printf("cue axes (build 35, COM:CUEAX): %s; gain_milli %ld %ld %ld %ld %ld %ld; eff_lp_mhz %ld %ld %ld %ld %ld %ld\n",
+        ct.ax.is_default()?"default":"set",(long)ct.ax.gain_milli[0],(long)ct.ax.gain_milli[1],(long)ct.ax.gain_milli[2],(long)ct.ax.gain_milli[3],
+        (long)ct.ax.gain_milli[4],(long)ct.ax.gain_milli[5],lroundf(ct.ax.lp_hz(0,ct.in_lp_hz)*1000),lroundf(ct.ax.lp_hz(1,ct.in_lp_hz)*1000),
+        lroundf(ct.ax.lp_hz(2,ct.in_lp_hz)*1000),lroundf(ct.ax.lp_hz(3,ct.in_lp_hz)*1000),lroundf(ct.ax.lp_hz(4,ct.in_lp_hz)*1000),
+        lroundf(ct.ax.lp_hz(5,ct.in_lp_hz)*1000));
     {int32_t m=0;for(int i=0;i<6;++i){m=std::max(m,gen.sh[i].peak_hi);m=std::max(m,-gen.sh[i].peak_lo);}
      std::printf("largest arm count reached %d = %.2f deg of arm\n",m,double(m)/double(geo.steps_per_degree));}
     std::printf("legs: peak counts hi %d %d %d %d %d %d lo %d %d %d %d %d %d; n500 per lane %u %u %u %u %u %u\n",

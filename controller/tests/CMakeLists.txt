@@ -359,6 +359,12 @@ target_include_directories(r14-cue-stage PRIVATE ../include)
 target_compile_definitions(r14-cue-stage PRIVATE R14_LAP_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../profiles/mini/laps123_moderate.m6p")
 target_link_libraries(r14-cue-stage PRIVATE stewart_math)
 add_test(NAME commission_cue_stage COMMAND r14-cue-stage)
+# Build 35: COM:CUEAX, per-axis input gain and low-pass of the cue stage (parser, store, bit-for-bit rules).
+add_executable(r14-cue-axes test_r14_cue_axes.cpp)
+target_include_directories(r14-cue-axes PRIVATE ../include)
+target_compile_definitions(r14-cue-axes PRIVATE R14_LAP_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../profiles/mini/laps123_moderate.m6p")
+target_link_libraries(r14-cue-axes PRIVATE stewart_math)
+add_test(NAME commission_cue_axes COMMAND r14-cue-axes)
 # PC replay of a cued playback: frames -> cue stage -> IK -> pose stage, JSON out. The host tool
 # runs it before any motion (gain search and limit pre-check).
 # Build 28: the six-axis LIVE simulation of a capture (cue, pose, IK, LiveGen6, forward kinematics). A tool, not a test.

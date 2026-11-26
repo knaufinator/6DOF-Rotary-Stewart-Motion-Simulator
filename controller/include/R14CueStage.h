@@ -63,6 +63,29 @@ struct TiltTune {
                fs_side_g>=kFsMin && fs_side_g<=kFsMax;
     }
 };
+// Build 35: per-axis input settings of the cue stage (COM:CUEAX), app axis order surge sway heave
+// roll pitch yaw. Per axis an input gain (milli, applied to the frame before the input filter, so it
+// is an input-level scale, not a second cue engine) and an input low-pass corner (mHz, the same
+// biquad, Q 0.707, as COM:CUE's in_lp_mhz). Unset (the default: gain 1000, lp kLpUnset) follows
+// COM:CUE exactly, so a board with nothing set is build 33b bit for bit. Values are in physical units
+// (Hz, not per frame): the coefficients are computed at start() for the stream's rate, so the same
+// settings hold for the future 1 kHz input stage (input1k/DESIGN.md).
+struct CueAxes {
+    static constexpr int32_t kGainMax=2000;              // milli: 0 (axis muted) .. 2.0
+    static constexpr int32_t kLpUnset=-1;                // follow COM:CUE in_lp_mhz
+    static constexpr int32_t kLpMinMhz=500,kLpMaxMhz=20000;   // 0 = off; 20 Hz = 0.4 * 50 Hz, the lowest rate
+    int32_t gain_milli[6]={1000,1000,1000,1000,1000,1000};
+    int32_t lp_mhz[6]={kLpUnset,kLpUnset,kLpUnset,kLpUnset,kLpUnset,kLpUnset};
+    static bool gain_ok(int32_t g){return g>=0 && g<=kGainMax;}
+    static bool lp_ok(int32_t l){return l==kLpUnset || l==0 || (l>=kLpMinMhz && l<=kLpMaxMhz);}
+    bool valid() const {for(int i=0;i<6;++i)if(!gain_ok(gain_milli[i]) || !lp_ok(lp_mhz[i]))return false;return true;}
+    bool is_default() const {for(int i=0;i<6;++i)if(gain_milli[i]!=1000 || lp_mhz[i]!=kLpUnset)return false;return true;}
+    bool operator==(const CueAxes& o) const {
+        for(int i=0;i<6;++i)if(gain_milli[i]!=o.gain_milli[i] || lp_mhz[i]!=o.lp_mhz[i])return false;return true;}
+    // The input low-pass corner of axis i in Hz, given COM:CUE's all-axis corner (0 = off). The same
+    // division as COM:CUE's (mHz / 1000), so a per-axis value equal to in_lp_mhz gives the same float.
+    float lp_hz(int i,float all_hz) const {return lp_mhz[i]==kLpUnset?all_hz:float(lp_mhz[i])/1000.0f;}
+};
 struct CueTune {
     int preset=0;          // McaPreset 0..4 (off gentle moderate aggressive race_pro)
     float gain=0.0f;       // overall output gain 0..2 (MotionCueingConfig::intensity)
@@ -73,6 +96,7 @@ struct CueTune {
     float in_lp_hz=0.0f;   // input low-pass on every axis, 0 = off, else kLpMin .. 0.4 * hz
     int hz=100;            // frame rate the coefficients are computed for: 50, 100, 125 or 200
     TiltTune tilt;         // build 26d: COM:TILT; off = the preset's own tilt
+    CueAxes ax;            // build 35: COM:CUEAX per-axis input gain and low-pass; default = COM:CUE's
     static constexpr float kKnee=0.8f;   // soft limit is exactly linear below kKnee * lim_pct
     static constexpr int kSkipMax=10;    // most frame indices stepped over by interpolation
     static constexpr float kGainMax=2.0f,kLinMax=200.0f,kAngMax=0.7f;  // kLin/kAng: COM:POSE bounds
@@ -86,7 +110,8 @@ struct CueTune {
         return preset>=0 && preset<MCA_PRESET_COUNT && cue_finite(gain) && gain>=0.0f && gain<=kGainMax &&
                cue_finite(lim_pct) && (lim_pct==0.0f || (lim_pct>=10.0f && lim_pct<=100.0f)) && hz>=50 && hz<=200 && 1000%hz==0 &&
                cue_finite(in_lp_hz) && (in_lp_hz==0.0f || (in_lp_hz>=kLpMin && in_lp_hz<=0.4f*float(hz))) &&
-               tilt.valid() && (!tilt.on || tilt.lp_hz<=0.4f*float(hz));
+               tilt.valid() && (!tilt.on || tilt.lp_hz<=0.4f*float(hz)) &&
+               ax.valid();   // build 35: per-axis corners are at most kLpMaxMhz = 0.4 * the lowest rate
     }
 };
 
@@ -115,9 +140,13 @@ public:
         if(t.tilt.on)mca.tilt.enabled=0;   // COM:TILT replaces the preset's tilt (build 26d)
         mca.intensity=t.gain;   // the output stage multiplies by this; bounds are CueTune's
         initInputFilter(&filter,float(t.hz));
-        if(t.in_lp_hz>0.0f) {
-            for(int i=0;i<6;++i){biquadSetLowpass(&filter.axes[i].lp,t.in_lp_hz,float(t.hz),0.707f);filter.axes[i].lp_enabled=1;}
-            filter.enabled=1;
+        // Build 35: the corner per axis (CueAxes::lp_hz). With nothing set every axis takes in_lp_hz,
+        // the build 33b loop exactly (same call, same arguments, same flags).
+        for(int i=0;i<6;++i) {
+            const float fc=t.ax.lp_hz(i,t.in_lp_hz);
+            if(fc>0.0f){biquadSetLowpass(&filter.axes[i].lp,fc,float(t.hz),0.707f);filter.axes[i].lp_enabled=1;filter.enabled=1;}
+            ax_scale[i]=t.ax.gain_milli[i]!=1000;
+            ax_gain[i]=float(t.ax.gain_milli[i])/1000.0f;
         }
         resetMotionCueing(&mca);resetInputFilter(&filter);
         for(int i=0;i<6;++i){scales.scale[i]=scale[i];scales.is_angle[i]=i>=3;peak_pct[i]=0;out_pct[i]=0;prev[i]=0;}
@@ -171,6 +200,9 @@ public:
     bool holding() const {return hold;}
 private:
     float prev[6]={},last_pose[6]={};
+    // Build 35: the per-axis input gain (COM:CUEAX); an axis at 1000 is not multiplied at all.
+    float ax_gain[6]={1,1,1,1,1,1};bool ax_scale[6]={};
+    void in_gain(const float x[6],float g[6]) const {for(int i=0;i<6;++i)g[i]=ax_scale[i]?x[i]*ax_gain[i]:x[i];}
     // Tilt of COM:TILT (build 26d): two one-pole low-pass states, the rate-limited angle and the
     // washout's slow state, per channel (0 surge -> pitch, 1 sway -> roll); coefficients of start().
     float tl1[2]={},tl2[2]={},ang[2]={},th[2]={};
@@ -219,7 +251,8 @@ private:
     static void settle(BiquadFilter& f,float x,float y){f.z1=y-f.b0*x;f.z2=f.b2*x-f.a2*y;}
     // Every filter at its steady state for the constant frame x: a high-pass at 0, a low-pass at
     // its input. The step that follows then gives the washed-out (steady) output, not an onset.
-    void prime(const float x[6]) {
+    void prime(const float xin[6]) {
+        float x[6];in_gain(xin,x);   // build 35
         float f[6];
         for(int i=0;i<6;++i) {
             f[i]=x[i];
@@ -243,7 +276,8 @@ private:
             if(mca.tilt.sway_hp_enabled)settle(mca.tilt.sway_hp,f[1]*mca.tilt.sway_gain,0.0f);
         }
     }
-    bool step(const float x[6],float pose[6]) {
+    bool step(const float xin[6],float pose[6]) {
+        float x[6];in_gain(xin,x);   // build 35
         float f[6],m[6],o[6];
         processInputFilter(&filter,x,f);
         processMotionCueing(&mca,f,m);

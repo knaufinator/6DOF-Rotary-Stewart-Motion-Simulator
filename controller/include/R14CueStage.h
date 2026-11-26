@@ -78,10 +78,18 @@ struct CueAxes {
     int32_t lp_mhz[6]={kLpUnset,kLpUnset,kLpUnset,kLpUnset,kLpUnset,kLpUnset};
     static bool gain_ok(int32_t g){return g>=0 && g<=kGainMax;}
     static bool lp_ok(int32_t l){return l==kLpUnset || l==0 || (l>=kLpMinMhz && l<=kLpMaxMhz);}
-    bool valid() const {for(int i=0;i<6;++i)if(!gain_ok(gain_milli[i]) || !lp_ok(lp_mhz[i]))return false;return true;}
-    bool is_default() const {for(int i=0;i<6;++i)if(gain_milli[i]!=1000 || lp_mhz[i]!=kLpUnset)return false;return true;}
+    bool valid() const {
+        for(int i=0;i<6;++i){if(!gain_ok(gain_milli[i]) || !lp_ok(lp_mhz[i]))return false;}
+        return true;
+    }
+    bool is_default() const {
+        for(int i=0;i<6;++i){if(gain_milli[i]!=1000 || lp_mhz[i]!=kLpUnset)return false;}
+        return true;
+    }
     bool operator==(const CueAxes& o) const {
-        for(int i=0;i<6;++i)if(gain_milli[i]!=o.gain_milli[i] || lp_mhz[i]!=o.lp_mhz[i])return false;return true;}
+        for(int i=0;i<6;++i){if(gain_milli[i]!=o.gain_milli[i] || lp_mhz[i]!=o.lp_mhz[i])return false;}
+        return true;
+    }
     // The input low-pass corner of axis i in Hz, given COM:CUE's all-axis corner (0 = off). The same
     // division as COM:CUE's (mHz / 1000), so a per-axis value equal to in_lp_mhz gives the same float.
     float lp_hz(int i,float all_hz) const {return lp_mhz[i]==kLpUnset?all_hz:float(lp_mhz[i])/1000.0f;}

@@ -575,6 +575,14 @@ struct LiveGen6 {
     // (0 <= s from build 32c: a reversal holds, s = 0, and is counted in css_hold).
     uint32_t css_blocks=0,css_scaled=0,css_hold=0,css_forced=0;int32_t css_min_n=1,css_min_d=1;
     int32_t carry[kAxes]={};     // per lane, Q12 pulses toward its target: the rounding left over (css_steps)
+    // Build 36 (COM:LIVEM?): the window since the last read, cleared by win_clear() (the reader, under the
+    // engine lock). Extra stores only: no figure of the run's books (err_max, div_peak, n500_k, END6) and
+    // no target depends on them. err_w: per lane the largest |goal - P| before the step (err_max's measure);
+    // div_w: the largest spread (div_peak's measure); peak_w: per lane the largest |target|; blocks_w,
+    // n500_w, stale_w: active blocks, of them with a lane at 250 pulses, stale ones.
+    int32_t err_w[kAxes]={},peak_w[kAxes]={},div_w=0;
+    uint32_t blocks_w=0,n500_w=0,stale_w=0;
+    void win_clear(){for(int a=0;a<kAxes;++a){err_w[a]=0;peak_w[a]=0;}div_w=0;blocks_w=n500_w=stale_w=0;}
     LiveGen6(){for(int a=0;a<kAxes;++a)sh[a].reset();}
     // In place (the firmware's stack is small): every field as a new generator has it.
     void start(const LiveParams& lp,int64_t now) {
@@ -584,6 +592,7 @@ struct LiveGen6 {
         for(int k=0;k<=kAxes;++k)n500_k[k]=0;
         css_blocks=css_scaled=css_hold=css_forced=0;css_min_n=css_min_d=1;
         for(int a=0;a<kAxes;++a)carry[a]=0;
+        win_clear();
     }
     // The smallest scale of the run, permille (1000: never below 1).
     int32_t css_min_pm() const {return int32_t((int64_t(css_min_n)*1000)/css_min_d);}
@@ -674,14 +683,19 @@ struct LiveGen6 {
             const int32_t st=css?st6[a]:sh[a].step(p,active,stale,goal,P[a]);
             target[a]=P[a]+st;
             if(st>=250 || st<=-250)++fast;
+            if(active) {   // build 36: the window (stores only)
+                const int64_t w=goal-P[a],m=w<0?-w:w;if(m>err_w[a])err_w[a]=int32_t(m>INT32_MAX?INT32_MAX:m);
+                const int64_t pk=target[a]<0?-target[a]:target[a];if(pk>peak_w[a])peak_w[a]=int32_t(pk>INT32_MAX?INT32_MAX:pk);
+            }
             int64_t e=goal-target[a];if(e<0)e=-e;
             if(emax<0 || e>emax)emax=e;
             if(emin<0 || e<emin)emin=e;
         }
-        if(active)++n500_k[fast];
+        if(active){++n500_k[fast];++blocks_w;if(fast)++n500_w;if(stale)++stale_w;}
         if(active && !stale && have && emax>=0) {
             const int64_t spread=emax-emin;
             if(spread>div_peak)div_peak=int32_t(spread>INT32_MAX?INT32_MAX:spread);
+            if(spread>div_w)div_w=int32_t(spread>INT32_MAX?INT32_MAX:spread);
             if(spread>p.div_max/2)++div_over;          // blocks above half the ceiling: the margin
             if(p.div_max && spread>p.div_max){++div_hits;quit=true;div_end=true;}
         }

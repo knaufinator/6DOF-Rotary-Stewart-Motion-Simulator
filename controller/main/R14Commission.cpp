@@ -24,6 +24,7 @@
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
 #include "R14CueAxes.h"
+#include "R14CueLive.h"
 #include "R14RateLimit.h"
 #include "R14Probe.h"
 #include "R14Burst.h"
@@ -199,10 +200,18 @@ bool cue_set=false,cue_dry_on=false;
 // (r14::cueax::NONE / OK / BAD) and those values; the poll task writes them, under track_lock.
 int cueax_stored=r14::cueax::NONE;
 r14::CueAxes cueax_saved;
+// Build 36, COM:CUEENV (R14CueLive.h): the envelope of live changes in force (RAM, loaded at boot), what the
+// store held at boot or after the last COM:CUEENV SAVE, and those values. The poll task writes them (request
+// kind 12, cue_what 6 / 7, between runs); the console reads them; under track_lock.
+r14::cuelive::Env cue_env,cueenv_saved;
+int cueenv_stored=r14::cueax::NONE;
 int stream=0;
 // clip: the times a cued run was ended by the firmware because the pose stage clamped an arm at
 // the window or the IK met a servo limit (it eases home as on COM:PARK).
-struct CuePub { bool run=false; uint32_t n=0,frames=0,primes=0,skips=0,soft=0,bound=0,bad=0,dups=0,held=0,clip=0; float peak[6]={}; int32_t cue_us=0; int64_t cue_sum=0; uint32_t cue_n=0; } cue_pub;
+struct CuePub { bool run=false; uint32_t n=0,frames=0,primes=0,skips=0,soft=0,bound=0,bad=0,dups=0,held=0,clip=0; float peak[6]={}; int32_t cue_us=0; int64_t cue_sum=0; uint32_t cue_n=0;
+    // Build 36: the live values of the cue stage (COM:CUELIVE): set at all, now (arm values when not), still gliding,
+    // the console's slot taken last (seq) and at which frame index (n).
+    bool live_on=false,live_slew=false; r14::CueLiveValues live_now; uint32_t live_applied=0,live_at_n=0; } cue_pub;
 // Stop bookkeeping, owned by the poll task: the counts latched at the last stop, how far each
 // may be off, and the positions at the last two ticks that still had pulse permission.
 int32_t now_pos[6]={},now_tgt[6]={},stop_pos[6]={},unc[6]={},snap[2][6]={};
@@ -311,6 +320,16 @@ struct LiveSetup { uint32_t run=0; r14::CueTune ct; float scale[6]={}; int32_t g
 // Build 29: the pose-stage window of the LIVE run in hand (r14m0::LiveParams::win); 0: the COM:TUNE window.
 std::atomic<int32_t> live_win{0};
 r14::CueStage cue_live;
+// Build 36, COM:CUELIVE: one slot, newest wins. The console writes the whole target set of the run in hand
+// (run, seq); the pose task takes it once, before the next frame's step (live_cue); a slot of another run is
+// never taken. Never in the request queue, so no COM:RAW waits behind it. Under track_lock.
+struct LiveSlot { uint32_t run=0,seq=0; r14::CueLiveValues v; } live_slot;
+// The console's own: the targets of the run in hand (want, for run), the last seq given, refusals, slots
+// replaced before the pose task took them (merged), the last refusal named; the dry shadow's targets.
+struct LiveCon { uint32_t run=0,seq=0,refused=0,merged=0; r14::cuelive::Want want; const char* last="NONE"; } live_con;
+r14::cuelive::Want cue_dry_want;
+// COM:LIVEM?: the console's window bookkeeping (the cue counters at the last read, its time, the read count).
+struct LivemCon { uint32_t run=0,seq=0,frames=0,soft=0,held=0; int64_t last_us=0; } livem_con;
 QueueHandle_t cue_q=nullptr;
 std::atomic<uint32_t> live_run{0},live_bad_first{0};
 // Build 26: COM:RAW of the LIVE run taken in one poll pass at most (one request per pass could not
@@ -799,12 +818,18 @@ int64_t publish_pose(bool first,const float next[6],const Request& r) {
     return t0;
 }
 void cue_publish(const r14::CueStage& c,bool run,int32_t cost) {
+    // Build 36: the live values worked out before the lock (int64 divisions stay out of the critical section). Only the
+    // pose task's cue_live has live_on (the poll task's cue never does), so the static has one writer.
+    static r14::CueLiveValues now;bool slew=false;
+    if(c.live_on){now=c.live_now();slew=c.live_slewing();}
     portENTER_CRITICAL(&track_lock);
     cue_pub.run=run;cue_pub.n=c.last_n;cue_pub.frames=c.frames;cue_pub.primes=c.primes;cue_pub.skips=c.skips;
     cue_pub.soft=c.soft;cue_pub.bound=c.bound;cue_pub.bad=c.bad;cue_pub.dups=c.dups;cue_pub.held=c.held;
     for(int i=0;i<6;++i)cue_pub.peak[i]=c.peak_pct[i];
     if(cost>cue_pub.cue_us)cue_pub.cue_us=cost;
     if(cost>0){cue_pub.cue_sum+=cost;++cue_pub.cue_n;}   // build 28: for the CPU figures
+    cue_pub.live_on=c.live_on;
+    if(c.live_on){cue_pub.live_now=now;cue_pub.live_slew=slew;}   // build 36
     portEXIT_CRITICAL(&track_lock);
 }
 // Build 26, pose task: the cue stage of one COM:RAW of the LIVE run in hand, then (FORWARD) its pose
@@ -821,6 +846,19 @@ void live_cue(const CueJob& j) {
         portENTER_CRITICAL(&track_lock);cue_pub=CuePub{};portEXIT_CRITICAL(&track_lock);
     } else if(j.run!=started)return;
     if(j.run==bad)return;
+    {
+        // Build 36: the console's newest COM:CUELIVE slot of this run, taken once, before this frame's step;
+        // the frame index it is taken at is published (a replay applies it at the same frame).
+        static uint32_t applied=0;static r14::CueLiveValues v;   // static: the pose task's stack does not grow
+        bool take=false;uint32_t seq=0;
+        portENTER_CRITICAL(&track_lock);
+        if(live_slot.run==j.run && live_slot.seq!=applied){v=live_slot.v;seq=live_slot.seq;take=true;}
+        portEXIT_CRITICAL(&track_lock);
+        if(take) {
+            cue_live.live_set(v);applied=seq;
+            portENTER_CRITICAL(&track_lock);cue_pub.live_applied=seq;cue_pub.live_at_n=j.n;portEXIT_CRITICAL(&track_lock);
+        }
+    }
     float next[6];
     const int64_t t0=esp_timer_get_time();
     const bool ok=cue_live.feed(j.n,j.pct,t0,next);
@@ -895,6 +933,10 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     // Build 35: the per-axis cue settings (COM:CUEAX SAVE), read once; nothing or a cut-short store = unset (33b).
     {r14::CueAxes a;const int st=r14::cueax::load(callbacks->setting_get,a);
      portENTER_CRITICAL(&track_lock);cue_tune.ax=a;cueax_stored=st;cueax_saved=a;portEXIT_CRITICAL(&track_lock);}
+    // Build 36: the envelope of live changes (COM:CUEENV SAVE), read once; nothing or a cut-short store = none
+    // (every live change refused).
+    {r14::cuelive::Env e;const int st=r14::cuelive::env_load(callbacks->setting_get,e);
+     portENTER_CRITICAL(&track_lock);cue_env=e;cueenv_stored=st;cueenv_saved=e;portEXIT_CRITICAL(&track_lock);}
     // The saved working maximum of the pose rate, read once; the tune stands under it.
     rate_limit.load(callbacks->setting_get);tune.rate=rate_limit.bound(tune.rate);rate_pub=rate_limit;
     // Build 31: the arm travel limit, read once (out of 1..60 degrees or none: the default, 60).
@@ -1275,6 +1317,25 @@ void r14_commission_tick() {
                     accepted=false;
                     if(first){model.fault("CUE_OUTPUT_INVALID");stopped(true);in=inputs(board,esp_timer_get_time(),model.mask);}
                 }
+            }
+        } else if(r.kind==12 && (r.cue_what==6 || r.cue_what==7)) {
+            // Build 36, COM:CUEENV: one field of the envelope (6: op r14::cuelive::EnvOp, axis in count, values in
+            // pose[0..2]) or SAVE (7, a flash write: phase OFF, as COM:CUEAX SAVE). Between runs only.
+            static r14::cuelive::Env e;   // static: the poll task's stack does not grow
+            portENTER_CRITICAL(&track_lock);e=cue_env;portEXIT_CRITICAL(&track_lock);
+            accepted=!model.active();
+            if(r.cue_what==6) {
+                r14::cuelive::EnvReq q;q.op=r.op;q.axis=r.count;for(int i=0;i<3;++i)q.v[i]=r.pose[i];
+                accepted=accepted && r14::cuelive::apply_env(e,q);
+                if(accepted){portENTER_CRITICAL(&track_lock);cue_env=e;portEXIT_CRITICAL(&track_lock);}
+            } else {
+                const bool tried=accepted && model.phase==Model::OFF && p->setting_set!=nullptr;
+                accepted=tried && r14::cuelive::env_save(p->setting_set,e);
+                portENTER_CRITICAL(&track_lock);
+                if(accepted){cueenv_stored=e.set?r14::cueax::OK:r14::cueax::NONE;cueenv_saved=e;}
+                else if(tried)cueenv_stored=r14::cueax::BAD;   // a write was tried: the store may be cut short
+                portEXIT_CRITICAL(&track_lock);
+                serial_printf("CUEENV:saved=%d stored=%s\r\n",accepted?1:0,r14::cueax::stored_name(cueenv_stored));
             }
         } else if(r.kind==12) {
             // Cue settings change only between runs, as the tune does (kind 7).
@@ -1932,6 +1993,108 @@ bool r14_commission_command(const char* command,int source) {
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
+    if(!std::strncmp(command,"COM:CUELIVE",11)) {
+        // Build 36 (R14CueLive.h). COM:CUELIVE GAIN|LIM|LP|AX|TILT|REVERT ...: a live target of the LIVE COM:RAW run
+        // in hand, inside the stored envelope; COM:CUELIVE?: what is in force. Handled here in the console task:
+        // the newest target set goes in one slot that the pose task takes before the next frame's step. Nothing
+        // that bounds motion (LIMIT, win, div_max, LIVECFG, css, stale, max_s, the clamps) is reachable from here.
+        const bool query=!std::strcmp(command+11,"?");
+        r14::cuelive::Req q;
+        if(!query && (command[11]!=' ' || !r14::cuelive::parse(command+12,q))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        // The console's own static copies (no stack grows: the 26b lesson).
+        static r14::CueTune at;static r14::cuelive::Env env;static r14::CueLiveValues lnow;static r14::cuelive::Arm arm;
+        static r14::cuelive::Want nw,shown;
+        portENTER_CRITICAL(&track_lock);
+        const bool pl=pose_live;const uint32_t srun=live_setup.run;at=live_setup.ct;env=cue_env;
+        const bool lon=cue_pub.live_on,lslew=cue_pub.live_slew;lnow=cue_pub.live_now;
+        const uint32_t applied=cue_pub.live_applied,at_n=cue_pub.live_at_n;
+        portEXIT_CRITICAL(&track_lock);
+        portENTER_CRITICAL(&status_lock);const int32_t canary=m0_pub.lp.canary;portEXIT_CRITICAL(&status_lock);
+        const uint32_t run=live_run.load();
+        const bool on=pl && srun==run && r14_stream_m0_state()==2;
+        if(!on){portENTER_CRITICAL(&track_lock);at=cue_tune;portEXIT_CRITICAL(&track_lock);}   // not streaming: the next arm's values
+        arm=r14::cuelive::arm_of(at);
+        if(on && live_con.run!=run){live_con.run=run;live_con.want=r14::cuelive::want_of(arm);}
+        if(query) {
+            shown=on?live_con.want:r14::cuelive::want_of(arm);const r14::cuelive::Want& w=shown;
+            const r14::CueLiveValues& n=on && lon?lnow:arm.v;
+            wide_printf("CUELIVE:run=%d live_run=%lu seq=%lu merged=%lu applied=%lu@%lu slewing=%d gain_milli=%ld/%ld/%ld lim_mpct=%ld/%ld/%ld"
+                " in_lp_mhz=%ld/%ld/%ld tilt_k_milli=%ld,%ld/%ld,%ld/%ld,%ld refused=%lu last=%s\r\n",
+                on?1:0,(unsigned long)run,(unsigned long)live_con.seq,(unsigned long)live_con.merged,(unsigned long)(on?applied:0),(unsigned long)(on?at_n:0),on && lslew?1:0,
+                (long)n.gain_milli,(long)w.v.gain_milli,(long)arm.v.gain_milli,(long)n.lim_mpct,(long)w.v.lim_mpct,(long)arm.v.lim_mpct,
+                (long)n.in_lp_mhz,(long)w.v.in_lp_mhz,(long)arm.v.in_lp_mhz,(long)n.k_surge_milli,(long)n.k_sway_milli,(long)w.v.k_surge_milli,(long)w.v.k_sway_milli,
+                (long)arm.v.k_surge_milli,(long)arm.v.k_sway_milli,(unsigned long)live_con.refused,live_con.last);
+            const int32_t* g0=n.ax_gain_milli;const int32_t* g1=w.v.ax_gain_milli;const int32_t* l0=n.ax_lp_mhz;const int32_t* l1=w.v.ax_lp_mhz;
+            const int32_t* g2=arm.v.ax_gain_milli;const int32_t* l2=arm.v.ax_lp_mhz;
+            wide_printf("CUELIVE:AX gain_milli=%ld,%ld,%ld,%ld,%ld,%ld/%ld,%ld,%ld,%ld,%ld,%ld eff_lp_mhz=%ld,%ld,%ld,%ld,%ld,%ld/%ld,%ld,%ld,%ld,%ld,%ld"
+                " arm_gain_milli=%ld,%ld,%ld,%ld,%ld,%ld arm_eff_lp_mhz=%ld,%ld,%ld,%ld,%ld,%ld follow=%d%d%d%d%d%d\r\n",
+                (long)g0[0],(long)g0[1],(long)g0[2],(long)g0[3],(long)g0[4],(long)g0[5],(long)g1[0],(long)g1[1],(long)g1[2],(long)g1[3],(long)g1[4],(long)g1[5],
+                (long)l0[0],(long)l0[1],(long)l0[2],(long)l0[3],(long)l0[4],(long)l0[5],(long)l1[0],(long)l1[1],(long)l1[2],(long)l1[3],(long)l1[4],(long)l1[5],
+                (long)g2[0],(long)g2[1],(long)g2[2],(long)g2[3],(long)g2[4],(long)g2[5],(long)l2[0],(long)l2[1],(long)l2[2],(long)l2[3],(long)l2[4],(long)l2[5],
+                w.follow[0]?1:0,w.follow[1]?1:0,w.follow[2]?1:0,w.follow[3]?1:0,w.follow[4]?1:0,w.follow[5]?1:0);
+            return true;
+        }
+        const char* why=nullptr;
+        if(!on)why="NOT_STREAMING";
+        else if(canary)why="CANARY";
+        else why=r14::cuelive::refusal(env,arm,live_con.want,q,nw);
+        if(why){++live_con.refused;live_con.last=why;serial_printf("CUELIVE:refused why=%s seq=%lu\r\n",why,(unsigned long)live_con.seq);return true;}
+        live_con.want=nw;
+        if(!++live_con.seq)++live_con.seq;   // 0 is "none taken"
+        portENTER_CRITICAL(&track_lock);
+        if(live_slot.run==run && live_slot.seq!=cue_pub.live_applied)++live_con.merged;   // replaced before the pose task took it
+        live_slot.run=run;live_slot.seq=live_con.seq;live_slot.v=nw.v;
+        portEXIT_CRITICAL(&track_lock);
+        serial_printf("CUELIVE:ok seq=%lu\r\n",(unsigned long)live_con.seq);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:CUEENV?")) {
+        // Build 36: the envelope in force, what the store holds, and whether they are the same.
+        static r14::cuelive::Env e;   // static: no stack grows
+        portENTER_CRITICAL(&track_lock);e=cue_env;const int st=cueenv_stored;const bool eq=cue_env==cueenv_saved;portEXIT_CRITICAL(&track_lock);
+        wide_printf("CUEENV:set=%d stored=%s gain=%ld,%ld lim=%ld,%ld ax_gain_max=%ld,%ld,%ld,%ld,%ld,%ld ax_lp_min=%ld,%ld,%ld,%ld,%ld,%ld ax_lp_max=%ld,%ld,%ld,%ld,%ld,%ld"
+            " tilt_k_max=%ld saved_equal=%d\r\n",e.set?1:0,r14::cueax::stored_name(st),(long)e.gain_min,(long)e.gain_max,(long)e.lim_min,(long)e.lim_max,
+            (long)e.ax_gain_max[0],(long)e.ax_gain_max[1],(long)e.ax_gain_max[2],(long)e.ax_gain_max[3],(long)e.ax_gain_max[4],(long)e.ax_gain_max[5],
+            (long)e.ax_lp_min[0],(long)e.ax_lp_min[1],(long)e.ax_lp_min[2],(long)e.ax_lp_min[3],(long)e.ax_lp_min[4],(long)e.ax_lp_min[5],
+            (long)e.ax_lp_max[0],(long)e.ax_lp_max[1],(long)e.ax_lp_max[2],(long)e.ax_lp_max[3],(long)e.ax_lp_max[4],(long)e.ax_lp_max[5],
+            (long)e.tilt_k_max,eq?1:0);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CUEENV ",11)) {
+        // Build 36. COM:CUEENV GAIN|LIM|AX|TILT ... | OFF | SAVE (R14CueLive.h): request kind 12, between runs only.
+        r14::cuelive::EnvReq q;
+        if(!r14::cuelive::parse_env(command+11,q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=12;
+        if(q.op==r14::cuelive::E_SAVE)c.cue_what=7;
+        else {c.cue_what=6;c.op=q.op;c.count=q.axis;for(int i=0;i<3;++i)c.pose[i]=q.v[i];}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:LIVEM?")) {
+        // Build 36, read-only: compact live metrics of the LIVE6 run in hand over the window since the last read
+        // (read and cleared; the run's books are not touched). err / peak: per lane, pulses (the app converts with
+        // COM:GEAR? ppd); div: window, run peak, ceiling; frames / soft / held: the cue stage since the last read.
+        static R14Live6Win w;w=R14Live6Win();
+        const bool on=r14_stream_live6_window(w);
+        portENTER_CRITICAL(&track_lock);
+        const uint32_t n=cue_pub.n,fr=cue_pub.frames,so=cue_pub.soft,he=cue_pub.held,clip=cue_pub.clip,cn=cue_pub.cue_n;const int32_t cus=cue_pub.cue_us;
+        const int64_t csum=cue_pub.cue_sum;const uint32_t ap=cue_pub.live_applied,an=cue_pub.live_at_n;const bool lon=cue_pub.live_on,lsl=cue_pub.live_slew;
+        const int32_t g=cue_pub.live_on?cue_pub.live_now.gain_milli:int32_t(lroundf(live_setup.ct.gain*1000));const int32_t ikm=pose_pub.ik_max;
+        portEXIT_CRITICAL(&track_lock);
+        const uint32_t run=live_run.load();const int64_t now=esp_timer_get_time();
+        if(livem_con.run!=run || fr<livem_con.frames){livem_con.run=run;livem_con.frames=livem_con.soft=livem_con.held=0;}
+        const uint32_t win_ms=livem_con.last_us?uint32_t((now-livem_con.last_us)/1000):0;
+        ++livem_con.seq;
+        wide_printf("LIVEM:run=%d live_run=%lu seq=%lu run_ms=%lu win_ms=%lu n=%lu frames=%lu err=%ld,%ld,%ld,%ld,%ld,%ld div=%ld,%ld,%ld peak=%ld,%ld,%ld,%ld,%ld,%ld"
+            " blocks=%lu n500=%lu stale=%lu clip=%lu soft=%lu held=%lu gen_max_us=%lu cue_us=%ld,%ld ik_max=%ld live=%lu@%lu gain_milli=%ld slewing=%d\r\n",
+            on?1:0,(unsigned long)run,(unsigned long)livem_con.seq,(unsigned long)w.run_ms,(unsigned long)win_ms,(unsigned long)n,(unsigned long)(fr-livem_con.frames),
+            (long)w.err[0],(long)w.err[1],(long)w.err[2],(long)w.err[3],(long)w.err[4],(long)w.err[5],(long)w.div,(long)w.div_peak,(long)w.div_max,
+            (long)w.peak[0],(long)w.peak[1],(long)w.peak[2],(long)w.peak[3],(long)w.peak[4],(long)w.peak[5],
+            (unsigned long)w.blocks,(unsigned long)w.n500,(unsigned long)w.stale,(unsigned long)clip,(unsigned long)(so-livem_con.soft),(unsigned long)(he-livem_con.held),
+            (unsigned long)w.gen_max_us,(long)cus,(long)(cn?csum/int64_t(cn):0),(long)ikm,(unsigned long)ap,(unsigned long)an,(long)g,lon && lsl?1:0);
+        livem_con.frames=fr;livem_con.soft=so;livem_con.held=he;livem_con.last_us=now;
+        return true;
+    }
     if(!std::strcmp(command,"COM:CUEAX?")) {
         // Build 35: per axis (app order surge sway heave roll pitch yaw) the gain and corner set (-1 = follow
         // COM:CUE), the corner in force (eff, 0 = off), and what the store holds (loaded at boot).
@@ -2006,7 +2169,23 @@ bool r14_commission_command(const char* command,int source) {
         portENTER_CRITICAL(&track_lock);cue_dry_tune=cue_tune;portEXIT_CRITICAL(&track_lock);
         float scale[6];ops.load()->axis_scales(scale);
         cue_dry.start(cue_dry_tune,scale,1000000);cue_dry_on=true;
+        cue_dry_want=r14::cuelive::want_of(r14::cuelive::arm_of(cue_dry_tune));   // build 36
         serial_printf("CUEDRY:reset preset=%s gain_milli=%ld hz=%d\r\n",kCuePresets[cue_dry_tune.preset],lroundf(cue_dry_tune.gain*1000),cue_dry_tune.hz);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CUEDRY LIVE ",16)) {
+        // Build 36: COM:CUEDRY LIVE <the tail of COM:CUELIVE>: a live target into the shadow (no run, no envelope:
+        // the grammar's own bounds and the arm-time-only rules), taken before its next frame, as the pose task does.
+        r14::cuelive::Req q;
+        if(!cue_dry_on || !r14::cuelive::parse(command+16,q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        static r14::cuelive::Env open;static r14::cuelive::Want nw;   // static: no stack grows
+        open=r14::cuelive::Env{};open.set=true;open.gain_max=r14::cuelive::kGainMax;open.lim_min=r14::cuelive::kLimMin;open.lim_max=r14::cuelive::kLimMax;
+        open.tilt_k_max=r14::cuelive::kKMax;
+        for(int i=0;i<6;++i){open.ax_gain_max[i]=r14::cuelive::kGainMax;open.ax_lp_min[i]=r14::CueAxes::kLpMinMhz;open.ax_lp_max[i]=r14::CueAxes::kLpMaxMhz;}
+        const char* why=r14::cuelive::refusal(open,r14::cuelive::arm_of(cue_dry_tune),cue_dry_want,q,nw);
+        if(why){serial_printf("CUEDRY:live refused why=%s\r\n",why);return true;}
+        cue_dry_want=nw;cue_dry.live_set(nw.v);
+        serial_printf("CUEDRY:live ok gain_milli=%ld\r\n",(long)nw.v.gain_milli);
         return true;
     }
     if(!std::strncmp(command,"COM:CUEDRY ",11)) {

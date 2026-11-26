@@ -69,7 +69,9 @@ struct R14CommissionOps {
 // RAM, default build 32's bounds, so every arm line is taken or refused as on build 32 until it is sent).
 // Build 35: build 33b (4b38d28) + per-axis cue input settings (COM:CUEAX: gain and input low-pass per
 // axis, saved to the settings store, loaded at boot). Nothing set = build 33b bit for bit.
-constexpr int kR14CommissionBuild=35;
+// Build 36: build 35 (063aab6) + live cue tuning while a LIVE run streams (COM:CUELIVE, glided, inside the
+// stored envelope COM:CUEENV) and the live metrics window (COM:LIVEM?). No live change = build 35 bit for bit.
+constexpr int kR14CommissionBuild=36;
 // Build 29b (gate item G7): build 29 with the PCNT interrupt of axis 0's counter made on core 0 (the
 // COM:PADSEL units already were). COM:BUILD? names it with the token mark=b after the commit; builds 30
 // and 31 contain 29b and keep mark=b.

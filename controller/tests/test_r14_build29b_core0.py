@@ -36,7 +36,7 @@ class Build29bCore0(unittest.TestCase):
         self.assertRegex(hw, r'xTaskCreatePinnedToCore\(task,"R14IO",\d+,nullptr,\d+,nullptr,0\)')
 
     def test_build_number_and_mark(self):
-        self.assertIn("kR14CommissionBuild=35;", self.hdr.replace(" ", ""))   # builds 31, 32, 33 and 35 contain 29b (mark b)
+        self.assertIn("kR14CommissionBuild=36;", self.hdr.replace(" ", ""))   # builds 31, 32, 33, 35 and 36 contain 29b (mark b)
         self.assertIn('kR14CommissionMark="b";', self.hdr.replace(" ", ""))
         self.assertIn('commit=%s mark=%s', self.src)
 

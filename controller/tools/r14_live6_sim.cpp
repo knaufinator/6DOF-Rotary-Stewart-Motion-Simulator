@@ -22,6 +22,13 @@
 //                 [--gear 1|2] [--unbounded] [--css 0|1] [--ax AXIS GAIN_MILLI LP_MHZ]... [--ax-reset]
 // Build 35: --ax sets one axis's COM:CUEAX values (R14CueAxes.h parser, axis 0..5 or surge..yaw; lp -1 = follow
 // --lp / COM:CUE), after the capture's own COM:CUEAX lines (taken as the board takes them); --ax-reset = unset all.
+// Build 36: --live T_S "TAIL" (repeatable) applies a COM:CUELIVE line (TAIL: what follows "COM:CUELIVE ") before the
+// first frame at or after T_S seconds from the first frame; --live-n N "TAIL" before frame index N; --env "TAIL" sets a
+// field of the envelope (COM:CUEENV tail). The capture's own TX COM:CUELIVE / COM:CUEENV lines are taken at their log
+// time. Each change goes through r14::cuelive::refusal as on the board (no envelope: refused NO_ENVELOPE) and then
+// CueStage::live_set. Printed (lines starting "live "): every change with its frame, and per segment between changes the
+// largest |goal - P| (lag), the largest spread, and the goal's largest change and second difference per pose evaluation
+// (continuity). Nothing live: every other output and the csv are build 35's.
 // Build 31css: --css 1 runs LiveGen6 with the coherent speed scale (LiveParams::css, COM:LIVE6CFG css 1).
 // Build 30: --gear sets the drive gear (stewart-core virtual_gear: the IK's pulses per degree, and the bounds
 // of R14Gear.h). Limits and windows given are pulses at that gear. --unbounded skips r14m0::live_refusal (an
@@ -32,6 +39,7 @@
 // Output: summary lines on stdout. Exit 0 when the simulation ran.
 #include "R14CueStage.h"
 #include "R14CueAxes.h"
+#include "R14CueLive.h"
 #include "R14PoseStage.h"
 #include "R14StreamM0Model.h"
 #include "R14Gear.h"
@@ -134,12 +142,16 @@ static void swivel(const double p[6],const double al[6],double tip[6],double bal
     }
 }
 struct Frame{uint32_t n,iv;double t;float pct[6];};
+// Build 36: a live change (COM:CUELIVE tail) at a time from the first frame (s) or at a frame index (at_n > 0).
+struct LiveEv{double t;uint32_t at_n;std::string tail;};
+static std::string trim_tail(const char* c){std::string b(c);b.erase(b.find_last_not_of("\r\n ")+1);return b;}
 int main(int argc,char** argv) {
     if(argc<2){std::printf("usage: r14-live6-sim CAP.log [options]\n");return 2;}
     CueTune ct;ct.preset=2;ct.gain=0.45f;ct.lim_pct=100;ct.in_lp_hz=0;ct.hz=100;
     PoseTune pt;
     r14m0::LiveParams lp;lp.limit=10500;lp.vmax=500000;lp.w20=3800;lp.acc=3800;lp.w100=0;lp.stale_ms=50;lp.max_s=240;lp.src=1;lp.axes=63;lp.div_max=0;
     int fk_every=1;const char* csv=nullptr;int32_t win=0;int gear=2;bool unbounded=false;
+    std::vector<LiveEv> lev;cuelive::Env env;double cap_t0=-1;const char* cuecsv=nullptr;   // build 36
     // The capture's own settings first.
     std::vector<Frame> fr;
     {
@@ -153,6 +165,12 @@ int main(int argc,char** argv) {
                 long tok,id,iv,n,s[6];
                 if(std::sscanf(c+8,"%ld %ld %ld %ld %ld %ld %ld %ld %ld %ld",&tok,&id,&iv,&n,&s[0],&s[1],&s[2],&s[3],&s[4],&s[5])!=10)continue;
                 Frame x;x.n=uint32_t(n);x.iv=uint32_t(iv);x.t=ts;for(int i=0;i<6;++i)x.pct[i]=float(s[i])*1e-3f;fr.push_back(x);
+                if(cap_t0<0)cap_t0=ts;
+            } else if((c=std::strstr(line,"COM:CUELIVE "))) {
+                // Build 36: at its log time (from the first frame; before the first frame: at the first frame).
+                lev.push_back(LiveEv{cap_t0<0?0.0:ts-cap_t0,0,trim_tail(c+12)});
+            } else if((c=std::strstr(line,"COM:CUEENV "))) {
+                cuelive::EnvReq q;if(cuelive::parse_env(trim_tail(c+11).c_str(),q) && q.op!=cuelive::E_SAVE)cuelive::apply_env(env,q);
             } else if((c=std::strstr(line,"MCA:preset:"))) {
                 const char* names[5]={"off","gentle","moderate","aggressive","race_pro"};
                 for(int i=0;i<5;++i)if(!std::strncmp(c+11,names[i],std::strlen(names[i])))ct.preset=i;
@@ -214,6 +232,19 @@ int main(int argc,char** argv) {
         else if(k=="--unbounded")unbounded=true;
         else if(k=="--css")lp.css=int(nx());
         else if(k=="--ax-reset")ct.ax=CueAxes{};
+        else if(k=="--live" || k=="--live-n") {
+            if(a+2>=argc){std::printf("%s needs a time (or index) and a COM:CUELIVE tail\n",k.c_str());return 2;}
+            LiveEv e{0,0,argv[a+2]};if(k=="--live")e.t=std::atof(argv[a+1]); else e.at_n=uint32_t(std::atol(argv[a+1]));
+            if(!e.tail.compare(0,12,"COM:CUELIVE "))e.tail=e.tail.substr(12);
+            cuelive::Req q;if(!cuelive::parse(e.tail.c_str(),q)){std::printf("%s: not a COM:CUELIVE line: %s\n",k.c_str(),e.tail.c_str());return 3;}
+            lev.push_back(e);a+=2;
+        }
+        else if(k=="--cuecsv")cuecsv=argv[++a];   // build 36: every forwarded cue pose (t, n, x y z mm, roll pitch yaw rad)
+        else if(k=="--env") {
+            if(a+1>=argc){std::printf("--env needs a COM:CUEENV tail\n");return 2;}
+            std::string t=argv[++a];if(!t.compare(0,11,"COM:CUEENV "))t=t.substr(11);
+            cuelive::EnvReq q;if(!cuelive::parse_env(t.c_str(),q) || q.op==cuelive::E_SAVE || !cuelive::apply_env(env,q)){std::printf("--env refused: %s\n",t.c_str());return 3;}
+        }
         else if(k=="--ax") {
             if(a+3>=argc){std::printf("--ax needs AXIS GAIN_MILLI LP_MHZ\n");return 2;}
             std::string b=std::string(argv[a+1])+" "+argv[a+2]+" "+argv[a+3];a+=3;
@@ -240,9 +271,17 @@ int main(int argc,char** argv) {
     {const float z[6]={0,0,0,0,0,0};calculateAllServoAngles(z,&geo,home_a);}
     AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geo,0.90f);float scale[6];for(int i=0;i<6;++i)scale[i]=sc.scale[i];
     CueStage cue;cue.start(ct,scale,pt.gap_ms);
+    // Build 36: every live change is taken at the first frame it is due by; changes due together in the order given.
+    const cuelive::Arm larm=cuelive::arm_of(ct);cuelive::Want lwant=cuelive::want_of(larm);
+    std::vector<bool> lev_done(lev.size(),false);
+    struct Seg{double t0;int32_t lag=0,spread=0;int64_t d1=0,d2=0;float cue_d1=0;uint32_t evals=0;std::string what;uint32_t j0=0,g0=0;};
+    std::vector<Seg> segs;segs.push_back(Seg{0.0});segs.back().what="arm";
+    int32_t gprev[6]={},gd1[6]={};int gn=0;float cprev[6]={};bool chave=false;
     PoseStage st;PoseInput in;const int32_t zero[6]={};st.start(pt,zero,63);
     r14m0::LiveGen6 gen;gen.start(lp,0);
     FILE* o=csv?std::fopen(csv,"w"):nullptr;
+    FILE* oc=cuecsv?std::fopen(cuecsv,"w"):nullptr;
+    if(oc)std::fprintf(oc,"t_s,n,x,y,z,roll,pitch,yaw,gain_milli\n");
     if(o)std::fprintf(o,"t_s,g0,g1,g2,g3,g4,g5,p0,p1,p2,p3,p4,p5,emax,spread,fk_res_mm,dpos_mm,dang_deg,tip_max,ball_max\n");
     const double T0=fr[0].t;
     std::vector<int32_t> spreads;spreads.reserve(200000);
@@ -260,7 +299,20 @@ int main(int argc,char** argv) {
         while(k<fr.size() && int64_t((fr[k].t-T0)*1e6)<=now) {
             float pose[6];
             const int64_t at=int64_t((fr[k].t-T0)*1e6);
+            for(size_t e=0;e<lev.size();++e) {
+                // Build 36: a live change due by this frame, as the pose task takes the console's slot.
+                if(lev_done[e])continue;
+                const bool due=lev[e].at_n?fr[k].n>=lev[e].at_n:fr[k].t-T0>=lev[e].t;
+                if(!due)continue;
+                lev_done[e]=true;
+                cuelive::Req q;cuelive::Want nw;const char* why=cuelive::parse(lev[e].tail.c_str(),q)?cuelive::refusal(env,larm,lwant,q,nw):"BAD";
+                std::printf("live t=%.3f n=%u COM:CUELIVE %s -> %s%s\n",fr[k].t-T0,fr[k].n,lev[e].tail.c_str(),why?"refused ":"ok",why?why:"");
+                if(!why){lwant=nw;cue.live_set(nw.v);segs.push_back(Seg{fr[k].t-T0});segs.back().what=lev[e].tail;segs.back().j0=st.jumps;segs.back().g0=st.gaps;}
+            }
             if(cue.feed(fr[k].n,fr[k].pct,at,pose) && cue.got==CueStage::FORWARD) {
+                if(chave)for(int i=0;i<6;++i){const float d=std::fabs(pose[i]-cprev[i])*(i<3?1.0f:1000.0f);if(d>segs.back().cue_d1)segs.back().cue_d1=d;}   // mm, mrad
+                std::memcpy(cprev,pose,sizeof(cprev));chave=true;
+                if(oc)std::fprintf(oc,"%.4f,%u,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%d\n",double(at)*1e-6,fr[k].n,pose[0],pose[1],pose[2],pose[3],pose[4],pose[5],cue.live_now().gain_milli);
                 for(int i=0;i<6;++i){in.from[i]=st.u[i];in.in[i]=pose[i];}
                 in.t0=at;in.dur=int64_t(fr[k].iv)*1000;++in.seq;cue.forwarded(at);
             }
@@ -273,6 +325,16 @@ int main(int argc,char** argv) {
             if((st.clamped || st.limited) && first_clip_us<0)first_clip_us=now;
             if(st.clamped || st.limited)++clip;
             for(int i=0;i<6;++i)goal[i]=st.want[i];
+            {   // build 36: the goal's change and second difference per evaluation (continuity)
+                Seg& g=segs.back();++g.evals;
+                for(int i=0;i<6;++i) {
+                    const int32_t d1=goal[i]-gprev[i];
+                    if(gn>=1){const int64_t m=std::llabs(int64_t(d1));if(m>g.d1)g.d1=m;}
+                    if(gn>=2){const int64_t m=std::llabs(int64_t(d1)-gd1[i]);if(m>g.d2)g.d2=m;}
+                    gd1[i]=d1;gprev[i]=goal[i];
+                }
+                ++gn;
+            }
             for(int i=0;i<6;++i)goal_pose[i]=st.u[i];
             gen.put6(goal,now);have=true;
         }
@@ -294,6 +356,7 @@ int main(int argc,char** argv) {
         for(int i=0;i<6;++i){const int32_t e=int32_t(std::llabs(int64_t(goal[i])-P[i]));emx=std::max(emx,e);emn=std::min(emn,e);}
         const int32_t spread=emx-emn;spreads.push_back(spread);
         emax_all=std::max(emax_all,emx);spread_max=std::max(spread_max,spread);
+        segs.back().lag=std::max(segs.back().lag,emx);segs.back().spread=std::max(segs.back().spread,spread);   // build 36
         for(int j=0;j<4;++j)if(spread>ovt[j])++over[j];
         double res=0,dpos=0,dang=0,tipm=0,ballm=0;
         if(blocks%fk_every==0) {
@@ -326,6 +389,7 @@ int main(int argc,char** argv) {
         (void)pose_prev;(void)T;
     }
     if(o)std::fclose(o);
+    if(oc)std::fclose(oc);
     std::vector<int32_t> s2=spreads;std::sort(s2.begin(),s2.end());
     auto pct=[&](double q){return s2.empty()?0:s2[size_t(q*double(s2.size()-1))];};
     std::printf("capture %s: %zu COM:RAW over %.1f s; cue preset %d gain %.3f; tune rate %ld window %ld div %u; LIVE limit %ld vmax %ld w20 %ld acc %ld w100 %ld stale %ld\n",
@@ -369,5 +433,20 @@ int main(int argc,char** argv) {
     std::printf("FK check of the goal sets (IK's own poses): residual max %.6f mm\n",fk_goal_max);
     std::printf("rod swivel from home, max over legs: arm tip reached %.2f deg (goal poses %.2f), ball joint reached %.2f deg (goal poses %.2f)\n",
         tip_reached,tip_goal,ball_reached,ball_goal);
+    {   // Build 36: the live segments (between applied changes) and the cue stage's live values at the end.
+        const double spd=double(geo.steps_per_degree);
+        for(size_t i=0;i<segs.size();++i) {
+            const double t1=i+1<segs.size()?segs[i+1].t0:fr.back().t-T0;
+            const uint32_t j1=i+1<segs.size()?segs[i+1].j0:st.jumps,g1=i+1<segs.size()?segs[i+1].g0:st.gaps;
+            std::printf("live segment %zu t %.3f..%.3f (%s): lag max %d (%.2f deg) spread max %d; goal per evaluation: step max %lld d2 max %lld pulses; cue pose step max %.3f mm/mrad; evals %u; pose stage jumps %u gaps %u\n",
+                i,segs[i].t0,t1,segs[i].what.c_str(),segs[i].lag,double(segs[i].lag)/spd,segs[i].spread,(long long)segs[i].d1,(long long)segs[i].d2,double(segs[i].cue_d1),segs[i].evals,
+                j1-segs[i].j0,g1-segs[i].g0);
+        }
+        const CueLiveValues n=cue.live_now();
+        std::printf("live cue stage: on %d sets %u slewing %d gain_milli %d lim_mpct %d ax_gain_milli %d %d %d %d %d %d eff_lp_mhz %d %d %d %d %d %d tilt_k_milli %d %d; envelope %s\n",
+            cue.live_on?1:0,cue.live_sets,cue.live_slewing()?1:0,n.gain_milli,n.lim_mpct,n.ax_gain_milli[0],n.ax_gain_milli[1],n.ax_gain_milli[2],n.ax_gain_milli[3],
+            n.ax_gain_milli[4],n.ax_gain_milli[5],n.ax_lp_mhz[0],n.ax_lp_mhz[1],n.ax_lp_mhz[2],n.ax_lp_mhz[3],n.ax_lp_mhz[4],n.ax_lp_mhz[5],n.k_surge_milli,n.k_sway_milli,
+            env.set?"set":"none");
+    }
     return 0;
 }

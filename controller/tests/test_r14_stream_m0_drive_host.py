@@ -42,7 +42,7 @@ class Bounds(unittest.TestCase):
         self.assertEqual(m0.HOLD_MAX_MS, constant("kHoldMaxMs")); self.assertEqual(m0.HOLD_MAX_MS, 5000)
         self.assertEqual(m0.LONG_MAX_US, constant("kLongMaxUs")); self.assertEqual(m0.LONG_MAX_US, 60000000)
         self.assertEqual(m0.EXT_BUILD, (11, 24)); self.assertEqual(m0.MIN_BUILD, (11, 23))
-        self.assertIn("kR14CommissionBuild=35", (ROOT / "include" / "R14Commission.h").read_text(encoding="utf-8").replace(" ", ""))
+        self.assertIn("kR14CommissionBuild=36", (ROOT / "include" / "R14Commission.h").read_text(encoding="utf-8").replace(" ", ""))
         # build 29 (as 27): the ceiling is 41000 (59.04 degrees) and the pin counters count past 30000
         self.assertEqual((m0.LIMIT_DEFAULT, m0.LIMIT_CEILING, m0.COUNTER_MAX), (13888, 41000, 41000))
         self.assertEqual((constant("kLimitDefault"), constant("kLimitCeiling")), (13888, 41000))   # build 29 (as 27)

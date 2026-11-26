@@ -111,6 +111,15 @@ bool r14_stream_live6_put(const int32_t t[r14m0::kAxes]);
 bool r14_stream_live6_linked(int32_t v[r14m0::kAxes]);
 // The books of the LIVE run in hand as they stand (running set). False: none is open (r left alone).
 bool r14_stream_live6_peek(R14Live6Result& r);
+// Build 36 (COM:LIVEM?): the window of the LIVE6 run in hand since the last read (r14m0::LiveGen6 err_w, div_w,
+// peak_w, blocks_w, n500_w, stale_w), read and cleared in one hold of the engine lock, plus the run's divergence
+// peak and ceiling, the longest LiveGen6::step and the run's time. The run's books are not touched.
+struct R14Live6Win {
+    int32_t err[6]={},peak[6]={},div=0,div_peak=0,div_max=0;
+    uint32_t blocks=0,n500=0,stale=0,gen_max_us=0,run_ms=0;
+};
+// False: no LIVE6 run is open (w left alone).
+bool r14_stream_live6_window(R14Live6Win& w);
 // The divergence ceiling of the LIVE6 run in hand was passed (LiveGen6::div_end): it holds; the caller ends it in order.
 bool r14_stream_live6_div_end();
 // The books of the last LIVE run (have=false: none since the boot).

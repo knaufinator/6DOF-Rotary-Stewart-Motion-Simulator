@@ -28,6 +28,7 @@
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
+#include "R14CueLive.h"
 #include "R14RateLimit.h"
 #include "R14Probe.h"
 #include "../../main/R14StreamEngine.h"
@@ -1078,7 +1079,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==35 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==36 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -1380,7 +1381,7 @@ struct M0Fake {
     // and the ones the stand-in finds (axis 0 and the lanes of axes the pad units count), every
     // lane's books and pin. fault_lane: the lane fault_kind 3 / 4 puts its unbooked pulse on.
     bool six=false;uint32_t axes=1,counted=1,inv=0;int fault_lane=0;
-    r14m0::LiveGen6 lg6;int32_t linked6[6]={};int64_t pin6[6]={};uint64_t puts6=0;
+    r14m0::LiveGen6 lg6;int32_t linked6[6]={};int64_t pin6[6]={};uint64_t puts6=0,windows=0;
     R14Live6Result l6;
 } m0f;
 bool dir_before6[6]={};
@@ -2027,6 +2028,135 @@ void expect_live_refused(const std::string& text,const std::string& why) {
             "no STREAM:REFUSED reason="+why+" + COM:ERR for: "+text);
     lines.pop_back();lines.pop_back();
 }
+// Build 36: COM:CUELIVE / COM:CUEENV / COM:LIVEM? through the commissioning code and the plant. At boot no envelope
+// (every live change refused, NOT_STREAMING out of a run); the envelope set and saved between runs only (refused
+// armed and while streaming); in a LIVE6 COM:RAW run each refusal named, a taken change glides (COM:CUELIVE? shows
+// now / target / arm and applied seq@n), REVERT goes back; COM:LIVEM? reads and clears the window; COM:CUE? keeps
+// the arm's values; the run walks all six home exact; the next run starts at its arm values again.
+std::string cuelive(const std::string& tail) {
+    const size_t m=lines.size();command("COM:CUELIVE "+tail);
+    require(lines.size()==m+1 && lines.back().rfind("CUELIVE:",0)==0,"no CUELIVE reply to "+tail);
+    const std::string l=lines.back();lines.pop_back();return l;
+}
+std::vector<Fields> cuelive_q() {
+    const size_t m=lines.size();command("COM:CUELIVE?");
+    require(lines.size()==m+2 && lines[m].rfind("CUELIVE:run=",0)==0 && lines[m+1].rfind("CUELIVE:AX ",0)==0,"COM:CUELIVE? lines");
+    for(size_t i=m;i<lines.size();++i)require(lines[i].size()<=448,"COM:CUELIVE? longer than a COBS frame");
+    std::vector<Fields> out={fields(lines[m]),fields(lines[m+1])};lines.resize(m);return out;
+}
+// "now/target/arm" of a CUELIVE? field.
+std::vector<long> slash(const Fields& f,const char* k) {
+    std::vector<long> v;const std::string s=f.at(k);size_t at=0;
+    while(at<=s.size()){const size_t e=s.find('/',at);v.push_back(std::strtol(s.substr(at,e==std::string::npos?std::string::npos:e-at).c_str(),nullptr,10));if(e==std::string::npos)break;at=e+1;}
+    return v;
+}
+void raw6(uint32_t n) {
+    const long roll=long(lroundf(5000.0f*sinf(float(n)*0.0628f))),pitch=long(lroundf(4000.0f*sinf(float(n)*0.05f))),heave=long(lroundf(6000.0f*sinf(float(n)*0.03f)));
+    char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
+    command(text);run_ms(10);
+    if(num(status(),"state")!=Model::STREAM)require(false,"left the LIVE6 run: "+reason()+" "+last_line("STREAM:END6 "));
+}
+void cue_live() {
+    live6_up(1);
+    {const Fields f=query("COM:CUEENV?","CUEENV:");require(num(f,"set")==0 && f.at("stored")=="none" && num(f,"saved_equal")==1,"COM:CUEENV? at boot");}
+    require(cuelive("GAIN 500").rfind("CUELIVE:refused why=NOT_STREAMING ",0)==0,"live change out of a run");
+    require(cuelive("REVERT").rfind("CUELIVE:refused why=NOT_STREAMING ",0)==0,"REVERT out of a run");
+    for(const char* b:{"COM:CUELIVE","COM:CUELIVE GAIN 2001","COM:CUELIVE GAIN","COM:CUELIVE FOO 1","COM:CUELIVEX","COM:CUELIVE AX 6 1000 -1",
+                       "COM:CUEENV","COM:CUEENV GAIN 5 4","COM:CUEENV AX heave 1000 400 4000","COM:CUEENV SAVE 1","COM:CUEDRY LIVE GAIN 500"})expect_err(b);
+    {const std::vector<Fields> q=cuelive_q();require(num(q[0],"run")==0 && q[0].at("last")=="NOT_STREAMING" && num(q[0],"refused")==2,"COM:CUELIVE? out of a run");}
+    // The envelope: refused armed (kind 12, between runs), taken disarmed, saved (phase OFF).
+    require(rejected("COM:CUEENV GAIN 0 656",12),"COM:CUEENV taken armed");
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    require(request("COM:CUEENV GAIN 0 656",12),"COM:CUEENV GAIN");
+    {const Fields f=query("COM:CUEENV?","CUEENV:");require(num(f,"set")==1 && f.at("gain")=="0,656" && f.at("lim")=="0,0" && f.at("ax_gain_max")=="0,0,0,0,0,0" && num(f,"saved_equal")==0,"one field: the rest closed");}
+    require(request("COM:CUEENV LIM 60000 100000",12) && request("COM:CUEENV TILT 70",12),"COM:CUEENV LIM / TILT");
+    for(int a=0;a<6;++a)require(request(a==2?"COM:CUEENV AX heave 1200 1500 4000":"COM:CUEENV AX "+std::to_string(a)+" 1200 3000 6000",12),"COM:CUEENV AX");
+    const int writes0=store_writes;
+    {const size_t m=lines.size();require(request("COM:CUEENV SAVE",12),"COM:CUEENV SAVE");
+     bool seen=false;for(size_t i=m;i<lines.size();++i)if(lines[i]=="CUEENV:saved=1 stored=ok")seen=true;require(seen,"CUEENV:saved line");}
+    require(store_writes-writes0==18 && store.at("cueenv_ok")==1 && store.at("cueenvg")==656,"the envelope store");
+    {r14::cuelive::Env e;require(r14::cuelive::env_load([](const char* k,int32_t* v){auto it=store.find(k);if(it==store.end())return false;*v=it->second;return true;},e)==r14::cueax::OK && e.ax_lp_min[2]==1500 && e.gain_max==656,"the store loads back");}
+    {const Fields f=query("COM:CUEENV?","CUEENV:");require(num(f,"set")==1 && f.at("stored")=="ok" && num(f,"saved_equal")==1 && f.at("ax_lp_min")=="3000,3000,1500,3000,3000,3000","COM:CUEENV? after SAVE");}
+    // The run: A0 gain, heave 2 Hz own, the others 4 Hz from COM:CUE.
+    require(request("COM:CUE 86 100000 4000 100",12) && request("COM:CUEAX heave 1000 2000",12),"cue settings");
+    arm();
+    size_t mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23) && phase()==Model::STREAM,"LIVE6 src 1 refused: "+reason());
+    live6_wait_open();
+    require(cuelive("GAIN 500").rfind("CUELIVE:refused why=NOT_STREAMING ",0)==0,"live change before the first frame");
+    uint32_t n=1;
+    for(;n<=20;++n)raw6(n);
+    require(rejected("COM:CUEENV GAIN 0 700",12),"COM:CUEENV taken while streaming");
+    struct Bad{const char* tail;const char* why;};
+    for(const Bad& b:{Bad{"GAIN 657","ENV_GAIN"},Bad{"LIM 59999","ENV_LIM"},Bad{"LP 2999","ENV_AX_LP"},Bad{"LP 0","ARM_TIME_ONLY"},
+                      Bad{"AX heave 1201 -1","ENV_AX_GAIN"},Bad{"AX heave 1000 1499","ENV_AX_LP"},Bad{"AX heave 1000 0","ARM_TIME_ONLY"},Bad{"TILT 10 10","ARM_TIME_ONLY"}})
+        require(cuelive(b.tail).rfind("CUELIVE:refused why="+std::string(b.why)+" ",0)==0,std::string("no refusal ")+b.why+" for "+b.tail);
+    {const std::vector<Fields> q=cuelive_q();require(num(q[0],"run")==1 && slash(q[0],"gain_milli")==std::vector<long>({86,86,86}) && q[1].at("arm_eff_lp_mhz")=="4000,4000,2000,4000,4000,4000"
+        && q[1].at("follow")=="110111","COM:CUELIVE? at the arm");}
+    require(cuelive("GAIN 500").rfind("CUELIVE:ok seq=",0)==0,"GAIN 500");
+    require(cuelive("LP 3000").rfind("CUELIVE:ok seq=",0)==0,"LP 3000");
+    const std::string ok3=cuelive("AX heave 1000 1500");require(ok3.rfind("CUELIVE:ok seq=",0)==0,"AX heave");
+    const long seq3=num(fields(ok3),"seq");
+    raw6(n++);
+    {const std::vector<Fields> q=cuelive_q();const std::vector<long> g=slash(q[0],"gain_milli");
+     require(g[1]==500 && g[2]==86 && g[0]>86 && g[0]<500 && num(q[0],"slewing")==1,"gliding: "+q[0].at("gain_milli"));
+     require(q[0].at("applied").rfind(std::to_string(seq3)+"@",0)==0 && num(q[0],"merged")==2,"applied / merged: "+q[0].at("applied")+" merged "+q[0].at("merged"));
+     require(q[1].at("follow")=="110111","AX lp on heave (own already)");}
+    {const Fields c=query("COM:CUE?","CUE:");require(num(c,"gain_milli")==86 && num(c,"in_lp_mhz")==4000,"COM:CUE? shows the arm's values");}
+    {const Fields a=query("COM:CUEAX?","CUEAX:");require(a.at("eff_lp_mhz")=="4000,4000,2000,4000,4000,4000","COM:CUEAX? shows the arm's values");}
+    const uint64_t w0=m0f.windows;
+    {const Fields l=query("COM:LIVEM?","LIVEM:");require(num(l,"run")==1 && list(l,"err").size()==6 && list(l,"peak").size()==6 && list(l,"div").size()==3 && num(l,"frames")>0 && num(l,"blocks")>0,"COM:LIVEM?");}
+    for(int k=0;k<170;++k)raw6(n++);
+    {const std::vector<Fields> q=cuelive_q();
+     require(slash(q[0],"gain_milli")==std::vector<long>({500,500,86}) && num(q[0],"slewing")==0,"the gain glide did not end: "+q[0].at("gain_milli"));
+     require(q[1].at("eff_lp_mhz")=="3000,3000,1500,3000,3000,3000/3000,3000,1500,3000,3000,3000","corners: "+q[1].at("eff_lp_mhz"));}
+    {const Fields l=query("COM:LIVEM?","LIVEM:");require(num(l,"gain_milli")==500 && num(l,"seq")==2 && num(l,"win_ms")>=1000 && num(l,"frames")==170,"COM:LIVEM? window: frames "+l.at("frames"));}
+    require(m0f.windows==w0+2,"COM:LIVEM? did not read the window");
+    require(cuelive("REVERT").rfind("CUELIVE:ok seq=",0)==0,"REVERT");
+    for(int k=0;k<190;++k)raw6(n++);
+    {const std::vector<Fields> q=cuelive_q();require(slash(q[0],"gain_milli")==std::vector<long>({86,86,86}) && num(q[0],"slewing")==0 && q[1].at("follow")=="110111" &&
+        q[1].at("eff_lp_mhz")=="4000,4000,2000,4000,4000,4000/4000,4000,2000,4000,4000,4000","REVERT did not go back: "+q[0].at("gain_milli")+" "+q[1].at("eff_lp_mhz"));}
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,8000);
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
+    require(cuelive("GAIN 500").rfind("CUELIVE:refused why=NOT_STREAMING ",0)==0,"live change after the run");
+    {const Fields c=query("COM:CUE?","CUE:");require(num(c,"gain_milli")==86,"the arm's gain changed by the run");}
+    // The next run starts at its arm values; a live change goes in its own slot.
+    arm();mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"second LIVE6 refused: "+reason());
+    live6_wait_open();
+    for(n=1;n<=10;++n)raw6(n);
+    {const std::vector<Fields> q=cuelive_q();require(slash(q[0],"gain_milli")==std::vector<long>({86,86,86}) && q[1].at("follow")=="110111","second run not at its arm values");}
+    require(cuelive("GAIN 300").rfind("CUELIVE:ok",0)==0,"GAIN 300 in the second run");
+    for(;n<=100;++n)raw6(n);
+    {const std::vector<Fields> q=cuelive_q();require(slash(q[0],"gain_milli")==std::vector<long>({300,300,86}),"second run glide");}
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,8000);
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
+    // COM:CUEENV OFF then SAVE: the store holds an empty envelope; the boot then has none.
+    require(phase()==Model::OFF,"disarmed after the run");
+    require(request("COM:CUEENV OFF",12) && request("COM:CUEENV SAVE",12) && store.at("cueenv_ok")==2,"saved empty");
+    {const Fields f=query("COM:CUEENV?","CUEENV:");require(num(f,"set")==0 && f.at("stored")=="none" && num(f,"saved_equal")==1,"COM:CUEENV? after OFF SAVE");}
+    // The shadow: COM:CUEDRY LIVE after COM:CUEDRY RESET, no envelope needed; the grammar's rules still apply.
+    {const size_t m=lines.size();command("COM:CUEDRY RESET");command("COM:CUEDRY LIVE GAIN 500");command("COM:CUEDRY LIVE TILT 1 1");
+     require(lines.size()==m+3 && lines[m+1].rfind("CUEDRY:live ok gain_milli=500",0)==0 && lines[m+2].rfind("CUEDRY:live refused why=ARM_TIME_ONLY",0)==0,"COM:CUEDRY LIVE");lines.resize(m);}
+    std::printf("cue_live: refusals out of a run and by name in a run, the envelope between runs (set, saved, read back), live glides shown by COM:CUELIVE?, COM:LIVEM? windows, REVERT, COM:CUE? unchanged, two runs home exact\n");
+}
+// The envelope at boot: a complete store is taken (stored=ok, in force); a store cut short is none (BAD).
+void cue_live_boot_run(bool cut) {
+    m0f=M0Fake();store.clear();
+    r14::cuelive::Env e;e.set=true;e.gain_max=656;e.lim_min=60000;e.lim_max=100000;e.tilt_k_max=70;
+    for(int a=0;a<6;++a){e.ax_gain_max[a]=1200;e.ax_lp_min[a]=3000;e.ax_lp_max[a]=6000;}
+    require(r14::cuelive::env_save([](const char* k,int32_t v){store[k]=v;return true;},e),"stored");
+    if(cut)store["cueenv_ok"]=0;
+    pads_boot=1;bring_up();pads_boot=0;
+    const Fields f=query("COM:CUEENV?","CUEENV:");
+    if(cut)require(num(f,"set")==0 && f.at("stored")=="bad","a cut store taken at boot");
+    else require(num(f,"set")==1 && f.at("stored")=="ok" && num(f,"saved_equal")==1 && f.at("gain")=="0,656" && num(f,"tilt_k_max")==70,"the store not taken at boot");
+    std::printf("cue_live_boot%s: the envelope %s at boot\n",cut?"_bad":"",cut?"of a cut store is none (every live change refused)":"stored is in force");
+}
+void cue_live_boot(){cue_live_boot_run(false);}
+void cue_live_boot_bad(){cue_live_boot_run(true);}
 void live_cfg() {
     live6_up(1);
     {const Fields f=query("COM:LIVECFG?","LIVECFG:");
@@ -6680,6 +6810,15 @@ bool r14_stream_live6_peek(R14Live6Result& r) {
     for(int a=0;a<6;++a)r.linked[a]=m0f.six?m0f.linked6[a]:(a?0:m0f.linked);
     return true;
 }
+bool r14_stream_live6_window(R14Live6Win& w) {
+    m0_advance();
+    if(!m0f.six || m0f.state!=2)return false;
+    r14m0::LiveGen6& g=m0f.lg6;
+    for(int a=0;a<6;++a){w.err[a]=g.err_w[a];w.peak[a]=g.peak_w[a];}
+    w.div=g.div_w;w.div_peak=g.div_peak;w.div_max=g.p.div_max;w.blocks=g.blocks_w;w.n500=g.n500_w;w.stale=g.stale_w;w.gen_max_us=0;w.run_ms=0;
+    g.win_clear();++m0f.windows;
+    return true;
+}
 bool r14_stream_live6_div_end(){return m0f.six && m0f.state==2 && m0f.lg6.div_end;}
 void r14_stream_live6_last(R14Live6Result& r){r=m0f.l6;}
 int r14_stream_m0_state(){m0_advance();return m0f.state;}
@@ -6825,6 +6964,9 @@ int main(int argc,char** argv) {
         else if(name=="stream_live6")stream_live6();
         else if(name=="live6_css")live6_css();          // build 31css
         else if(name=="live_cfg")live_cfg();            // build 33
+        else if(name=="cue_live")cue_live();            // build 36
+        else if(name=="cue_live_boot")cue_live_boot();
+        else if(name=="cue_live_boot_bad")cue_live_boot_bad();
         else if(name=="stream_live6_dry")stream_live6_dry();
         else if(name=="gear_cmd")gear_cmd();
         else if(name=="gear1_live6_dry")gear1_live6_dry();

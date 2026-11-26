@@ -123,6 +123,39 @@ struct CueTune {
     }
 };
 
+// Build 36 (COM:CUELIVE, R14CueLive.h): the cue values that may change while a LIVE run streams, as
+// integers in the units of their commands. ax_lp_mhz is the corner in force per axis (0 = no filter).
+struct CueLiveValues {
+    int32_t gain_milli=0,lim_mpct=0,in_lp_mhz=0;
+    int32_t ax_gain_milli[6]={},ax_lp_mhz[6]={};
+    int32_t k_surge_milli=0,k_sway_milli=0;
+    static CueLiveValues of(const CueTune& t) {
+        CueLiveValues v;
+        v.gain_milli=int32_t(std::lround(double(t.gain)*1000.0));v.lim_mpct=int32_t(std::lround(double(t.lim_pct)*1000.0));
+        v.in_lp_mhz=int32_t(std::lround(double(t.in_lp_hz)*1000.0));
+        for(int i=0;i<6;++i){v.ax_gain_milli[i]=t.ax.gain_milli[i];v.ax_lp_mhz[i]=int32_t(std::lround(double(t.ax.lp_hz(i,t.in_lp_hz))*1000.0));}
+        if(t.tilt.on){v.k_surge_milli=int32_t(std::lround(double(t.tilt.k_surge)*1000.0));v.k_sway_milli=int32_t(std::lround(double(t.tilt.k_sway)*1000.0));}
+        return v;
+    }
+    bool operator==(const CueLiveValues& o) const {
+        if(gain_milli!=o.gain_milli || lim_mpct!=o.lim_mpct || in_lp_mhz!=o.in_lp_mhz || k_surge_milli!=o.k_surge_milli || k_sway_milli!=o.k_sway_milli)return false;
+        for(int i=0;i<6;++i)if(ax_gain_milli[i]!=o.ax_gain_milli[i] || ax_lp_mhz[i]!=o.ax_lp_mhz[i])return false;
+        return true;
+    }
+    bool operator!=(const CueLiveValues& o) const {return !(*this==o);}
+};
+// Build 36: the glide of a live change, per second; converted per frame for the stream rate at start().
+// Gain (overall and per axis) and the soft limit move linearly in micro-units; a corner moves by a factor
+// per frame (1 octave/s, integer ppm per rate). At the target a value snaps to exactly the float its
+// command gives at the arm (milli / 1000.0f), so a gain or soft-limit glide that has ended gives the
+// output of a run armed at the target from that frame on (they hold no state).
+struct CueGlide {
+    static constexpr int64_t kGainMilliPerS=250;    // 86 -> 656 milli: 2.3 s
+    static constexpr int64_t kLimMpctPerS=25000;    // 25 % of the axis scale a second
+    // 2^(1/hz) - 1 in ppm (1 octave/s), for the four rates CueTune takes.
+    static int64_t lp_ppm(int hz){return hz==50?13959:hz==100?6956:hz==125?5561:hz==200?3472:0;}
+};
+
 class CueStage {
 public:
     static constexpr float kMaxRaw=4094.0f;
@@ -166,6 +199,43 @@ public:
         ta_hp=t.tilt.hp_hz>0?1.0f-std::exp(-6.283185307f*t.tilt.hp_hz/fs):0.0f;
         tcap=t.tilt.rate_dps>0?t.tilt.rate_dps/fs:0.0f;
         tsmax=std::sin(t.tilt.max_deg*0.017453292519943295f);
+        // Build 36: no live change in force; the targets are the arm's.
+        live_on=false;live_sets=0;live_arm=CueLiveValues::of(t);live_tgt=live_arm;
+        live_gain_u=int64_t(live_arm.gain_milli)*1000;live_lim_u=int64_t(live_arm.lim_mpct)*1000;
+        for(int i=0;i<6;++i){live_axg_u[i]=int64_t(live_arm.ax_gain_milli[i])*1000;live_lp_u[i]=int64_t(live_arm.ax_lp_mhz[i])*1000;hx0[i]=hx1[i]=hy0[i]=hy1[i]=0;}
+        live_k[0]=live_arm.k_surge_milli;live_k[1]=live_arm.k_sway_milli;
+        const int64_t rate=t.hz>0?t.hz:100;
+        live_step_g=CueGlide::kGainMilliPerS*1000/rate;live_step_l=CueGlide::kLimMpctPerS*1000/rate;live_ppm=CueGlide::lp_ppm(t.hz);
+    }
+    // Build 36: new live targets (the pose task, from the console's slot). Each value glides to its target
+    // from the next step on. A corner target on an axis with no input filter at the arm is not taken (the
+    // console refuses it: ARM_TIME_ONLY), nor a tilt k with COM:TILT off, nor a soft limit on a run armed
+    // with none (lim 0).
+    CueLiveValues live_arm,live_tgt;   // the arm's values; the targets in force
+    bool live_on=false;                // a live target was set in this run (none: build 35 exactly)
+    uint32_t live_sets=0;
+    void live_set(const CueLiveValues& t) {
+        live_tgt=t;
+        for(int i=0;i<6;++i)if(!filter.axes[i].lp_enabled)live_tgt.ax_lp_mhz[i]=live_arm.ax_lp_mhz[i];
+        if(!tune.tilt.on){live_tgt.k_surge_milli=live_arm.k_surge_milli;live_tgt.k_sway_milli=live_arm.k_sway_milli;}
+        if(live_arm.lim_mpct==0)live_tgt.lim_mpct=0;
+        live_on=true;++live_sets;
+    }
+    // The values in force now (rounded to the units of the commands).
+    CueLiveValues live_now() const {
+        if(!live_on)return live_arm;
+        CueLiveValues v=live_tgt;
+        v.gain_milli=int32_t((live_gain_u+500)/1000);v.lim_mpct=int32_t((live_lim_u+500)/1000);
+        for(int i=0;i<6;++i){v.ax_gain_milli[i]=int32_t((live_axg_u[i]+500)/1000);v.ax_lp_mhz[i]=int32_t((live_lp_u[i]+500)/1000);}
+        v.k_surge_milli=live_k[0];v.k_sway_milli=live_k[1];
+        return v;
+    }
+    // A value is still on its way to its target.
+    bool live_slewing() const {
+        if(!live_on)return false;
+        if(live_gain_u!=int64_t(live_tgt.gain_milli)*1000 || live_lim_u!=int64_t(live_tgt.lim_mpct)*1000)return true;
+        for(int i=0;i<6;++i)if(live_axg_u[i]!=int64_t(live_tgt.ax_gain_milli[i])*1000 || live_lp_u[i]!=int64_t(live_tgt.ax_lp_mhz[i])*1000)return true;
+        return false;
     }
     // One frame. false: the output is not finite (got == BAD). true: pose is set; it goes to the
     // pose stage only when got == FORWARD (see the head of this file).
@@ -208,6 +278,51 @@ public:
     bool holding() const {return hold;}
 private:
     float prev[6]={},last_pose[6]={};
+    // Build 36: the live glide. Now values in micro-units (gain milli*1000, lim mpct*1000, corner mHz*1000),
+    // the steps per frame, the tilt k in force (milli), and per axis the input filter's last two inputs and
+    // outputs (x after the per-axis gain, y the filter's output), for the retune of a corner.
+    int64_t live_gain_u=0,live_lim_u=0,live_axg_u[6]={},live_lp_u[6]={};
+    int64_t live_step_g=0,live_step_l=0,live_ppm=0;
+    int32_t live_k[2]={};
+    float hx0[6]={},hx1[6]={},hy0[6]={},hy1[6]={};
+    static bool glide_lin(int64_t& now,int32_t t,int64_t step) {
+        const int64_t g=int64_t(t)*1000;
+        if(now==g)return false;
+        if(now<g)now=now+step>=g?g:now+step; else now=now-step<=g?g:now-step;
+        return true;
+    }
+    static bool glide_log(int64_t& now,int32_t t,int64_t ppm) {
+        const int64_t g=int64_t(t)*1000;
+        if(now==g)return false;
+        if(now<g){const int64_t n=now+now*ppm/1000000;now=n>=g?g:n;}
+        else {const int64_t n=now-now*ppm/(1000000+ppm);now=n<=g?g:n;}
+        return true;
+    }
+    // The float of a now value: at its target exactly the arm's float (milli / 1000.0f).
+    static float live_float(int64_t now,int32_t t){return now==int64_t(t)*1000?float(t)/1000.0f:float(int32_t(now))/1000000.0f;}
+    // A new corner for the input low-pass of axis i (an axis filtered at the arm) with no transient: the
+    // coefficients as start() computes them, the direct form II transposed state rebuilt from the filter's
+    // own last two inputs and outputs, so it goes on as a direct form I filter with switched coefficients.
+    void retune(int i,float fc) {
+        BiquadFilter& f=filter.axes[i].lp;
+        biquadSetLowpass(&f,fc,float(tune.hz),0.707f);
+        f.z1=f.b1*hx0[i]+f.b2*hx1[i]-f.a1*hy0[i]-f.a2*hy1[i];
+        f.z2=f.b2*hx0[i]-f.a2*hy0[i];
+    }
+    // One frame of every glide, before the frame's filter step. Nothing set: returns at once.
+    void live_advance() {
+        if(!live_on)return;
+        if(glide_lin(live_gain_u,live_tgt.gain_milli,live_step_g))mca.intensity=live_float(live_gain_u,live_tgt.gain_milli);
+        if(glide_lin(live_lim_u,live_tgt.lim_mpct,live_step_l))
+            tune.lim_pct=(live_tgt.lim_mpct>=100000 && live_lim_u==int64_t(live_tgt.lim_mpct)*1000)?100.0f:live_float(live_lim_u,live_tgt.lim_mpct);
+        for(int i=0;i<6;++i) {
+            if(glide_lin(live_axg_u[i],live_tgt.ax_gain_milli[i],live_step_g)){ax_gain[i]=live_float(live_axg_u[i],live_tgt.ax_gain_milli[i]);ax_scale[i]=true;}
+            if(filter.axes[i].lp_enabled && glide_log(live_lp_u[i],live_tgt.ax_lp_mhz[i],live_ppm))retune(i,live_float(live_lp_u[i],live_tgt.ax_lp_mhz[i]));
+        }
+        // Tilt k at once: the tilt angle goes through its own rate limit (rate_dps > 0 at the arm).
+        if(live_k[0]!=live_tgt.k_surge_milli){live_k[0]=live_tgt.k_surge_milli;tune.tilt.k_surge=float(live_k[0])/1000.0f;}
+        if(live_k[1]!=live_tgt.k_sway_milli){live_k[1]=live_tgt.k_sway_milli;tune.tilt.k_sway=float(live_k[1])/1000.0f;}
+    }
     // Build 35: the per-axis input gain (COM:CUEAX); an axis at 1000 is not multiplied at all.
     float ax_gain[6]={1,1,1,1,1,1};bool ax_scale[6]={};
     void in_gain(const float x[6],float g[6]) const {for(int i=0;i<6;++i)g[i]=ax_scale[i]?x[i]*ax_gain[i]:x[i];}
@@ -264,6 +379,7 @@ private:
         float f[6];
         for(int i=0;i<6;++i) {
             f[i]=x[i];
+            hx0[i]=hx1[i]=hy0[i]=hy1[i]=x[i];   // build 36: a settled history for a retune
             if(filter.enabled) {
                 if(filter.axes[i].lp_enabled)settle(filter.axes[i].lp,x[i],x[i]);
                 if(filter.axes[i].notch_enabled)settle(filter.axes[i].notch,x[i],x[i]);
@@ -285,9 +401,11 @@ private:
         }
     }
     bool step(const float xin[6],float pose[6]) {
+        live_advance();              // build 36: nothing live set: returns at once
         float x[6];in_gain(xin,x);   // build 35
         float f[6],m[6],o[6];
         processInputFilter(&filter,x,f);
+        for(int i=0;i<6;++i){hx1[i]=hx0[i];hx0[i]=x[i];hy1[i]=hy0[i];hy0[i]=f[i];}   // build 36: stores only
         processMotionCueing(&mca,f,m);
         mcaApplyOutputStage(&mca,m,o);
         if(tune.tilt.on)tilt_step(f,o);

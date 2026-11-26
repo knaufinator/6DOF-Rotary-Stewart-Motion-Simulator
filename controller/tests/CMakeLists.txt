@@ -171,7 +171,7 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         width_cmd width_profile burst_run burst_fault burst_relead burst_long
         stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live
         stream_live6 stream_live6_dry gear_cmd gear1_live6_dry gear2_home_far
-        limit_cmd limit_boot limit_boot_bad live6_css live_cfg)
+        limit_cmd limit_boot limit_boot_bad live6_css live_cfg cue_live cue_live_boot cue_live_boot_bad)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -453,3 +453,10 @@ if(Python3_Interpreter_FOUND)
         message(STATUS "cue_flow_host not added: ${Python3_EXECUTABLE} has no numpy")
     endif()
 endif()
+# Build 36: COM:CUELIVE / COM:CUEENV (R14CueLive.h, the live glide of R14CueStage.h) and LiveGen6's live metrics window.
+add_executable(r14-cue-live test_r14_cue_live.cpp)
+target_include_directories(r14-cue-live PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(r14-cue-live PRIVATE R14_LAP_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../profiles/mini/laps123_moderate.m6p")
+target_link_libraries(r14-cue-live PRIVATE stewart_math)
+add_test(NAME commission_cue_live COMMAND r14-cue-live)
+set_tests_properties(commission_cue_live PROPERTIES TIMEOUT 900)

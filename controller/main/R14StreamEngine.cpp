@@ -1657,6 +1657,19 @@ bool r14_stream_live6_peek(R14Live6Result& r) {
     portEXIT_CRITICAL(&lock);
     return on;
 }
+bool r14_stream_live6_window(R14Live6Win& w) {
+    portENTER_CRITICAL(&lock);
+    const bool on=m0.on && m0.six;
+    if(on) {
+        r14m0::LiveGen6& g=m0.lg6;
+        for(int a=0;a<kAxes;++a){w.err[a]=g.err_w[a];w.peak[a]=g.peak_w[a];}
+        w.div=g.div_w;w.div_peak=g.div_peak;w.div_max=g.p.div_max;w.blocks=g.blocks_w;w.n500=g.n500_w;w.stale=g.stale_w;
+        w.gen_max_us=us_of(m0.gen_max);w.run_ms=m0.run_t0?uint32_t((now_us()-m0.run_t0)/1000):0;
+        g.win_clear();
+    }
+    portEXIT_CRITICAL(&lock);
+    return on;
+}
 bool r14_stream_live6_div_end(){return m0.on && m0.six && m0.lg6.div_end;}
 void r14_stream_live6_last(R14Live6Result& r) {
     portENTER_CRITICAL(&lock);r=live6_last;portEXIT_CRITICAL(&lock);

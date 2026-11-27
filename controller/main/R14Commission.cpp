@@ -223,6 +223,23 @@ uint32_t now_trv[6]={},trv_snap[2][6]={};
 int32_t doubt[6]={};
 int doubt_ticks=0;
 std::atomic<int32_t> pub_pos[6],pub_tgt[6],pub_stop[6],pub_unc[6];
+// Build 37: homing (R14Homing.h). home_cal is the calibration in RAM (the poll task's), home_nvs what
+// the store held at boot or after the last SAVE / LOAD, home_stored its state (r14home::Stored).
+// homed: the axes whose reference this session came from a sensor-reference seek (cleared with the
+// reference). The seek line (COM:SEEK?) and the calibration line (COM:HOMECAL?) are published
+// under status_lock, only once a seek ran or the calibration changed (the build 36 publish is unchanged).
+r14home::Cal home_cal,home_nvs;
+int home_stored=r14home::NONE;
+uint8_t homed=0;
+struct SeekPub {
+    uint32_t seq=0; int stage=0,result=0,axis=-1,dir=1,mode=0,reps=0,n=0; bool beyond=false,down=false;
+    int32_t coarse=0,edge=0,spread=0,home=0,pos=0,target=0,peak=0,travel=0,max_steps=0,bound=0,speed=0,approach=0;
+    int32_t edges[r14home::kRepsMax]={}; const char* reason="NONE";
+} seek_pub;
+struct CalPub { r14home::Cal cal,nvs; int stored=r14home::NONE; } cal_pub;
+bool cal_dirty=true;
+uint32_t seek_end_said=0;
+std::atomic<uint8_t> hall_pub{0},homed_pub{0};
 std::atomic<bool> away{false},exact{false};
 // Capture of the lowest driven axis at the stage rate, for the host's timing analysis.
 // Build 31: want, last and pos are int32 (int16 wrapped at 32767 pulses: 23.6 degrees at gear 1, 47.2 at
@@ -615,6 +632,7 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
         board.driver_5v_mv>=4750 && board.driver_5v_mv<=5250;
     in.estop=gpio_get_level(GPIO_NUM_21)!=0;
     in.torque=board.torque_q_all;in.pulse=board.pulse_enable;
+    in.hall_closed=board.hall_closed_mask;   // build 37: read by a seek only
     in.dry=m0_dry_wanted && r14_stream_m0_dry();
     in.exact=true;in.moved=!p;bool pads_read=true;
     for(int i=0;i<6;++i)if(unc[i])in.exact=false;
@@ -659,6 +677,27 @@ Model::Inputs inputs(r14::BoardInputs& board,uint64_t now,uint32_t mask) {
     portEXIT_CRITICAL(&track_lock);
     return in;
 }
+// Build 37: the seek in hand or the last one, and once at its end the SEEK:END line.
+void edges_text(const int32_t* e,int n,char* out,size_t size) {
+    size_t u=0;out[0]=0;
+    if(!n){snprintf(out,size,"-");return;}
+    for(int i=0;i<n;++i)u+=size_t(snprintf(out+u,size-u,"%s%ld",i?",":"",(long)e[i]));
+}
+void publish_seek(const Model::Inputs& in) {
+    const r14home::Seeker& k=model.seek;const int a=model.seek_axis;
+    SeekPub q;q.seq=model.seek_seq;q.stage=k.stage;q.result=k.result;q.axis=a;q.dir=k.p.dir;q.mode=k.p.mode;q.reps=k.p.reps;q.n=k.n;
+    q.beyond=k.p.beyond;q.down=k.p.down;q.coarse=k.coarse;q.edge=k.edge;q.spread=k.spread;q.home=k.home;
+    q.pos=a>=0?in.pos6[a]:0;q.target=a>=0?in.tgt6[a]:0;q.peak=k.peak;q.travel=k.p.travel;q.max_steps=k.p.max_steps;q.bound=k.p.bound;
+    q.speed=k.p.speed;q.approach=k.p.approach;for(int i=0;i<r14home::kRepsMax;++i)q.edges[i]=k.edges[i];q.reason=model.seek_reason;
+    portENTER_CRITICAL(&status_lock);seek_pub=q;portEXIT_CRITICAL(&status_lock);
+    if(k.stage==r14home::DONE && seek_end_said!=model.seek_seq) {
+        seek_end_said=model.seek_seq;
+        char e[80];edges_text(k.edges,k.n,e,sizeof(e));
+        serial_printf("SEEK:END seq=%lu result=%s axis=%d edge=%ld spread=%ld edges=%s home=%ld rebased=%d peak=%ld reason=%s\r\n",
+            (unsigned long)model.seek_seq,r14home::result_name(k.result),a,(long)k.edge,(long)k.spread,e,(long)k.home,
+            a>=0 && ((homed>>a)&1) && k.p.mode==1 && k.result==r14home::R_OK?1:0,(long)k.peak,model.seek_reason);
+    }
+}
 void publish(const Model::Inputs& in) {
     phase.store(model.phase);referenced.store(model.referenced);
     StatusPub s;
@@ -674,6 +713,9 @@ void publish(const Model::Inputs& in) {
     q.diff[0]=in.pad_count==INT32_MAX?0:int32_t(int64_t(in.pad_count)-in.position);
     for(int i=1;i<6;++i) if((in.pad_axes>>i)&1) {q.pos[i]=pad_pos[i];q.pin[i]=pad_pin[i];q.diff[i]=in.pad_diff[i];q.perr[i]=in.pad_err[i];q.peak[i]=pads_peak[i];q.peak_us[i]=pads_peak_us[i];}
     portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;pads_pub=q;pad_rec_pub=pad_rec;portEXIT_CRITICAL(&status_lock);
+    hall_pub.store(in.hall_closed);homed_pub.store(homed);
+    if(model.seek_seq)publish_seek(in);
+    if(cal_dirty){CalPub c;c.cal=home_cal;c.nvs=home_nvs;c.stored=home_stored;portENTER_CRITICAL(&status_lock);cal_pub=c;portEXIT_CRITICAL(&status_lock);cal_dirty=false;}
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
 }
@@ -759,13 +801,14 @@ void apply(Model::Action action,bool hard=false) {
         // Build 28: the way home of a LIVE6 run, every driven axis to its issued count.
         for(int i=0;i<6;++i)if((model.stream_axes>>i)&1)ok=p->set_target(i,model.issued6[i]) && ok;
         break;
+    case Model::SEEK_STEP:ok=model.seek_axis>=0 && p->set_target(model.seek_axis,model.seek_target);break;   // build 37
     default:break;
     }
     if(!ok){model.fault("HARDWARE_OPERATION_FAILED");stopped(true);}
     // An abort during an arming or move action faults: a permission may be half given. With no
     // such action in hand the poll tick takes the abort as it takes any other (aborted()).
     const bool acting=action==Model::TORQUE || action==Model::INHIBIT_RELEASE || action==Model::ARM_EDGE ||
-        action==Model::RESUME || action==Model::STEP || action==Model::STEP6;
+        action==Model::RESUME || action==Model::STEP || action==Model::STEP6 || action==Model::SEEK_STEP;
     if(acting && abort_requested.load() && model.phase!=Model::OFF && model.phase!=Model::HELD && model.phase!=Model::FAULT) {
         model.fault("STOP_DURING_ACTION");stopped(true);
     }
@@ -942,10 +985,14 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     // Build 31: the arm travel limit, read once (out of 1..60 degrees or none: the default, 60).
     {int32_t md=0;limit_stored=callbacks->setting_get && callbacks->setting_get(kLimitKey,&md) && r14limit::in_range(md);
      r14limit::slot().store(limit_stored?md:r14limit::kDefaultMilli);}
+    // Build 37: the home calibration and max steps (R14Homing.h), RAM = store at boot.
+    home_stored=r14home::load(callbacks->setting_get,home_cal);home_nvs=home_cal;cal_dirty=true;
     ops.store(&booked_ops);ready.store(true);
 }
 bool r14_commission_busy() {
     if(!ready.load() || !requests)return false;
+    // Build 37: a seek runs at the 1 ms pass (edge resolution, the follow bound).
+    if(model.phase==Model::SEEK)return true;
     return model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN && uxQueueMessagesWaiting(requests)>0;
 }
 void r14_commission_abort() {
@@ -1085,7 +1132,7 @@ void r14_commission_tick() {
                   !(model.phase==Model::STREAM && model.stream_live && (r.kind==11 || r.kind==25 || r.kind==26))) {
             // Refused: the stream of motor 0 is in hand (or its engine has not given the pads
             // back yet). Only COM:KEEP and COM:STREAM STOP are taken; COM:STOP is no request.
-        } else if((r.kind==2 || r.kind==10 || r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24) && r14gear::arm_refusal()) {
+        } else if((r.kind==2 || r.kind==10 || r.kind==20 || r.kind==21 || r.kind==23 || r.kind==24 || r.kind==31) && r14gear::arm_refusal()) {
             // Build 30: no arm and no stream unless the gear is 2 with nothing confirmed (build 29), or the
             // stored gear is the one the owner confirmed this boot.
             serial_printf("GEAR:REFUSED reason=%s gear=%d confirmed=%d kind=%d\r\n",r14gear::arm_refusal(),r14gear::now(),r14gear::confirmed().load(),r.kind);
@@ -1228,6 +1275,8 @@ void r14_commission_tick() {
             const int off=Model::pad_off(in,0,false,uint8_t(~r.mask));
             if(off)serial_printf("PADREF:refused axis=%d pin=%ld\r\n",off,(long)pad_pin[off]);
             else if(model.reference(r.token,now,in,r.mask)) {
+                // Build 37: a sensor-referenced axis stays so only if this reference re-zeroes it where it is 0 exactly.
+                for(int i=0;i<6;++i)if(((r.mask>>i)&1) && (p->position(i)!=0 || p->target(i)!=0 || unc[i]!=0))homed&=uint8_t(~(1u<<i));
                 // Engine stopped: zero axis 0 and the masked axes, then bound every axis.
                 halt();p->reset_axis0();
                 bool limits=true;
@@ -1432,6 +1481,46 @@ void r14_commission_tick() {
             if(accepted){accepted=pads_open(int(r.n));in=inputs(board,esp_timer_get_time(),model.mask);}
             serial_printf("PADSEL:set=%d axes=%d\r\n",pad_set,pads_axes());
         }
+        else if(r.kind==31) {
+            // Build 37, COM:SEEK: the homing seek of one axis (R14Homing.h, Model::seek_start). The request is
+            // in the fields of Request: count axis, op dir, cue_what mode, pose speed approach travel reps
+            // timeout flags (1 FAR, 2 DOWN).
+            r14home::Request q;q.axis=r.count;q.dir=r.op;q.mode=r.cue_what;q.speed=r.pose[0];q.approach=r.pose[1];q.travel=r.pose[2];
+            q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=(r.pose[5]&1)!=0;q.down=(r.pose[5]&2)!=0;
+            r14home::Params sp;const char* why=nullptr;
+            if(!books_zero() || m0_wide)why="BOOKS";
+            else if(!(why=r14home::make_params(q,r14gear::now(),r14limit::now_counts(),home_cal,sp)) && !model.seek_start(r.token,r.id,sp,now,in))why="STATE";
+            if(!why) {
+                // The engine stops for the soft limit of the axis (the search bound and a margin), then
+                // goes on; the end of the run brings the limit back (m0_wide, as after a stream).
+                const int32_t w=sp.bound+64;
+                p->stop();
+                bool up=p->ready() && p->set_limits(sp.axis,-w,w);
+                if(up){m0_wide=true;m0_wide_mask=uint8_t(1u<<sp.axis);}
+                up=up && p->resume();
+                if(!up){model.fault("SEEK_SETUP_FAILED");stopped(true);}
+                else {accepted=true;pad_peak=PadPeak{};}
+            }
+            if(why)serial_printf("SEEK:REFUSED reason=%s\r\n",why);
+        } else if(r.kind==32) {
+            // Build 37, COM:HOMECAL: the home calibration and max steps (count axis, op, pose offset dir clock max).
+            // Set / off / max between runs only (not active); SAVE and LOAD disarmed (phase OFF: a flash access).
+            r14home::CalCmd c;c.op=r.op;c.axis=r.count;c.offset=r.pose[0];c.dir=r.pose[1];c.clock=r.pose[2];c.max=r.pose[3];
+            static const char* const kOp[5]={"set","off","save","load","max"};
+            const char* why=nullptr;
+            if(c.op==0 || c.op==1 || c.op==4)why=model.active()?"STATE":r14home::apply_cal(home_cal,c,r14gear::now());
+            else if(model.phase!=Model::OFF || model.active())why="STATE";
+            else if(c.op==2) {
+                if(!p->setting_set || !r14home::save(p->setting_set,home_cal))why="NVS_WRITE";
+                else {home_nvs=home_cal;home_stored=home_cal.any()?r14home::OK:r14home::NONE;}
+            } else {
+                r14home::Cal l;const int st=r14home::load(p->setting_get,l);
+                if(st==r14home::BAD){why="STORE_BAD";home_stored=st;}
+                else {home_cal=l;home_nvs=l;home_stored=st;}
+            }
+            cal_dirty=true;accepted=!why;
+            serial_printf("HOMECAL:op=%s ok=%d why=%s\r\n",kOp[c.op>=0 && c.op<5?c.op:0],accepted?1:0,why?why:"NONE");
+        }
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
         if((r.kind!=5 && r.kind!=8 && r.kind!=11 && r.kind!=25 && r.kind!=26) || !accepted)
         serial_printf("COM:%s kind=%d token=%lu arm_id=%lu\r\n",accepted?"ACCEPT":"REJECT",r.kind,
@@ -1459,6 +1548,23 @@ void r14_commission_tick() {
     if(action==Model::FIRE)fire();
     else apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
     if(before!=Model::FAULT && model.phase==Model::FAULT)pad_record(in,before,judged_at);
+    // Build 37: the end of a sensor-reference seek. The engine is stopped (STOP), the axis at rest at
+    // edge + offset with its count exact against its pad: that count and its pad become 0 there, as
+    // COM:REF does for a masked axis. The reference (mask 1<<axis) stands; the axis is marked homed.
+    if(model.seek_rebase) {
+        model.seek_rebase=false;
+        const int a=model.seek_axis;
+        bool ok=a>=0 && a<6 && model.phase==Model::OFF && model.referenced && r14_stream_m0_state()==0;
+        if(ok) {
+            p->reset_axis(a);if(a==0)p->reset_axis0();
+            if(a==0)ok=pcnt_unit_clear_count(counter)==ESP_OK;
+            for(const auto& sl:pad_slot)if(sl.unit && sl.axis==a && pcnt_unit_clear_count(sl.unit)!=ESP_OK)ok=false;
+            ok=ok && p->position(a)==0 && p->target(a)==0;
+            stop_pos[a]=0;unc[a]=0;doubt[a]=0;
+        }
+        if(ok)homed|=uint8_t(1u<<a);
+        else {model.fault("SEEK_REBASE_FAILED");stopped(true);}
+    }
     // A burst run that ended at the reference: the engine is stopped with its own count off by
     // what was booked. Both are zeroed together, so the next arm starts as after a reference.
     if(model.phase==Model::OFF && book0.load()!=0 && p->position(0)==0 && p->target(0)==0)p->reset_axis0();
@@ -1480,6 +1586,7 @@ void r14_commission_tick() {
     }
     // An abort that arrived while this tick ran is taken now, not a tick later.
     if(abort_requested.exchange(false)){in=inputs(board,esp_timer_get_time(),model.mask);aborted(in);}
+    if(!model.referenced)homed=0;   // build 37
     // A cued run that reaches the arm window or an IK servo limit is ended by the firmware: it
     // eases home as on COM:PARK and stays there. The cue output is checked per axis only, so
     // this is the firmware's own guard against a gain the arms cannot follow.
@@ -2394,6 +2501,52 @@ bool r14_commission_command(const char* command,int source) {
                 (unsigned long)uint32_t(cap[i].want),(unsigned long)uint32_t(cap[i].last),(unsigned long)uint32_t(cap[i].pos),(unsigned)cap[i].us);
         hex[used]=0;
         wide_printf("CAP:i=%ld n=%d t0=%lld d=%d a=%d w=32 x=%s\r\n",(long)first,count,(long long)cap_t0.load(),cap_decim.load(),cap_axis.load(),hex);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:SEEK?")) {
+        // Build 37: the seek in hand or the last one (counts at the gear in force; edge relative to the
+        // reference the seek started from), the board's Hall bits now and the sensor-referenced axes.
+        SeekPub q;portENTER_CRITICAL(&status_lock);q=seek_pub;portEXIT_CRITICAL(&status_lock);
+        char e[80];edges_text(q.edges,q.n,e,sizeof(e));
+        wide_printf("SEEK:seq=%lu state=%s result=%s axis=%d dir=%d mode=%d far=%d down=%d reps=%d n=%d coarse=%ld edges=%s edge=%ld spread=%ld"
+            " home=%ld pos=%ld target=%ld peak=%ld hall=0x%02x homed=0x%02x travel=%ld max_steps=%ld bound=%ld speed=%ld approach=%ld reason=%s\r\n",
+            (unsigned long)q.seq,r14home::stage_name(q.stage),r14home::result_name(q.result),q.axis,q.dir,q.mode,q.beyond?1:0,q.down?1:0,q.reps,q.n,
+            (long)q.coarse,e,(long)q.edge,(long)q.spread,(long)q.home,(long)q.pos,(long)q.target,(long)q.peak,(unsigned)hall_pub.load(),
+            (unsigned)homed_pub.load(),(long)q.travel,(long)q.max_steps,(long)q.bound,(long)q.speed,(long)q.approach,q.reason);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:HOMECAL?")) {
+        // Build 37: the calibration in RAM, and whether the store holds the same.
+        CalPub c;portENTER_CRITICAL(&status_lock);c=cal_pub;portEXIT_CRITICAL(&status_lock);
+        char off[80],dir[24],clk[24],mx[96];size_t a=0,b=0,d=0,m=0;
+        for(int i=0;i<6;++i) {
+            const r14home::AxisCal& x=c.cal.ax[i];const char* sep=i?",":"";
+            a+=size_t(snprintf(off+a,sizeof(off)-a,"%s%ld",sep,(long)(x.set?x.offset:0)));
+            b+=size_t(snprintf(dir+b,sizeof(dir)-b,"%s%d",sep,x.set?int(x.dir):0));
+            d+=size_t(snprintf(clk+d,sizeof(clk)-d,"%s%d",sep,x.set?int(x.clock):0));
+            m+=size_t(snprintf(mx+m,sizeof(mx)-m,"%s%ld",sep,(long)c.cal.max_steps[i]));
+        }
+        static const char* const kSt[3]={"none","ok","bad"};
+        wide_printf("HOMECAL:stored=%s saved_equal=%d gear=%ld set=0x%02x max_set=0x%02x off=%s dir=%s clk=%s max=%s\r\n",
+            kSt[c.stored>=0 && c.stored<3?c.stored:2],c.cal==c.nvs?1:0,(long)c.cal.gear,(unsigned)c.cal.mask(),(unsigned)c.cal.max_mask(),off,dir,clk,mx);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:HOMECAL ",12)) {
+        // Build 37: request kind 32 (poll task). COM:HOMECAL <axis> <offset> <dir> <clock> | <axis> OFF | <axis> MAX <counts> | SAVE | LOAD
+        r14home::CalCmd q;
+        if(!r14home::parse_cal(command+12,q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=32;c.op=q.op;c.count=q.axis;c.pose[0]=q.offset;c.pose[1]=q.dir;c.pose[2]=q.clock;c.pose[3]=q.max;
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strncmp(command,"COM:SEEK ",9)) {
+        // Build 37: COM:SEEK token arm_id axis dir mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN]
+        // (R14Homing.h): request kind 31, carried in the fields of Request (see the poll task).
+        const char* q=command+9;Request c;c.kind=31;c.rx=esp_timer_get_time();r14home::Request h;
+        if(!(unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && r14home::parse_tail(q,h))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        c.count=h.axis;c.op=h.dir;c.cue_what=h.mode;c.pose[0]=h.speed;c.pose[1]=h.approach;c.pose[2]=h.travel;c.pose[3]=h.reps;c.pose[4]=h.timeout_s;
+        c.pose[5]=(h.beyond?1:0)|(h.down?2:0);
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
     if(!std::strncmp(command,"COM:TUNE ",9)) {

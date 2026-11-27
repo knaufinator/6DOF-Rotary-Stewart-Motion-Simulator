@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include "R14StreamM0Model.h"
+#include "R14Homing.h"
 namespace r14 {
 // Relative commissioning about an operator-declared reference. Never grants normal
 // motion or home. Two motion forms: one finite axis-0 count move per arm (MOVE), and
@@ -12,14 +13,16 @@ namespace r14 {
 // FAULT always means the reference is dropped.
 class CommissionModel {
 public:
-    enum Phase { OFF, TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT, ARMED, MOVING, FAULT, TRACKING, PARKING, HELD, BURST, STREAM };
+    enum Phase { OFF, TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT, ARMED, MOVING, FAULT, TRACKING, PARKING, HELD, BURST, STREAM,
+                 SEEK };   // build 37: the homing seek of one axis (R14Homing.h), 12
     // FIRE: the caller sends the burst (burst_n pulses from the burst source, axis 0), reads
     // the pad counter before and after, and reports through burst_result() in the same tick.
     // STREAM_HALT (build 21): the caller ends the feed of the stream engine in order (what is
     // linked plays out); the engine reports through stream_result() when it has given the pads back.
     // STEP6 (build 28): the way home of a six-axis LIVE run; the caller sets the target of every
     // axis of stream_axes to issued6[a] (STEP sets axis 0 to issued, as ever).
-    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE, STREAM_HALT, STEP6 };
+    enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE, STREAM_HALT, STEP6,
+                  SEEK_STEP };   // build 37: the caller sets the target of seek_axis to seek_target
     struct Inputs {
         bool healthy=false, torque=false, pulse=false;
         int32_t position=0, target=0, pad_count=0; // axis 0
@@ -43,6 +46,8 @@ public:
         int32_t pad_diff[6]={}, pad_err[6]={};
         // Build 28: the booked count and target of every axis (pos6[0] is position, tgt6[0] target).
         int32_t pos6[6]={}, tgt6[6]={};
+        // Build 37: the Hall bits of the board sample (BoardInputs::hall_closed_mask; 1 = closed, no magnet).
+        uint8_t hall_closed=0;
     };
     static constexpr int kMoveCap=350, kWindow=500;
     // Streamed targets: 15 degrees at 694.4445 pulses/degree is 10417 pulses.
@@ -532,8 +537,77 @@ public:
         }
         return NONE;
     }
-    bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING || phase==BURST || phase==STREAM;}
+    // ---- Build 37: the homing seek of one axis (R14Homing.h) ----
+    // From ARMED at the untouched reference of that axis alone (mask 1<<axis), every count and
+    // target 0, nothing booked, torque and pulse permission, the heartbeat running. The other five
+    // axes are held by their drives at count 0 and must stay there. Any loss (E-stop, field or
+    // power, alarm, IO, permission, heartbeat, time, a count off, a pad mismatch, the travel or
+    // max-steps bound) is a fault: the reference is dropped. A seek result that failed ends at rest
+    // as a latched fault named SEEK_<result>. A measure seek ends at the start (OFF, reference kept);
+    // a sensor-reference seek ends at home and asks the caller to re-zero the axis (seek_rebase).
+    r14home::Seeker seek;
+    int seek_axis=-1;          // the axis of the seek in hand or the last one; -1 none since boot
+    int32_t seek_target=0;     // the target the caller set last (SEEK_STEP)
+    uint32_t seek_seq=0;       // seeks started since boot
+    bool seek_rebase=false;    // set at the end of a sensor-reference seek; the caller clears it
+    const char* seek_reason="NONE";
+    static constexpr int32_t kSeekLagMin=16;
+    bool seek_start(uint32_t value,uint32_t id,const r14home::Params& sp,uint64_t now,const Inputs& in) {
+        if(phase!=ARMED || away || !referenced || value!=token || id!=arm_id || sp.axis<0 || sp.axis>5 ||
+           mask!=uint8_t(1u<<sp.axis) || !in.healthy || !in.torque || !in.pulse || !in.other_axes_zero ||
+           issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
+        for(int a=0;a<6;++a) if(in.pos6[a]!=0 || in.tgt6[a]!=0) return false;
+        if(pad_off(in,0,false)) return false;
+        if(sp.bound<=0 || sp.max_steps<=0 || sp.timeout_us==0) return false;
+        seek.begin(sp,now);seek_axis=sp.axis;seek_target=0;seek_rebase=false;++seek_seq;
+        seek_deadline=now+sp.timeout_us;seek_reason="SEEKING";
+        phase=SEEK;last_keep=now;reason=sp.mode==1?"SEEK_SENSOR_REFERENCE":"SEEK_MEASURE";return true;
+    }
+    Action seek_fault(const char* why) {seek.result=r14home::R_FAULT;seek.stage=r14home::DONE;seek_reason=why;return fault(why);}
+    Action seek_tick(uint64_t now,const Inputs& in) {
+        const int a=seek_axis;const uint8_t bit=uint8_t(1u<<a);
+        if(!in.healthy) return seek_fault(in.estop?"SEEK_ESTOP":!in.power_ok?"SEEK_FIELD_OR_POWER_LOST":in.alarm?"SEEK_DRIVE_ALARM":"SEEK_INPUT_FAULT");
+        if(!in.torque || !in.pulse) return seek_fault("SEEK_PERMISSION_LOST");
+        if(now<last_keep || now-last_keep>kHeartbeatUs) return seek_fault("HOST_HEARTBEAT_LOST");
+        if(now>seek_deadline) return seek_fault("SEEK_TIMEOUT");
+        if(!in.other_axes_zero) return seek_fault("SEEK_OTHER_AXIS_MOVED");
+        for(int i=0;i<6;++i) if(i!=a && (in.pos6[i]!=0 || in.tgt6[i]!=0)) return seek_fault("SEEK_OTHER_AXIS_MOVED");
+        if(a!=0 && (in.position!=0 || in.target!=0 || in.pad_count!=0)) return seek_fault("SEEK_OTHER_AXIS_MOVED");
+        if(const int o=pad_off(in,0,false,uint8_t(~bit))) {seek_reason="SEEK_PAD";seek.result=r14home::R_FAULT;seek.stage=r14home::DONE;return pad_fault(o,PAD_UNMASKED);}
+        if(in.tgt6[a]!=seek_target) return seek_fault("COUNT_OR_TARGET_MISMATCH");
+        const int32_t pos=in.pos6[a];
+        const int64_t lag=int64_t(in.tgt6[a])-pos,lag_max=4*int64_t(seek.max_tick_step())+kSeekLagMin;
+        if(lag>lag_max || lag< -lag_max) return seek_fault("SEEK_FOLLOW_LOST");
+        // The hard bounds, behind the seeker's own: never past the search bound about the start.
+        const int64_t far_=int64_t(seek.p.bound)+kSeekLagMin;
+        if(pos>far_ || pos< -far_) return seek_fault(seek.p.max_steps<=seek.p.travel?"SEEK_MAX_STEPS":"SEEK_TRAVEL_EXCEEDED");
+        if(a==0 && in.pad_error>kTrackPadTolerance) return seek_fault("TRACK_PAD_MISMATCH");
+        if(a!=0 && ((in.pad_axes>>a)&1)) if(const int o=pad_off(in,kTrackPadTolerance,true,bit)) {seek.result=r14home::R_FAULT;seek.stage=r14home::DONE;seek_reason="SEEK_PAD";return pad_fault(o,PAD_TRACK);}
+        const int32_t t=seek.step(now,pos,((in.hall_closed>>a)&1)!=0);
+        if(seek.stage==r14home::DONE) {
+            if(r14home::result_faults(seek.result)) {
+                static const char* const why[]={"SEEK_FAULT","SEEK_FAULT","SEEK_FAULT","SEEK_NO_EDGE","SEEK_MAX_STEPS","SEEK_START_OPEN",
+                    "SEEK_NO_RECLOSE","SEEK_EDGE_LOST","SEEK_HOME_RANGE","SEEK_FAULT"};
+                const char* w=seek.result>=0 && seek.result<=r14home::R_FAULT?why[seek.result]:"SEEK_FAULT";
+                seek_reason=w;return fault(w);
+            }
+            // At rest: the count of the axis must be exact against its pad.
+            if(pos!=t || in.tgt6[a]!=t) return seek_fault("SEEK_END_COUNT_MISMATCH");
+            if(a==0 && in.pad_count!=in.position) return seek_fault("SEEK_END_PAD_MISMATCH");
+            if(a!=0 && ((in.pad_axes>>a)&1) && in.pad_diff[a]!=0) return seek_fault("SEEK_END_PAD_MISMATCH");
+            phase=OFF;issued=0;
+            if(seek.result==r14home::R_START_OPEN) {seek_reason=reason="SEEK_START_OPEN_NO_MOTION";}
+            else if(seek.p.mode==1) {seek_rebase=true;seek_reason=reason="SEEK_SENSOR_REFERENCE_SET";}
+            else {seek_reason=reason="SEEK_DONE_REFERENCE_KEPT";}
+            return STOP;
+        }
+        if(t!=seek_target) {seek_target=t;return SEEK_STEP;}
+        return NONE;
+    }
+    bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING || phase==BURST || phase==STREAM || phase==SEEK;}
     Action fault(const char* why) {
+        // Build 37: a seek in hand ends with it (STOP, E-stop or any stop decided outside seek_tick).
+        if(phase==SEEK && seek.stage!=r14home::DONE){seek.result=r14home::R_FAULT;seek.stage=r14home::DONE;seek_reason=why;}
         phase=FAULT;referenced=false;away=false;torque_seen=false;park_kind=0;reason=why;return STOP;
     }
     // Hard stop that keeps the counts and the reference. Granted only from a pose run, a
@@ -578,6 +652,7 @@ public:
         }
         if(!active()) return NONE;
         if(phase==STREAM) return stream_tick(now,in);
+        if(phase==SEEK) return seek_tick(now,in);
         if(!in.healthy) return in.estop?hold("ESTOP_HELD",in,"INPUT_OR_OTHER_AXIS_FAULT"):fault("INPUT_OR_OTHER_AXIS_FAULT");
         if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
         const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
@@ -725,6 +800,7 @@ private:
     uint64_t entered=0,last_keep=0,next_step=0,deadline=0;
     uint64_t burst_period=0,burst_start=0,burst_deadline=0,burst_t=0,burst_home=0;
     uint64_t stream_deadline=0,stream_t=0;
+    uint64_t seek_deadline=0;
     void stream_begin(const r14m0::Params& p,bool dry,uint64_t now) {
         stream_p=p;stream_dry=dry;stream_stage=S_RUN;stream_end="PATTERN_DONE";stream_linked=stream_pin=0;stream_live=false;
         stream_axes=1;stream_counted=1;stream_bad_axis=-1;for(int a=0;a<6;++a){issued6[a]=stream_linked6[a]=stream_pin6[a]=0;}

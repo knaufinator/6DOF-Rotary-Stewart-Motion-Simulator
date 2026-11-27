@@ -72,6 +72,23 @@ struct Board {
     uint64_t sampled=0;
 } board;
 void gate(){plant::independent_inhibit(!board.pulse);}
+// Build 37: the Hall sensors (NJK-5002D, NPN NC) as the board reads them: off (every bit 0, as build 36's
+// plant) until a scenario switches them on. On: bit i is 1 (closed) unless axis i's physical count is inside
+// its magnet zone [hall_lo, hall_hi]; hall_stuck 1 closed, 2 open. The field off: the sensors are unpowered
+// and read open (0).
+bool hall_on=false;
+int64_t hall_lo[6]={},hall_hi[6]={};
+int hall_stuck[6]={};
+uint8_t hall_mask_now() {
+    if(!hall_on || !board.field)return 0;
+    uint8_t m=0;
+    for(int i=0;i<6;++i) {
+        const int64_t x=plant::axes[i].physical;
+        const bool closed=hall_stuck[i]==1 || (hall_stuck[i]!=2 && (x<hall_lo[i] || x>hall_hi[i]));
+        if(closed)m|=uint8_t(1u<<i);
+    }
+    return m;
+}
 int64_t pad_zero=0;
 std::vector<std::string> lines;
 bool show_lines=false;
@@ -1079,7 +1096,7 @@ void rate_max_setting() {
             num(f,"boot")==180000 && num(f,"p1")==-1 && num(f,"p2")==-1 && num(f,"p3")==90000 && num(f,"p4")==-1 &&
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
-    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==36 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
+    require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==37 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -2157,6 +2174,227 @@ void cue_live_boot_run(bool cut) {
 }
 void cue_live_boot(){cue_live_boot_run(false);}
 void cue_live_boot_bad(){cue_live_boot_run(true);}
+
+// ── Build 37: homing (COM:SEEK, COM:SEEK?, COM:HOMECAL, R14Homing.h) ─────────────────────────────
+// The plant runs at gear 2 (694.444 counts a degree); the poll tick is 5 ms here (1 ms on the board).
+constexpr double kPpd2=500000.0/720.0;
+int64_t deg2(double d){return int64_t(d*kPpd2);}
+void hall_reset(){hall_on=false;for(int i=0;i<6;++i){hall_lo[i]=hall_hi[i]=0;hall_stuck[i]=0;}}
+// Every axis' magnet far away (closed), axis a's at [lo, hi] degrees.
+void hall_zone(int a,double lo,double hi){hall_on=true;for(int i=0;i<6;++i){hall_lo[i]=deg2(1000);hall_hi[i]=deg2(1001);}hall_lo[a]=deg2(lo);hall_hi[a]=deg2(hi);}
+bool homecal(const std::string& tail){return request("COM:HOMECAL "+tail,32);}
+// Disarm the bring-up's six-axis arm, set the max steps (and the home) of the axis, reference it alone, arm.
+void seek_ready(int a,int32_t max_counts,bool home=false,int32_t off=0) {
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    if(max_counts)require(homecal(std::to_string(a)+" MAX "+std::to_string(max_counts)),"HOMECAL MAX");
+    if(home)require(homecal(std::to_string(a)+" "+std::to_string(off)+" 1 0"),"HOMECAL set");
+    require(request("COM:REF "+std::to_string(kToken)+" "+std::to_string(1<<a),1),"reference of one axis: "+reason());
+    arm();
+    // The seek sets a new target each poll tick (5 ms here) and the engine plays the step out at its own
+    // rate, as on the walk home of a stream: the edges a 500 us window may carry are bounded at 200 kpps.
+    watch.rate=200000;
+}
+Fields seek_q(){return query("COM:SEEK?","SEEK:");}
+std::string seek_line(int a,int mode,int speed,int appr,int travel,int reps,int timeout,const char* flags="") {
+    return "COM:SEEK "+ids()+" "+std::to_string(a)+" 1 "+std::to_string(mode)+" "+std::to_string(speed)+" "+std::to_string(appr)+" "+
+        std::to_string(travel)+" "+std::to_string(reps)+" "+std::to_string(timeout)+flags;
+}
+// Runs a seek to its end, renewing the lease every 50 ms (keep false: never); the largest and smallest
+// physical count of the axis on the way.
+struct SeekEnd { Fields end; int phase=0; int64_t hi=0,lo=0; uint64_t ms=0; };
+SeekEnd seek_run(int a,const std::string& line,uint64_t timeout_ms,bool keep_on=true,void(*mid)(uint64_t)=nullptr) {
+    SeekEnd r;const size_t mark=lines.size();
+    require(request(line,31),"seek refused: "+line+" -> "+reason());
+    for(uint64_t t=0;t<timeout_ms;t+=10) {
+        const int64_t x=plant::axes[a].physical;r.hi=std::max(r.hi,x);r.lo=std::min(r.lo,x);
+        const int ph=phase();
+        if(ph!=Model::SEEK) {
+            r.phase=ph;r.ms=t;
+            for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("SEEK:END ",0)==0){r.end=fields(lines[i]);return r;}
+            throw std::runtime_error("no SEEK:END line");
+        }
+        if(keep_on && t%50==0)keep();
+        if(mid)mid(t);
+        run_ms(10);
+    }
+    throw std::runtime_error("seek did not end: "+reason());
+}
+// Measure (mode 0) on axis 0: the edge 10 degrees up, magnet 4 degrees wide, max steps 30 degrees.
+void seek_measure() {
+    hall_reset();bring_up();hall_zone(0,10,14);
+    seek_ready(0,int32_t(deg2(30)));
+    const uint64_t rises=plant::axes[0].rising_edges;
+    const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,2,60),60000);
+    require(e.end.at("result")=="OK" && e.phase==Model::OFF && reason()=="SEEK_DONE_REFERENCE_KEPT","measure: "+e.end.at("result")+" "+reason());
+    require(std::abs(num(e.end,"edge")-deg2(10))<=8 && num(e.end,"spread")<=8,"edge "+e.end.at("edge")+" vs "+std::to_string(deg2(10))+" spread "+e.end.at("spread"));
+    require(list(e.end,"edges").size()==2,"two fine edges");
+    require(e.hi<=deg2(30) && e.hi>deg2(10) && e.lo>=0,"travel inside the bound: "+std::to_string(e.hi));
+    require(plant::axes[0].rising_edges>rises,"no steps sent");
+    at_home(true);
+    for(int i=1;i<6;++i)require(plant::axes[i].rising_edges==0,"another axis stepped: "+std::to_string(i));
+    {const Fields q=seek_q();require(q.at("state")=="DONE" && q.at("result")=="OK" && num(q,"pos")==0 && q.at("hall")=="0x3f","COM:SEEK? after the seek");}
+    require(num(status(),"ref")==1,"reference kept");
+    // The soft limit of the axis is the reference's again, and the axis arms again.
+    arm();require(request("COM:DISARM "+ids(),6),"disarm after");
+    std::printf("seek_measure: edge %ld (true %lld) spread %ld in %llu ms, home exact, others still\n",num(e.end,"edge"),(long long)deg2(10),num(e.end,"spread"),(unsigned long long)e.ms);
+}
+// Sensor reference (mode 1, home at the sensor) on axis 3, counted on its STEP pin (pad set 1).
+void seek_sensor_ref() {
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;hall_zone(3,8,12);
+    seek_ready(3,int32_t(deg2(20)),true,0);
+    const SeekEnd e=seek_run(3,seek_line(3,1,5000,1000,20000,1,60),60000);
+    require(e.end.at("result")=="OK" && num(e.end,"rebased")==1 && e.phase==Model::OFF && reason()=="SEEK_SENSOR_REFERENCE_SET","sensor reference: "+e.end.at("result")+" "+reason());
+    const long edge=num(e.end,"edge");
+    require(std::abs(edge-deg2(8))<=8 && num(e.end,"home")==edge,"home at the edge");
+    require(plant::axes[3].physical==edge && engine.getPosition(3)==0 && engine.getTarget(3)==0,"rebased at the edge: physical "+std::to_string(plant::axes[3].physical));
+    {const Fields d=query("COM:PADS?","PADS:");require(list(d,"pin")[3]==0 && list(d,"pos")[3]==0,"pad of axis 3 zeroed");}
+    {const Fields q=seek_q();require(q.at("homed")=="0x08" && num(q,"pos")==0,"homed "+q.at("homed"));}
+    // A six-axis reference where it stands keeps axis 3 homed; arming and disarming work.
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference of six");
+    require(seek_q().at("homed")=="0x08","homed kept by a reference that zeroes 0");
+    arm();require(request("COM:DISARM "+ids(),6),"disarm");
+    // A fault drops the reference and the homed mark.
+    command("COM:STOP");run_ms(20);
+    arm();board.field=false;run_ms(20);board.field=true;
+    require(num(status(),"ref")==0 && seek_q().at("homed")=="0x00","homed cleared with the reference");
+    std::printf("seek_sensor_ref: axis 3 re-zeroed at its edge %ld (true %lld), pad zeroed, homed 0x08 kept by COM:REF 63, cleared by a fault\n",edge,(long long)deg2(8));
+}
+// Max steps (owner msg 168): the magnet 10 degrees up, the max 5 degrees: stops exactly at the max, latched fault.
+void seek_max_steps() {
+    hall_reset();bring_up();hall_zone(0,10,14);
+    const int32_t mx=int32_t(deg2(5));
+    seek_ready(0,mx);
+    const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),60000);
+    require(e.end.at("result")=="MAX_STEPS" && e.phase==Model::FAULT && reason()=="SEEK_MAX_STEPS","max steps: "+e.end.at("result")+" "+reason());
+    require(plant::axes[0].physical==mx && e.hi==mx && e.lo>=0 && engine.getPosition(0)==mx,"stopped exactly at the max: "+std::to_string(plant::axes[0].physical)+" vs "+std::to_string(mx));
+    require(!board.pulse && num(status(),"ref")==0,"latched: gate closed, reference dropped");
+    // Nothing moves after it, and no seek or arm without a new reference.
+    const uint64_t r0=plant::axes[0].rising_edges;run_ms(500);require(plant::axes[0].rising_edges==r0,"steps after the fault");
+    require(!request("COM:ARM "+std::to_string(kToken),2),"armed after the fault");
+    std::printf("seek_max_steps: stopped at %lld = max %ld, fault SEEK_MAX_STEPS latched, nothing after it\n",(long long)plant::axes[0].physical,(long)mx);
+}
+// The edge inside the max: no fault (magnet at 10, max 12: the fast pass slows for the bound and still finds it).
+void seek_max_inside() {
+    hall_reset();bring_up();hall_zone(0,10,14);seek_ready(0,int32_t(deg2(12)));
+    const SeekEnd f=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),60000);
+    require(f.end.at("result")=="OK" && f.phase==Model::OFF && f.hi<=deg2(12),"edge inside the max: "+f.end.at("result"));
+    at_home(true);
+    std::printf("seek_max_inside: edge %ld inside max %lld, highest %lld: OK, no fault\n",num(f.end,"edge"),(long long)deg2(12),(long long)f.hi);
+}
+void seek_refusals() {
+    hall_reset();bring_up();hall_zone(0,10,14);watch.rate=200000;
+    // Armed on six axes: STATE (after NO_MAX_STEPS first: the max is checked before the arm).
+    auto refused=[&](const std::string& line,const char* why){
+        const size_t m=lines.size();const bool ok=request(line,31);
+        bool said=false;for(size_t i=m;i<lines.size();++i)if(lines[i]==std::string("SEEK:REFUSED reason=")+why)said=true;
+        require(!ok && said,"not refused with "+std::string(why)+": "+line);
+    };
+    refused(seek_line(0,0,5000,1000,30000,1,60),"NO_MAX_STEPS");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(homecal("0 MAX "+std::to_string(deg2(40))),"max");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"six");arm();
+    refused(seek_line(0,0,5000,1000,30000,1,60),"STATE");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(request("COM:REF "+std::to_string(kToken)+" 1",1),"one");arm();
+    refused(seek_line(0,0,5000,1000,90000,1,60),"FAR_REQUIRED");
+    refused(seek_line(0,1,5000,1000,30000,1,60),"NO_CALIBRATION");
+    refused(seek_line(1,0,5000,1000,30000,1,60),"NO_MAX_STEPS");
+    // Malformed: COM:ERR at the console, nothing queued.
+    for(const char* b:{"COM:SEEK 7","COM:SEEK 7 1 0 1 0 5000 1000 30000 1","COM:SEEK 7 1 0 1 0 5000 6000 30000 1 60","COM:SEEK 7 1 0 1 0 5000 1000 30000 1 60 FARR","COM:SEEK 0 1 0 1 0 5000 1000 30000 1 60"}) {
+        const size_t m=lines.size();r14_commission_command(b,COBS_SRC_SERIAL);
+        require(lines.size()==m+1 && lines.back().rfind("COM:ERR",0)==0,std::string("malformed taken: ")+b);lines.pop_back();
+    }
+    require(phase()==Model::ARMED,"still armed after the refusals");
+    // Started in the magnet: no motion, OFF, the reference kept.
+    hall_zone(0,-2,2);
+    const uint64_t r0=plant::axes[0].rising_edges;
+    const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),5000);
+    require(e.end.at("result")=="START_OPEN" && e.phase==Model::OFF && reason()=="SEEK_START_OPEN_NO_MOTION" && plant::axes[0].rising_edges==r0 && num(status(),"ref")==1,"start open: "+reason());
+    // FAR with the travel past the LIMIT is taken (the edge at 70 degrees, max 80).
+    require(homecal("0 MAX "+std::to_string(deg2(80))),"max 80");arm();
+    hall_zone(0,70,74);
+    const SeekEnd f=seek_run(0,seek_line(0,0,10000,2000,90000,1,60," FAR"),120000);
+    require(f.end.at("result")=="OK" && std::abs(num(f.end,"edge")-deg2(70))<=12 && f.hi>deg2(59.04),"FAR seek past the LIMIT: "+f.end.at("result"));
+    at_home(true);
+    std::printf("seek_refusals: NO_MAX_STEPS, STATE, FAR_REQUIRED, NO_CALIBRATION, malformed; START_OPEN moves nothing; FAR found the edge at %ld\n",num(f.end,"edge"));
+}
+// Every stop mid-seek ends in a fault with the gate closed and nothing stepped after it.
+uint64_t fault_ms=0;int fault_kind=0;
+void inject(uint64_t t) {
+    if(t!=fault_ms)return;
+    if(fault_kind==1)board.field=false;
+    else if(fault_kind==2)command("COM:STOP");
+    else if(fault_kind==3)board.alarm=1;
+    else if(fault_kind==4)board.estop=true;
+}
+void seek_fault(int k) {
+    const char* const want[5]={"HOST_HEARTBEAT_LOST","SEEK_FIELD_OR_POWER_LOST","STOP_OR_EXTERNAL_FAULT","SEEK_DRIVE_ALARM","*"};
+    {
+        hall_reset();bring_up();hall_zone(0,20,24);seek_ready(0,int32_t(deg2(30)));
+        fault_kind=k;fault_ms=k?1000:0;
+        const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),10000,k!=0,inject);
+        const std::string why=reason();
+        require(e.phase==Model::FAULT && e.end.at("result")=="FAULT" && (want[k][0]=='*' || why==want[k]),"fault "+std::to_string(k)+": "+why);
+        require(!board.pulse && num(status(),"ref")==0,"gate closed, reference dropped");
+        const uint64_t r0=plant::axes[0].rising_edges;run_ms(300);require(plant::axes[0].rising_edges==r0,"steps after the fault");
+        if(k==0)require(e.ms>=240 && e.ms<=400,"heartbeat fault time "+std::to_string(e.ms));
+        else require(e.hi>0 && e.hi<deg2(20),"stopped on the way");
+        std::printf("seek_fault_%d: %s after %llu ms, gate closed, reference dropped, nothing after it\n",k,why.c_str(),(unsigned long long)e.ms);
+    }
+}
+// An arm left above home (no weight): the upward seek never reverses and faults at its max; DOWN finds the edge.
+void seek_up_above() {
+    hall_reset();bring_up();hall_zone(0,-10,-6);seek_ready(0,int32_t(deg2(15)));
+    const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),60000);
+    require(e.end.at("result")=="MAX_STEPS" && e.phase==Model::FAULT && e.lo>=0 && plant::axes[0].physical==deg2(15),"upward seek above the magnet: "+e.end.at("result"));
+    std::printf("seek_up_above: the arm above home: upward seek stops at the max %lld, SEEK_MAX_STEPS, never went down (lowest %lld)\n",(long long)deg2(15),(long long)e.lo);
+}
+void seek_down() {
+    hall_reset();bring_up();hall_zone(0,-10,-6);seek_ready(0,int32_t(deg2(15)));
+    const SeekEnd d=seek_run(0,seek_line(0,0,5000,1000,30000,1,60," DOWN"),60000);
+    require(d.end.at("result")=="OK" && d.phase==Model::OFF && std::abs(num(d.end,"edge")+deg2(10))<=8 && d.lo<-deg2(10) && d.hi<=deg2(0.1),"DOWN: "+d.end.at("result")+" edge "+d.end.at("edge"));
+    at_home(true);
+    std::printf("seek_down: DOWN edge %ld (true %lld), lowest %lld\n",num(d.end,"edge"),(long long)-deg2(10),(long long)d.lo);
+}
+void homecal_cmd() {
+    hall_reset();store.clear();bring_up();
+    {const Fields c=query("COM:HOMECAL?","HOMECAL:");require(c.at("stored")=="none" && c.at("set")=="0x00" && num(c,"saved_equal")==1,"empty at boot");}
+    auto line=[&](){for(size_t i=lines.size();i--;)if(lines[i].rfind("HOMECAL:op=",0)==0)return fields(lines[i]);throw std::runtime_error("no HOMECAL line");};
+    // Armed: set refused (STATE).
+    require(!homecal("0 MAX 1000") && line().at("why")=="STATE","set while armed");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(homecal("0 0 1 0") && homecal("1 -62500 -1 6") && homecal("2 31250 1 3") && homecal("0 MAX 20833") && homecal("1 MAX 41666"),"sets");
+    {const Fields c=query("COM:HOMECAL?","HOMECAL:");
+     require(c.at("set")=="0x07" && c.at("max_set")=="0x03" && c.at("off")=="0,-62500,31250,0,0,0" && c.at("dir")=="1,-1,1,0,0,0" && c.at("clk")=="0,6,3,0,0,0" &&
+             c.at("max")=="20833,41666,0,0,0,0" && num(c,"gear")==2 && num(c,"saved_equal")==0,"readback");}
+    require(!homecal("3 200000 1 3") && line().at("why")=="OFFSET_RANGE","offset range at gear 2");
+    const int w0=store_writes;
+    require(homecal("SAVE") && store_writes==w0+21 && store.at("hm_ok")==1 && store.at("hm_dc1")==1062,"save: "+std::to_string(store_writes-w0));
+    {const Fields c=query("COM:HOMECAL?","HOMECAL:");require(c.at("stored")=="ok" && num(c,"saved_equal")==1,"saved equal");}
+    require(homecal("2 OFF"),"off");
+    {const Fields c=query("COM:HOMECAL?","HOMECAL:");require(c.at("set")=="0x03" && num(c,"saved_equal")==0,"off in RAM");}
+    require(homecal("LOAD"),"load");
+    {const Fields c=query("COM:HOMECAL?","HOMECAL:");require(c.at("set")=="0x07" && num(c,"saved_equal")==1,"load back");}
+    // Malformed.
+    for(const char* b:{"COM:HOMECAL","COM:HOMECAL 6 OFF","COM:HOMECAL 0 1 1 4","COM:HOMECAL SAVE X","COM:HOMECAL 0 MAX -5"}) {
+        const size_t m=lines.size();r14_commission_command(b,COBS_SRC_SERIAL);
+        require(lines.size()==m+1 && lines.back().rfind("COM:ERR",0)==0,std::string("malformed taken: ")+b);lines.pop_back();
+    }
+    std::printf("homecal_cmd: set / off / max, refusals, SAVE 21 writes (20 keys), LOAD, readback\n");
+}
+void homecal_boot_run(bool cut) {
+    hall_reset();store.clear();
+    r14home::Cal c;{r14home::CalCmd s;s.op=4;s.axis=2;s.max=30000;require(!r14home::apply_cal(c,s,2),"max");s.op=0;s.offset=-100;s.dir=-1;s.clock=12;require(!r14home::apply_cal(c,s,2),"set");}
+    require(r14home::save([](const char* k,int32_t v){store[k]=v;return true;},c),"stored");
+    if(cut)store["hm_ok"]=0;
+    bring_up();
+    const Fields f=query("COM:HOMECAL?","HOMECAL:");
+    if(cut)require(f.at("stored")=="bad" && f.at("set")=="0x00" && f.at("max_set")=="0x00","a cut store taken at boot");
+    else require(f.at("stored")=="ok" && f.at("set")=="0x04" && f.at("max")=="0,0,30000,0,0,0" && f.at("off")=="0,0,-100,0,0,0" && num(f,"saved_equal")==1,"the store not taken at boot");
+    std::printf("homecal_boot%s: %s\n",cut?"_bad":"",cut?"a cut store boots BAD with nothing set (no seek)":"the stored calibration is in force");
+}
+void homecal_boot(){homecal_boot_run(false);}
+void homecal_boot_bad(){homecal_boot_run(true);}
 void live_cfg() {
     live6_up(1);
     {const Fields f=query("COM:LIVECFG?","LIVECFG:");
@@ -6465,7 +6703,7 @@ int glue_gpio_set_level(gpio_num_t pin,int level) {
     gate();return ESP_OK;
 }
 bool r14_hardware_snapshot(r14::BoardInputs& in) {
-    in.sampled_us=board.sampled;in.hall_closed_mask=0;in.alarm_mask=board.alarm;in.driver_5v_mv=uint16_t(board.mv);
+    in.sampled_us=board.sampled;in.hall_closed_mask=hall_mask_now();in.alarm_mask=board.alarm;in.driver_5v_mv=uint16_t(board.mv);
     in.expander_ok=in.adc_ok=true;in.field_good=board.field;in.field_fault=!board.field;
     in.pulse_enable=board.pulse || now_us()<pulse_seen_until;in.torque_q_all=board.torque;
     return true;
@@ -6967,6 +7205,17 @@ int main(int argc,char** argv) {
         else if(name=="cue_live")cue_live();            // build 36
         else if(name=="cue_live_boot")cue_live_boot();
         else if(name=="cue_live_boot_bad")cue_live_boot_bad();
+        else if(name=="seek_measure")seek_measure();     // build 37
+        else if(name=="seek_sensor_ref")seek_sensor_ref();
+        else if(name=="seek_max_steps")seek_max_steps();
+        else if(name=="seek_refusals")seek_refusals();
+        else if(name=="seek_max_inside")seek_max_inside();
+        else if(name.rfind("seek_fault_",0)==0 && name.size()==12 && name[11]>='0' && name[11]<='4')seek_fault(name[11]-'0');
+        else if(name=="seek_up_above")seek_up_above();
+        else if(name=="seek_down")seek_down();
+        else if(name=="homecal_cmd")homecal_cmd();
+        else if(name=="homecal_boot")homecal_boot();
+        else if(name=="homecal_boot_bad")homecal_boot_bad();
         else if(name=="stream_live6_dry")stream_live6_dry();
         else if(name=="gear_cmd")gear_cmd();
         else if(name=="gear1_live6_dry")gear1_live6_dry();

@@ -714,7 +714,8 @@ void publish(const Model::Inputs& in) {
     for(int i=1;i<6;++i) if((in.pad_axes>>i)&1) {q.pos[i]=pad_pos[i];q.pin[i]=pad_pin[i];q.diff[i]=in.pad_diff[i];q.perr[i]=in.pad_err[i];q.peak[i]=pads_peak[i];q.peak_us[i]=pads_peak_us[i];}
     portENTER_CRITICAL(&status_lock);status_pub=s;rate_pub=rate_limit;pads_pub=q;pad_rec_pub=pad_rec;portEXIT_CRITICAL(&status_lock);
     hall_pub.store(in.hall_closed);homed_pub.store(homed);
-    if(model.seek_seq)publish_seek(in);
+    // Only while a seek runs and once at its end: a game run after homing publishes what build 36 does.
+    if(model.seek_seq && (model.phase==Model::SEEK || seek_end_said!=model.seek_seq))publish_seek(in);
     if(cal_dirty){CalPub c;c.cal=home_cal;c.nvs=home_nvs;c.stored=home_stored;portENTER_CRITICAL(&status_lock);cal_pub=c;portEXIT_CRITICAL(&status_lock);cal_dirty=false;}
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);

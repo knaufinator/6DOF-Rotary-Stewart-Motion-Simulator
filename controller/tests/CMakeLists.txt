@@ -172,7 +172,9 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         stream_m0_run stream_m0_stops stream_m0_estop stream_m0_fault stream_m0_mismatch stream_m0_field stream_m0_drive stream_m0_live
         stream_live6 stream_live6_dry gear_cmd gear1_live6_dry gear2_home_far
         limit_cmd limit_boot limit_boot_bad live6_css live_cfg cue_live cue_live_boot cue_live_boot_bad
-        seek_measure seek_sensor_ref seek_max_steps seek_max_inside seek_refusals seek_fault_0 seek_fault_1 seek_fault_2 seek_fault_3 seek_fault_4 seek_up_above seek_down homecal_cmd homecal_boot homecal_boot_bad)
+        seek_measure seek_sensor_ref seek_max_steps seek_max_inside seek_refusals seek_fault_0 seek_fault_1 seek_fault_2 seek_fault_3 seek_fault_4 seek_up_above seek_down homecal_cmd homecal_boot homecal_boot_bad
+        seek6_all seek6_measure seek6_start_open seek6_down seek6_max_steps seek6_fault_0 seek6_fault_1 seek6_fault_2 seek6_fault_3 seek6_fault_4 seek6_fault_5
+        seek6_refusals seek6_far home_gate_0 home_gate_1 home_gate_2)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()

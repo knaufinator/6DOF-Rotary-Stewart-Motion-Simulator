@@ -280,6 +280,55 @@ inline const char* make_params(const Request& r,int gear,int32_t limit_counts,co
     out=p;return nullptr;
 }
 
+// ---- build 39: the six-axis seek (owner 2026-11-29: "home all of them at exactly the same time") ----
+// COM:SEEK6 <token> <arm_id> <mask 1-63> <mode 0|1> <speed_mdps> <approach_mdps> <travel_md> <reps 1-5>
+//           <timeout_s> [FAR] [DOWN [<down_mask>]]
+// One Seeker per axis of the mask, all stepped in the same pass. Every axis of the mask takes its up
+// direction (and, mode 1, its home offset) from its stored calibration, so each one must be set
+// (COM:HOMECAL n offset dir clock) and have its max steps. DOWN alone: every axis of the mask goes down
+// first; DOWN <m>: the axes of m (inside the mask) only.
+struct Request6 {
+    int32_t mask=0,mode=0,speed=0,approach=0,travel=0,reps=1,timeout_s=0,down_mask=0;
+    bool beyond=false;
+};
+inline bool parse_tail6(const char* p,Request6& r) {
+    int64_t v[7];
+    static const int64_t lo[7]={1,0,kSpeedMinMdps,kApproachMinMdps,kTravelMinMd,kRepsMin,kTimeoutMinS};
+    static const int64_t hi[7]={63,1,kSpeedMaxMdps,kApproachMaxMdps,kTravelMaxMd,kRepsMax,kTimeoutMaxS};
+    for(int i=0;i<7;++i)if(!tok_int(p,v[i],lo[i],hi[i]))return false;
+    if(v[3]>v[2])return false;
+    Request6 q;q.mask=int32_t(v[0]);q.mode=int32_t(v[1]);q.speed=int32_t(v[2]);q.approach=int32_t(v[3]);
+    q.travel=int32_t(v[4]);q.reps=int32_t(v[5]);q.timeout_s=int32_t(v[6]);
+    if(tok_word(p,"FAR"))q.beyond=true;
+    if(tok_word(p,"DOWN")) {
+        int64_t m=0;const char* s=p;
+        if(!tok_end(p)) {
+            if(!tok_int(s,m,1,63) || (m&~int64_t(q.mask)))return false;
+            p=s;q.down_mask=int32_t(m);
+        } else q.down_mask=q.mask;
+    }
+    if(!tok_end(p))return false;
+    r=q;return true;
+}
+// The six Params of a six-axis seek. nullptr when it may run (out[a] valid for every axis of the
+// mask), else the refusal and *bad the axis it names (-1 for the request as a whole).
+inline const char* make_params6(const Request6& r,int gear,int32_t limit_counts,const Cal& cal,Params out[kAxes],int* bad=nullptr) {
+    if(bad)*bad=-1;
+    if(r.mask<1 || r.mask>63 || (r.down_mask&~r.mask))return "BAD_REQUEST";
+    Params tmp[kAxes];
+    for(int a=0;a<kAxes;++a) {
+        if(!((r.mask>>a)&1))continue;
+        if(bad)*bad=a;
+        if(!cal.ax[a].set)return "NO_CALIBRATION";
+        Request q;q.axis=a;q.dir=cal.ax[a].dir;q.mode=r.mode;q.speed=r.speed;q.approach=r.approach;q.travel=r.travel;
+        q.reps=r.reps;q.timeout_s=r.timeout_s;q.beyond=r.beyond;q.down=((r.down_mask>>a)&1)!=0;
+        if(const char* w=make_params(q,gear,limit_counts,cal,tmp[a]))return w;
+    }
+    if(bad)*bad=-1;
+    for(int a=0;a<kAxes;++a)if((r.mask>>a)&1)out[a]=tmp[a];
+    return nullptr;
+}
+
 enum Stage : int { IDLE=0, DFAST, DTHRU, CLEAR_OUT, FAST, STOP1, BACK, APPROACH, STOPN, RETURN, GOHOME, SETTLE, STOPF, DONE };
 enum Result : int { R_NONE=0, R_RUNNING, R_OK, R_NO_EDGE, R_MAX_STEPS, R_START_OPEN, R_NO_RECLOSE, R_EDGE_LOST, R_HOME_RANGE, R_FAULT };
 inline const char* stage_name(int s) {

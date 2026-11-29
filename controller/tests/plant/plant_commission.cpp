@@ -1097,7 +1097,7 @@ void rate_max_setting() {
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
     require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==37 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
-    require(b.count("homing") && b.at("homing")=="37b" && b.count("net"),"build 37b: COM:BUILD? names homing=37b");
+    require(b.count("homing") && b.at("homing")=="39" && b.count("net"),"build 39: COM:BUILD? names homing=39");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -2356,6 +2356,262 @@ void seek_down() {
     require(d.end.at("result")=="OK" && d.phase==Model::OFF && std::abs(num(d.end,"edge")+deg2(10))<=8 && d.lo<-deg2(10) && d.hi<=deg2(0.1),"DOWN: "+d.end.at("result")+" edge "+d.end.at("edge"));
     at_home(true);
     std::printf("seek_down: DOWN edge %ld (true %lld), lowest %lld\n",num(d.end,"edge"),(long long)-deg2(10),(long long)d.lo);
+}
+// ── Build 39: the six-axis seek (COM:SEEK6, COM:SEEK6?, SEEK6:END) ──────────────────────────────────
+// Each axis' magnet at its own [lo, hi] degrees (lo 1000: far away, closed).
+void hall_zones(const double lo[6],const double hi[6]){hall_on=true;for(int i=0;i<6;++i){hall_lo[i]=deg2(lo[i]);hall_hi[i]=deg2(hi[i]);}}
+// Disarm, give every axis of the mask its max steps and its home (dir +1), reference the mask, arm.
+void seek6_ready(int m,const int64_t mx[6],const int32_t off[6]) {
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    for(int a=0;a<6;++a) if((m>>a)&1) {
+        require(homecal(std::to_string(a)+" MAX "+std::to_string(mx[a])),"HOMECAL MAX");
+        require(homecal(std::to_string(a)+" "+std::to_string(off[a])+" 1 0"),"HOMECAL set");
+    }
+    require(request("COM:REF "+std::to_string(kToken)+" "+std::to_string(m),1),"reference of the mask: "+reason());
+    arm();
+    watch.rate=200000;
+}
+Fields seek6_q(){const size_t m=lines.size();command("COM:SEEK6?");require(lines.size()==m+2 && lines[m].rfind("SEEK6:seq",0)==0 && lines[m+1].rfind("SEEK6:AX ",0)==0 && lines[m].size()<448 && lines[m+1].size()<448,"no reply to COM:SEEK6?");return fields(lines[m]);}
+Fields seek6_ax(){command("COM:SEEK6?");for(size_t i=lines.size();i--;)if(lines[i].rfind("SEEK6:AX ",0)==0)return fields(lines[i]);throw std::runtime_error("no SEEK6:AX line");}
+std::vector<std::string> names(const Fields& f,const std::string& k) {
+    std::vector<std::string> v;std::string s=f.at(k),c;
+    for(char ch:s){if(ch==','){v.push_back(c);c.clear();}else c+=ch;}
+    v.push_back(c);return v;
+}
+std::string seek6_line(int m,int mode,int speed,int appr,int travel,int reps,int timeout,const char* flags="") {
+    return "COM:SEEK6 "+ids()+" "+std::to_string(m)+" "+std::to_string(mode)+" "+std::to_string(speed)+" "+std::to_string(appr)+" "+
+        std::to_string(travel)+" "+std::to_string(reps)+" "+std::to_string(timeout)+flags;
+}
+// Runs a six-axis seek to its end (lease every 50 ms unless keep_on is false). hi / lo per axis; together:
+// the most axes seen moving (physical count changed) in one 10 ms window.
+struct Seek6End { Fields end; int phase=0; int64_t hi[6]={},lo[6]={}; uint64_t ms=0; int together=0; };
+Seek6End seek6_run(const std::string& line,uint64_t timeout_ms,bool keep_on=true,void(*mid)(uint64_t)=nullptr) {
+    Seek6End r;const size_t mark=lines.size();
+    require(request(line,33),"seek6 refused: "+line+" -> "+reason());
+    int64_t last[6];for(int a=0;a<6;++a)last[a]=plant::axes[a].physical;
+    for(uint64_t t=0;t<timeout_ms;t+=10) {
+        int moving=0;
+        for(int a=0;a<6;++a){const int64_t x=plant::axes[a].physical;r.hi[a]=std::max(r.hi[a],x);r.lo[a]=std::min(r.lo[a],x);if(x!=last[a])++moving;last[a]=x;}
+        r.together=std::max(r.together,moving);
+        const int ph=phase();
+        if(ph!=Model::SEEK6) {
+            r.phase=ph;r.ms=t;
+            for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("SEEK6:END ",0)==0){
+                require(lines[i].size()<448,"SEEK6:END too long");r.end=fields(lines[i]);return r;}
+            throw std::runtime_error("no SEEK6:END line");
+        }
+        if(keep_on && t%50==0)keep();
+        if(mid)mid(t);
+        run_ms(10);
+    }
+    throw std::runtime_error("seek6 did not end: "+reason());
+}
+uint64_t edges_all(){uint64_t n=0;for(int a=0;a<6;++a)n+=plant::axes[a].rising_edges;return n;}
+// Six at once, mode 1, the edges 10..20 degrees up (different distances), offsets 0 / +-: every axis
+// finds its own edge, holds at edge + offset while the others go on, all re-zeroed at the end.
+void seek6_all() {
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    const double lo[6]={10,12,14,16,18,20},hi[6]={14,16,18,20,22,24};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};
+    const int32_t off[6]={0,-50,25,0,-7,100};
+    seek6_ready(63,mx,off);
+    const Seek6End e=seek6_run(seek6_line(63,1,5000,1000,30000,1,60),90000);
+    require(e.end.at("result")=="OK" && e.phase==Model::OFF && reason()=="SEEK6_SENSOR_REFERENCE_SET","seek6: "+e.end.at("result")+" "+reason());
+    require(e.end.at("rebased")=="0x3f" && e.end.at("open")=="0x00" && num(e.end,"fault_axis")==-1,"rebased "+e.end.at("rebased"));
+    require(e.together==6,"not all six moving together: "+std::to_string(e.together));
+    const std::vector<long> ed=list(e.end,"edge"),hm=list(e.end,"home");
+    for(int a=0;a<6;++a) {
+        require(std::abs(ed[a]-deg2(lo[a]))<=8,"edge of axis "+std::to_string(a)+" "+std::to_string(ed[a]));
+        require(hm[a]==ed[a]+off[a],"home = edge + offset");
+        require(plant::axes[a].physical==hm[a] && engine.getPosition(a)==0 && engine.getTarget(a)==0,"axis "+std::to_string(a)+" re-zeroed at home");
+    }
+    {const Fields d=query("COM:PADS?","PADS:");const std::vector<long> pin=list(d,"pin");for(int a=0;a<4;++a)require(pin[a]==0,"pad zeroed");}
+    {const Fields q=seek6_q();require(q.at("state")=="DONE" && q.at("result")=="OK" && q.at("homed")=="0x3f" && q.at("done")=="0x3f","SEEK6? "+q.at("homed"));
+     const Fields x=seek6_ax();require(x.at("pos")=="0,0,0,0,0,0" && names(x,"res")==std::vector<std::string>(6,"OK"),"SEEK6:AX");}
+    // The game arm at home: COM:REF 63 keeps every homed mark, arms and disarms.
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1) && seek6_q().at("homed")=="0x3f","homed kept by COM:REF 63");
+    arm();require(request("COM:DISARM "+ids(),6),"disarm");
+    std::printf("seek6_all: six at once (%d moving together), edges %ld..%ld, homes = edge + offset, rebased 0x3f, in %llu ms\n",
+        e.together,ed[0],ed[5],(unsigned long long)e.ms);
+}
+// Mode 0 on a mask of four: the others never step; all come back to the start, reference kept.
+void seek6_measure() {
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    const double lo[6]={10,1000,14,8,1000,12},hi[6]={14,1001,18,12,1001,16};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(30),0,deg2(30),deg2(30),0,deg2(30)};const int32_t off[6]={};
+    seek6_ready(0x2d,mx,off);
+    const uint64_t r1=plant::axes[1].rising_edges,r4=plant::axes[4].rising_edges;
+    const Seek6End e=seek6_run(seek6_line(0x2d,0,5000,1000,30000,2,60),90000);
+    require(e.end.at("result")=="OK" && e.phase==Model::OFF && reason()=="SEEK6_DONE_REFERENCE_KEPT" && e.end.at("rebased")=="0x00","measure6: "+reason());
+    require(plant::axes[1].rising_edges==r1 && plant::axes[4].rising_edges==r4,"an axis outside the mask stepped");
+    for(int a:{0,2,3,5})require(plant::axes[a].physical==0 && engine.getPosition(a)==0,"back at the start");
+    require(e.end.at("res")=="OK,-,OK,OK,-,OK","res "+e.end.at("res"));
+    require(num(status(),"ref")==1,"reference kept");
+    std::printf("seek6_measure: mask 0x2d, edges %s, back at the start, axes 1 and 4 never stepped\n",e.end.at("edge").c_str());
+}
+// One axis already in its magnet: START_OPEN, that axis does not move at all; the others home.
+void seek6_start_open() {
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    const double lo[6]={10,12,-2,16,18,20},hi[6]={14,16,2,20,22,24};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
+    seek6_ready(63,mx,off);
+    const uint64_t r2=plant::axes[2].rising_edges;
+    const Seek6End e=seek6_run(seek6_line(63,1,5000,1000,30000,1,60),90000);
+    require(e.end.at("result")=="OK" && e.phase==Model::OFF && e.end.at("open")=="0x04" && e.end.at("rebased")=="0x3b","start open: "+e.end.at("open")+" "+e.end.at("rebased"));
+    require(plant::axes[2].rising_edges==r2 && plant::axes[2].physical==0 && e.hi[2]==0 && e.lo[2]==0,"the open axis moved");
+    require(seek6_q().at("homed")=="0x3b","homed 0x3b");
+    std::printf("seek6_start_open: axis 2 in its magnet: START_OPEN, 0 steps; the other five homed (0x3b)\n");
+}
+// DOWN for one axis (left above its magnet), the others up, all at once.
+void seek6_down() {
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    const double lo[6]={10,-10,14,16,18,20},hi[6]={14,-6,18,20,22,24};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
+    seek6_ready(63,mx,off);
+    const Seek6End e=seek6_run(seek6_line(63,1,5000,1000,30000,1,60," DOWN 2"),90000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f" && std::abs(list(e.end,"edge")[1]+deg2(10))<=8 && e.lo[1]< -deg2(10),"down: "+e.end.at("edge"));
+    for(int a:{0,2,3,4,5})require(e.lo[a]>=0,"an up axis went down");
+    std::printf("seek6_down: axis 1 DOWN edge %ld, the other five up, all homed\n",list(e.end,"edge")[1]);
+}
+// MAX_STEPS on one axis stops ALL axes at once: latched fault, reference dropped, nothing after it.
+void seek6_max_steps() {
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    const double lo[6]={20,20,10,20,20,20},hi[6]={24,24,14,24,24,24};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(30),deg2(30),deg2(5),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
+    seek6_ready(63,mx,off);
+    const Seek6End e=seek6_run(seek6_line(63,0,5000,1000,30000,1,60),90000);
+    require(e.phase==Model::FAULT && reason()=="SEEK_MAX_STEPS" && e.end.at("result")=="FAULT" && num(e.end,"fault_axis")==2,"max6: "+reason()+" axis "+e.end.at("fault_axis"));
+    require(plant::axes[2].physical==deg2(5) && e.hi[2]==deg2(5),"axis 2 not exactly at its max");
+    const std::vector<std::string> res=names(e.end,"res");
+    require(res[2]=="MAX_STEPS","res "+e.end.at("res"));
+    for(int a:{0,1,3,4,5})require(res[a]=="FAULT" && plant::axes[a].physical>0 && plant::axes[a].physical<deg2(20),"axis "+std::to_string(a)+" not stopped on the way");
+    require(!board.pulse && num(status(),"ref")==0,"gate closed, reference dropped");
+    const uint64_t n0=edges_all();run_ms(500);require(edges_all()==n0,"steps after the fault");
+    require(!request("COM:ARM "+std::to_string(kToken),2),"armed without a new reference");
+    std::printf("seek6_max_steps: axis 2 stopped at its max %lld; all six stopped at once, SEEK_MAX_STEPS axis 2, nothing after it\n",(long long)deg2(5));
+}
+// Every injected fault mid-seek stops all six at once.
+void inject6(uint64_t t) {
+    if(t!=fault_ms)return;
+    if(fault_kind==1)board.field=false;
+    else if(fault_kind==2)command("COM:STOP");
+    else if(fault_kind==3)board.alarm=1<<4;
+    else if(fault_kind==4)board.estop=true;
+}
+void seek6_fault(int k) {
+    const char* const want[6]={"HOST_HEARTBEAT_LOST","SEEK_FIELD_OR_POWER_LOST","STOP_OR_EXTERNAL_FAULT","SEEK_DRIVE_ALARM","*","SEEK_TIMEOUT"};
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    const double lo[6]={20,21,22,23,24,25},hi[6]={24,25,26,27,28,29};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
+    seek6_ready(63,mx,off);
+    fault_kind=k;fault_ms=k==0||k==5?0:1000;
+    // Timeout: 5 s at 1 deg/s never reaches 20 degrees.
+    const Seek6End e=seek6_run(k==5?seek6_line(63,0,1000,500,30000,1,5):seek6_line(63,0,5000,1000,30000,1,60),20000,k!=0,k==5?nullptr:inject6);
+    const std::string why=reason();
+    require(e.phase==Model::FAULT && e.end.at("result")=="FAULT" && (want[k][0]=='*' || why==want[k]),"fault6 "+std::to_string(k)+": "+why);
+    require(names(e.end,"res")==std::vector<std::string>(6,"FAULT"),"every axis stopped: "+e.end.at("res"));
+    require(!board.pulse && num(status(),"ref")==0,"gate closed, reference dropped");
+    const uint64_t n0=edges_all();run_ms(300);require(edges_all()==n0,"steps after the fault");
+    if(k==0)require(e.ms>=240 && e.ms<=400,"heartbeat fault time "+std::to_string(e.ms));
+    else for(int a=0;a<6;++a)require(e.hi[a]>0 && e.hi[a]<deg2(20),"axis "+std::to_string(a)+" stopped on the way");
+    board.field=true;board.alarm=0;board.estop=false;
+    std::printf("seek6_fault_%d: %s after %llu ms, all six stopped, gate closed, reference dropped, nothing after it\n",k,why.c_str(),(unsigned long long)e.ms);
+}
+void seek6_refusals() {
+    hall_reset();bring_up();
+    auto refused=[&](const std::string& line,const char* why,int axis) {
+        const size_t m=lines.size();
+        require(!request(line,33),std::string("seek6 taken, wanted ")+why);
+        bool said=false;const std::string w=std::string("SEEK6:REFUSED reason=")+why+" axis="+std::to_string(axis);
+        for(size_t i=m;i<lines.size();++i)if(lines[i]==w)said=true;
+        require(said,std::string("no ")+w+" (last: "+reason()+")");
+        require(phase()!=Model::SEEK6,"seeking after a refusal");
+    };
+    const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
+    seek6_ready(63,mx,off);
+    require(homecal("SAVE") || true,"");
+    // Not armed at the mask: STATE.
+    refused(seek6_line(7,0,5000,1000,30000,1,60),"STATE",-1);
+    refused(seek6_line(63,0,5000,1000,90000,1,60),"FAR_REQUIRED",0);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(homecal("4 OFF"),"off 4");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"ref");arm();
+    refused(seek6_line(63,1,5000,1000,30000,1,60),"NO_CALIBRATION",4);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(homecal("4 0 1 0") && homecal("5 MAX 0"),"set 4, max 5 off");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"ref");arm();
+    refused(seek6_line(63,0,5000,1000,30000,1,60),"NO_MAX_STEPS",5);
+    // The single-axis seek is refused at a six-axis reference, as in build 37.
+    {const size_t m=lines.size();require(!request(seek_line(0,0,5000,1000,30000,1,60),31),"single seek at mask 63");bool s=false;
+     for(size_t i=m;i<lines.size();++i)if(lines[i]=="SEEK:REFUSED reason=STATE")s=true;require(s,"single seek STATE");}
+    for(const char* b:{"COM:SEEK6 7","COM:SEEK6 7 1 63 0 5000 1000 30000 1","COM:SEEK6 7 1 0 0 5000 1000 30000 1 60","COM:SEEK6 7 1 64 0 5000 1000 30000 1 60",
+                       "COM:SEEK6 7 1 63 2 5000 1000 30000 1 60","COM:SEEK6 7 1 63 0 5000 6000 30000 1 60","COM:SEEK6 7 1 3 0 5000 1000 30000 1 60 DOWN 4",
+                       "COM:SEEK6 7 1 63 0 5000 1000 30000 1 60 FARR","COM:SEEK6 7 1 63 0 5000 1000 30000 1 60 DOWN 0","COM:SEEK6 0 1 63 0 5000 1000 30000 1 60"}) {
+        const size_t m=lines.size();r14_commission_command(b,COBS_SRC_SERIAL);
+        require(lines.size()==m+1 && lines.back().rfind("COM:ERR",0)==0,std::string("malformed taken: ")+b);lines.pop_back();
+    }
+    // Line lengths of the query at its widest (every axis, long names).
+    {command("COM:SEEK6?");require(lines.size()>=2 && lines[lines.size()-1].size()<448 && lines[lines.size()-2].size()<448,"SEEK6? lines");}
+    std::printf("seek6_refusals: STATE, FAR_REQUIRED axis 0, NO_CALIBRATION axis 4, NO_MAX_STEPS axis 5, single seek STATE, 10 malformed\n");
+}
+// The widest SEEK6:END / SEEK6? lines (six axes, 7-digit counts) fit the console line.
+void seek6_far() {
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    const double lo[6]={53,60,67,74,81,88},hi[6]={57,64,71,78,85,92};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(110),deg2(110),deg2(110),deg2(110),deg2(110),deg2(110)};const int32_t off[6]={-1000,1000,-1000,1000,-1000,1000};
+    seek6_ready(63,mx,off);
+    const Seek6End e=seek6_run(seek6_line(63,1,10000,2000,110000,1,120," FAR"),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","far6: "+reason());
+    for(int a=0;a<6;++a)require(std::abs(list(e.end,"edge")[a]-deg2(lo[a]))<=12 && e.hi[a]<=deg2(110),"far edge");
+    command("COM:SEEK6?");require(lines[lines.size()-1].size()<448 && lines[lines.size()-2].size()<448,"SEEK6? lines");
+    std::printf("seek6_far: edges 53..88 deg past the LIMIT with FAR, all six homed; SEEK6:END and SEEK6? lines inside 448\n");
+}
+// Build 39: homing required at boot and after a drive power event (owner 2026-11-29 16:55). Gate on.
+Fields home_q(){return query("COM:HOME?","HOME:");}
+bool pose_zero(){return request("COM:POSE "+ids()+" 20 0 0 0 0 0 0",8);}
+bool refused_home(){for(size_t i=lines.size();i--;)if(lines[i].rfind("HOME:REFUSED reason=NEEDS_HOME",0)==0)return true;return false;}
+void home_all6() {
+    const double lo[6]={10,12,14,16,18,20},hi[6]={14,16,18,20,22,24};hall_zones(lo,hi);
+    const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
+    seek6_ready(63,mx,off);
+    const Seek6End e=seek6_run(seek6_line(63,1,5000,1000,30000,1,60),90000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","home all six: "+reason());
+}
+void home_gate_run(int k) {
+    r14_commission_home_gate(true);
+    hall_reset();pads_boot=1;bring_up();pads_boot=0;
+    {const Fields h=home_q();require(h.at("homed")=="0x00" && num(h,"needs_home")==1 && h.at("lost")=="BOOT","boot: "+h.at("lost"));}
+    // The game arm (bring_up: COM:REF 63, ARM) is taken; its motion is not.
+    require(!pose_zero() && refused_home(),"pose taken before homing");
+    require(!request("COM:MOVE "+ids()+" 10",4) && refused_home(),"move taken before homing");
+    home_all6();
+    {const Fields h=home_q();require(h.at("homed")=="0x3f" && num(h,"needs_home")==0,"homed after home all six");}
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"game reference");arm();
+    require(pose_zero(),"pose refused after homing: "+reason());
+    run_ms(200);
+    command("COM:PARK "+ids());run_ms(2000);
+    require(phase()==Model::OFF && num(status(),"ref")==1,"parked: "+reason());
+    // A drive power event at rest, PCB on: every homed bit goes, motion is refused again.
+    if(k==0)board.alarm=0x3f;
+    else if(k==1)board.field=false;
+    else board.torque=false;
+    run_ms(50);
+    {const Fields h=home_q();const char* const w[3]={"DRIVE_POWER_LOST_ALARMS_3F","FIELD_OR_POWER_LOST","REFERENCE_LOST_TORQUE_DROPPED"};
+     require(h.at("homed")=="0x00" && num(h,"needs_home")==1 && h.at("lost")==w[k],"power event "+std::to_string(k)+": "+h.at("lost"));}
+    // Power back: a new reference and arm are taken, motion is not until homed again.
+    board.alarm=0;board.field=true;board.torque=true;run_ms(50);
+    // The loaded arms fell while the drives were off: 8 degrees below where they were (the magnets stay put).
+    for(int a=0;a<6;++a)plant::axes[a].physical-=deg2(8);
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference after the power came back");arm();
+    require(!pose_zero() && refused_home(),"pose taken after a power event");
+    {const size_t m=lines.size();home_all6();bool fell=false;
+     for(size_t i=m;i<lines.size();++i)if(lines[i].rfind("SEEK6:END ",0)==0){const std::vector<long> e=list(fields(lines[i]),"edge");fell=true;for(long x:e)if(std::abs(x-deg2(8))>8)fell=false;}
+     require(fell,"second homing: every edge 8 degrees up from the fallen arm");}
+    require(home_q().at("homed")=="0x3f","homed again");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"game reference 2");arm();
+    require(pose_zero(),"pose refused after homing again");
+    std::printf("home_gate_%d: boot NEEDS_HOME (pose, move refused); home all six -> pose taken; %s at rest clears homed, refused again; home again -> taken\n",
+        k,k==0?"alarms 0x3f":k==1?"field off":"torque drop");
 }
 void homecal_cmd() {
     hall_reset();store.clear();bring_up();
@@ -7157,6 +7413,8 @@ int run_row(const char* exe,const RowName& row) {
 
 int main(int argc,char** argv) {
     std::string name=argc>1?argv[1]:"";
+    // Build 39: the needs-home gate is off for every scenario but home_gate_* (they predate it; the gate is on at boot on the board).
+    r14_commission_home_gate(false);
     // pads1_<scenario or row/case>, pads2_...: the same run with that pad set counted.
     if(name.rfind("pads1_",0)==0 || name.rfind("pads2_",0)==0){pads_boot=name[4]-'0';name=name.substr(6);}
     show_lines=argc>2 && !std::strcmp(argv[2],"log");
@@ -7214,6 +7472,15 @@ int main(int argc,char** argv) {
         else if(name.rfind("seek_fault_",0)==0 && name.size()==12 && name[11]>='0' && name[11]<='4')seek_fault(name[11]-'0');
         else if(name=="seek_up_above")seek_up_above();
         else if(name=="seek_down")seek_down();
+        else if(name=="seek6_all")seek6_all();     // build 39
+        else if(name=="seek6_measure")seek6_measure();
+        else if(name=="seek6_start_open")seek6_start_open();
+        else if(name=="seek6_down")seek6_down();
+        else if(name=="seek6_max_steps")seek6_max_steps();
+        else if(name.rfind("seek6_fault_",0)==0 && name.size()==13 && name[12]>='0' && name[12]<='5')seek6_fault(name[12]-'0');
+        else if(name=="seek6_refusals")seek6_refusals();
+        else if(name=="seek6_far")seek6_far();
+        else if(name.rfind("home_gate_",0)==0 && name.size()==11 && name[10]>='0' && name[10]<='2')home_gate_run(name[10]-'0');
         else if(name=="homecal_cmd")homecal_cmd();
         else if(name=="homecal_boot")homecal_boot();
         else if(name=="homecal_boot_bad")homecal_boot_bad();

@@ -81,12 +81,16 @@ constexpr const char* kR14CommissionMark="b";
 // Build 37b (owner 2026-11-29): build 37 (15f2c26) with the sensor-reference seek's last move (GOHOME, edge + offset)
 // at the slow approach speed. kR14CommissionBuild stays 37 (the app's gates and the build tests key on it); COM:BUILD?
 // tells it apart by the token " homing=37b" after net= (before the opt tag) and by its commit.
-constexpr const char* kR14HomingTag=" homing=37b";
+// Build 39 (owner 2026-11-29): build 37b (56211a4) + the homing seek of every axis of a mask at the same time
+// (COM:SEEK6, COM:SEEK6?, SEEK6:END; R14Homing.h Request6, Model::seek6_*). kR14CommissionBuild stays 37; the tag is homing=39.
+constexpr const char* kR14HomingTag=" homing=39";
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then
 // passes again after 1 ms, not 5 (one request a pass; 100 COM:RAW a second need more than 5 ms passes
 // give when a frame costs the cue stage up to 1.8 ms, MEASURED on the spare 2026-11-21).
 bool r14_commission_busy();
+// Build 39: the needs-home gate of motion (default on); for host tests only.
+void r14_commission_home_gate(bool on);
 bool r14_commission_command(const char*,int);
 void r14_commission_abort();

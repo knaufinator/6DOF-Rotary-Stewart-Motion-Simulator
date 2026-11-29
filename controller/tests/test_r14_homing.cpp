@@ -459,6 +459,126 @@ static void model() {
              !m.track(7,m.arm_id,5,10,now,in) && !m.reference(9,now,in,1),"other requests while seeking");}
 }
 
+// ---- build 39: the six-axis seek ----
+static Cal cal6(int gear,int32_t max_md,const int32_t off[6]) {
+    Cal c;for(int a=0;a<6;++a){c.ax[a].set=true;c.ax[a].offset=off[a];c.ax[a].dir=1;c.ax[a].clock=0;c.max_steps[a]=int32_t(md_counts(max_md,gear));}
+    c.gear=gear;return c;
+}
+struct Run6 { std::string end; int phase=0; int32_t pos[6]={}; int ticks=0; uint8_t rebase=0; int moving_max=0; };
+// Six perfect arms (count = target one tick later); Hall zones [lo,hi] counts per axis. kick_axis: move that
+// axis by one count once, after it is done and while others still seek.
+static Run6 drive6(Model& m,const int64_t lo[6],const int64_t hi[6],uint64_t& now,int keep_every=50,int max_ticks=3000000,
+                   int fault_at=-1,void(*inject)(Model::Inputs&)=nullptr,int kick_axis=-1) {
+    Run6 r;int32_t pos[6]={},tgt[6]={};bool kicked=false;
+    for(int i=0;i<max_ticks;++i) {
+        now+=1000;
+        if(i%keep_every==0)m.keep(m.token,m.arm_id,now);
+        Model::Inputs in=good();int moving=0;uint8_t h=0x3f;
+        for(int a=0;a<6;++a){if(pos[a]!=tgt[a])++moving;pos[a]=tgt[a];in.pos6[a]=pos[a];in.tgt6[a]=tgt[a];if(pos[a]>=lo[a] && pos[a]<=hi[a])h&=uint8_t(~(1u<<a));}
+        r.moving_max=std::max(r.moving_max,moving);
+        if(kick_axis>=0 && !kicked && ((m.seek6_done>>kick_axis)&1) && m.seek6_done!=0x3f){in.pos6[kick_axis]+=1;kicked=true;}
+        in.position=in.pos6[0];in.target=in.tgt6[0];in.pad_count=in.pos6[0];in.hall_closed=h;
+        if(i==fault_at && inject)inject(in);
+        const Model::Action a=m.tick(now,in);
+        if(a==Model::SEEK6_STEP)for(int k=0;k<6;++k)if((m.seek6_mask>>k)&1)tgt[k]=m.seek6_target[k];
+        if(m.phase!=Model::SEEK6){r.end=m.reason;r.phase=m.phase;for(int k=0;k<6;++k)r.pos[k]=pos[k];r.ticks=i;r.rebase=m.seek6_rebase_mask;return r;}
+    }
+    throw std::runtime_error("model seek6 did not end");
+}
+static bool params6(int mode,int32_t max_md,const int32_t off[6],Params out[6],int32_t timeout_s=600,int gear=2,int down=0) {
+    Request6 q;q.mask=63;q.mode=mode;q.speed=10000;q.approach=1000;q.travel=100000;q.reps=2;q.timeout_s=timeout_s;q.beyond=true;q.down_mask=down;
+    return !make_params6(q,gear,int32_t(md_counts(60000,gear)),cal6(gear,max_md,off),out);
+}
+static void inj_estop(Model::Inputs& i){i.healthy=false;i.estop=true;}
+static void inj_power(Model::Inputs& i){i.healthy=false;i.power_ok=false;}
+static void inj_alarm(Model::Inputs& i){i.healthy=false;i.alarm=true;}
+static void inj_io(Model::Inputs& i){i.healthy=false;i.io_ok=false;}
+static void inj_torque(Model::Inputs& i){i.torque=false;}
+static void inj_pulse(Model::Inputs& i){i.pulse=false;}
+static void inj_target(Model::Inputs& i){i.tgt6[3]+=1;}
+static void inj_follow(Model::Inputs& i){i.pos6[5]-=500;}
+static void inj_pad0(Model::Inputs& i){i.pad_error=100;}
+static void inj_other(Model::Inputs& i){i.other_axes_zero=false;}
+static void inj_pad2(Model::Inputs& i){i.pad_axes=0x04;i.pad_err[2]=100;}
+static void model6() {
+    const double ppd=694.444;
+    // Grammar.
+    {Request6 r;
+     require(parse_tail6("63 1 3000 500 110000 1 300 FAR",r) && r.mask==63 && r.mode==1 && r.beyond && !r.down_mask && r.travel==110000,"seek6 grammar");
+     require(parse_tail6("63 0 3000 500 50000 1 300 DOWN",r) && r.down_mask==63 && !r.beyond,"DOWN all");
+     require(parse_tail6("63 0 3000 500 50000 1 300 FAR DOWN 5",r) && r.down_mask==5 && r.beyond,"DOWN 5");
+     for(const char* b:{"0 0 3000 500 50000 1 300","64 0 3000 500 50000 1 300","63 2 3000 500 50000 1 300","63 0 3000 3001 50000 1 300","63 0 3000 500 50000 6 300",
+                        "63 0 3000 500 50000 1 4","3 0 3000 500 50000 1 300 DOWN 4","63 0 3000 500 50000 1 300 DOWN 0","63 0 3000 500 50000 1 300 DOWN FAR",
+                        "63 0 3000 500 50000 1","63 0 3000 500 50000 1 300 X"})
+         require(!parse_tail6(b,r),std::string("seek6 malformed taken: ")+b);}
+    // Refusals naming the axis.
+    {const int32_t off[6]={};Cal c=cal6(2,60000,off);Params p[6];Request6 q;q.mask=63;q.mode=1;q.speed=5000;q.approach=1000;q.travel=30000;q.reps=1;q.timeout_s=60;int bad=-2;
+     c.ax[3]=AxisCal{};require(!std::strcmp(make_params6(q,2,41666,c,p,&bad),"NO_CALIBRATION") && bad==3,"NO_CALIBRATION axis 3");
+     c=cal6(2,60000,off);c.max_steps[5]=0;require(!std::strcmp(make_params6(q,2,41666,c,p,&bad),"NO_MAX_STEPS") && bad==5,"NO_MAX_STEPS axis 5");
+     c=cal6(2,60000,off);q.travel=90000;require(!std::strcmp(make_params6(q,2,41666,c,p,&bad),"FAR_REQUIRED") && bad==0,"FAR_REQUIRED");
+     q.travel=30000;require(!make_params6(q,2,41666,c,p,&bad) && bad==-1 && p[4].axis==4 && p[4].mode==1,"ok");}
+    // Preconditions: the reference mask must be the seek mask.
+    {uint64_t now=1000;Model m=armed(1,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
+     require(!m.seek6_start(7,m.arm_id,63,p,now,good()),"seek6 at mask 1");}
+    // Six at once, different distances, mode 1 with offsets: all home, rebased 0x3f, all moving together.
+    const int64_t lo[6]={int64_t(10*ppd),int64_t(15*ppd),int64_t(20*ppd),int64_t(25*ppd),int64_t(30*ppd),int64_t(35*ppd)};
+    int64_t hi[6];for(int a=0;a<6;++a)hi[a]=lo[a]+int64_t(4*ppd);
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={0,-30,7,0,100,-1};Params p[6];require(params6(1,60000,off,p),"p");
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"seek6 start");
+     const Run6 r=drive6(m,lo,hi,now);
+     require(r.phase==Model::OFF && r.end=="SEEK6_SENSOR_REFERENCE_SET" && r.rebase==0x3f && m.seek6_result()==R_OK,"six: "+r.end);
+     require(r.moving_max==6,"all six moving together");
+     for(int a=0;a<6;++a)require(std::abs(m.seek6[a].edge-lo[a])<=2 && m.seek6[a].home==m.seek6[a].edge+off[a] && r.pos[a]==m.seek6[a].home,"axis "+S(a)+" home");}
+    // One axis already in its magnet: START_OPEN, no motion; the others home.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(1,60000,off,p),"p");
+     int64_t l2[6],h2[6];for(int a=0;a<6;++a){l2[a]=lo[a];h2[a]=hi[a];}l2[4]=-100;h2[4]=100;
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");const Run6 r=drive6(m,l2,h2,now);
+     require(r.phase==Model::OFF && r.rebase==0x2f && m.seek6[4].result==R_START_OPEN && m.seek6[4].peak==0 && r.pos[4]==0,"start open: "+r.end);}
+    // MAX_STEPS on one axis ends ALL at once, in the tick it is seen; the others are stopped on the way.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
+     p[1].max_steps=int32_t(5*ppd);p[1].bound=p[1].max_steps;
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");const Run6 r=drive6(m,lo,hi,now);
+     require(r.phase==Model::FAULT && r.end=="SEEK_MAX_STEPS" && m.seek6_fault_axis==1 && r.pos[1]==p[1].max_steps && !m.referenced,"max6: "+r.end);
+     for(int a=0;a<6;++a)if(a!=1)require(m.seek6[a].result==R_FAULT && r.pos[a]>0 && r.pos[a]<lo[a],"axis "+S(a)+" stopped on the way");
+     require(m.seek6_result()==R_FAULT,"result FAULT");}
+    // Every injected fault mid-seek ends all six at once, latched, the reference dropped.
+    struct Inj { void(*f)(Model::Inputs&); const char* want; };
+    const Inj inj[]={{inj_estop,"SEEK_ESTOP"},{inj_power,"SEEK_FIELD_OR_POWER_LOST"},{inj_alarm,"SEEK_DRIVE_ALARM"},{inj_io,"SEEK_INPUT_FAULT"},
+        {inj_torque,"SEEK_PERMISSION_LOST"},{inj_pulse,"SEEK_PERMISSION_LOST"},{inj_target,"COUNT_OR_TARGET_MISMATCH"},{inj_follow,"SEEK_FOLLOW_LOST"},
+        {inj_pad0,"TRACK_PAD_MISMATCH"},{inj_other,"SEEK_OTHER_AXIS_MOVED"},{inj_pad2,"TRACK_PAD_MISMATCH_AXIS2"}};
+    for(const Inj& j:inj) {
+        uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
+        require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");
+        const Run6 r=drive6(m,lo,hi,now,50,3000000,1500,j.f);
+        require(r.phase==Model::FAULT && r.end==j.want && r.ticks==1500 && !m.referenced,std::string("inject ")+j.want+": "+r.end);
+        for(int a=0;a<6;++a)require(m.seek6[a].stage==DONE && m.seek6[a].result==R_FAULT,"all stopped");
+        require(!m.arm(7,now,good()),"armed after a fault");
+    }
+    // Heartbeat: 250 ms without a keep.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");const Run6 r=drive6(m,lo,hi,now,1000000);
+     require(r.phase==Model::FAULT && r.end=="HOST_HEARTBEAT_LOST" && r.ticks>=249 && r.ticks<=251,"heartbeat at "+S(r.ticks));}
+    // Timeout.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p,5),"p");
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");
+     int64_t far_lo[6],far_hi[6];for(int a=0;a<6;++a){far_lo[a]=int64_t(80*ppd);far_hi[a]=far_lo[a]+3000;}
+     const Run6 r=drive6(m,far_lo,far_hi,now);
+     require(r.phase==Model::FAULT && r.end=="SEEK_TIMEOUT","timeout: "+r.end);}
+    // A done axis that moves while the others still seek: SEEK_HOLD_MOVED, all stop.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(1,60000,off,p),"p");
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");const Run6 r=drive6(m,lo,hi,now,50,3000000,-1,nullptr,0);
+     require(r.phase==Model::FAULT && r.end=="SEEK_HOLD_MOVED" && m.seek6_fault_axis==0,"hold: "+r.end);}
+    // STOP (a fault from outside) mid-run: every axis R_FAULT, fault_axis -1.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");
+     Model::Inputs in=good();require(m.abort(in)==Model::STOP && m.phase==Model::FAULT && m.seek6_fault_axis==-1 && m.seek6_result()==R_FAULT,"abort: "+std::string(m.reason));}
+    // Requests refused while seeking.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");Model::Inputs in=good();
+     require(m.keep(7,m.arm_id,now) && !m.disarm(7,m.arm_id,in) && !m.park(7,m.arm_id,now,in) && !m.pose(7,m.arm_id,10,now,in) &&
+             !m.track(7,m.arm_id,5,10,now,in) && !m.reference(9,now,in,63) && !m.seek_start(7,m.arm_id,mparams(0,0,60000),now,in),"other requests while seeking6");}
+}
+
 int main() {
     try {
         grammar();std::printf("grammar ok\n");
@@ -466,6 +586,7 @@ int main() {
         refusals();std::printf("refusals ok\n");
         seeker();std::printf("seeker ok\n");
         model();std::printf("model ok\n");
+        model6();std::printf("model6 ok\n");
     } catch(const std::exception& e) {std::printf("FAIL after %lld checks: %s\n",checks,e.what());return 1;}
     std::printf("homing: %lld checks passed\n",checks);
     return 0;

@@ -129,7 +129,7 @@ struct Arm {
     void roll(){if(jitter){std::uniform_int_distribution<int> d(-jitter,jitter);jl=d(rng);jh=d(rng);}}
 };
 struct Run {
-    Seeker k; std::vector<int32_t> tgt; std::vector<uint64_t> at; int ticks=0; bool reversed_after_fail=false;
+    Seeker k; std::vector<int32_t> tgt; std::vector<uint64_t> at; std::vector<int> stg; int ticks=0; bool reversed_after_fail=false;
 };
 // Runs a seek to its end on the arm; dt_us 0 = random 700..3000 us.
 static Run run(const Params& p,Arm& arm,uint64_t dt_us,int lag=1,int max_ticks=4000000) {
@@ -146,7 +146,7 @@ static Run run(const Params& p,Arm& arm,uint64_t dt_us,int lag=1,int max_ticks=4
             if(fail_dir && d!=fail_dir)r.reversed_after_fail=true;
             fail_dir=d;fail_at=t;
         }
-        r.tgt.push_back(t);r.at.push_back(now);
+        r.tgt.push_back(t);r.at.push_back(now);r.stg.push_back(r.k.stage);
         pending.push_back(t);
         if(int(pending.size())>lag){arm.x=pending.front();pending.erase(pending.begin());}
         if(++r.ticks>max_ticks)throw std::runtime_error("seek did not end");
@@ -175,6 +175,24 @@ static void motion_bounds(const Run& r,const Params& p,const std::string& what) 
         const double v1=(double(r.tgt[i+w])-r.tgt[i])/t1,v2=(double(r.tgt[i+2*w])-r.tgt[i+w])/t2;
         const double tm=0.5*(t1+t2);
         require(std::abs(v2-v1)<=p.accel*tm*1.6+4.0/std::min(t1,t2)+kCreepCps*2,what+": acceleration above the bound near tick "+S(i)+": dv "+std::to_string(v2-v1));
+    }
+}
+// Build 37b: every tick of GOHOME moves at most the approach speed (plus rounding), and the GOHOME
+// move lasts at least its distance / approach (minus the ramp rounding).
+static void gohome_slow(const Run& r,const Params& p,const std::string& what) {
+    size_t first=0,last=0;bool any=false;
+    for(size_t i=1;i<r.tgt.size();++i) {
+        if(r.stg[i]!=GOHOME)continue;
+        if(!any){first=i;any=true;}last=i;
+        const double dts=std::min(double(r.at[i]-r.at[i-1]),double(kMaxDtUs))*1e-6;
+        const double d=std::abs(double(r.tgt[i])-r.tgt[i-1]);
+        require(d<=p.approach*dts+2.0,what+": GOHOME faster than the approach at tick "+S(int64_t(i))+": "+std::to_string(d));
+    }
+    const int32_t from=r.tgt[first?first-1:0],dist=std::abs(r.k.home-from);
+    if(dist>0) {
+        require(any,what+": a GOHOME move");
+        const double secs=double(r.at[last]-r.at[first-1])*1e-6;
+        require(secs+0.02>=double(dist)/double(p.approach)*0.98-double(kMaxDtUs)*1e-6,what+": GOHOME took "+std::to_string(secs)+" s for "+S(dist)+" counts");
     }
 }
 static void seeker() {
@@ -258,7 +276,33 @@ static void seeker() {
                 const Params p=params(gear,1,1,5000,500,100000,2,60000,off);
                 Run r=run(p,a,dt);
                 require(r.k.result==R_OK && r.k.home==r.k.edge+off && r.tgt.back()==r.k.home && a.x==r.k.home,"mode 1 offset "+S(off_deg)+tag);
+                gohome_slow(r,p,"mode 1 offset "+S(off_deg)+tag);
+                motion_bounds(r,p,"mode 1 offset "+S(off_deg)+tag);
             }
+            // Build 37b fine-tune: home = edge + a few counts (+-1, +-10, +-100, +5 deg): the slow ramp ends exactly there.
+            for(int32_t off:{1,-1,10,-10,100,-100,int32_t(5*ppd)}) {
+                Arm a;a.lo=int64_t(20*ppd);a.hi=int64_t(24*ppd);a.hyst=int64_t(0.2*ppd);a.jitter=2;
+                const Params p=params(gear,1,1,5000,500,100000,3,60000,off);
+                Run r=run(p,a,dt);
+                require(r.k.result==R_OK && r.k.home==r.k.edge+off && r.tgt.back()==r.k.home && a.x==r.k.home,"fine-tune offset "+S(off)+tag);
+                gohome_slow(r,p,"fine-tune offset "+S(off)+tag);
+                motion_bounds(r,p,"fine-tune offset "+S(off)+tag);
+            }
+            // Dir -1 fine-tune: home = edge + offset (the offset in counts as stored, either sign).
+            for(int32_t off:{7,-7}) {
+                Arm a;a.lo=-int64_t(33*ppd);a.hi=-int64_t(30*ppd);
+                const Params p=params(gear,-1,1,5000,500,100000,2,100000,off);
+                Run r=run(p,a,dt);
+                require(r.k.result==R_OK && r.k.home==r.k.edge+off && r.tgt.back()==r.k.home && a.x==r.k.home,"dir -1 fine-tune "+S(off)+tag);
+                gohome_slow(r,p,"dir -1 fine-tune "+S(off)+tag);
+            }
+            // Unchanged by 37b: a measure (mode 0) still RETURNs at `speed` (faster than the approach).
+            {Arm a;a.lo=int64_t(20*ppd);a.hi=int64_t(24*ppd);
+             const Params p=params(gear,1,0,5000,500,100000,1,60000);
+             Run r=run(p,a,dt);
+             double vmax=0;bool any=false;
+             for(size_t i=1;i<r.tgt.size();++i)if(r.stg[i]==RETURN){any=true;const double dts=std::min(double(r.at[i]-r.at[i-1]),double(kMaxDtUs))*1e-6;vmax=std::max(vmax,std::abs(double(r.tgt[i])-r.tgt[i-1])/dts);}
+             require(any && vmax>p.approach*2.0 && r.tgt.back()==0,"measure RETURN still at speed"+tag+": "+std::to_string(vmax));}
             // HOME_RANGE: the home outside the search bound; stopped, faults, no motion toward it.
             {Arm a;a.lo=int64_t(20*ppd);a.hi=int64_t(24*ppd);
              const Params p=params(gear,1,1,5000,500,100000,1,60000,int32_t(50*ppd));

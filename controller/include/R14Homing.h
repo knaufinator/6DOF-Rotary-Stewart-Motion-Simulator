@@ -26,6 +26,8 @@
 //             BACK / APPROACH repeat `reps` times; edge = mean of the fine edges, spread = max - min.
 //   RETURN    mode 0 (measure): back to the start count 0, after a found edge only.
 //   GOHOME    mode 1 (sensor reference): to edge + home_offset, where the caller re-zeroes the axis.
+//             Build 37b (owner 2026-11-29): GOHOME moves at `approach` (slow), not `speed`, so the final
+//             fine-tune move from the edge to edge + offset is a slow ramp. Same bounds and checks.
 //   SETTLE    rest kSettleUs at the end target, then DONE (the model checks exact counts).
 // Any failure stops where it is (deceleration first if moving) and ends with the result named;
 // the model turns it into a latched fault. Every commanded position lies inside the search bound
@@ -413,7 +415,7 @@ private:
         if(p.mode==0){result=R_OK;go(RETURN,0,p.speed);return;}
         const int64_t h=int64_t(edge)+p.home_offset;
         if(h>p.bound || h< -int64_t(p.bound)){fail(R_HOME_RANGE);return;}
-        home=int32_t(h);result=R_OK;go(GOHOME,h,p.speed);
+        home=int32_t(h);result=R_OK;go(GOHOME,h,p.approach);   // build 37b: the last move to home is the slow ramp
     }
     void motion(uint64_t dt) {
         if(arrived)return;

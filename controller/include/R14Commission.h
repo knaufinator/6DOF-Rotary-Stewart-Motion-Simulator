@@ -78,6 +78,10 @@ constexpr int kR14CommissionBuild=37;
 // COM:PADSEL units already were). COM:BUILD? names it with the token mark=b after the commit; builds 30
 // and 31 contain 29b and keep mark=b.
 constexpr const char* kR14CommissionMark="b";
+// Build 37b (owner 2026-11-29): build 37 (15f2c26) with the sensor-reference seek's last move (GOHOME, edge + offset)
+// at the slow approach speed. kR14CommissionBuild stays 37 (the app's gates and the build tests key on it); COM:BUILD?
+// tells it apart by the token " homing=37b" after net= (before the opt tag) and by its commit.
+constexpr const char* kR14HomingTag=" homing=37b";
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

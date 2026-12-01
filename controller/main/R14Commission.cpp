@@ -395,11 +395,11 @@ void live_cue(const CueJob& j);
 // stream engine's service and renderer) is woken by its own esp_timer at tick_hz and runs every tick due (fixtick::Ticker);
 // it publishes the pose input as live_cue does, with seq / t0 changed only by a new real sample. The pose task is woken by the
 // cue task on the 4 ms grid of the board clock (250 Hz, div 8) and evaluates at every wake; track_tick does not wake it in a TICK
-// run. The timer dispatches from its interrupt (ESP_TIMER_ISR): the first spare runs with two task-dispatched timers put core 0
-// (esp_timer task) at 99 % and the USB console dropped frames above ~80/s.
+// run. One timer only: the first spare runs with two timers (cue 500 Hz + pose 250 Hz) put core 0 at 99 % and the USB console
+// dropped frames above ~80/s.
 // Shared under track_lock: tick_ring, tick_setup, tick_pub. tick_run_a: a TICK run is in hand (its timers run).
 TaskHandle_t cue_task_h=nullptr;
-esp_timer_handle_t cue_timer=nullptr;   // ISR dispatch: no esp_timer task wake on core 0 (the spare's core 0 had no room for one)
+esp_timer_handle_t cue_timer=nullptr;   // one timer (the pose task is woken by the cue task): fewer esp_timer task wakes on core 0
 std::atomic<bool> tick_run_a{false};
 r14::fixtick::Ring tick_ring;
 LiveSetup tick_setup;                 // the run's start values (live_setup's shape; ct mode TICK)
@@ -547,12 +547,9 @@ void tick_stop() {
     if(!tick_run_a.exchange(false))return;
     if(cue_timer)esp_timer_stop(cue_timer);
 }
-// From the timer's interrupt (core 0): wake the cue task (core 1). Nothing else runs here.
-void cue_tick_isr(void*) {
-    if(!tick_run_a.load() || !cue_task_h)return;
-    BaseType_t woken=pdFALSE;vTaskNotifyGiveFromISR(cue_task_h,&woken);
-    if(woken)esp_timer_isr_dispatch_need_yield();
-}
+// From the esp_timer task (core 0): wake the cue task (core 1). Nothing else runs here. (ESP_TIMER_ISR dispatch was tried on the
+// spare: every dry LIVE6 run then ended STREAM_ENGINE_FAULT with 0 render cycles; not investigated, task dispatch kept.)
+void cue_tick_cb(void*){if(tick_run_a.load() && cue_task_h)xTaskNotifyGive(cue_task_h);}
 // Inhibit first: for a stop the firmware did not choose (COM:STOP, E-stop, lost permission).
 void halt() {
     inhibit();track_off();
@@ -1244,7 +1241,7 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     // Build 44: the cue task of a TICK run (core 1, priority 4: above the pose task, below the engine's service and renderer;
     // input1k review C5) and the two timers of a TICK run (started at a TICK run's open, stopped at its end).
     if(xTaskCreatePinnedToCore(cue_task,"r14cue",4096,nullptr,4,&cue_task_h,1)!=pdPASS)cue_task_h=nullptr;
-    {esp_timer_create_args_t a={};a.callback=cue_tick_isr;a.dispatch_method=ESP_TIMER_ISR;a.name="r14cuetick";a.skip_unhandled_events=true;if(esp_timer_create(&a,&cue_timer)!=ESP_OK)cue_timer=nullptr;}
+    {esp_timer_create_args_t a={};a.callback=cue_tick_cb;a.dispatch_method=ESP_TIMER_TASK;a.name="r14cuetick";a.skip_unhandled_events=true;if(esp_timer_create(&a,&cue_timer)!=ESP_OK)cue_timer=nullptr;}
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
     // Build 35: the per-axis cue settings (COM:CUEAX SAVE), read once; nothing or a cut-short store = unset (33b).

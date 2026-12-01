@@ -16,6 +16,7 @@
 #pragma once
 #include "MotionCueing.h"
 #include "AxisScaling.h"
+#include "R14CueWash.h"   // build 43: the washout per axis (COM:CUEWASH); unset = the preset's table, build 41 bit for bit
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -105,6 +106,7 @@ struct CueTune {
     int hz=100;            // frame rate the coefficients are computed for: 50, 100, 125 or 200
     TiltTune tilt;         // build 26d: COM:TILT; off = the preset's own tilt
     CueAxes ax;            // build 35: COM:CUEAX per-axis input gain and low-pass; default = COM:CUE's
+    CueWash wo;            // build 43: COM:CUEWASH washout override (corners, Q, channel gain, preset tilt); unset = the preset's
     static constexpr float kKnee=0.8f;   // soft limit is exactly linear below kKnee * lim_pct
     static constexpr int kSkipMax=10;    // most frame indices stepped over by interpolation
     static constexpr float kGainMax=2.0f,kLinMax=200.0f,kAngMax=0.7f;  // kLin/kAng: COM:POSE bounds
@@ -119,7 +121,8 @@ struct CueTune {
                cue_finite(lim_pct) && (lim_pct==0.0f || (lim_pct>=10.0f && lim_pct<=100.0f)) && hz>=50 && hz<=200 && 1000%hz==0 &&
                cue_finite(in_lp_hz) && (in_lp_hz==0.0f || (in_lp_hz>=kLpMin && in_lp_hz<=0.4f*float(hz))) &&
                tilt.valid() && (!tilt.on || tilt.lp_hz<=0.4f*float(hz)) &&
-               ax.valid();   // build 35: per-axis corners are at most kLpMaxMhz = 0.4 * the lowest rate
+               ax.valid() &&  // build 35: per-axis corners are at most kLpMaxMhz = 0.4 * the lowest rate
+               wo.valid(hz);  // build 43: the washout override's bounds at this rate
     }
 };
 
@@ -178,6 +181,7 @@ public:
     void start(const CueTune& t,const float scale[6],int32_t gap_ms) {
         tune=t;gap_us=int64_t(gap_ms)*1000;
         initMotionCueing(&mca,float(t.hz));setMotionCueingPreset(&mca,t.preset);
+        cuewash::apply(&mca,t.wo);   // build 43: nothing unless COM:CUEWASH set an override
         if(t.tilt.on)mca.tilt.enabled=0;   // COM:TILT replaces the preset's tilt (build 26d)
         mca.intensity=t.gain;   // the output stage multiplies by this; bounds are CueTune's
         initInputFilter(&filter,float(t.hz));

@@ -1722,7 +1722,7 @@ void stream_m0_live() {
                       Bad{" 0 0 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},Bad{" 0 13888 502000 3800 3800 0 50 60","RATE"},
                       Bad{" 0 13888 499000 3800 3800 0 50 60","RATE"},Bad{" 0 13888 500000 3901 3800 0 50 60","W20"},
                       Bad{" 0 13888 500000 3800 0 0 50 60","ACC"},Bad{" 0 13888 500000 3800 3800 3901 50 60","W100"},
-                      Bad{" 0 13888 500000 3800 3800 0 9 60","STALE"},Bad{" 0 13888 500000 3800 3800 0 50 -1","MAX_S"},   // build 45: only negative
+                      Bad{" 0 13888 500000 3800 3800 0 9 60","STALE"},   // build 45: no MAX_S refusal for any max_s >= 0 (a negative one is malformed: COM:ERR below)
                       Bad{" 2 13888 500000 3800 3800 0 50 60","SRC"}}) {
         const size_t mark=lines.size();
         require(r14_commission_command(("COM:STREAM LIVE "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
@@ -1731,6 +1731,7 @@ void stream_m0_live() {
         lines.resize(mark);
     }
     expect_err("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50");
+    expect_err("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50 -1");   // build 45: a negative max_s does not parse
     expect_err("COM:STREAM LIVE "+ids()+lt_run+" 1 2000 0 0 5");   // build 29: up to four more (axes div_max canary win)
     expect_err("COM:LT "+ids()+" 1");
     require(rejected("COM:STREAM LIVE "+ids()+lt_run,23),"LIVE while disarmed");

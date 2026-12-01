@@ -358,7 +358,7 @@ static ModelRun drive(Model& m,int axis,int64_t lo,int64_t hi,uint64_t& now,int 
     ModelRun r;int32_t pos=0,tgt=0;
     for(int i=0;i<max_ticks;++i) {
         now+=1000;
-        if(i%keep_every==0)m.keep(m.token,m.arm_id,now);
+        if(keep_every>0 && i%keep_every==0)m.keep(m.token,m.arm_id,now);
         Model::Inputs in=good();
         pos=tgt;in.pos6[axis]=pos;in.tgt6[axis]=tgt;
         if(axis==0){in.position=pos;in.target=tgt;in.pad_count=pos;}
@@ -433,10 +433,26 @@ static void model() {
         const ModelRun r=drive(m,0,int64_t(40*ppd),int64_t(44*ppd),now,50,3000000,3000,f.f);
         require(r.phase==Model::FAULT && r.end==f.want && !m.referenced && m.seek.result==R_FAULT && r.ticks==3000,std::string("fault ")+f.name+": "+r.end);
     }
-    // Heartbeat lost: keep only at the start.
+    // Build 40: no host lease in a seek. Not one keep (keep_every 0): the seek runs to its own end (measure and sensor
+    // reference), the reference kept; every fault still ends it in its own tick with no keep at all.
+    require(Model::kSeekLeaseUs==0,"build 40: no seek lease");
     {uint64_t now=1000;Model m=armed(1,now);require(m.seek_start(7,m.arm_id,mparams(0,0,60000),now,good()),"start");
-     const ModelRun r=drive(m,0,int64_t(40*ppd),int64_t(44*ppd),now,1000000);
-     require(r.phase==Model::FAULT && r.end=="HOST_HEARTBEAT_LOST" && r.ticks>=250 && r.ticks<=252,"heartbeat: "+r.end+" at "+S(r.ticks));}
+     const ModelRun r=drive(m,0,int64_t(40*ppd),int64_t(44*ppd),now,0);
+     require(r.phase==Model::OFF && r.end=="SEEK_DONE_REFERENCE_KEPT" && m.referenced && r.pos==0 && r.ticks>2000,"no keep, measure: "+r.end+" at "+S(r.ticks));}
+    {uint64_t now=1000;Model m=armed(1,now);require(m.seek_start(7,m.arm_id,mparams(0,1,60000),now,good()),"start");
+     const ModelRun r=drive(m,0,int64_t(40*ppd),int64_t(44*ppd),now,0);
+     require(r.phase==Model::OFF && r.end=="SEEK_SENSOR_REFERENCE_SET" && r.rebase && m.referenced,"no keep, sensor reference: "+r.end);
+     // After the end, with no host: OFF has no lease; 5 s of ticks change nothing and ask for no motion.
+     Model::Inputs in=good();in.pulse=false;
+     for(int i=0;i<5000;++i)require(m.tick(now+=1000,in)==Model::NONE,"idle after the seek");
+     require(m.phase==Model::OFF && m.referenced,"OFF, reference kept, 5 s with no host");}
+    for(const F& f:faults) {
+        uint64_t now=1000;Model m=armed(1,now);require(m.seek_start(7,m.arm_id,mparams(0,0,60000),now,good()),"start");
+        const ModelRun r=drive(m,0,int64_t(40*ppd),int64_t(44*ppd),now,0,3000000,3000,f.f);
+        require(r.phase==Model::FAULT && r.end==f.want && !m.referenced && r.ticks==3000,std::string("no keep, fault ")+f.name+": "+r.end);
+    }
+    {uint64_t now=1000;Model m=armed(1,now);require(m.seek_start(7,m.arm_id,mparams(0,0,60000),now,good()),"start");
+     Model::Inputs in=good();require(m.abort(in)==Model::STOP && m.phase==Model::FAULT && m.seek.result==R_FAULT,"no keep, COM:STOP at once");}
     // Timeout.
     {uint64_t now=1000;Model m=armed(1,now);require(m.seek_start(7,m.arm_id,mparams(0,0,200000,0,2,5),now,good()),"start");
      const ModelRun r=drive(m,0,int64_t(150*ppd),int64_t(154*ppd),now);
@@ -472,7 +488,7 @@ static Run6 drive6(Model& m,const int64_t lo[6],const int64_t hi[6],uint64_t& no
     Run6 r;int32_t pos[6]={},tgt[6]={};bool kicked=false;
     for(int i=0;i<max_ticks;++i) {
         now+=1000;
-        if(i%keep_every==0)m.keep(m.token,m.arm_id,now);
+        if(keep_every>0 && i%keep_every==0)m.keep(m.token,m.arm_id,now);
         Model::Inputs in=good();int moving=0;uint8_t h=0x3f;
         for(int a=0;a<6;++a){if(pos[a]!=tgt[a])++moving;pos[a]=tgt[a];in.pos6[a]=pos[a];in.tgt6[a]=tgt[a];if(pos[a]>=lo[a] && pos[a]<=hi[a])h&=uint8_t(~(1u<<a));}
         r.moving_max=std::max(r.moving_max,moving);
@@ -554,10 +570,21 @@ static void model6() {
         for(int a=0;a<6;++a)require(m.seek6[a].stage==DONE && m.seek6[a].result==R_FAULT,"all stopped");
         require(!m.arm(7,now,good()),"armed after a fault");
     }
-    // Heartbeat: 250 ms without a keep.
+    // Build 40: no host lease in SEEK6. Not one keep (keep_every 0): all six home (mode 1) and the run ends OFF, rebased;
+    // every injected fault still ends all six in its own tick with no keep at all; a keep in the run is taken and harmless.
+    {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(1,60000,off,p),"p");
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");const Run6 r=drive6(m,lo,hi,now,0);
+     require(r.phase==Model::OFF && r.end=="SEEK6_SENSOR_REFERENCE_SET" && r.rebase==0x3f && m.referenced && r.ticks>2000,"no keep, six: "+r.end+" at "+S(r.ticks));}
+    for(const Inj& j:inj) {
+        uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
+        require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");
+        const Run6 r=drive6(m,lo,hi,now,0,3000000,1500,j.f);
+        require(r.phase==Model::FAULT && r.end==j.want && r.ticks==1500 && !m.referenced,std::string("no keep, inject ")+j.want+": "+r.end);
+    }
     {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
-     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");const Run6 r=drive6(m,lo,hi,now,1000000);
-     require(r.phase==Model::FAULT && r.end=="HOST_HEARTBEAT_LOST" && r.ticks>=249 && r.ticks<=251,"heartbeat at "+S(r.ticks));}
+     require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");
+     require(m.keep(7,m.arm_id,now+5000000) && m.phase==Model::SEEK6,"a keep in SEEK6 is taken and changes nothing");
+     Model::Inputs in=good();require(m.abort(in)==Model::STOP && m.phase==Model::FAULT && m.seek6_result()==R_FAULT,"no keep, COM:STOP at once");}
     // Timeout.
     {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p,5),"p");
      require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");

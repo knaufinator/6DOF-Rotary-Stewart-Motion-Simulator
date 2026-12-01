@@ -2642,9 +2642,10 @@ bool r14_commission_command(const char* command,int source) {
         char b[80],st[72],rs[72],n[24],e[80],sp[56],h[80],ps[80];
         list6(q.bound,q.mask,b,sizeof(b));
         wide_printf("SEEK6:seq=%lu state=%s result=%s mask=0x%02x mode=%d far=%d down=0x%02x done=0x%02x hall=0x%02x homed=0x%02x fault_axis=%d"
-            " bound=%s speed=%ld approach=%ld reps=%d reason=%s\r\n",
+            " bound=%s speed=%ld approach=%ld reps=%d reason=%s keep_ms=%lu\r\n",   // build 40: keep_ms, the seek's host lease (0: none)
             (unsigned long)q.seq,kState[q.state>=0 && q.state<3?q.state:0],r14home::result_name(q.result),(unsigned)q.mask,q.mode,q.beyond?1:0,
-            (unsigned)q.down,(unsigned)q.done,(unsigned)hall_pub.load(),(unsigned)homed_pub.load(),q.fault_axis,b,(long)q.speed,(long)q.approach,q.reps,q.reason);
+            (unsigned)q.down,(unsigned)q.done,(unsigned)hall_pub.load(),(unsigned)homed_pub.load(),q.fault_axis,b,(long)q.speed,(long)q.approach,q.reps,q.reason,
+            (unsigned long)(Model::kSeekLeaseUs/1000));
         int32_t nn[6];for(int i=0;i<6;++i)nn[i]=q.n[i];
         names6(q.st,q.mask,true,st,sizeof(st));names6(q.res,q.mask,false,rs,sizeof(rs));list6(nn,q.mask,n,sizeof(n));
         list6(q.edge,q.mask,e,sizeof(e));list6(q.spread,q.mask,sp,sizeof(sp));list6(q.home,q.mask,h,sizeof(h));list6(q.pos,q.mask,ps,sizeof(ps));
@@ -2657,10 +2658,11 @@ bool r14_commission_command(const char* command,int source) {
         SeekPub q;portENTER_CRITICAL(&status_lock);q=seek_pub;portEXIT_CRITICAL(&status_lock);
         char e[80];edges_text(q.edges,q.n,e,sizeof(e));
         wide_printf("SEEK:seq=%lu state=%s result=%s axis=%d dir=%d mode=%d far=%d down=%d reps=%d n=%d coarse=%ld edges=%s edge=%ld spread=%ld"
-            " home=%ld pos=%ld target=%ld peak=%ld hall=0x%02x homed=0x%02x travel=%ld max_steps=%ld bound=%ld speed=%ld approach=%ld reason=%s\r\n",
+            " home=%ld pos=%ld target=%ld peak=%ld hall=0x%02x homed=0x%02x travel=%ld max_steps=%ld bound=%ld speed=%ld approach=%ld reason=%s keep_ms=%lu\r\n",
             (unsigned long)q.seq,r14home::stage_name(q.stage),r14home::result_name(q.result),q.axis,q.dir,q.mode,q.beyond?1:0,q.down?1:0,q.reps,q.n,
             (long)q.coarse,e,(long)q.edge,(long)q.spread,(long)q.home,(long)q.pos,(long)q.target,(long)q.peak,(unsigned)hall_pub.load(),
-            (unsigned)homed_pub.load(),(long)q.travel,(long)q.max_steps,(long)q.bound,(long)q.speed,(long)q.approach,q.reason);
+            (unsigned)homed_pub.load(),(long)q.travel,(long)q.max_steps,(long)q.bound,(long)q.speed,(long)q.approach,q.reason,
+            (unsigned long)(Model::kSeekLeaseUs/1000));   // build 40: keep_ms, the seek's host lease (0: none)
         return true;
     }
     if(!std::strcmp(command,"COM:HOMECAL?")) {

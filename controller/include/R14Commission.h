@@ -83,7 +83,10 @@ constexpr const char* kR14CommissionMark="b";
 // tells it apart by the token " homing=37b" after net= (before the opt tag) and by its commit.
 // Build 39 (owner 2026-11-29): build 37b (56211a4) + the homing seek of every axis of a mask at the same time
 // (COM:SEEK6, COM:SEEK6?, SEEK6:END; R14Homing.h Request6, Model::seek6_*). kR14CommissionBuild stays 37; the tag is homing=39.
-constexpr const char* kR14HomingTag=" homing=39";
+// Build 40 (owner 2026-11-30): build 39 (335add2) with no host lease in SEEK / SEEK6 (R14CommissionModel.h kSeekLeaseUs):
+// homing does not depend on a PC heartbeat. The tag is homing=40 and names the seek lease after it (seek_keep_ms=0: none);
+// every field of build 39 stays where it was, so an app of build 39 reads the line as before.
+constexpr const char* kR14HomingTag=" homing=40 seek_keep_ms=0";
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

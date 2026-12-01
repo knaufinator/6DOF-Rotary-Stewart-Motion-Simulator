@@ -1097,7 +1097,7 @@ void rate_max_setting() {
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
     require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==37 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
-    require(b.count("homing") && b.at("homing")=="39" && b.count("net"),"build 39: COM:BUILD? names homing=39");
+    require(b.count("homing") && b.at("homing")=="40" && b.count("seek_keep_ms") && b.at("seek_keep_ms")=="0" && b.count("net") && b.count("gear") && b.count("limit_md"),"build 40: COM:BUILD? names homing=40 seek_keep_ms=0 (every build-39 field kept)");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -2328,19 +2328,33 @@ void inject(uint64_t t) {
     else if(fault_kind==3)board.alarm=1;
     else if(fault_kind==4)board.estop=true;
 }
+// Build 40: no host lease in a seek. Not one COM:KEEP is sent in any of these runs. k 0: the seek runs to its own end
+// (measure, back at the start, reference kept) and the board stays OFF with the gate closed and nothing stepped for 3 s
+// more with no host. k 1-4: field, COM:STOP, drive alarm, E-stop still end it at once (inside the next 10 ms look).
 void seek_fault(int k) {
-    const char* const want[5]={"HOST_HEARTBEAT_LOST","SEEK_FIELD_OR_POWER_LOST","STOP_OR_EXTERNAL_FAULT","SEEK_DRIVE_ALARM","*"};
+    const char* const want[5]={"SEEK_DONE_REFERENCE_KEPT","SEEK_FIELD_OR_POWER_LOST","STOP_OR_EXTERNAL_FAULT","SEEK_DRIVE_ALARM","*"};
     {
         hall_reset();bring_up();hall_zone(0,20,24);seek_ready(0,int32_t(deg2(30)));
         fault_kind=k;fault_ms=k?1000:0;
-        const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),10000,k!=0,inject);
+        const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),20000,false,k?inject:nullptr);
         const std::string why=reason();
+        if(k==0) {
+            require(e.phase==Model::OFF && e.end.at("result")=="OK" && why==want[0] && e.ms>1000,"no keep: the seek ends by itself: "+why+" "+e.end.at("result"));
+            require(!board.pulse && num(status(),"ref")==1 && plant::axes[0].physical==0,"OFF at the start, gate closed, reference kept");
+            const uint64_t r0=plant::axes[0].rising_edges;run_ms(3000);
+            require(plant::axes[0].rising_edges==r0 && phase()==Model::OFF && !board.pulse && num(status(),"ref")==1,"3 s with no host after the seek: "+reason());
+            {const Fields s=query("COM:SEEK?","SEEK:");require(s.count("keep_ms") && s.at("keep_ms")=="0" && s.at("result")=="OK","SEEK? keep_ms=0");}
+            std::printf("seek_fault_0 (build 40): no COM:KEEP at all, the seek ended by itself %s after %llu ms; 3 s more with no host: OFF, gate closed, still\n",
+                why.c_str(),(unsigned long long)e.ms);
+            return;
+        }
         require(e.phase==Model::FAULT && e.end.at("result")=="FAULT" && (want[k][0]=='*' || why==want[k]),"fault "+std::to_string(k)+": "+why);
         require(!board.pulse && num(status(),"ref")==0,"gate closed, reference dropped");
         const uint64_t r0=plant::axes[0].rising_edges;run_ms(300);require(plant::axes[0].rising_edges==r0,"steps after the fault");
-        if(k==0)require(e.ms>=240 && e.ms<=400,"heartbeat fault time "+std::to_string(e.ms));
-        else require(e.hi>0 && e.hi<deg2(20),"stopped on the way");
-        std::printf("seek_fault_%d: %s after %llu ms, gate closed, reference dropped, nothing after it\n",k,why.c_str(),(unsigned long long)e.ms);
+        require(e.hi>0 && e.hi<deg2(20),"stopped on the way");
+        require(e.ms>=fault_ms && e.ms<=fault_ms+10,"no keep: ended at once ("+std::to_string(e.ms)+" ms, injected at "+std::to_string(fault_ms)+")");
+        std::printf("seek_fault_%d: no COM:KEEP; %s after %llu ms (injected at %llu), gate closed, reference dropped, nothing after it\n",k,why.c_str(),
+            (unsigned long long)e.ms,(unsigned long long)fault_ms);
     }
 }
 // An arm left above home (no weight): the upward seek never reverses and faults at its max; DOWN finds the edge.
@@ -2498,24 +2512,39 @@ void inject6(uint64_t t) {
     else if(fault_kind==3)board.alarm=1<<4;
     else if(fault_kind==4)board.estop=true;
 }
+// Build 40: no host lease in SEEK6. Not one COM:KEEP is sent in any of these runs. k 0: all six home by themselves
+// (mode 1, rebased 0x3f) and the board stays OFF, gate closed, nothing stepped for 3 s more with no host. k 1-4: field,
+// COM:STOP, drive alarm, E-stop end all six at once (inside the next 10 ms look); k 5: the timeout still ends it.
 void seek6_fault(int k) {
-    const char* const want[6]={"HOST_HEARTBEAT_LOST","SEEK_FIELD_OR_POWER_LOST","STOP_OR_EXTERNAL_FAULT","SEEK_DRIVE_ALARM","*","SEEK_TIMEOUT"};
+    const char* const want[6]={"SEEK6_SENSOR_REFERENCE_SET","SEEK_FIELD_OR_POWER_LOST","STOP_OR_EXTERNAL_FAULT","SEEK_DRIVE_ALARM","*","SEEK_TIMEOUT"};
     hall_reset();pads_boot=1;bring_up();pads_boot=0;
     const double lo[6]={20,21,22,23,24,25},hi[6]={24,25,26,27,28,29};hall_zones(lo,hi);
     const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
     seek6_ready(63,mx,off);
     fault_kind=k;fault_ms=k==0||k==5?0:1000;
     // Timeout: 5 s at 1 deg/s never reaches 20 degrees.
-    const Seek6End e=seek6_run(k==5?seek6_line(63,0,1000,500,30000,1,5):seek6_line(63,0,5000,1000,30000,1,60),20000,k!=0,k==5?nullptr:inject6);
+    const Seek6End e=seek6_run(k==5?seek6_line(63,0,1000,500,30000,1,5):seek6_line(63,k==0?1:0,5000,1000,30000,1,60),20000,false,k==0||k==5?nullptr:inject6);
     const std::string why=reason();
+    if(k==0) {
+        require(e.phase==Model::OFF && e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f" && why==want[0] && e.ms>3000,"no keep: six home by themselves: "+why);
+        require(!board.pulse && num(status(),"ref")==1 && seek6_q().at("homed")=="0x3f" && seek6_q().at("keep_ms")=="0","OFF, gate closed, reference kept, homed 0x3f, SEEK6? keep_ms=0");
+        const uint64_t n0=edges_all();run_ms(3000);
+        require(edges_all()==n0 && phase()==Model::OFF && !board.pulse && num(status(),"ref")==1,"3 s with no host after the run: "+reason());
+        std::printf("seek6_fault_0 (build 40): no COM:KEEP at all, all six homed by themselves in %llu ms; 3 s more with no host: OFF, gate closed, still\n",
+            (unsigned long long)e.ms);
+        return;
+    }
     require(e.phase==Model::FAULT && e.end.at("result")=="FAULT" && (want[k][0]=='*' || why==want[k]),"fault6 "+std::to_string(k)+": "+why);
     require(names(e.end,"res")==std::vector<std::string>(6,"FAULT"),"every axis stopped: "+e.end.at("res"));
     require(!board.pulse && num(status(),"ref")==0,"gate closed, reference dropped");
     const uint64_t n0=edges_all();run_ms(300);require(edges_all()==n0,"steps after the fault");
-    if(k==0)require(e.ms>=240 && e.ms<=400,"heartbeat fault time "+std::to_string(e.ms));
-    else for(int a=0;a<6;++a)require(e.hi[a]>0 && e.hi[a]<deg2(20),"axis "+std::to_string(a)+" stopped on the way");
+    if(k==5)require(e.ms>=4990 && e.ms<=5100,"timeout time "+std::to_string(e.ms));
+    else {
+        for(int a=0;a<6;++a)require(e.hi[a]>0 && e.hi[a]<deg2(20),"axis "+std::to_string(a)+" stopped on the way");
+        require(e.ms>=fault_ms && e.ms<=fault_ms+10,"no keep: ended at once ("+std::to_string(e.ms)+" ms, injected at "+std::to_string(fault_ms)+")");
+    }
     board.field=true;board.alarm=0;board.estop=false;
-    std::printf("seek6_fault_%d: %s after %llu ms, all six stopped, gate closed, reference dropped, nothing after it\n",k,why.c_str(),(unsigned long long)e.ms);
+    std::printf("seek6_fault_%d: no COM:KEEP; %s after %llu ms, all six stopped, gate closed, reference dropped, nothing after it\n",k,why.c_str(),(unsigned long long)e.ms);
 }
 void seek6_refusals() {
     hall_reset();bring_up();

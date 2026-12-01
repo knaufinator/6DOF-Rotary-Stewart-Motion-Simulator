@@ -56,6 +56,13 @@ public:
     static constexpr int kTrackWindow=10500, kTrackRateMax=20000, kTrackPadTolerance=64;
     static constexpr uint32_t kTrackIntervalMinMs=5, kTrackIntervalMaxMs=100;
     static constexpr uint64_t kHeartbeatUs=250000, kStepIntervalUs=10000;
+    // Build 40 (owner 2026-11-30): homing does not depend on a PC heartbeat. The two seek phases (SEEK, SEEK6) have no
+    // host lease (0 = none; COM:BUILD? seek_keep_ms=0, COM:SEEK? / COM:SEEK6? keep_ms=0). A seek ends only by its own
+    // completion, its travel bound (HOMECAL max), its timeout, a sensor / drive alarm / field / permission / count fault,
+    // the E-stop or COM:STOP. COM:KEEP in a seek is still taken (an older app sends it) and changes nothing. Every
+    // other active phase (arming, ARMED, MOVING, TRACKING, PARKING, BURST, STREAM) keeps kHeartbeatUs exactly: the arm
+    // that leads into a seek is the same arm as a game's (nothing tells them apart before COM:SEEK / COM:SEEK6).
+    static constexpr uint64_t kSeekLeaseUs=0;
     // A park must rest at the reference this long; its deadline is out + in/2 + this extra.
     static constexpr uint64_t kParkSettleUs=50000, kParkExtraUs=2000000;
     // 500 kHz burst diagnostic (stage 1d of the 500 kpps plan), axis 0 only. One repeat: one
@@ -541,9 +548,9 @@ public:
     }
     // ---- Build 37: the homing seek of one axis (R14Homing.h) ----
     // From ARMED at the untouched reference of that axis alone (mask 1<<axis), every count and
-    // target 0, nothing booked, torque and pulse permission, the heartbeat running. The other five
+    // target 0, nothing booked, torque and pulse permission. The other five
     // axes are held by their drives at count 0 and must stay there. Any loss (E-stop, field or
-    // power, alarm, IO, permission, heartbeat, time, a count off, a pad mismatch, the travel or
+    // power, alarm, IO, permission, time, a count off, a pad mismatch, the travel or (build 40: no heartbeat)
     // max-steps bound) is a fault: the reference is dropped. A seek result that failed ends at rest
     // as a latched fault named SEEK_<result>. A measure seek ends at the start (OFF, reference kept);
     // a sensor-reference seek ends at home and asks the caller to re-zero the axis (seek_rebase).
@@ -570,7 +577,7 @@ public:
         const int a=seek_axis;const uint8_t bit=uint8_t(1u<<a);
         if(!in.healthy) return seek_fault(in.estop?"SEEK_ESTOP":!in.power_ok?"SEEK_FIELD_OR_POWER_LOST":in.alarm?"SEEK_DRIVE_ALARM":"SEEK_INPUT_FAULT");
         if(!in.torque || !in.pulse) return seek_fault("SEEK_PERMISSION_LOST");
-        if(now<last_keep || now-last_keep>kHeartbeatUs) return seek_fault("HOST_HEARTBEAT_LOST");
+        // Build 40: no host lease here (kSeekLeaseUs 0). The seek ends by itself: done, its bound, its timeout, a fault, COM:STOP.
         if(now>seek_deadline) return seek_fault("SEEK_TIMEOUT");
         if(!in.other_axes_zero) return seek_fault("SEEK_OTHER_AXIS_MOVED");
         for(int i=0;i<6;++i) if(i!=a && (in.pos6[i]!=0 || in.tgt6[i]!=0)) return seek_fault("SEEK_OTHER_AXIS_MOVED");
@@ -608,7 +615,7 @@ public:
     }
     // ---- Build 39: the homing seek of every axis of a mask at the same time (owner 2026-11-29) ----
     // From ARMED at the untouched reference of exactly that mask (COM:REF <token> <mask>), every count and
-    // target 0, nothing booked, torque and pulse permission, the heartbeat running. One Seeker per axis,
+    // target 0, nothing booked, torque and pulse permission (build 40: no host heartbeat). One Seeker per axis,
     // all stepped in this one tick (the 1 ms pass). Each axis ends on its own (DONE: mode 0 back at its
     // start, mode 1 at its edge + offset, START_OPEN where it was, with no motion) and then HOLDS there:
     // its count and target must stay exactly at its end target, its pad exact, while the others go on.
@@ -660,7 +667,7 @@ public:
         const uint8_t m=seek6_mask;
         if(!in.healthy) return seek6_fault(in.estop?"SEEK_ESTOP":!in.power_ok?"SEEK_FIELD_OR_POWER_LOST":in.alarm?"SEEK_DRIVE_ALARM":"SEEK_INPUT_FAULT");
         if(!in.torque || !in.pulse) return seek6_fault("SEEK_PERMISSION_LOST");
-        if(now<last_keep || now-last_keep>kHeartbeatUs) return seek6_fault("HOST_HEARTBEAT_LOST");
+        // Build 40: no host lease here (kSeekLeaseUs 0), as seek_tick.
         if(now>seek6_deadline) return seek6_fault("SEEK_TIMEOUT");
         if(!in.other_axes_zero) return seek6_fault("SEEK_OTHER_AXIS_MOVED");
         for(int i=0;i<6;++i) if(!((m>>i)&1) && (in.pos6[i]!=0 || in.tgt6[i]!=0)) return seek6_fault("SEEK_OTHER_AXIS_MOVED",i);

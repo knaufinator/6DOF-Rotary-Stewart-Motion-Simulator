@@ -142,6 +142,7 @@ bool whole_on=false,in_tick=false,in_hook=false;
 struct Whole { std::string pre,post; std::vector<std::string> mid; };
 std::vector<Whole> whole;
 int torque_clocks=0;
+int torque_releases=0;bool no_release=false;   // build 42b: torque clear asserts; a latch that does not drop
 // Added hooks: a one-shot action inside the next IK of a stage tick, the pulse permission
 // still read as given until a time (a readback that lags), a torque clock that does not
 // latch, and an arm edge that does not set the permission latch.
@@ -231,13 +232,21 @@ void watch_tick() {
     watch.at=t;
 }
 
+// Build 42b: a LOADED rig: with torque off (board.torque false) every arm falls toward its bottom (fall_to, physical
+// counts) at kFallCps; an unloaded rig (loaded false) or a drive that keeps holding (hold_on_release) does not move.
+bool loaded=false,hold_on_release=false;int64_t fall_to[6]={};constexpr int64_t kFallCps=200000;   // ~144 deg/s at gear 2
+void fall_tick() {
+    if(!loaded || hold_on_release || board.torque)return;
+    const int64_t step=kFallCps/2000;   // one 500 us timer tick
+    for(int a=0;a<6;++a){int64_t& x=plant::axes[a].physical;if(x>fall_to[a])x=std::max(fall_to[a],x-step);}
+}
 void run_us(uint64_t us) {
     const uint64_t end=now_us()+us;
     while(now_us()<end) {
         const uint64_t next=std::min(std::min(next_timer,next_tick),end);
         if(next>now_us())plant::run_us(next-now_us());
         if(now_us()>=next_timer) {
-            watch_tick();rec_tick();
+            watch_tick();rec_tick();fall_tick();
             if(timer_callback)timer_callback(nullptr);
             next_timer+=500;if(next_timer<=now_us())next_timer=now_us()+500; // skip_unhandled_events
         }
@@ -2251,6 +2260,8 @@ bool auto_below=true;
 std::string seek_line(int a,int mode,int speed,int appr,int travel,int reps,int timeout,const char* flags="") {
     std::string f=flags;
     if(auto_below && f.find("DOWN")==std::string::npos && f.find("BELOW")==std::string::npos)f+=" BELOW";
+    // Build 42b: their DOWN is the owner's (build 37's meaning past the 10 degree cap): it carries ABOVE.
+    if(auto_below && f.find("DOWN")!=std::string::npos && f.find("ABOVE")==std::string::npos)f+=" ABOVE";
     return "COM:SEEK "+ids()+" "+std::to_string(a)+" 1 "+std::to_string(mode)+" "+std::to_string(speed)+" "+std::to_string(appr)+" "+
         std::to_string(travel)+" "+std::to_string(reps)+" "+std::to_string(timeout)+f;
 }
@@ -2455,6 +2466,8 @@ std::string seek6_line(int m,int mode,int speed,int appr,int travel,int reps,int
     if(auto_below && f.find("BELOW")==std::string::npos) {
         int down=0;const size_t d=f.find("DOWN");
         if(d!=std::string::npos){down=m;const char* s=f.c_str()+d+4;while(*s==' ')++s;if(*s>='0' && *s<='9')down=std::atoi(s);}
+        // Build 42b: their DOWN axes are the owner's (ABOVE: build 37's meaning past the 10 degree cap).
+        if(down && f.find("ABOVE")==std::string::npos)f+=" ABOVE "+std::to_string(down);
         if(m&~down)f+=" BELOW";
     }
     return "COM:SEEK6 "+ids()+" "+std::to_string(m)+" "+std::to_string(mode)+" "+std::to_string(speed)+" "+std::to_string(appr)+" "+
@@ -2765,10 +2778,13 @@ Fields hint_q(){return query("COM:HINT?","HINT:");}
 bool said(size_t from,const std::string& head){for(size_t i=from;i<lines.size();++i)if(lines[i].rfind(head,0)==0)return true;return false;}
 int64_t bound42(int a,int64_t start_rel){return std::max<int64_t>(start_rel,0)+std::max<int64_t>(0,-kOff42[a])+r14home::md_counts(r14home::kHintMarginMd,2)+r14home::md_counts(r14home::kHintTolMd,2);}
 // Every axis of a run against the stated bound (start: physical counts at the start of the run).
-void bound_check42(const Seek6End& e,const int64_t start[6],const char* what) {
+// Build 42b: and, without the owner's ABOVE for an axis (above: its mask), never more than 10 degrees below its start.
+void bound_check42(const Seek6End& e,const int64_t start[6],const char* what,int above=0) {
     for(int a=0;a<6;++a) {
         const int64_t s=start[a]-hp42[a],peak=std::max(e.hi[a],start[a])-hp42[a];
         require(peak<=bound42(a,s),std::string(what)+": axis "+std::to_string(a)+" peak "+std::to_string(peak)+" above the bound "+std::to_string(bound42(a,s)));
+        if(!((above>>a)&1))require(start[a]-e.lo[a]<=r14home::md_counts(r14home::kDownCeilMd,2)+16,std::string(what)+": axis "+std::to_string(a)+" went down "+
+            std::to_string(start[a]-e.lo[a])+" counts unconfirmed (ceiling "+std::to_string(r14home::md_counts(r14home::kDownCeilMd,2))+")");
     }
 }
 void starts(int64_t s[6]){for(int a=0;a<6;++a)s[a]=plant::axes[a].physical;}
@@ -2839,7 +2855,21 @@ void hint42_magnet() {
     require(hint_q().at("plan")=="MMMMMM","plan "+hint_q().at("plan"));
     for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
     bound_check42(e,s,"magnet");
-    std::printf("hint42_magnet: all six started in their magnets, no flag: down through, re-found, homed (plan MMMMMM)\n");
+    // Build 42b: a dead / unplugged sensor (stuck OPEN) on M3 and a magnet wider than the cap on M1: down at most the cap,
+    // SEEK_OPEN_NOT_CLEARED, all six stopped, nothing up.
+    for(int a=0;a<6;++a)plant::axes[a].physical=deg2(kEdge42[a]+kW42/2);
+    plant::axes[2].physical=hp42[2];   // M2 stays at its home (its RAM hint, below its edge, would contradict an OPEN start)
+    hall_stuck[3]=2;hall_hi[1]=deg2(kEdge42[1]+40);plant::axes[1].physical=deg2(kEdge42[1]+30);
+    ref_arm42();
+    {int64_t s2[6];starts(s2);
+     const Seek6End d=seek6_run(six42(1,""),200000);
+     require(d.phase==Model::FAULT && reason()=="SEEK_OPEN_NOT_CLEARED","stuck open / wide magnet: "+reason());
+     bound_check42(d,s2,"stuck open");
+     const int fa=int(num(d.end,"fault_axis"));require(fa==1 || fa==3,"fault axis "+std::to_string(fa));
+     require(s2[fa]-plant::axes[fa].physical==r14home::down_cap(kOff42[fa],1,2),"stopped at the cap: "+std::to_string(s2[fa]-plant::axes[fa].physical));
+     require(d.hi[fa]<=s2[fa]+16,"stuck open: the stopped axis went up");}
+    hall_stuck[3]=0;
+    std::printf("hint42_magnet: all six in their magnets, no flag: down through (<= cap), re-found, homed (plan MMMMMM); stuck-open M3 / wide magnet M1: SEEK_OPEN_NOT_CLEARED at the cap\n");
 }
 // Paused high (stopped, reference dropped, PCB on): RAM hints; then the same boot homes without BELOW.
 void hint42_above() {
@@ -2851,15 +2881,22 @@ void hint42_above() {
     {const Fields q=hint_q();require(q.at("cls")=="RAM,RAM,RAM,RAM,RAM,RAM","hint after the stop "+q.at("cls"));
      const std::vector<long> h=list(q,"h");for(int a=0;a<6;++a)require(std::llabs(h[a]-(s[a]-hp42[a]))<=2,"hint of axis "+std::to_string(a)+" "+std::to_string(h[a]));}
     ref_arm42();
-    const Seek6End e=seek6_run(six42(1,""),200000);
+    // Build 42b: the closed arms (above their magnets) would need more than 10 degrees down: refused, zero motion.
+    const uint8_t hall=hall_mask_now();
+    {const uint64_t n0=edges_all();const size_t m=lines.size();
+     require(!request(six42(1,""),33),"above taken without ABOVE");
+     require(said(m,"SEEK6:REFUSED reason=ABOVE_NEEDS_CONFIRM") && said(m,"SEEK6:GUARD refused="),"ABOVE_NEEDS_CONFIRM lines");
+     run_ms(300);require(edges_all()==n0,"motion after ABOVE_NEEDS_CONFIRM");}
+    const Seek6End e=seek6_run(six42(1," ABOVE "+std::to_string(hall)),200000);
     require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","above: "+reason()+" "+e.end.at("res"));
     const std::string plan=hint_q().at("plan");
     for(int a=0;a<6;++a) {
         require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
         if(plan[a]=='A')require(e.hi[a]<=s[a],"axis "+std::to_string(a)+" above: rose");
     }
-    bound_check42(e,s,"above");
-    std::printf("hint42_above: stopped high (start above home, counts: %s), RAM hints, no BELOW: plan %s, all six homed, none above its start\n",up.c_str(),plan.c_str());
+    bound_check42(e,s,"above",hall);
+    std::printf("hint42_above: stopped high (start above home, counts: %s), RAM hints: unconfirmed ABOVE_NEEDS_CONFIRM (zero steps); ABOVE 0x%02x: plan %s, all homed, none above its start, the others <= 10 deg down\n",
+        up.c_str(),unsigned(hall),plan.c_str());
 }
 // The store a rest save writes for six arms held `up` counts above home (hint42_above checks the board writes exactly
 // this), and the arms put there. mv: hn_mv (1 = power lost in motion).
@@ -2887,12 +2924,17 @@ void hint42_reboot() {
      const std::vector<long> ev=list(q,"e");for(int a=0;a<6;++a)require(ev[a]==7000+kOff42[a],"hint e at boot "+q.at("e"));}
     seek6_ready(63,kMx42,kOff42);
     int64_t phys[6];starts(phys);
-    const Seek6End e=seek6_run(six42(1,""),200000);
+    const uint8_t hall=hall_mask_now();
+    {const size_t m=lines.size();const uint64_t n0=edges_all();require(!request(six42(1,""),33),"reboot: taken without ABOVE");
+     require(said(m,"SEEK6:REFUSED reason=ABOVE_NEEDS_CONFIRM"),"reboot: ABOVE_NEEDS_CONFIRM");run_ms(300);require(edges_all()==n0,"reboot: moved");}
+    // ABOVE for all six: every arm is 10 degrees above home; M2 (home 3.93 degrees under its edge, in its magnet here)
+    // needs more than the 10 degree ceiling down to reach home: without ABOVE it would end SEEK_HOME_RANGE at the cap.
+    const Seek6End e=seek6_run(six42(1," ABOVE"),200000);
     require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","reboot: "+reason());
     const std::string plan=hint_q().at("plan");
     for(int a=0;a<6;++a){require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));if(plan[a]=='A')require(e.hi[a]<=phys[a],"rose");}
-    bound_check42(e,phys,"reboot");
-    std::printf("hint42_reboot: PCB power lost paused high (7000 counts), boot hints NVS, no BELOW: plan %s, all six homed\n",plan.c_str());
+    bound_check42(e,phys,"reboot",63);
+    std::printf("hint42_reboot: PCB power lost paused high (7000 counts), boot hints NVS: unconfirmed refused; ABOVE 0x%02x: plan %s, all six homed\n",unsigned(hall),plan.c_str());
 }
 // PCB power lost while moving: hn_mv = 1 at boot: STALE, refused with no motion; the owner's DOWN / BELOW homes.
 void hint42_moving() {
@@ -2911,7 +2953,7 @@ void hint42_moving() {
         run_ms(300);require(edges_all()==n0,"motion after a stale refusal");
     }
     // The owner: DOWN for the closed arms (above home here).
-    std::string f;if(hall)f=" DOWN "+std::to_string(hall);
+    std::string f;if(hall)f=" DOWN "+std::to_string(hall)+" ABOVE";   // 42b: past the cap only with ABOVE (all six: 10 deg above home)
     const Seek6End e=seek6_run(six42(1,f),200000);
     require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","owner flags: "+reason()+" flags"+f);
     std::printf("hint42_moving: PCB power lost while moving: STALE at boot, refused CLOSED_HINT_STALE with zero steps (closed 0x%02x); the owner's%s homes all six\n",unsigned(hall),f.c_str());
@@ -2926,9 +2968,13 @@ void hint42_fell() {
     for(int a=0;a<6;++a)plant::axes[a].physical-=deg2(60);
     int64_t s[6];starts(s);
     ref_arm42();
-    const Seek6End e=seek6_run(six42(1,""),200000);
+    // Build 42b (closes build 42's doubt 1): the "above" hints need more than 10 degrees down: refused, zero motion.
+    {const size_t m=lines.size();const uint64_t n0=edges_all();require(!request(six42(1,""),33),"fell: taken without ABOVE");
+     require(said(m,"SEEK6:REFUSED reason=ABOVE_NEEDS_CONFIRM") && said(m,"SEEK6:GUARD refused=0x3f"),"fell: ABOVE_NEEDS_CONFIRM");run_ms(300);require(edges_all()==n0,"fell: moved");}
+    // The owner's ABOVE (wrong here: the arms fell): down hint + 10 deg, SEEK_HINT_BOUND, never up.
+    const Seek6End e=seek6_run(six42(1," ABOVE"),200000);
     require(e.phase==Model::FAULT && reason()=="SEEK_HINT_BOUND","fell: "+reason()+" "+e.end.at("res"));
-    bound_check42(e,s,"fell");
+    bound_check42(e,s,"fell",63);
     const std::string plan=hint_q().at("plan");
     for(int a=0;a<6;++a)if(plan[a]=='A')require(e.hi[a]<=s[a],"fell: an above-hint axis rose");
     // The owner's BELOW: homes.
@@ -2949,12 +2995,18 @@ void hint42_left() {
     require(hall_mask_now()==0x3f,"fallen arms not closed");
     ref_arm42();
     const uint64_t n0=edges_all();const size_t m=lines.size();
+    // Build 42b: the arms whose hint was above their magnet need ABOVE first (ABOVE_NEEDS_CONFIRM, refused 0x3f all told);
+    // with ABOVE for those, the ones whose hint was in the magnet are refused HINT_LEFT_MAGNET.
     require(!request(six42(1,""),33),"taken after the arms left their magnets");
+    require(said(m,"SEEK6:GUARD refused=0x3f hall=0x3f"),"all six refused");
+    const size_t m2=lines.size();
+    require(!request(six42(1," ABOVE "+std::to_string(0x3f&~open_at)),33),"taken with ABOVE for the others");
     char g[64];std::snprintf(g,sizeof(g),"SEEK6:GUARD refused=0x%02x hall=0x3f",unsigned(open_at));
-    require(said(m,"SEEK6:REFUSED reason=HINT_LEFT_MAGNET") && said(m,g),"left-magnet refusal lines (want "+std::string(g)+")");
+    require(said(m2,"SEEK6:REFUSED reason=HINT_LEFT_MAGNET") && said(m2,g),"left-magnet refusal lines (want "+std::string(g)+")");
     run_ms(300);require(edges_all()==n0,"motion after the refusal");
     const Seek6End f=seek6_run(six42(1," BELOW"),300000);
     require(f.end.at("result")=="OK" && f.end.at("rebased")=="0x3f","left, BELOW: "+reason());
+    (void)m;
     std::printf("hint42_left: hints taken in the magnet (0x%02x), arms fell: refused HINT_LEFT_MAGNET with zero steps; BELOW homes\n",unsigned(open_at));
 }
 // Mixed masks: all or nothing, then every row in one run.
@@ -2966,15 +3018,148 @@ void hint42_mixed() {
     for(int a=0;a<6;++a)hp42[a]=deg2(kEdge42[a])+kOff42[a];
     int64_t s[6];starts(s);
     const uint64_t n0=edges_all();const size_t m=lines.size();
-    require(!request(six42(1," DOWN 32 BELOW 13"),33),"taken with M4 unconfirmed");
+    require(!request(six42(1," DOWN 32 ABOVE 32 BELOW 13"),33),"taken with M4 unconfirmed");
     require(said(m,"SEEK6:REFUSED reason=CLOSED_NO_HINT axis=4") && said(m,"SEEK6:GUARD refused=0x10"),"mixed refusal");
     run_ms(300);require(edges_all()==n0,"motion after the mixed refusal");
-    const Seek6End e=seek6_run(six42(1," DOWN 32 BELOW 29"),300000);
+    const Seek6End e=seek6_run(six42(1," DOWN 32 ABOVE 32 BELOW 29"),300000);
     require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","mixed: "+reason());
     require(hint_q().at("plan")=="BMBBBD","plan "+hint_q().at("plan"));
     require(e.hi[5]<=s[5],"M5 rose");
     for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
-    std::printf("hint42_mixed: M4 unconfirmed refuses the run (0x10, zero steps); BELOW 29 / magnet M1 / DOWN M5: plan BMBBBD, all homed\n");
+    bound_check42(e,s,"mixed",32);
+    // Build 42b: DOWN for M5 without ABOVE: capped, the magnet is 15 degrees under it: SEEK_DOWN_CAP, M5 never up, <= its cap down.
+    for(int a=0;a<6;++a)plant::axes[a].physical=a==5?deg2(kEdge42[5]+kW42+15):deg2(kEdge42[a])-deg2(20);
+    ref_arm42();
+    {int64_t s2[6];starts(s2);
+     const Seek6End d=seek6_run(six42(1," DOWN 32 BELOW 31"),300000);
+     require(d.phase==Model::FAULT && reason()=="SEEK_DOWN_CAP" && num(d.end,"fault_axis")==5,"capped DOWN: "+reason());
+     require(d.hi[5]<=s2[5] && s2[5]-d.lo[5]<=r14home::down_cap(kOff42[5],1,2)+16,"capped DOWN: M5 "+std::to_string(s2[5]-d.lo[5]));
+     bound_check42(d,s2,"capped DOWN");}
+    std::printf("hint42_mixed: M4 unconfirmed refuses the run (0x10, zero steps); BELOW 29 / magnet M1 / DOWN+ABOVE M5: plan BMBBBD, all homed; DOWN without ABOVE: SEEK_DOWN_CAP\n");
+}
+// â”€â”€ Build 42b: torque-drop homing (COM:SEEK6 ... DROP <ms>, COM:DROP?) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// loaded: the arms fall to fall_to (the boot position, 20..30 degrees under the edges) once torque is off. Every run is
+// followed to its DROP:END: the lowest physical count of each axis while the board DRIVES it (state SEEK; a fall is not
+// driven), the highest, the phases seen.
+Fields drop_q(){return query("COM:DROP?","DROP:");}
+struct DropEnd { std::string result,reason,phases; int64_t lo[6]={},hi[6]={},start[6]={}; uint64_t ms=0; bool seek_seen=false; };
+DropEnd drop_run(const std::string& flags,uint64_t timeout_ms,int dwell=3000) {
+    DropEnd r;starts(r.start);for(int a=0;a<6;++a){r.lo[a]=r.hi[a]=r.start[a];}
+    const size_t mark=lines.size();
+    require(request(six42(1,flags+" DROP "+std::to_string(dwell)),33),"drop refused: "+flags+" -> "+reason());
+    std::string last;
+    for(uint64_t t=0;t<timeout_ms;t+=10) {
+        const Fields d=drop_q();const std::string st=d.at("state");
+        if(st!=last){r.phases+=(r.phases.empty()?"":">")+st;last=st;}
+        if(st=="SEEK"){r.seek_seen=true;for(int a=0;a<6;++a){const int64_t x=plant::axes[a].physical;r.lo[a]=std::min(r.lo[a],x);r.hi[a]=std::max(r.hi[a],x);}}
+        if(st=="DONE" || st=="FAIL") {
+            r.result=d.at("result");r.reason=d.at("reason");r.ms=t;
+            bool end=false;for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("DROP:END ",0)==0)end=true;
+            require(end,"no DROP:END line");return r;
+        }
+        run_ms(10);
+    }
+    throw std::runtime_error("drop did not end: "+reason());
+}
+void loaded42(bool on){loaded=on;for(int a=0;a<6;++a)fall_to[a]=0;}
+// Loaded rig, paused high (unloaded arms would stay; these fall): DROP from the game reference re-armed there. The arms
+// fall below their magnets, the board energises and seeks up; no driven downward move but BACK / GOHOME.
+void drop42_high() {
+    home_first42();high42(25);run_ms(1500);
+    loaded42(true);ref_arm42();
+    const int r0=torque_releases;
+    const DropEnd d=drop_run("",120000);
+    require(d.result=="HOMED","drop high: "+d.result+" "+d.reason+" phases "+d.phases);
+    require(d.phases.find("DWELL>CHECK>ENERGISE>SETTLE>SEEK>DONE")!=std::string::npos,"phases "+d.phases);
+    require(torque_releases==r0+1 && board.torque && home_q().at("homed")=="0x3f","homed after the drop");
+    for(int a=0;a<6;++a) {
+        require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
+        require(d.lo[a]>=fall_to[a]-r14home::md_counts(r14home::kBackoffMd,2)-r14home::md_counts(r14home::kDownMarginMd,2),"drop high: a driven move far down on axis "+std::to_string(a));
+    }
+    require(hint_q().at("plan")=="BBBBBB","plan "+hint_q().at("plan"));
+    std::printf("drop42_high: loaded, paused high: %s in %llu ms (phases %s), all six homed, no driven move down past the fall but BACK\n",d.result.c_str(),(unsigned long long)d.ms,d.phases.c_str());
+}
+// Loaded rig, arms at home (four in their magnets, OPEN): the drop takes them out by falling, not by driving.
+void drop42_magnet() {
+    home_first42();loaded42(true);
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"ref");arm();
+    require(hall_mask_now()!=0x3f,"no arm in its magnet at home");
+    const DropEnd d=drop_run("",120000);
+    require(d.result=="HOMED","drop magnet: "+d.result+" "+d.reason);
+    for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=12 && d.lo[a]>=-r14home::md_counts(r14home::kDownCeilMd,2),"home of axis "+std::to_string(a));
+    std::printf("drop42_magnet: loaded, at home in the magnets: the arms fell out of them, energised, homed (%s)\n",d.phases.c_str());
+}
+// Loaded rig, STALE "above" hints after a reboot (arms high in the plant, then they fall at the drop): homes, hints ignored.
+void drop42_stale() {
+    hall_reset();store.clear();zones42();
+    plant::initialize();seed42(7000,1);
+    const int64_t at[6]={plant::axes[0].physical,plant::axes[1].physical,plant::axes[2].physical,plant::axes[3].physical,plant::axes[4].physical,plant::axes[5].physical};
+    pads_boot=1;bring_up();pads_boot=0;auto_below=false;
+    for(int a=0;a<6;++a)plant::axes[a].physical=at[a];
+    require(hint_q().at("cls")=="STALE,STALE,STALE,STALE,STALE,STALE","stale at boot");
+    loaded42(true);seek6_ready(63,kMx42,kOff42);
+    const DropEnd d=drop_run("",120000);
+    require(d.result=="HOMED","drop stale: "+d.result+" "+d.reason);
+    for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
+    std::printf("drop42_stale: loaded, stale above hints: dropped, homed (%s)\n",d.phases.c_str());
+}
+// Unloaded rig (or a drive that keeps holding with its torque input off, as Pn003 = 1 would): arms at home, four in their
+// magnets: CHECK refuses DROP_AXIS_STILL_OPEN with the open mask, torque stays off, nothing moved.
+void drop42_open(bool hold) {
+    home_first42();loaded42(!hold?false:true);hold_on_release=hold;
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"ref");arm();
+    const uint8_t open=uint8_t(~hall_mask_now()&0x3f);
+    int64_t s[6];starts(s);const uint64_t n0=edges_all();
+    const DropEnd d=drop_run("",60000);
+    require(d.result=="DROP_AXIS_STILL_OPEN","drop open: "+d.result);
+    const Fields q=drop_q();char o[8];std::snprintf(o,sizeof(o),"0x%02x",unsigned(open));
+    require(q.at("open")==o && num(q,"torque")==0 && !board.torque,"open mask / torque: "+q.at("open")+" torque "+q.at("torque"));
+    require(edges_all()==n0,"steps after DROP_AXIS_STILL_OPEN");
+    for(int a=0;a<6;++a)require(plant::axes[a].physical==s[a],"an arm moved");
+    std::printf("drop42_%s: arms at home, open 0x%02x: DROP_AXIS_STILL_OPEN, torque left off, zero steps\n",hold?"hold":"unloaded",unsigned(open));
+}
+void drop42_unloaded(){drop42_open(false);}
+void drop42_hold(){drop42_open(true);}
+// THE HAZARD of choosing "loaded" on an unloaded rig: an unloaded arm left ABOVE its magnet reads CLOSED, passes CHECK and
+// seeks UP. It is bounded by the axis' max steps only (the board cannot tell). Here max steps 20 degrees: every arm goes up
+// 20 degrees from where it stood and stops with SEEK_MAX_STEPS; nothing went down.
+void drop42_hazard() {
+    home_first42();zones42(4);high42(40);run_ms(1500);   // held 7000 counts up: every arm above its (4 degree) magnet
+    require(hall_mask_now()==0x3f,"not all above their magnets");
+    loaded42(false);
+    for(int a=0;a<6;++a)require(homecal(std::to_string(a)+" MAX "+std::to_string(deg2(20))),"max 20");
+    ref_arm42();
+    const DropEnd d=drop_run("",120000);
+    require(d.result=="SEEK_MAX_STEPS","hazard: "+d.result);
+    for(int a=0;a<6;++a) {
+        require(d.lo[a]>=d.start[a] && d.hi[a]-d.start[a]<=deg2(20)+16,"hazard bound on axis "+std::to_string(a)+": up "+std::to_string(d.hi[a]-d.start[a]));
+    }
+    int64_t up=0;for(int a=0;a<6;++a)up=std::max(up,d.hi[a]-d.start[a]);
+    std::printf("drop42_hazard: unloaded arms above their magnets pass CHECK (CLOSED) and seek UP: stopped by max steps (%lld counts up at most), SEEK_MAX_STEPS\n",(long long)up);
+}
+// Faults and refusals of the drop: mask not 63, the latch does not drop, COM:STOP / E-stop in the dwell, requests while busy.
+void drop42_faults() {
+    home_first42();loaded42(true);
+    // mask 7: refused, nothing released
+    require(request("COM:REF "+std::to_string(kToken)+" 7",1),"ref 7");arm();
+    {const size_t m=lines.size();const int r0=torque_releases;
+     require(!request(seek6_line(7,1,10000,2000,110000,1,120," FAR BELOW DROP 3000"),33),"drop on mask 7 taken");
+     require(said(m,"SEEK6:REFUSED reason=DROP_NEEDS_ALL_SIX") && torque_releases==r0 && board.torque,"DROP_NEEDS_ALL_SIX");}
+    // the latch does not drop
+    require(request("COM:DISARM "+ids(),6),"disarm after the mask-7 refusal");ref_arm42();no_release=true;
+    {const DropEnd d=drop_run("",10000);require(d.result=="DROP_TORQUE_NOT_RELEASED","not released: "+d.result);}
+    no_release=false;
+    // COM:STOP in the dwell; a request in the dwell is refused DROP:BUSY
+    ref_arm42();
+    {require(request(six42(1," DROP 5000"),33),"drop");run_ms(500);
+     const size_t m=lines.size();require(!request("COM:REF "+std::to_string(kToken)+" 63",1) && said(m,"DROP:BUSY kind=1 state=DWELL"),"a request in the dwell");
+     command("COM:STOP");run_ms(50);
+     const Fields q=drop_q();require(q.at("state")=="FAIL" && q.at("result")=="DROP_STOPPED","stop in the dwell: "+q.at("result"));}
+    // E-stop in the dwell
+    ref_arm42();
+    {require(request(six42(1," DROP 5000"),33),"drop 2");run_ms(500);board.estop=true;run_ms(50);board.estop=false;
+     const Fields q=drop_q();require(q.at("state")=="FAIL" && (q.at("result")=="DROP_ESTOP" || q.at("result")=="DROP_STOPPED"),"E-stop in the dwell: "+q.at("result"));}
+    std::printf("drop42_faults: mask 7 DROP_NEEDS_ALL_SIX; latch stuck DROP_TORQUE_NOT_RELEASED; DROP:BUSY in the dwell; COM:STOP DROP_STOPPED; E-stop ends it\n");
 }
 // The torque-off dwell (the app's loaded-rig rule) in COM:HOME? and COM:HINT?.
 void hint42_torque() {
@@ -7401,6 +7586,8 @@ bool r14_hardware_snapshot(r14::BoardInputs& in) {
     return true;
 }
 bool r14_hardware_torque_clock(){++torque_clocks;if(!no_clock)board.torque=true;return true;}
+// Build 42b: torque clear asserted: the all-six latch and its readback drop (no_release: the latch does not drop).
+bool r14_hardware_torque_release(){++torque_releases;if(!no_release)board.torque=false;return true;}
 // As the driver: the lowest free unit, none when all are taken.
 int pcnt_new_unit(const pcnt_unit_config_t* c,pcnt_unit_handle_t* out) {
     plant::require(c->high_limit==30000 && c->low_limit==-30000,"pad counter limits");
@@ -7928,6 +8115,13 @@ int main(int argc,char** argv) {
         else if(name=="hint42_left")hint42_left();
         else if(name=="hint42_mixed")hint42_mixed();
         else if(name=="hint42_torque")hint42_torque();
+        else if(name=="drop42_high")drop42_high();
+        else if(name=="drop42_magnet")drop42_magnet();
+        else if(name=="drop42_stale")drop42_stale();
+        else if(name=="drop42_unloaded")drop42_unloaded();
+        else if(name=="drop42_hold")drop42_hold();
+        else if(name=="drop42_hazard")drop42_hazard();
+        else if(name=="drop42_faults")drop42_faults();
         else if(name=="stream_live6_dry")stream_live6_dry();
         else if(name=="gear_cmd")gear_cmd();
         else if(name=="gear1_live6_dry")gear1_live6_dry();

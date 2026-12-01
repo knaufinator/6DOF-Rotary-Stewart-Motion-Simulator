@@ -50,7 +50,11 @@
 //   CLOSED + hint was in the magnet     -> refused (HINT_LEFT_MAGNET): the arm moved, which way unknown.
 //   CLOSED + no hint / stale / gear     -> refused, no motion (CLOSED_NO_HINT / CLOSED_HINT_STALE / CLOSED_HINT_GEAR).
 // After any pass down through the magnet the up search ends kRefindMd above where the sensor closed again
-// (REFIND_LOST past it), so no down path can carry an arm far above the magnet. A sensor that changes
+// (REFIND_LOST past it), so no down path can carry an arm far above the magnet.
+// Build 42b (owner 2026-12-01, "at most 5-10 degree"): without the owner's ABOVE no start drives an arm down more than
+// kDownCeilMd: OPEN and an unconfirmed DOWN go down at most down_cap() (OPEN_NOT_CLEARED / DOWN_CAP there), an "above"
+// hint whose way down exceeds the ceiling is refused ABOVE_NEEDS_CONFIRM, every other row is bounded down by the ceiling.
+// Torque-drop homing (COM:SEEK6 ... DROP <ms>) lives in R14Commission.cpp. Table: docs/HOMING42_START.md. A sensor that changes
 // between the plan and the first tick ends the seek with no motion (START_CHANGED). make_params alone
 // (builds 37-41) keeps every old behaviour: guard off, symmetric bounds.
 #pragma once
@@ -106,13 +110,16 @@ inline bool tok_end(const char* p){while(*p==' ')++p;return !*p;}
 // start), mode 1 sensor reference (ends at edge + stored offset). FAR: travel past the game LIMIT,
 // this command only. DOWN: the first pass goes down (arm above home), this command only.
 // Build 42: [BELOW] last: the owner asserts the arm is below home (not with DOWN).
+// Build 42b: [ABOVE] before BELOW: the owner asserts the arm is above home and may be driven down past the 10 degree
+// cap (DOWN keeps its build-37 meaning only with ABOVE). Order FAR DOWN ABOVE BELOW; ABOVE with BELOW is malformed.
 struct Request {
     int32_t axis=0,dir=1,mode=0,speed=0,approach=0,travel=0,reps=1,timeout_s=0;
     bool beyond=false;   // FAR (not "far": <windows.h> defines it as a macro)
     bool down=false;
     bool below=false;    // build 42: BELOW
+    bool above=false;    // build 42b: ABOVE
 };
-// The part after token and arm id. FAR before DOWN before BELOW; DOWN and BELOW together are malformed.
+// The part after token and arm id. FAR before DOWN before ABOVE before BELOW; DOWN or ABOVE with BELOW is malformed.
 inline bool parse_tail(const char* p,Request& r) {
     int64_t v[8];
     static const int64_t lo[8]={0,-1,0,kSpeedMinMdps,kApproachMinMdps,kTravelMinMd,kRepsMin,kTimeoutMinS};
@@ -123,8 +130,9 @@ inline bool parse_tail(const char* p,Request& r) {
     q.approach=int32_t(v[4]);q.travel=int32_t(v[5]);q.reps=int32_t(v[6]);q.timeout_s=int32_t(v[7]);
     if(tok_word(p,"FAR"))q.beyond=true;
     if(tok_word(p,"DOWN"))q.down=true;
+    if(tok_word(p,"ABOVE"))q.above=true;
     if(tok_word(p,"BELOW"))q.below=true;
-    if(!tok_end(p) || (q.down && q.below))return false;
+    if(!tok_end(p) || (q.down && q.below) || (q.above && q.below))return false;
     r=q;return true;
 }
 
@@ -277,7 +285,10 @@ struct Params {
     // the first tick must read start_closed, an OPEN start goes down through the magnet, and refind
     // bounds the up search after a down pass to refind_counts above where the sensor closed again.
     int32_t up_bound=0,dn_bound=0;
-    bool up_hint=false,dn_hint=false,guard=false,start_closed=false,refind=false,below=false;
+    bool up_hint=false,dn_hint=false,guard=false,start_closed=false,refind=false,below=false,above=false;
+    // Build 42b: dn_cap: the down bound is the unconfirmed cap (reaching it in DFAST is DOWN_CAP, in DTHRU OPEN_NOT_CLEARED).
+    // need_dn: the downward travel a refused start would have needed (ABOVE_NEEDS_CONFIRM), counts.
+    bool dn_cap=false;int32_t need_dn=0;
     int32_t refind_counts=0;
     int plan=0;                             // PlanRow, for the status lines
     // Outside the bounds about the start by more than slack (the model's hard check behind the Seeker).
@@ -288,6 +299,7 @@ struct Params {
     // The fault name of the hard check: the bound that was passed.
     const char* outside_reason(int64_t pos) const {
         const bool up=pos*int64_t(dir)>0;
+        if(!up && dn_cap)return "SEEK_DOWN_CAP";
         if(up?up_hint:dn_hint)return "SEEK_HINT_BOUND";
         return max_steps<=travel?"SEEK_MAX_STEPS":"SEEK_TRAVEL_EXCEEDED";
     }
@@ -313,7 +325,7 @@ inline const char* make_params(const Request& r,int gear,int32_t limit_counts,co
     if(cal.gear!=gear)return "CAL_GEAR_MISMATCH";
     p.max_steps=cal.max_steps[r.axis];
     p.bound=p.travel<p.max_steps?p.travel:p.max_steps;
-    p.up_bound=p.dn_bound=p.bound;p.below=r.below;
+    p.up_bound=p.dn_bound=p.bound;p.below=r.below;p.above=r.above;
     if(r.mode==1) {
         const AxisCal& a=cal.ax[r.axis];
         if(!a.set)return "NO_CALIBRATION";
@@ -332,8 +344,13 @@ inline const char* make_params(const Request& r,int gear,int32_t limit_counts,co
 // first; DOWN <m>: the axes of m (inside the mask) only.
 // Build 42: [BELOW [<below_mask>]] last. BELOW alone: every axis of the mask not in the down mask; the two
 // masks never share an axis (malformed otherwise).
+// Build 42b: [ABOVE [<above_mask>]] before BELOW (ABOVE alone: every axis of the mask; must not share an axis with BELOW)
+// and [DROP <dwell_ms 1000-10000>] last: torque-drop homing (R14Commission.cpp: release the all-six torque latch, wait,
+// every axis CLOSED, energise, then an upward seek of all six as BELOW). DROP takes no DOWN / ABOVE.
+constexpr int32_t kDropMinMs=1000,kDropMaxMs=10000;
 struct Request6 {
     int32_t mask=0,mode=0,speed=0,approach=0,travel=0,reps=1,timeout_s=0,down_mask=0,below_mask=0;
+    int32_t above_mask=0,drop_ms=0;
     bool beyond=false;
 };
 inline bool parse_tail6(const char* p,Request6& r) {
@@ -353,15 +370,25 @@ inline bool parse_tail6(const char* p,Request6& r) {
             p=s;q.down_mask=int32_t(m);
         } else q.down_mask=q.mask;
     }
+    if(tok_word(p,"ABOVE")) {
+        int64_t m=0;const char* s=p;
+        if(tok_int(s,m,1,63)){if(m&~int64_t(q.mask))return false;p=s;q.above_mask=int32_t(m);}
+        else q.above_mask=q.mask;
+    }
     if(tok_word(p,"BELOW")) {
         int64_t m=0;const char* s=p;
         if(tok_int(s,m,1,63)) {
-            if((m&~int64_t(q.mask)) || (m&q.down_mask))return false;
+            if((m&~int64_t(q.mask)) || (m&q.down_mask) || (m&q.above_mask))return false;
             p=s;q.below_mask=int32_t(m);
         } else {
-            q.below_mask=q.mask&~q.down_mask;
+            q.below_mask=q.mask&~q.down_mask&~q.above_mask;
             if(!q.below_mask)return false;
         }
+    }
+    if(tok_word(p,"DROP")) {
+        int64_t ms=0;
+        if(!tok_int(p,ms,kDropMinMs,kDropMaxMs) || q.down_mask || q.above_mask)return false;
+        q.drop_ms=int32_t(ms);
     }
     if(!tok_end(p))return false;
     r=q;return true;
@@ -370,14 +397,15 @@ inline bool parse_tail6(const char* p,Request6& r) {
 // mask), else the refusal and *bad the axis it names (-1 for the request as a whole).
 inline const char* make_params6(const Request6& r,int gear,int32_t limit_counts,const Cal& cal,Params out[kAxes],int* bad=nullptr) {
     if(bad)*bad=-1;
-    if(r.mask<1 || r.mask>63 || (r.down_mask&~r.mask) || (r.below_mask&~r.mask) || (r.below_mask&r.down_mask))return "BAD_REQUEST";
+    if(r.mask<1 || r.mask>63 || (r.down_mask&~r.mask) || (r.below_mask&~r.mask) || (r.below_mask&r.down_mask) ||
+       (r.above_mask&~r.mask) || (r.above_mask&r.below_mask))return "BAD_REQUEST";
     Params tmp[kAxes];
     for(int a=0;a<kAxes;++a) {
         if(!((r.mask>>a)&1))continue;
         if(bad)*bad=a;
         if(!cal.ax[a].set)return "NO_CALIBRATION";
         Request q;q.axis=a;q.dir=cal.ax[a].dir;q.mode=r.mode;q.speed=r.speed;q.approach=r.approach;q.travel=r.travel;
-        q.reps=r.reps;q.timeout_s=r.timeout_s;q.beyond=r.beyond;q.down=((r.down_mask>>a)&1)!=0;q.below=((r.below_mask>>a)&1)!=0;
+        q.reps=r.reps;q.timeout_s=r.timeout_s;q.beyond=r.beyond;q.down=((r.down_mask>>a)&1)!=0;q.below=((r.below_mask>>a)&1)!=0;q.above=((r.above_mask>>a)&1)!=0;
         if(const char* w=make_params(q,gear,limit_counts,cal,tmp[a]))return w;
     }
     if(bad)*bad=-1;
@@ -390,23 +418,26 @@ enum Stage : int { IDLE=0, DFAST, DTHRU, CLEAR_OUT, FAST, STOP1, BACK, APPROACH,
 // within kRefindMd above where the sensor closed again after a down pass) and START_CHANGED (the sensor
 // at the first tick is not the one the start was planned on; nothing moved).
 enum Result : int { R_NONE=0, R_RUNNING, R_OK, R_NO_EDGE, R_MAX_STEPS, R_START_OPEN, R_NO_RECLOSE, R_EDGE_LOST, R_HOME_RANGE, R_FAULT,
-                    R_HINT_BOUND, R_REFIND_LOST, R_START_CHANGED, R_COUNT };
+                    R_HINT_BOUND, R_REFIND_LOST, R_START_CHANGED,
+                    R_OPEN_NOT_CLEARED, R_DOWN_CAP,   // build 42b: an unconfirmed downward pass reached its cap (in / above the magnet)
+                    R_COUNT };
 inline const char* stage_name(int s) {
     static const char* const n[]={"IDLE","DFAST","DTHRU","CLEAR_OUT","FAST","STOP1","BACK","APPROACH","STOPN","RETURN","GOHOME","SETTLE","STOPF","DONE"};
     return s>=0 && s<=DONE?n[s]:"?";
 }
 inline const char* result_name(int r) {
     static const char* const n[]={"NONE","RUNNING","OK","NO_EDGE","MAX_STEPS","START_OPEN","NO_RECLOSE","EDGE_LOST","HOME_RANGE","FAULT",
-                                  "HINT_BOUND","REFIND_LOST","START_CHANGED"};
+                                  "HINT_BOUND","REFIND_LOST","START_CHANGED","OPEN_NOT_CLEARED","DOWN_CAP"};
     return r>=0 && r<R_COUNT?n[r]:"?";
 }
 // A result that ends the seek as a latched fault (every failure but START_OPEN, which moved nothing).
 inline bool result_faults(int r){return r==R_NO_EDGE || r==R_MAX_STEPS || r==R_NO_RECLOSE || r==R_EDGE_LOST || r==R_HOME_RANGE || r==R_FAULT ||
-                                        r==R_HINT_BOUND || r==R_REFIND_LOST || r==R_START_CHANGED;}
+                                        r==R_HINT_BOUND || r==R_REFIND_LOST || r==R_START_CHANGED || r==R_OPEN_NOT_CLEARED || r==R_DOWN_CAP;}
 // The model's latched fault name of a failed result.
 inline const char* fault_reason(int r) {
     static const char* const why[]={"SEEK_FAULT","SEEK_FAULT","SEEK_FAULT","SEEK_NO_EDGE","SEEK_MAX_STEPS","SEEK_START_OPEN",
-        "SEEK_NO_RECLOSE","SEEK_EDGE_LOST","SEEK_HOME_RANGE","SEEK_FAULT","SEEK_HINT_BOUND","SEEK_REFIND_LOST","SEEK_START_CHANGED"};
+        "SEEK_NO_RECLOSE","SEEK_EDGE_LOST","SEEK_HOME_RANGE","SEEK_FAULT","SEEK_HINT_BOUND","SEEK_REFIND_LOST","SEEK_START_CHANGED",
+        "SEEK_OPEN_NOT_CLEARED","SEEK_DOWN_CAP"};
     return r>=0 && r<R_COUNT?why[r]:"SEEK_FAULT";
 }
 inline int64_t isqrt64(int64_t v) {
@@ -458,11 +489,11 @@ public:
             break;
         case DFAST:
             if(is_open)stage=DTHRU;                  // in the magnet from above; on down through it
-            else if(arrived)fail_bound(false);
+            else if(arrived){if(p.dn_cap)fail(R_DOWN_CAP);else fail_bound(false);}   // build 42b: the cap
             break;
         case DTHRU:
             if(is_closed){reclose=first_closed;go(CLEAR_OUT,int64_t(first_closed)+dn*p.backoff,p.speed);}
-            else if(arrived)fail_bound(false);
+            else if(arrived){if(p.dn_cap)fail(R_OPEN_NOT_CLEARED);else fail_bound(false);}   // build 42b: still open at the cap
             break;
         case CLEAR_OUT:
             if(arrived) {
@@ -611,25 +642,53 @@ inline const char* plan_name(int r) {
 }
 inline char plan_code(int r){return r>=0 && r<=PL_HINT_DOWN?"TDMBUA"[r]:'?';}
 
-// The homing=42 start of one axis: p from make_params (p.down = DOWN flag, p.below = BELOW), closed the
-// Hall bit now, h the axis' hint, offset its home offset (0 if not set). nullptr when it may run (p set:
-// guard, bounds, plan), else the refusal (nothing moves).
+// Build 42b (owner 2026-12-01: "It should not move 110 back, if it's at 6 that would break things, at most 5-10 degree").
+// Without the owner's ABOVE no seek drives an arm down by more than kDownCeilMd. The down bound of an OPEN start (and of
+// the DOWN flag without ABOVE) is the axis' cap: max(0, home above the edge) + the clear-out backoff + kDownMarginMd,
+// at most kDownCeilMd (rig 2026-11-30, from home in the magnet: 4.1..7.7 deg down to clear the lower edge). Every other
+// unconfirmed start is bounded down by kDownCeilMd too (BACK and GOHOME stay well inside it).
+constexpr int32_t kDownCeilMd=10000;     // 10 deg
+constexpr int32_t kDownMarginMd=5000;    // 5 deg (sensor hysteresis / an arm not exactly at home)
+// Build 42b: the offset counts on either side of the edge (home above it: the way down out of the magnet; home below it,
+// as M2: the last move down to home); the ceiling bounds it all the same.
+inline int32_t down_cap(int32_t offset,int dir,int gear) {
+    int64_t above=int64_t(offset)*dir;if(above<0)above=-above;
+    const int64_t c=above+md_counts(kBackoffMd,gear)+md_counts(kDownMarginMd,gear),ceil=md_counts(kDownCeilMd,gear);
+    return int32_t(c>ceil?ceil:c);
+}
+// The homing=42 start of one axis: p from make_params (p.down = DOWN flag, p.below = BELOW, p.above = ABOVE), closed
+// the Hall bit now, h the axis' hint, offset its home offset (0 if not set). nullptr when it may run (p set: guard,
+// bounds, plan), else the refusal (nothing moves; p.need_dn the down travel it would have needed, if that was why).
 inline const char* plan_start(Params& p,bool closed,const Hint& h,int gear,int32_t offset) {
     p.guard=true;p.start_closed=closed;p.refind=true;p.refind_counts=int32_t(md_counts(kRefindMd,gear));
     const int64_t margin=md_counts(kHintMarginMd,gear),tol=md_counts(kHintTolMd,gear);
+    const int64_t ceil=md_counts(kDownCeilMd,gear),dcap=down_cap(offset,p.dir,gear);
     const bool use=hint_usable(h,gear);
     const int64_t eu=int64_t(h.e)*p.dir,hu=(int64_t(h.e)-offset)*p.dir;   // above the edge / above home (up counts)
     const int64_t cap_to=p.bound;
     auto cap=[cap_to](int64_t v)->int32_t{return int32_t(v<0?0:v>cap_to?cap_to:v);};
-    if(p.down){p.plan=PL_DOWN_FLAG;return nullptr;}   // the owner says above: build 37's DOWN (re-find bounded)
+    auto capped=[&](int64_t v){p.dn_bound=cap(v);p.dn_cap=true;};
+    if(p.down) {
+        // The owner's DOWN: build 37's meaning (down to max steps) only with ABOVE; otherwise capped.
+        p.plan=PL_DOWN_FLAG;if(!p.above)capped(dcap);return nullptr;
+    }
     if(!closed) {
         // In the magnet (or a dead / unplugged sensor: OPEN). A hint below the edge cannot be in the magnet.
         if(use && eu< -tol)return "HINT_BELOW_BUT_OPEN";
         p.plan=PL_MAGNET;
-        if(use){p.dn_bound=cap((eu>0?eu:0)+margin);p.dn_hint=p.dn_bound<p.bound;}
+        if(p.above){if(use){p.dn_bound=cap((eu>0?eu:0)+margin);p.dn_hint=p.dn_bound<p.bound;}return nullptr;}
+        capped(dcap);   // not cleared by the cap: OPEN_NOT_CLEARED, stopped there
         return nullptr;
     }
-    if(p.below){p.plan=PL_BELOW;return nullptr;}       // the owner says below: as builds 37-41
+    if(p.below){p.plan=PL_BELOW;p.dn_bound=cap(ceil);return nullptr;}   // the owner says below: up as builds 37-41
+    if(p.above) {
+        // The owner says above and may be driven down: with an "above" hint as far as hint + margin, else build 37's DOWN.
+        p.down=true;
+        if(use && eu>tol){p.plan=PL_HINT_DOWN;p.dn_bound=cap(eu+margin);p.dn_hint=p.dn_bound<p.bound;
+            const int64_t lo=eu<hu?eu:hu;p.up_bound=cap(margin-lo);p.up_hint=true;}
+        else p.plan=PL_DOWN_FLAG;
+        return nullptr;
+    }
     if(!h.valid)return "CLOSED_NO_HINT";
     if(h.cls==H_STALE)return "CLOSED_HINT_STALE";
     if(!use)return "CLOSED_HINT_GEAR";
@@ -637,32 +696,35 @@ inline const char* plan_start(Params& p,bool closed,const Hint& h,int gear,int32
     if(eu<=tol) {
         // Below (or at) the edge: up, far enough for the edge and for home, plus the margin.
         int64_t need=-eu;if(-hu>need)need=-hu;if(need<0)need=0;
-        p.up_bound=cap(need+margin);p.up_hint=p.up_bound<p.bound;p.plan=PL_HINT_UP;return nullptr;
+        p.up_bound=cap(need+margin);p.up_hint=p.up_bound<p.bound;p.plan=PL_HINT_UP;p.dn_bound=cap(ceil);return nullptr;
     }
-    // Above the magnet: down first, as far as the hint and the margin; up never above the start
-    // (unless home itself or the hint margin needs it).
-    p.down=true;p.plan=PL_HINT_DOWN;
-    p.dn_bound=cap(eu+margin);p.dn_hint=p.dn_bound<p.bound;
+    // Above the magnet: down first. Without ABOVE only when the whole way down (hint + clear-out + margin) fits in
+    // the ceiling; else refused with the distance.
+    const int64_t need=eu+md_counts(kBackoffMd,gear)+md_counts(kDownMarginMd,gear);
+    p.need_dn=int32_t(need);
+    if(need>ceil)return "ABOVE_NEEDS_CONFIRM";
+    p.down=true;p.plan=PL_HINT_DOWN;capped(need);
     const int64_t lo=eu<hu?eu:hu;
     p.up_bound=cap(margin-lo);p.up_hint=true;
     return nullptr;
 }
-// Every axis of a six-axis seek; all or nothing. *bad the first refused axis, *refused every one.
-inline const char* plan_start6(Params sp[kAxes],uint8_t mask,uint8_t hall_closed,const Hint h[kAxes],int gear,const Cal& cal,int* bad=nullptr,uint8_t* refused=nullptr) {
+// Every axis of a six-axis seek; all or nothing. *bad the first refused axis, *refused every one, need[] the down
+// travel each refused axis would have needed (0 otherwise).
+inline const char* plan_start6(Params sp[kAxes],uint8_t mask,uint8_t hall_closed,const Hint h[kAxes],int gear,const Cal& cal,int* bad=nullptr,uint8_t* refused=nullptr,int32_t* need=nullptr) {
     const char* first=nullptr;uint8_t r=0;if(bad)*bad=-1;
     Params tmp[kAxes];
     for(int a=0;a<kAxes;++a) {
+        if(need)need[a]=0;
         if(!((mask>>a)&1))continue;
         tmp[a]=sp[a];
         const char* w=plan_start(tmp[a],((hall_closed>>a)&1)!=0,h[a],gear,cal.ax[a].set?cal.ax[a].offset:0);
-        if(w){r|=uint8_t(1u<<a);if(!first){first=w;if(bad)*bad=a;}}
+        if(w){r|=uint8_t(1u<<a);if(need)need[a]=tmp[a].need_dn;if(!first){first=w;if(bad)*bad=a;}}
     }
     if(refused)*refused=r;
     if(first)return first;
     for(int a=0;a<kAxes;++a)if((mask>>a)&1)sp[a]=tmp[a];
     return nullptr;
-}
-// The hint of an axis after a seek that did not re-zero it (pos: its count now, counted from the seek's
+}// The hint of an axis after a seek that did not re-zero it (pos: its count now, counted from the seek's
 // start). An edge seen gives a fresh RAM hint; else a usable hint carried by the counts moved; else none
 // (or the old one when nothing moved).
 inline Hint hint_after_seek(const Hint& before,const Seeker& k,int32_t pos,bool closed,int gear) {

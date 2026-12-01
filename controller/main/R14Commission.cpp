@@ -61,7 +61,8 @@
 namespace {
 using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
-    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp; };
+    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp;
+    bool internal=false; };   // build 42b: queued by the torque-drop homing itself (taken while it runs; every other request is refused then)
 std::atomic<const R14CommissionOps*> ops{nullptr};
 // Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
 // (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
@@ -784,6 +785,96 @@ void publish_seek6(const Model::Inputs& in) {
             (unsigned long)q.seq,r14home::result_name(q.result),(unsigned)q.mask,q.mode,(unsigned)rb,(unsigned)open,q.fault_axis,r,e,sp,h,pk,q.reason);
     }
 }
+// ---- Build 42b: torque-drop homing (owner 2026-12-01: "if you can unlock torque this would drop it, then re energise and home") ----
+// COM:SEEK6 ... DROP <dwell_ms> from ARMED at the untouched six-axis reference, at rest (Model::seek6_can). The R14 has ONE
+// torque latch for all six (MCP23017 GPA7 clear / GPB7 clock, readback torque_q_all): the drop is all six or nothing.
+//   DROP      the run is ended as a fault (HOMING_DROP_TORQUE_RELEASED: gate closed, engine stopped, the reference and every
+//             homed mark dropped), then torque clear is asserted (r14_hardware_torque_release). Every hint is void.
+//   DWELL     torque_q_all must read off within kDropReleaseUs (else DROP_TORQUE_NOT_RELEASED), then dwell_ms with torque off.
+//             E-stop, field / power, alarm or an input fault end it (DROP_ESTOP ...); COM:STOP ends it (DROP_STOPPED).
+//   CHECK     every axis must read CLOSED (fell below its magnet); any OPEN: DROP_AXIS_STILL_OPEN (open=mask), torque stays off.
+//   ENERGISE  COM:REF 63 and COM:ARM through the normal request path (all their checks, the 300 ms supervisor wait) to ARMED.
+//   SETTLE    kDropSettleUs more with torque on, every axis still CLOSED.
+//   SEEK      COM:SEEK6 63 as BELOW (hints ignored): the normal upward seek bounded by each axis' max steps.
+// DONE (result HOMED) or FAIL (the named reason). Torque is never released again by a failure; nothing reverses on its own.
+constexpr uint64_t kDropReleaseUs=500000,kDropEnergiseUs=3000000,kDropSettleUs=300000,kDropSeekStartUs=300000;
+enum DropState : int { D_IDLE=0, D_DROP, D_DWELL, D_CHECK, D_ENERGISE, D_SETTLE, D_SEEK, D_DONE, D_FAIL };
+const char* drop_state_name(int s){static const char* const n[]={"IDLE","DROP","DWELL","CHECK","ENERGISE","SETTLE","SEEK","DONE","FAIL"};return s>=0 && s<=D_FAIL?n[s]:"?";}
+struct DropRun {
+    int state=D_IDLE; uint32_t seq=0,token=0,seek_seq0=0; uint64_t t0=0,t1=0,off_t=0,off_us=0,dwell_us=0; bool off_seen=false,saw_off=false;
+    uint8_t closed=0,open=0; const char* result="NONE"; r14home::Request6 req;
+} drop;
+struct DropPub { uint32_t seq=0; int state=D_IDLE; const char* result="NONE"; const char* reason="NONE"; int32_t dwell_ms=0; uint32_t off_ms=0;
+    uint8_t closed=0,open=0; bool torque=false; } drop_pub;
+bool drop_busy(){return drop.state>=D_DROP && drop.state<=D_SETTLE;}
+void drop_to(int s,uint64_t now){drop.state=s;drop.t1=now;serial_printf("DROP:PHASE seq=%lu state=%s\r\n",(unsigned long)drop.seq,drop_state_name(s));}
+void drop_fail(const char* why,uint64_t now) {
+    drop.result=why;drop.state=D_FAIL;drop.t1=now;
+    serial_printf("DROP:END seq=%lu result=FAIL reason=%s closed=0x%02x open=0x%02x\r\n",(unsigned long)drop.seq,why,(unsigned)drop.closed,(unsigned)drop.open);
+}
+void drop_begin(const r14home::Request6& q,uint32_t token,uint64_t now,const R14CommissionOps* p) {
+    const uint32_t seq=drop.seq+1;drop=DropRun{};drop.seq=seq;
+    drop.req=q;drop.dwell_us=uint64_t(q.drop_ms)*1000;drop.req.drop_ms=0;drop.req.below_mask=63;drop.req.down_mask=0;drop.req.above_mask=0;
+    drop.token=token;drop.t0=now;drop.result="RUNNING";drop.seek_seq0=model.seek6_seq;
+    drop_to(D_DROP,now);
+    model.fault("HOMING_DROP_TORQUE_RELEASED");stopped(true);
+    for(auto& h:hints.ram)h=r14home::Hint{};   // the arms are expected to move: every hint is void
+    (void)p;
+    if(!r14_hardware_torque_release()){drop_fail("DROP_RELEASE_WRITE_FAILED",now);return;}
+    drop_to(D_DWELL,now);
+}
+void drop_pass(uint64_t now,const Model::Inputs& in,const R14CommissionOps* p) {
+    (void)p;
+    const char* bad=!in.healthy?(in.estop?"DROP_ESTOP":!in.power_ok?"DROP_FIELD_OR_POWER_LOST":in.alarm?"DROP_DRIVE_ALARM":"DROP_INPUT_FAULT"):nullptr;
+    switch(drop.state) {
+    case D_DWELL:
+        if(bad){drop_fail(bad,now);break;}
+        if(in.torque){if(now-drop.t0>kDropReleaseUs)drop_fail("DROP_TORQUE_NOT_RELEASED",now);break;}
+        if(!drop.off_seen){drop.off_seen=true;drop.off_t=now;}
+        drop.off_us=now-drop.off_t;
+        if(drop.off_us>=drop.dwell_us)drop_to(D_CHECK,now);
+        break;
+    case D_CHECK: {
+        if(bad){drop_fail(bad,now);break;}
+        drop.closed=uint8_t(in.hall_closed&0x3f);drop.open=uint8_t(~in.hall_closed&0x3f);
+        if(drop.open){drop_fail("DROP_AXIS_STILL_OPEN",now);break;}
+        Request a;a.kind=1;a.token=drop.token;a.mask=63;a.internal=true;a.rx=int64_t(now);
+        Request b;b.kind=2;b.token=drop.token;b.internal=true;b.rx=int64_t(now);
+        if(xQueueSend(requests,&a,0)!=pdTRUE || xQueueSend(requests,&b,0)!=pdTRUE){drop_fail("DROP_QUEUE_FULL",now);break;}
+        drop.saw_off=false;drop_to(D_ENERGISE,now);
+        break;
+    }
+    case D_ENERGISE:
+        if(model.phase!=Model::FAULT)drop.saw_off=true;
+        if(model.phase==Model::ARMED && in.torque && in.pulse){drop_to(D_SETTLE,now);break;}
+        if((drop.saw_off && model.phase==Model::FAULT) || now-drop.t1>kDropEnergiseUs)drop_fail("DROP_ENERGISE_FAILED",now);
+        break;
+    case D_SETTLE:
+        if(bad || model.phase!=Model::ARMED || !in.torque){drop_fail(bad?bad:"DROP_ENERGISE_LOST",now);break;}
+        if(now-drop.t1>=kDropSettleUs) {
+            drop.closed=uint8_t(in.hall_closed&0x3f);drop.open=uint8_t(~in.hall_closed&0x3f);
+            if(drop.open){drop_fail("DROP_AXIS_OPEN_AFTER_ENERGISE",now);break;}
+            const r14home::Request6& q=drop.req;
+            Request c;c.kind=33;c.token=drop.token;c.id=model.arm_id;c.count=63;c.op=0;c.cue_what=q.mode;
+            c.pose[0]=q.speed;c.pose[1]=q.approach;c.pose[2]=q.travel;c.pose[3]=q.reps;c.pose[4]=q.timeout_s;
+            c.pose[5]=(q.beyond?1:0)|(63<<8);c.mask=0;c.interval=0;c.internal=true;c.rx=int64_t(now);
+            if(xQueueSend(requests,&c,0)!=pdTRUE){drop_fail("DROP_QUEUE_FULL",now);break;}
+            drop.seek_seq0=model.seek6_seq;drop_to(D_SEEK,now);
+        }
+        break;
+    case D_SEEK:
+        if(model.seek6_seq!=drop.seek_seq0) {
+            if(model.phase!=Model::SEEK6) {
+                if(model.seek6_result()==r14home::R_OK) {
+                    drop.result="HOMED";drop.state=D_DONE;drop.t1=now;
+                    serial_printf("DROP:END seq=%lu result=HOMED closed=0x%02x open=0x00\r\n",(unsigned long)drop.seq,(unsigned)drop.closed);
+                } else drop_fail(model.seek6_reason,now);
+            }
+        } else if(now-drop.t1>kDropSeekStartUs)drop_fail("DROP_SEEK_REFUSED",now);
+        break;
+    default:break;
+    }
+}
 void publish(const Model::Inputs& in) {
     phase.store(model.phase);referenced.store(model.referenced);
     StatusPub s;
@@ -815,6 +906,12 @@ void publish(const Model::Inputs& in) {
         h.gear=r14gear::now();h.refusal=last_refusal;h.refused=last_refused;
         h.torque_off=torque_off;h.torque_ever_on=torque_ever_on;h.torque_off_us=torque_off&&t>torque_off_since?t-torque_off_since:0;h.torque_last_off_us=torque_last_off_us;
         portENTER_CRITICAL(&status_lock);hint_pub=h;portEXIT_CRITICAL(&status_lock);
+    }
+    // Build 42b: the torque-drop homing.
+    {
+        DropPub d;d.seq=drop.seq;d.state=drop.state;d.result=drop.result;d.reason=model.reason;d.dwell_ms=int32_t(drop.dwell_us/1000);
+        d.off_ms=uint32_t(drop.off_us/1000);d.closed=drop.closed;d.open=drop.open;d.torque=in.torque;
+        portENTER_CRITICAL(&status_lock);drop_pub=d;portEXIT_CRITICAL(&status_lock);
     }
 }
 // Peak hold of the pad error on one sample of a run (tracking or parking).
@@ -1195,6 +1292,7 @@ void r14_commission_tick() {
     }
     if(abort_requested.exchange(false)) {
         aborted(in);
+        if(drop_busy())drop_fail("DROP_STOPPED",now);   // build 42b: COM:STOP / E-stop ends a torque-drop homing (torque stays off)
         in=inputs(board,esp_timer_get_time(),model.mask);publish(in);return;
     }
     if(track_failed.exchange(false)) {
@@ -1228,7 +1326,11 @@ void r14_commission_tick() {
     bool took_live=false;   // build 26: this pass took a COM:RAW of the LIVE run
     if(xQueueReceive(requests,&r,0)==pdTRUE) {
         bool accepted=false;
-        if(r.kind==14) {
+        if(drop_busy() && !r.internal) {
+            // Build 42b: nothing but the torque-drop homing's own requests while it runs (COM:STOP still ends it).
+            serial_printf("DROP:BUSY kind=%d state=%s\r\n",r.kind,drop_state_name(drop.state));
+        }
+        else if(r.kind==14) {
             // COM:PRB ENTER: only disarmed with nothing in flight (phase OFF). Gate closed,
             // engine stopped; it stays so, because no other request is taken under the hold.
             // Not with a pad set selected: the probes need the three counters it holds.
@@ -1602,7 +1704,7 @@ void r14_commission_tick() {
             // in the fields of Request: count axis, op dir, cue_what mode, pose speed approach travel reps
             // timeout flags (1 FAR, 2 DOWN).
             r14home::Request q;q.axis=r.count;q.dir=r.op;q.mode=r.cue_what;q.speed=r.pose[0];q.approach=r.pose[1];q.travel=r.pose[2];
-            q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=(r.pose[5]&1)!=0;q.down=(r.pose[5]&2)!=0;q.below=(r.pose[5]&4)!=0;
+            q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=(r.pose[5]&1)!=0;q.down=(r.pose[5]&2)!=0;q.below=(r.pose[5]&4)!=0;q.above=(r.pose[5]&8)!=0;
             r14home::Params sp;const char* why=nullptr;const char* guard=nullptr;
             if(!books_zero() || m0_wide)why="BOOKS";
             else if(!(why=r14home::make_params(q,r14gear::now(),r14limit::now_counts(),home_cal,sp))) {
@@ -1630,7 +1732,7 @@ void r14_commission_tick() {
                 else {accepted=true;pad_peak=PadPeak{};}
             }
             if(why)serial_printf("SEEK:REFUSED reason=%s\r\n",why);
-            if(guard)serial_printf("SEEK:GUARD axis=%d hall=0x%02x hint=%s\r\n",(int)q.axis,(unsigned)in.hall_closed,r14home::hint_class_name(hints.ram[q.axis].cls));
+            if(guard)serial_printf("SEEK:GUARD axis=%d hall=0x%02x hint=%s need=%ld\r\n",(int)q.axis,(unsigned)in.hall_closed,r14home::hint_class_name(hints.ram[q.axis].cls),(long)sp.need_dn);
         } else if(r.kind==33) {
             // Build 39, COM:SEEK6: the homing seek of every axis of a mask at the same time (R14Homing.h,
             // Model::seek6_start). Fields: count mask, op down mask, cue_what mode, pose speed approach travel
@@ -1638,19 +1740,29 @@ void r14_commission_tick() {
             r14home::Request6 q;q.mask=r.count;q.down_mask=r.op;q.mode=r.cue_what;q.speed=r.pose[0];q.approach=r.pose[1];q.travel=r.pose[2];
             // Build 42: pose[5] bit 0 FAR, bits 8-13 the BELOW mask.
             q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=(r.pose[5]&1)!=0;q.below_mask=(r.pose[5]>>8)&0x3f;
-            r14home::Params sp[6];const char* why=nullptr;int bad=-1;uint8_t refused=0;
+            // Build 42b: the ABOVE mask in mask (bits 0-5), the DROP dwell in interval (ms, 0 none).
+            q.above_mask=int32_t(r.mask&0x3f);q.drop_ms=int32_t(r.interval);
+            r14home::Params sp[6];const char* why=nullptr;int bad=-1;uint8_t refused=0;int32_t need[6]={};bool dropped=false;
+            if(q.drop_ms)q.below_mask=q.mask;   // the drop: every axis seeks up as BELOW once it fell
             if(!books_zero() || m0_wide)why="BOOKS";
             else if(!(why=r14home::make_params6(q,r14gear::now(),r14limit::now_counts(),home_cal,sp,&bad))) {
+                if(q.drop_ms) {
+                    // Build 42b: torque-drop homing. The R14 has ONE torque latch for all six (torque_q_all): mask 63 only.
+                    if(q.mask!=63){why="DROP_NEEDS_ALL_SIX";bad=-1;}
+                    else if(!model.seek6_can(r.token,r.id,63,in))why="STATE";
+                    else {drop_begin(q,r.token,now,p);dropped=true;accepted=true;}
+                } else {
                 // Build 42: the start guard of every axis of the mask; all or nothing.
-                why=r14home::plan_start6(sp,uint8_t(q.mask),in.hall_closed,hints.ram,r14gear::now(),home_cal,&bad,&refused);
+                why=r14home::plan_start6(sp,uint8_t(q.mask),in.hall_closed,hints.ram,r14gear::now(),home_cal,&bad,&refused,need);
                 if(why){last_refusal=why;last_refused=refused;}
                 else if(!model.seek6_start(r.token,r.id,uint8_t(q.mask),sp,now,in))why="STATE";
                 else {
                     for(int i=0;i<6;++i){hint_before[i]=hints.ram[i];last_plan[i]=((q.mask>>i)&1)?r14home::plan_code(sp[i].plan):'-';}
                     hint_homed0=homed;hint_seek=true;hint_six=true;last_refusal="NONE";last_refused=0;
                 }
+                }
             }
-            if(!why) {
+            if(!why && !dropped) {
                 // The engine stops for the soft limit of every axis of the mask (its own search bound and a
                 // margin), then goes on; the end of the run brings every one back (m0_wide_mask).
                 // Build 42: each the plan's bounds (up / down about the start).
@@ -1667,7 +1779,8 @@ void r14_commission_tick() {
                 else {accepted=true;pad_peak=PadPeak{};}
             }
             if(why)serial_printf("SEEK6:REFUSED reason=%s axis=%d\r\n",why,bad);
-            if(refused)serial_printf("SEEK6:GUARD refused=0x%02x hall=0x%02x\r\n",(unsigned)refused,(unsigned)in.hall_closed);
+            if(refused)serial_printf("SEEK6:GUARD refused=0x%02x hall=0x%02x need=%ld,%ld,%ld,%ld,%ld,%ld\r\n",(unsigned)refused,(unsigned)in.hall_closed,
+                (long)need[0],(long)need[1],(long)need[2],(long)need[3],(long)need[4],(long)need[5]);
         } else if(r.kind==32) {
             // Build 37, COM:HOMECAL: the home calibration and max steps (count axis, op, pose offset dir clock max).
             // Set / off / max between runs only (not active); SAVE and LOAD disarmed (phase OFF: a flash access).
@@ -1794,12 +1907,14 @@ void r14_commission_tick() {
             hints.ram[a]=r14home::hint_after_seek(hint_before[a],k,p?p->position(a):0,((in.hall_closed>>a)&1)!=0,g);
         }
     }
+    // Build 42b: the torque-drop homing's stages (one step a pass).
+    drop_pass(now,in,p);
     // Build 42: a rest save of the hints (R14Homing.h HintKeeper): only outside a run (not active: OFF, FAULT, HELD - a
     // COM:STOP pause where the arms stand), every count still for kHintRestUs, at most one save per kHintGapUs, only when a
     // hint moved by more than kHintSaveMd or the store says the axes moved since the last save. The store refuses a write
     // while the step engine runs (StepDirRuntime.cpp: a flash write would stop it); a refused write counts in fails and
     // is tried again after kHintGapUs.
-    if(p && !model.active() && !probe_hold.load() && r14_stream_m0_state()==0)
+    if(p && !model.active() && !probe_hold.load() && r14_stream_m0_state()==0 && !drop_busy())
         hints.maybe_save(now,p->setting_set,true);
     // A cued run that reaches the arm window or an IK servo limit is ended by the firmware: it
     // eases home as on COM:PARK and stays there. The cue output is checked per axis only, so
@@ -2728,6 +2843,14 @@ bool r14_commission_command(const char* command,int source) {
             home_lost.load(),(unsigned long)home_events.load(),(unsigned long)home_refusals.load(),t.torque_off?1:0,ms(t.torque_off_us),ms(t.torque_last_off_us),t.torque_ever_on?1:0);
         return true;
     }
+    if(!std::strcmp(command,"COM:DROP?")) {
+        // Build 42b: the torque-drop homing in hand or the last one: state (IDLE DROP DWELL CHECK ENERGISE SETTLE SEEK DONE FAIL),
+        // its result, the dwell asked and how long torque has been off, the Hall bits at the check and the axes still open.
+        DropPub d;portENTER_CRITICAL(&status_lock);d=drop_pub;portEXIT_CRITICAL(&status_lock);
+        serial_printf("DROP:seq=%lu state=%s result=%s dwell_ms=%ld off_ms=%lu closed=0x%02x open=0x%02x torque=%d reason=%s\r\n",(unsigned long)d.seq,
+            drop_state_name(d.state),d.result,(long)d.dwell_ms,(unsigned long)d.off_ms,(unsigned)d.closed,(unsigned)d.open,d.torque?1:0,d.reason);
+        return true;
+    }
     if(!std::strcmp(command,"COM:HINT?")) {
         // Build 42: the position hint of every axis (R14Homing.h Hint): cls RAM / POWER / NVS / STALE / NONE, e counts from
         // the fine edge, h counts from home (e - the offset in force), the Hall bit when it was taken, the store (none / ok /
@@ -2807,22 +2930,23 @@ bool r14_commission_command(const char* command,int source) {
         return true;
     }
     if(!std::strncmp(command,"COM:SEEK6 ",10)) {
-        // Build 39: COM:SEEK6 token arm_id mask mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN [mask]] [BELOW [mask]]
+        // Build 39: COM:SEEK6 token arm_id mask mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN [mask]] [ABOVE [mask]] [BELOW [mask]] [DROP ms]
         // (R14Homing.h parse_tail6): request kind 33.
         const char* q=command+10;Request c;c.kind=33;c.rx=esp_timer_get_time();r14home::Request6 h;
         if(!(unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && r14home::parse_tail6(q,h))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         c.count=h.mask;c.op=h.down_mask;c.cue_what=h.mode;c.pose[0]=h.speed;c.pose[1]=h.approach;c.pose[2]=h.travel;c.pose[3]=h.reps;c.pose[4]=h.timeout_s;
         c.pose[5]=(h.beyond?1:0)|(h.below_mask<<8);   // build 42: bits 8-13 the BELOW mask
+        c.mask=uint32_t(h.above_mask);c.interval=uint32_t(h.drop_ms);   // build 42b: ABOVE mask, DROP dwell
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
     if(!std::strncmp(command,"COM:SEEK ",9)) {
-        // Build 37: COM:SEEK token arm_id axis dir mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN] [BELOW]
+        // Build 37: COM:SEEK token arm_id axis dir mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN] [ABOVE] [BELOW]
         // (R14Homing.h): request kind 31, carried in the fields of Request (see the poll task).
         const char* q=command+9;Request c;c.kind=31;c.rx=esp_timer_get_time();r14home::Request h;
         if(!(unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && r14home::parse_tail(q,h))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         c.count=h.axis;c.op=h.dir;c.cue_what=h.mode;c.pose[0]=h.speed;c.pose[1]=h.approach;c.pose[2]=h.travel;c.pose[3]=h.reps;c.pose[4]=h.timeout_s;
-        c.pose[5]=(h.beyond?1:0)|(h.down?2:0)|(h.below?4:0);   // build 42: 4 BELOW
+        c.pose[5]=(h.beyond?1:0)|(h.down?2:0)|(h.below?4:0)|(h.above?8:0);   // build 42: 4 BELOW; 42b: 8 ABOVE
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

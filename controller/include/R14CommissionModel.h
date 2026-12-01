@@ -645,6 +645,14 @@ public:
     int32_t seek6_target[6]={};
     uint32_t seek6_seq=0;
     const char* seek6_reason="NONE";
+    // Build 42b: the preconditions of seek6_start alone (the torque-drop homing checks them before it releases torque).
+    bool seek6_can(uint32_t value,uint32_t id,uint8_t m,const Inputs& in) const {
+        if(phase!=ARMED || away || !referenced || value!=token || id!=arm_id || !m || m>63 || mask!=m ||
+           !in.healthy || !in.torque || !in.pulse || !in.other_axes_zero ||
+           issued!=0 || in.position!=0 || in.target!=0 || in.pad_count!=0 || in.span!=0) return false;
+        for(int a=0;a<6;++a) if(in.pos6[a]!=0 || in.tgt6[a]!=0) return false;
+        return !pad_off(in,0,false);
+    }
     bool seek6_start(uint32_t value,uint32_t id,uint8_t m,const r14home::Params sp[6],uint64_t now,const Inputs& in) {
         if(phase!=ARMED || away || !referenced || value!=token || id!=arm_id || !m || m>63 || mask!=m ||
            !in.healthy || !in.torque || !in.pulse || !in.other_axes_zero ||

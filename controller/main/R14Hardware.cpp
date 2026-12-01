@@ -141,4 +141,8 @@ bool r14_hardware_torque_clock() {
     // Called only by the I/O owner task after a validated explicit COM:ARM.
     return io.commissioning_torque_clock();
 }
+bool r14_hardware_torque_release() {
+    // Build 42b: called only by the I/O owner task (the poll pass) for torque-drop homing, pulse inhibit already asserted.
+    return io.commissioning_torque_release();
+}
 #endif

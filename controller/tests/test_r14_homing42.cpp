@@ -27,16 +27,18 @@ struct Arm {
     bool closed() const {if(stuck==1)return true;if(stuck==2)return false;return x<edge || x>edge+width;}
 };
 struct Out { const char* refused=nullptr; int result=R_NONE,plan=0; int64_t start=0,peak=0,low=0,end=0; int ticks=0; int32_t edge=0; Seeker k; };
-static Params base(int axis,int mode,bool down,bool below) {
-    Request q;q.axis=axis;q.dir=1;q.mode=mode;q.speed=6000;q.approach=500;q.travel=110000;q.reps=1;q.timeout_s=900;q.beyond=true;q.down=down;q.below=below;
+static Params base(int axis,int mode,bool down,bool below,bool above=false) {
+    Request q;q.axis=axis;q.dir=1;q.mode=mode;q.speed=6000;q.approach=500;q.travel=110000;q.reps=1;q.timeout_s=900;q.beyond=true;q.down=down;q.below=below;q.above=above;
     Cal c;for(int i=0;i<6;++i){CalCmd s;s.op=0;s.axis=i;s.offset=kOff[i];s.dir=1;s.clock=0;require(!apply_cal(c,s,kGear),"cal");
         CalCmd m;m.op=4;m.axis=i;m.max=int32_t(md_counts(110000,kGear));require(!apply_cal(c,m,kGear),"max");}
     Params p;const char* w=make_params(q,kGear,int32_t(md_counts(60000,kGear)),c,p);require(!w,"make_params");return p;
 }
 // Plans and runs one axis' seek from the arm as it stands (counts from the seek start = arm.x - start).
-static Out seek(int axis,Arm arm,const Hint& h,bool down=false,bool below=false,int mode=1) {
+// Build 42b: every run without the owner's ABOVE is checked against the down ceiling (10 deg below its start, at most).
+static long long down_checked=0;static int64_t worst_down=0;
+static Out seek(int axis,Arm arm,const Hint& h,bool down=false,bool below=false,int mode=1,bool above=false) {
     Out o;o.start=arm.x;o.peak=arm.x;o.low=arm.x;
-    Params p=base(axis,mode,down,below);
+    Params p=base(axis,mode,down,below,above);
     o.refused=plan_start(p,arm.closed(),h,kGear,kOff[axis]);o.plan=p.plan;
     if(o.refused){o.end=arm.x;return o;}
     uint64_t now=1000;o.k.begin(p,now);int32_t last=0;
@@ -51,6 +53,11 @@ static Out seek(int axis,Arm arm,const Hint& h,bool down=false,bool below=false,
     }
     arm.x=o.start+last;o.peak=std::max(o.peak,arm.x);o.low=std::min(o.low,arm.x);
     o.end=arm.x;o.result=o.k.result;o.k.edge_seen(o.edge);
+    if(!above) {
+        ++down_checked;worst_down=std::max(worst_down,o.start-o.low);
+        require(o.start-o.low<=md_counts(kDownCeilMd,kGear),"unconfirmed run went down "+S(o.start-o.low)+" counts (ceiling "+S(md_counts(kDownCeilMd,kGear))+")");
+        require(o.start-o.low<=int64_t(p.dn_bound)+1,"a run passed its down bound");
+    }
     return o;
 }
 static Hint hint_at(const Arm& a,int axis,int cls=H_RAM,int64_t err=0,int closed=-1) {
@@ -93,6 +100,20 @@ static void grammar() {
         "63 1 6000 500 110000 1 120 BELOW 0","63 1 6000 500 110000 1 120 BELOW 64","63 1 6000 500 110000 1 120 BELOW FAR","3 1 6000 500 50000 1 120 DOWN 4",
         "63 1 6000 500 50000 1 120 DOWN 0","63 1 6000 500 50000 1 120 BELOW X"};
     for(const char* b:bad)require(!parse_tail6(b,q),std::string("malformed SEEK6 taken: ")+b);
+    // Build 42b: ABOVE and DROP.
+    require(parse_tail("0 1 1 6000 500 110000 1 120 FAR DOWN ABOVE",r) && r.down && r.above && !r.below,"DOWN ABOVE");
+    require(parse_tail("0 1 1 6000 500 110000 1 120 ABOVE",r) && r.above,"ABOVE alone");
+    require(!parse_tail("0 1 1 6000 500 110000 1 120 ABOVE BELOW",r) && !parse_tail("0 1 1 6000 500 110000 1 120 BELOW ABOVE",r),"ABOVE BELOW malformed");
+    require(parse_tail6("63 1 6000 500 110000 1 120 FAR ABOVE 4 BELOW",q) && q.above_mask==4 && q.below_mask==59,"ABOVE 4 BELOW = the rest");
+    require(parse_tail6("63 1 6000 500 110000 1 120 DOWN 32 ABOVE",q) && q.above_mask==63 && q.down_mask==32 && q.below_mask==0,"DOWN 32 ABOVE (all)");
+    require(parse_tail6("63 1 6000 500 110000 1 120 FAR DROP 3000",q) && q.drop_ms==3000 && !q.down_mask && !q.above_mask,"DROP");
+    require(parse_tail6("63 1 6000 500 110000 1 120 BELOW DROP 1000",q) && q.drop_ms==1000 && q.below_mask==63,"BELOW DROP");
+    require(parse_tail6("7 1 6000 500 110000 1 120 DROP 10000",q) && q.drop_ms==10000,"DROP parses on any mask (the board refuses DROP_NEEDS_ALL_SIX)");
+    const char* bad2[]={"63 1 6000 500 110000 1 120 ABOVE 4 BELOW 4","63 1 6000 500 110000 1 120 DROP 999","63 1 6000 500 110000 1 120 DROP 10001",
+        "63 1 6000 500 110000 1 120 DROP","63 1 6000 500 110000 1 120 DOWN DROP 3000","63 1 6000 500 110000 1 120 ABOVE DROP 3000",
+        "63 1 6000 500 110000 1 120 DROP 3000 FAR","63 1 6000 500 110000 1 120 BELOW ABOVE","3 1 6000 500 110000 1 120 ABOVE 4",
+        "63 1 6000 500 110000 1 120 ABOVE ABOVE"};
+    for(const char* b:bad2)require(!parse_tail6(b,q),std::string("malformed SEEK6 (42b) taken: ")+b);
     // make_params6 carries the masks; overlap refused.
     Request6 s;s.mask=63;s.mode=1;s.speed=6000;s.approach=500;s.travel=110000;s.reps=1;s.timeout_s=60;s.beyond=true;s.down_mask=2;s.below_mask=3;
     Cal c;for(int i=0;i<6;++i){CalCmd a;a.op=0;a.axis=i;a.offset=0;a.dir=1;a.clock=0;apply_cal(c,a,1);CalCmd m;m.op=4;m.axis=i;m.max=150000;apply_cal(c,m,1);}
@@ -125,27 +146,43 @@ static void table() {
          Out o=seek(axis,a,Hint{});homed_ok(o,a,"in magnet"+t);require(o.plan==PL_MAGNET,"plan M");check_bound(o,axis,a,true,"in magnet"+t);
          require(o.low>=a.edge-deg(3.0)-deg(1.0),"in magnet: lowest "+S(o.low)+t);
          o=seek(axis,a,hint_at(a,axis));homed_ok(o,a,"in magnet hint"+t);}
-        // 3. Above, CLOSED, with a hint (unloaded arm left 40 deg above home): down first, homes, never above the start.
+        // 3. Above, CLOSED, with a hint (unloaded arm left 40 deg above home). Build 42b: the way down (hint + clear-out +
+        //    margin) is over the 10 degree ceiling: refused ABOVE_NEEDS_CONFIRM with the distance, zero motion. With the
+        //    owner's ABOVE: down first (hint + 10 deg), homes, never above the start.
         {Arm a=arm_for(axis,w,40);
-         for(int cls:{int(H_RAM),int(H_NVS),int(H_POWER)}){Out o=seek(axis,a,hint_at(a,axis,cls));homed_ok(o,a,"above hint"+t);require(o.plan==PL_HINT_DOWN,"plan A");
+         for(int cls:{int(H_RAM),int(H_NVS),int(H_POWER)}){
+             Out o=seek(axis,a,hint_at(a,axis,cls));
+             require(o.refused && std::string(o.refused)=="ABOVE_NEEDS_CONFIRM" && o.ticks==0 && o.end==a.x,"above unconfirmed: refused"+t);
+             Params p=base(axis,1,false,false);plan_start(p,true,hint_at(a,axis,cls),kGear,kOff[axis]);
+             require(p.need_dn==int32_t(a.x-a.edge)+int32_t(md_counts(kBackoffMd,kGear)+md_counts(kDownMarginMd,kGear)),"need reported"+t);
+             o=seek(axis,a,hint_at(a,axis,cls),false,false,1,true);homed_ok(o,a,"above hint ABOVE"+t);require(o.plan==PL_HINT_DOWN,"plan A");
              require(o.peak==a.x,"above: went up from the start "+S(o.peak-a.x)+t);check_bound(o,axis,a,true,"above hint"+t);}
-         // hint off by 5 deg either way still homes
-         for(double err:{-5.0,5.0}){Out o=seek(axis,a,hint_at(a,axis,H_RAM,deg(err)));homed_ok(o,a,"above hint err"+t);}
-         // 4. Without a hint: refused, zero motion.
-         Out o=seek(axis,a,Hint{});require(o.refused && std::string(o.refused)=="CLOSED_NO_HINT" && o.ticks==0 && o.end==a.x,"above no hint"+t);}
-        // 3b. Just above the magnet (2 deg above its top), with a hint: down.
-        {Arm a=arm_for(axis,w,0);a.x=a.edge+a.width+deg(2);Out o=seek(axis,a,hint_at(a,axis));homed_ok(o,a,"just above"+t);require(o.plan==PL_HINT_DOWN,"just above plan A");
-         require(o.peak==a.x,"just above: rose");}
+         // hint off by 5 deg either way still homes (ABOVE)
+         for(double err:{-5.0,5.0}){Out o=seek(axis,a,hint_at(a,axis,H_RAM,deg(err)),false,false,1,true);homed_ok(o,a,"above hint err"+t);}
+         // 4. Without a hint: refused, zero motion; ABOVE alone (no hint): build 37's DOWN, homes.
+         Out o=seek(axis,a,Hint{});require(o.refused && std::string(o.refused)=="CLOSED_NO_HINT" && o.ticks==0 && o.end==a.x,"above no hint"+t);
+         o=seek(axis,a,Hint{},false,false,1,true);homed_ok(o,a,"above, ABOVE no hint"+t);require(o.plan==PL_DOWN_FLAG && o.peak==a.x,"ABOVE alone = DOWN");}
+        // 3b. Just above the magnet (2 deg above its top), with a hint: over the ceiling unconfirmed (refused); ABOVE: down, homes.
+        {Arm a=arm_for(axis,w,0);a.x=a.edge+a.width+deg(2);
+         Out o=seek(axis,a,hint_at(a,axis));require(o.refused && std::string(o.refused)=="ABOVE_NEEDS_CONFIRM" && o.ticks==0,"just above unconfirmed"+t);
+         o=seek(axis,a,hint_at(a,axis),false,false,1,true);homed_ok(o,a,"just above"+t);require(o.plan==PL_HINT_DOWN && o.peak==a.x,"just above plan A, never up");}
+        // 3c. A narrow magnet (1 deg) and the arm 0.5 deg above its top: the whole way down fits the ceiling: runs unconfirmed.
+        {Arm a=arm_for(axis,1,0);a.x=a.edge+a.width+deg(0.5);
+         Out o=seek(axis,a,hint_at(a,axis));
+         if(kOff[axis]>deg(1.0)) require(o.refused==nullptr || std::string(o.refused)=="ABOVE_NEEDS_CONFIRM","narrow"+t);   // home above a 1 deg magnet: reads CLOSED
+         else {require(!o.refused && o.plan==PL_HINT_DOWN && o.peak==a.x,"narrow magnet, just above: capped down, never up"+t);homed_ok(o,a,"narrow just above"+t);}}
         // 5. Contradictions: hint taken in the magnet (at home inside it), the arm fell below (CLOSED): refused.
         {Arm a=arm_for(axis,w,0);a.x=a.edge+a.width/2;Hint h=hint_at(a,axis,H_NVS);require(!h.closed,"hint in the magnet");
          a.x=-deg(60);Out o=seek(axis,a,h);require(o.refused && std::string(o.refused)=="HINT_LEFT_MAGNET" && o.ticks==0,"left magnet"+t);
          // OPEN with a hint far below the edge: refused.
          Arm b=arm_for(axis,w,-50);Hint hb=hint_at(b,axis);b.x=b.edge+b.width/2;o=seek(axis,b,hb);require(o.refused && std::string(o.refused)=="HINT_BELOW_BUT_OPEN" && o.ticks==0,"below but open"+t);}
-        // 8. Down-search bound: the hint says 40 above, the loaded arm fell to -60 (POWER): down first, stops at hint + margin, HINT_BOUND; never up.
+        // 8. The hint says 40 above, the loaded arm fell to -60 (POWER) - doubt 1 of build 42: now refused unconfirmed
+        //    (ABOVE_NEEDS_CONFIRM, zero motion). The owner's ABOVE (wrong here): down hint + margin, HINT_BOUND, never up.
+        //    The owner's BELOW: up as today, homes.
         {Arm a=arm_for(axis,w,40);Hint h=hint_at(a,axis,H_POWER);a.x=-deg(60);
-         Out o=seek(axis,a,h);require(!o.refused && o.result==R_HINT_BOUND && o.peak==a.x,"down bound: "+std::string(result_name(o.result))+t);
+         Out o=seek(axis,a,h);require(o.refused && std::string(o.refused)=="ABOVE_NEEDS_CONFIRM" && o.ticks==0,"fell, above hint: refused"+t);
+         o=seek(axis,a,h,false,false,1,true);require(!o.refused && o.result==R_HINT_BOUND && o.peak==a.x,"down bound (ABOVE): "+std::string(result_name(o.result))+t);
          const int64_t travel=a.x-o.end;require(travel<=int64_t(h.e)+md_counts(kHintMarginMd,kGear)+4 && travel>=int64_t(h.e)+md_counts(kHintMarginMd,kGear)-4,"down travel = hint + margin: "+S(travel)+t);
-         // the owner's BELOW: up as today, homes
          o=seek(axis,a,h,false,true);homed_ok(o,a,"fell, BELOW over an above hint"+t);}
         // Up-search bound: the hint says 20 below, the sensor is stuck closed: up stops at hint + margin, HINT_BOUND.
         {Arm a=arm_for(axis,w,-20);Hint h=hint_at(a,axis);a.stuck=1;
@@ -157,13 +194,25 @@ static void table() {
          // height bound; the upward TRAVEL still is: hinted distance below the edge / home + margin.
          const int64_t eu=hb.e,hu=int64_t(hb.e)-kOff[axis];
          require(o.peak-o.start<=std::max<int64_t>(std::max<int64_t>(-eu,-hu),0)+md_counts(kHintMarginMd,kGear),"wrong hint: travel up "+S(o.peak-o.start)+t);}
-        // Stuck open (dead sensor / cable) with no hint: the magnet path, down to the old bound (max steps), never up.
-        {Arm a=arm_for(axis,w,-30);a.stuck=2;Out o=seek(axis,a,Hint{});require(o.result==R_MAX_STEPS && o.peak==a.x,"stuck open "+std::string(result_name(o.result))+t);
-         // with a hint: down only hint + margin
-         Arm b=arm_for(axis,w,10);Hint hb=hint_at(b,axis);b.stuck=2;o=seek(axis,b,hb);require(o.result==R_HINT_BOUND && o.peak==b.x && b.x-o.end<=int64_t(hb.e)+md_counts(kHintMarginMd,kGear)+4,"stuck open hint"+t);}
-        // Explicit DOWN from below (the owner wrong): down to the old bound; the re-find after a magnet pass bounds the way up.
-        {Arm a=arm_for(axis,w,40);Out o=seek(axis,a,Hint{},true);homed_ok(o,a,"DOWN flag"+t);require(o.plan==PL_DOWN_FLAG && o.peak==a.x,"DOWN flag never up");}
-        // The magnet disappears after the down pass (sensor dies closed below it): REFIND_LOST within the window.
+        // Stuck open (dead sensor / unplugged: OPEN) with or without a hint: down at most the axis' cap, OPEN_NOT_CLEARED there, never up.
+        {const int64_t cap=down_cap(kOff[axis],1,kGear);
+         for(double at:{-30.0,10.0,0.0}) for(int with=0;with<2;++with) {
+             Arm b=arm_for(axis,w,at);Hint hb=hint_at(b,axis);b.stuck=2;
+             const bool below_edge=b.x-b.edge< -int64_t(md_counts(kHintTolMd,kGear));
+             Out o=seek(axis,b,with?hb:Hint{});
+             if(with && below_edge){require(o.refused && std::string(o.refused)=="HINT_BELOW_BUT_OPEN","stuck open, hint below: refused"+t);continue;}
+             require(o.result==R_OPEN_NOT_CLEARED && o.peak==b.x && b.x-o.end==cap,"stuck open: "+std::string(result_name(o.result))+" down "+S(b.x-o.end)+" cap "+S(cap)+t);}}
+        // A magnet wider than the cap, the arm at its top inside it: OPEN_NOT_CLEARED at the cap (no longer the old 110 deg).
+        {Arm a=arm_for(axis,30,0);a.x=a.edge+deg(25);Out o=seek(axis,a,Hint{});
+         require(o.result==R_OPEN_NOT_CLEARED && a.x-o.end==down_cap(kOff[axis],1,kGear) && o.peak==a.x,"wide magnet: "+std::string(result_name(o.result))+t);}
+        // Explicit DOWN: without ABOVE capped (no magnet within the cap: DOWN_CAP, never up); with ABOVE build 37's DOWN, homes.
+        {Arm a=arm_for(axis,w,40);Out o=seek(axis,a,Hint{},true);
+         require(o.plan==PL_DOWN_FLAG && o.result==R_DOWN_CAP && o.peak==a.x && a.x-o.end==down_cap(kOff[axis],1,kGear),"DOWN capped "+std::string(result_name(o.result))+t);
+         o=seek(axis,a,Hint{},true,false,1,true);homed_ok(o,a,"DOWN ABOVE"+t);require(o.plan==PL_DOWN_FLAG && o.peak==a.x,"DOWN flag never up");
+         // DOWN without ABOVE just above a magnet: inside the cap, homes.
+         Arm c=arm_for(axis,w,0);c.x=c.edge+c.width+deg(1);o=seek(axis,c,Hint{},true);
+         if(c.x-c.edge+std::max<int64_t>(deg(3.5),-kOff[axis])<=int64_t(down_cap(kOff[axis],1,kGear))){homed_ok(o,c,"DOWN capped, near"+t);}
+         else require(o.result==R_DOWN_CAP || o.result==R_OPEN_NOT_CLEARED || o.result==R_NO_RECLOSE || o.result==R_HOME_RANGE || o.result==R_OK,"DOWN capped near "+std::string(result_name(o.result))+t);}        // The magnet disappears after the down pass (sensor dies closed below it): REFIND_LOST within the window.
         {Arm a=arm_for(axis,w,0);a.x=a.edge+a.width/2;Params p=base(axis,1,false,false);require(!plan_start(p,false,Hint{},kGear,kOff[axis]),"plan");
          Seeker k;k.begin(p,0);int64_t x=a.x;uint64_t now=0;int32_t last=0;int64_t peak=x;int ticks=0;
          while(k.stage!=DONE && ++ticks<2000000){now+=1000;Arm c=a;c.x=x;if(k.stage==FAST)c.stuck=1;
@@ -189,7 +238,8 @@ static void six() {
     a[1].x=a[1].edge+a[1].width/2;
     h[2]=hint_at(a[2],2);h[3]=hint_at(a[3],3,H_NVS);
     for(int i=0;i<6;++i)if(a[i].closed())hall|=uint8_t(1u<<i);
-    q.down_mask=32;q.below_mask=1;
+    // Build 42b: M2 (above, hint) and M5 (DOWN) carry the owner's ABOVE (else ABOVE_NEEDS_CONFIRM / DOWN capped).
+    q.down_mask=32;q.below_mask=1;q.above_mask=4|32;
     require(!make_params6(q,kGear,int32_t(md_counts(60000,kGear)),c,sp),"params6");
     int bad=-2;uint8_t ref=0;Params keep[6];for(int i=0;i<6;++i)keep[i]=sp[i];
     const char* w=plan_start6(sp,63,hall,h,kGear,c,&bad,&ref);
@@ -197,6 +247,9 @@ static void six() {
     for(int i=0;i<6;++i)require(!sp[i].guard,"a refused six-axis plan left params changed");
     // With M4 confirmed below: every axis planned, each homes.
     q.below_mask=1|16;require(!make_params6(q,kGear,int32_t(md_counts(60000,kGear)),c,sp),"params6 b");
+    // (and without ABOVE M2 alone refuses: ABOVE_NEEDS_CONFIRM, need reported)
+    {Request6 n=q;n.above_mask=32;Params t6[6];require(!make_params6(n,kGear,int32_t(md_counts(60000,kGear)),c,t6),"params6 c");int32_t need[6];uint8_t rf=0;int b2=-1;
+     const char* w2=plan_start6(t6,63,hall,h,kGear,c,&b2,&rf,need);require(w2 && std::string(w2)=="ABOVE_NEEDS_CONFIRM" && b2==2 && rf==4 && need[2]>int32_t(md_counts(kDownCeilMd,kGear)) && need[0]==0,"six: M2 above unconfirmed");}
     require(!plan_start6(sp,63,hall,h,kGear,c,&bad,&ref) && ref==0,"six planned");
     const int want[6]={PL_BELOW,PL_MAGNET,PL_HINT_DOWN,PL_HINT_UP,PL_BELOW,PL_DOWN_FLAG};
     for(int i=0;i<6;++i)require(sp[i].plan==want[i],"plan of M"+S(i)+" "+plan_name(sp[i].plan));
@@ -249,7 +302,8 @@ static void store() {
     // PCB power lost here (paused high, no motion): boot reads NVS hints, usable, and plan_start takes the arm down.
     {HintKeeper b;b.boot(get_);require(b.stored==OK && !b.moving,"boot ok");
      for(int i=0;i<6;++i){require(hint_usable(b.ram[i],kGear) && b.ram[i].cls==H_NVS && b.ram[i].e==int32_t(deg(40))+kOff[i] && b.ram[i].closed,"nvs hint "+S(i));
-         Arm a=arm_for(i,4,40);Out o=seek(i,a,b.ram[i]);homed_ok(o,a,"after reboot M"+S(i));require(o.plan==PL_HINT_DOWN && o.peak==a.x,"after reboot down first");}}
+         Arm a=arm_for(i,4,40);Out o=seek(i,a,b.ram[i]);require(o.refused && std::string(o.refused)=="ABOVE_NEEDS_CONFIRM","after reboot: 40 deg above needs ABOVE (42b)");
+         o=seek(i,a,b.ram[i],false,false,1,true);homed_ok(o,a,"after reboot M"+S(i));require(o.plan==PL_HINT_DOWN && o.peak==a.x,"after reboot down first");}}
     // Motion starts from the saved rest: one marker write; a small move (< 1 deg) and rest: only the marker cleared.
     require(k.before_motion(set_) && writes==10 && st.at("hn_mv")==1 && k.marks==1,"marker");
     require(k.before_motion(set_) && writes==10,"marker once");
@@ -295,6 +349,9 @@ int main() {
         grammar();legacy();start_changed();table();six();after_seek();store();
         std::printf("r14 homing build 42: %lld checks passed (stated bound: peak above home <= max(start,0) + max(0,-offset) + %ld + %ld counts at gear 1)\n",
             checks,(long)md_counts(kHintMarginMd,kGear),(long)md_counts(kHintTolMd,kGear));
+        std::printf("build 42b: %lld runs without ABOVE checked against the down ceiling %ld counts; deepest %lld counts; caps M0..M5 %ld %ld %ld %ld %ld %ld\n",
+            down_checked,(long)md_counts(kDownCeilMd,kGear),(long long)worst_down,(long)down_cap(kOff[0],1,1),(long)down_cap(kOff[1],1,1),(long)down_cap(kOff[2],1,1),
+            (long)down_cap(kOff[3],1,1),(long)down_cap(kOff[4],1,1),(long)down_cap(kOff[5],1,1));
         return 0;
     } catch(const std::exception& e) {std::printf("FAIL after %lld checks: %s\n",checks,e.what());return 1;}
 }

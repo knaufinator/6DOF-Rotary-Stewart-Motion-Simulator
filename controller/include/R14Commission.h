@@ -93,7 +93,9 @@ constexpr const char* kR14CommissionMark="b";
 // an OPEN start goes down through the magnet by itself; a CLOSED start needs a usable position hint or the owner's
 // BELOW, else it is refused with no motion; hint-bounded searches; the hint kept in RAM and in NVS at rest; COM:HINT?).
 // The tag is homing=42 hint=1; every field of build 41 stays where it was.
-constexpr const char* kR14HomingTag=" homing=42 seek_keep_ms=0 keep_ms=0 hint=1";
+// Build 42b (owner 2026-12-01): no unconfirmed downward move over 10 degrees (OPEN_NOT_CLEARED / DOWN_CAP, ABOVE / ABOVE_NEEDS_CONFIRM)
+// and torque-drop homing (COM:SEEK6 ... DROP <ms>, COM:DROP?). Still homing=42; the sub-capability is drop=1.
+constexpr const char* kR14HomingTag=" homing=42 seek_keep_ms=0 keep_ms=0 hint=1 drop=1";
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

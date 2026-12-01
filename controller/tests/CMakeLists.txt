@@ -175,7 +175,8 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         seek_measure seek_sensor_ref seek_max_steps seek_max_inside seek_refusals seek_fault_0 seek_fault_1 seek_fault_2 seek_fault_3 seek_fault_4 seek_up_above seek_down homecal_cmd homecal_boot homecal_boot_bad
         seek6_all seek6_measure seek6_start_open seek6_down seek6_max_steps seek6_fault_0 seek6_fault_1 seek6_fault_2 seek6_fault_3 seek6_fault_4 seek6_fault_5
         seek6_refusals seek6_far home_gate_0 home_gate_1 home_gate_2
-        hint42_noh hint42_magnet hint42_above hint42_reboot hint42_moving hint42_fell hint42_left hint42_mixed hint42_torque)
+        hint42_noh hint42_magnet hint42_above hint42_reboot hint42_moving hint42_fell hint42_left hint42_mixed hint42_torque
+        drop42_high drop42_magnet drop42_stale drop42_unloaded drop42_hold drop42_hazard drop42_faults)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()

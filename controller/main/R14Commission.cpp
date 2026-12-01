@@ -399,11 +399,7 @@ void live_cue(const CueJob& j);
 // dropped frames above ~80/s.
 // Shared under track_lock: tick_ring, tick_setup, tick_pub. tick_run_a: a TICK run is in hand (its timers run).
 TaskHandle_t cue_task_h=nullptr;
-// Build 44: no esp_timer for a TICK run. The cue task paces itself on core 1 with vTaskDelayUntil (the 1 kHz FreeRTOS tick: 2 ticks
-// at 500 Hz, 4 at 250 Hz) and wakes the pose task on its 4 ms grid. Spare runs with esp_timers (two, then one, task dispatched) had
-// core 0 at 99 % and the USB console dropping frames from 100/s on; ISR dispatch made the dry LIVE6 engine fault (not investigated).
-std::atomic<uint32_t> tick_period_ticks{2};
-static_assert(configTICK_RATE_HZ==1000,"the cue task paces on a 1 kHz FreeRTOS tick");
+esp_timer_handle_t cue_timer=nullptr;   // one timer (the pose task is woken by the cue task): fewer esp_timer task wakes on core 0
 std::atomic<bool> tick_run_a{false};
 r14::fixtick::Ring tick_ring;
 LiveSetup tick_setup;                 // the run's start values (live_setup's shape; ct mode TICK)
@@ -542,14 +538,18 @@ void track_off() {
 }
 // Build 44: the timers of a TICK run. Start: both periodic (cue at tick_hz, pose every 4 ms). Stop: both, and the run is over.
 bool tick_start(int tick_hz) {
-    if(!cue_task_h || !pose_task_h || !r14::CueTune::tick_ok(tick_hz))return false;
-    tick_period_ticks.store(uint32_t(1000/tick_hz));
+    if(!cue_timer || !cue_task_h || !pose_task_h || !r14::CueTune::tick_ok(tick_hz))return false;
+    esp_timer_stop(cue_timer);
     tick_run_a.store(true);
-    xTaskNotifyGive(cue_task_h);   // the cue task starts pacing
-    return true;
+    return esp_timer_start_periodic(cue_timer,uint64_t(1000000/tick_hz))==ESP_OK;
 }
-void tick_stop(){tick_run_a.store(false);}   // the cue task waits again at its next pass
-
+void tick_stop() {
+    if(!tick_run_a.exchange(false))return;
+    if(cue_timer)esp_timer_stop(cue_timer);
+}
+// From the esp_timer task (core 0): wake the cue task (core 1). Nothing else runs here. (ESP_TIMER_ISR dispatch was tried on the
+// spare: every dry LIVE6 run then ended STREAM_ENGINE_FAULT with 0 render cycles; not investigated, task dispatch kept.)
+void cue_tick_cb(void*){if(tick_run_a.load() && cue_task_h)xTaskNotifyGive(cue_task_h);}
 // Inhibit first: for a stop the firmware did not choose (COM:STOP, E-stop, lost permission).
 void halt() {
     inhibit();track_off();
@@ -1063,11 +1063,8 @@ void cue_task(void*) {
     static uint32_t started=0,applied=0,dead=0;
     static bool need_reset=false;
     static r14::CueLiveValues lv;
-    static TickType_t last=0;static bool pacing=false;
     for(;;) {
-        if(!tick_run_a.load()){pacing=false;ulTaskNotifyTake(pdTRUE,portMAX_DELAY);continue;}   // no TICK run: wait for tick_start
-        if(!pacing){last=xTaskGetTickCount();pacing=true;}
-        vTaskDelayUntil(&last,TickType_t(tick_period_ticks.load()));   // the tick grid on core 1's own FreeRTOS tick
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         if(!tick_run_a.load())continue;
         const uint32_t run=live_run.load();
         portENTER_CRITICAL(&track_lock);
@@ -1244,6 +1241,7 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     // Build 44: the cue task of a TICK run (core 1, priority 4: above the pose task, below the engine's service and renderer;
     // input1k review C5) and the two timers of a TICK run (started at a TICK run's open, stopped at its end).
     if(xTaskCreatePinnedToCore(cue_task,"r14cue",4096,nullptr,4,&cue_task_h,1)!=pdPASS)cue_task_h=nullptr;
+    {esp_timer_create_args_t a={};a.callback=cue_tick_cb;a.dispatch_method=ESP_TIMER_TASK;a.name="r14cuetick";a.skip_unhandled_events=true;if(esp_timer_create(&a,&cue_timer)!=ESP_OK)cue_timer=nullptr;}
     esp_timer_create_args_t timer={};timer.callback=track_tick;timer.name="r14track";timer.skip_unhandled_events=true;
     if(esp_timer_create(&timer,&track_timer)!=ESP_OK || esp_timer_start_periodic(track_timer,kTrackTickUs)!=ESP_OK)return;
     // Build 35: the per-axis cue settings (COM:CUEAX SAVE), read once; nothing or a cut-short store = unset (33b).
@@ -1493,7 +1491,7 @@ void r14_commission_tick() {
             }
             if(live && r.lp.src==1 && !pose_task_h)ok=false;   // no task for the pose stage: no COM:RAW run
             // Build 44: a TICK run needs the cue task and both timers.
-            if(ok && live && r.lp.src==1 && tick_mode_now() && !cue_task_h){serial_printf("STREAM:REFUSED reason=TICK_NOT_READY\r\n");ok=false;}
+            if(ok && live && r.lp.src==1 && tick_mode_now() && (!cue_task_h || !cue_timer)){serial_printf("STREAM:REFUSED reason=TICK_NOT_READY\r\n");ok=false;}
             // Build 43: a game stream (COM:RAW, src 1) only on a bound profile whose digest the board holds now (PROFILE:REFUSED).
             if(ok && live && r.lp.src==1 && prof_start_refusal(r.token))ok=false;
             if(live)ok=ok && (dry?model.stream_live_dry_start(r.token,r.lp,now,in):model.stream_live_start(r.token,r.id,r.lp,now,in));

@@ -247,15 +247,12 @@ void run_us(uint64_t us) {
     while(now_us()<end) {
         uint64_t next=std::min(std::min(next_timer,next_tick),end);
         for(int i=0;i<extra_n;++i)if(extra_timers[i].on)next=std::min(next,extra_timers[i].next+extra_timers[i].late_us);
-        if(plant_delay.pending)next=std::min(next,plant_delay.at_us);
         if(next>now_us())plant::run_us(next-now_us());
         if(now_us()>=next_timer) {
             watch_tick();rec_tick();
             if(timer_callback)timer_callback(nullptr);
             next_timer+=500;if(next_timer<=now_us())next_timer=now_us()+500; // skip_unhandled_events
         }
-        // Build 44: the cue task's vTaskDelayUntil wake (its own tick on core 1 on the board).
-        if(plant_delay.pending && now_us()>=plant_delay.at_us){plant_delay.pending=false;plant_delay.ready=true;xTaskNotifyGive(plant_delay.task);plant_delay.ready=false;}
         // Build 44: the extra timers (skip_unhandled_events as the board's: a period missed is not made up).
         for(int i=0;i<extra_n;++i) {
             ExtraTimer& t=extra_timers[i];
@@ -274,7 +271,7 @@ void run_us(uint64_t us) {
             } else r14_commission_tick();
             // Build 44: while a TICK run's timers run, the poll pass every 1 ms as the board's R14IO task does when the commissioning
             // is busy (R14Hardware.cpp); every older scenario keeps the plant's 5 ms.
-            bool tick_on=plant_delay.pending;for(int i=0;i<extra_n;++i)if(extra_timers[i].on)tick_on=true;
+            bool tick_on=false;for(int i=0;i<extra_n;++i)if(extra_timers[i].on)tick_on=true;
             const uint64_t pass=tick_on?1000:5000;
             next_tick+=pass;if(next_tick<=now_us())next_tick=now_us()+pass;
         }
@@ -7397,15 +7394,6 @@ void xTaskNotifyGive(TaskHandle_t h) {
     t->running=false;plant_current=was;
 }
 uint32_t ulTaskNotifyTake(int,uint32_t){PlantTask* t=plant_current?plant_current:&plant_task;if(t->takes++)throw TaskPassEnd();return 1;}
-// Build 44: vTaskDelayUntil of the cue task. The first call of a pass schedules the wake (previous += increment) and ends the pass;
-// the pass run_us starts at that tick returns from it at once (delay_ready), so the task body runs once per wake.
-struct PlantDelay { bool pending=false,ready=false; uint64_t at_us=0; PlantTask* task=nullptr; } plant_delay;
-TickType_t xTaskGetTickCount(){return TickType_t(now_us()/1000);}
-void vTaskDelayUntil(TickType_t* previous,TickType_t increment) {
-    if(plant_delay.ready){plant_delay.ready=false;return;}
-    *previous+=increment;plant_delay.pending=true;plant_delay.at_us=uint64_t(*previous)*1000;plant_delay.task=plant_current;
-    throw TaskPassEnd();
-}
 int xQueueSend(QueueHandle_t handle,const void* item,unsigned) {
     auto q=static_cast<Queue*>(handle);if(q->items.size()>=q->length)return pdFALSE;
     const auto p=static_cast<const uint8_t*>(item);q->items.emplace_back(p,p+q->size);return pdTRUE;
@@ -8025,7 +8013,7 @@ void fixtick_mode() {
     arm();
     require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 on the bound TICK profile refused: "+reason());
     live6_wait_open();
-    require(plant_delay.pending && !timers_on(),"the TICK run's cue task paces itself (no esp_timer)");
+    require(timers_on() && extra_n==1,"the TICK run's timer runs");
     uint32_t n=0;long moved=0;
     for(int i=0;i<300;++i){long v[6];sig(i*0.003,v);command(rawt(kToken,arm_id,3000,++n,v,1));run_us(3000);for(int a=0;a<6;++a)moved=std::max(moved,std::labs(long(m0f.linked6[a])));}
     require(moved>50,"the TICK run did not move a lane");

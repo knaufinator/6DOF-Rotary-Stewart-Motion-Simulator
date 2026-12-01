@@ -552,7 +552,7 @@ static void model6() {
      require(r.phase==Model::OFF && r.rebase==0x2f && m.seek6[4].result==R_START_OPEN && m.seek6[4].peak==0 && r.pos[4]==0,"start open: "+r.end);}
     // MAX_STEPS on one axis ends ALL at once, in the tick it is seen; the others are stopped on the way.
     {uint64_t now=1000;Model m=armed(63,now);const int32_t off[6]={};Params p[6];require(params6(0,60000,off,p),"p");
-     p[1].max_steps=int32_t(5*ppd);p[1].bound=p[1].max_steps;
+     p[1].max_steps=int32_t(5*ppd);p[1].bound=p[1].max_steps;p[1].up_bound=p[1].dn_bound=p[1].bound;   // build 42: the clip bounds (make_params sets them = bound)
      require(m.seek6_start(7,m.arm_id,63,p,now,good()),"start");const Run6 r=drive6(m,lo,hi,now);
      require(r.phase==Model::FAULT && r.end=="SEEK_MAX_STEPS" && m.seek6_fault_axis==1 && r.pos[1]==p[1].max_steps && !m.referenced,"max6: "+r.end);
      for(int a=0;a<6;++a)if(a!=1)require(m.seek6[a].result==R_FAULT && r.pos[a]>0 && r.pos[a]<lo[a],"axis "+S(a)+" stopped on the way");

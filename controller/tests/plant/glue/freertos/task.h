@@ -24,3 +24,11 @@ inline void vTaskNotifyGiveFromISR(TaskHandle_t handle,BaseType_t* woken){if(wok
 int xPortGetCoreID();
 void vTaskDelete(TaskHandle_t handle);
 uint32_t ulTaskNotifyTake(int clear,uint32_t wait);
+// Build 44: the cue task paces itself with vTaskDelayUntil on the 1 kHz FreeRTOS tick. On the plant a delay ends the task's pass;
+// run_us wakes the task again at the tick it waits for (plant_commission.cpp), and that pass's vTaskDelayUntil returns at once.
+using TickType_t=uint32_t;
+#ifndef configTICK_RATE_HZ
+#define configTICK_RATE_HZ 1000
+#endif
+TickType_t xTaskGetTickCount();
+void vTaskDelayUntil(TickType_t* previous,TickType_t increment);

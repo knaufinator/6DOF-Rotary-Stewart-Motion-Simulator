@@ -469,3 +469,18 @@ target_include_directories(r14-homing PRIVATE ../include ${CMAKE_CURRENT_SOURCE_
 target_link_libraries(r14-homing PRIVATE stewart_math)
 add_test(NAME commission_homing COMMAND r14-homing)
 set_tests_properties(commission_homing PROPERTIES TIMEOUT 900)
+# Build 43: per-game cue profiles (R14Profile.h, R14ProfileBoard.h): the digest vectors shared with the app (profile_vectors.inc),
+# every digested field flips the digest, the board readback of the firmware's parse arithmetic, the binding's refusal matrix,
+# the per-frame tag (untagged, wrong game, interleaved games, a switch racing an arm, tag bounds), the COM:PROFILE grammar.
+add_executable(r14-profile-unit test_r14_profile.cpp)
+target_include_directories(r14-profile-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(r14-profile-unit PRIVATE stewart_math)
+add_test(NAME commission_profile_unit COMMAND r14-profile-unit)
+set_tests_properties(commission_profile_unit PROPERTIES TIMEOUT 300)
+# Build 43, the unchanged main/R14Commission.cpp: COM:PROFILE bind / readback / refusals, a LIVE6 COM:RAW run on a bound
+# profile with tagged, untagged and wrong-tag frames, the binding cleared at the run's end, by a fault, a disarm, COM:STOP and
+# a change after the bind; the cued six-axis arm (engine 0) as well.
+foreach(scenario profile_handshake profile_frames profile_clears profile_six profile_dry profile_wash)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 300)
+endforeach()

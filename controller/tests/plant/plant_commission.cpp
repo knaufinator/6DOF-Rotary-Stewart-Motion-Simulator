@@ -35,6 +35,7 @@
 #include "R14ProbeModel.h"
 #include "R14StreamModel.h"   // build 28: kDirInverted for the LIVE6 stand-in
 #include "R14Hardware.h"
+#include "R14Profile.h"   // build 43
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
 #include <glue_sdk.h>
@@ -7586,8 +7587,330 @@ int run_row(const char* exe,const RowName& row) {
 }
 }
 
+// ---- Build 43: per-game cue profiles (R14Profile.h): the handshake, the per-frame tag, the binding's ends ----
+namespace {
+namespace prf=r14::profile;
+// The Assetto Corsa default profile's board content (the AC runner bench_app_ac36.py: MCA:preset:moderate, COM:CUE 450 100000
+// 0 100, its COM:TUNE, no tilt, COM:CUEAX unset, the moderate washout table), = profile_vectors.inc "ac_default" (digest
+// afda4597 for game 1).
+const int32_t kAcFields[prf::kFields]={2,450,100000,0,100,1000,1000,1000,1000,1000,1000,-1,-1,-1,-1,-1,-1,0,0,0,0,0,0,0,0,0,0,
+                                       20000,10500,40000,707,1,8,0,0,0,0,3000,3000,100,50000,500000,
+                                       800,800,1000,500,500,800,12000,12000,10000,8000,8000,10000,1000,1000,1200,1000,1000,800,
+                                       600,600,600,500,500,600,707,707,707,707,707,707,1,500,707,150,150};
+prf::Canon ac_canon(){prf::Canon c;for(int i=0;i<prf::kFields;++i)*prf::field_ptr(c,i)=kAcFields[i];return c;}
+std::string hex(uint32_t d){char h[9];prf::hex8(d,h);return h;}
+struct ProfQ { Fields f; std::string canon; };
+ProfQ prof_q() {
+    const size_t mark=lines.size();command("COM:PROFILE?");
+    require(lines.size()==mark+3 && lines[mark].rfind("PROFILE:bound=",0)==0 && lines[mark+1].rfind("PROFILE:CANON ",0)==0 &&
+            lines[mark+2].rfind("PROFILE:CANONW ",0)==0,"COM:PROFILE? replies");
+    for(int i=0;i<3;++i)require(lines[mark+i].size()<=448,"COM:PROFILE? reply longer than a COBS frame carries");
+    ProfQ q;q.f=fields(lines[mark]);q.canon=lines[mark+1].substr(14)+" "+lines[mark+2].substr(15);lines.resize(mark);
+    return q;
+}
+// The profile's setup lines, as the app sends them (disarmed): preset, COM:CUE, COM:TUNE, COM:TILT, COM:CUEAX RESET + set axes.
+void prof_send(const prf::Canon& c) {
+    static const char* const kNames[5]={"off","gentle","moderate","aggressive","race_pro"};
+    {const size_t m=lines.size();command(std::string("MCA:preset:")+kNames[c.preset]);run_ms(10);
+     bool ok=false;for(size_t i=m;i<lines.size();++i)if(lines[i]==std::string("MCA:preset=")+kNames[c.preset])ok=true;require(ok,"preset not taken");}
+    char b[300];
+    std::snprintf(b,sizeof(b),"COM:CUE %ld %ld %ld %ld",(long)c.gain_milli,(long)c.lim_mpct,(long)c.in_lp_mhz,(long)c.hz);require(request(b,12),std::string("refused: ")+b);
+    std::string u="COM:TUNE";for(int i=0;i<prf::kTuneN;++i)u+=" "+std::to_string(c.tune[i]);require(request(u,7),"refused: "+u);
+    if(c.tilt[0]){std::string t="COM:TILT";for(int i=1;i<prf::kTiltN;++i)t+=" "+std::to_string(c.tilt[i]);require(request(t,12),"refused: "+t);}
+    else require(request("COM:TILT OFF",12),"COM:TILT OFF refused");
+    require(request("COM:CUEAX RESET",12),"COM:CUEAX RESET refused");
+    static const char* const kAx[6]={"surge","sway","heave","roll","pitch","yaw"};
+    // Build 43: the washout, only when it is not the preset's own table (as the app sends it).
+    {
+        const r14::CueWash m=r14::cuewash::of_preset(c.preset);bool same=true;
+        for(int i=0;i<6;++i)same=same && m.hp_mhz[i]==c.wash[i] && m.lp_mhz[i]==c.wash[6+i] && m.gain_milli[i]==c.wash[12+i] && m.hp_q_milli[i]==c.wash[18+i] && m.lp_q_milli[i]==c.wash[24+i];
+        for(int i=0;i<5;++i)same=same && m.tilt[i]==c.wash_tilt[i];
+        if(!same) {
+            for(int i=0;i<6;++i){char w[160];std::snprintf(w,sizeof(w),"COM:CUEWASH %s %ld %ld %ld %ld %ld",kAx[i],(long)c.wash[i],(long)c.wash[6+i],(long)c.wash[12+i],(long)c.wash[18+i],(long)c.wash[24+i]);require(request(w,12),std::string("refused: ")+w);}
+            char w[120];std::snprintf(w,sizeof(w),"COM:CUEWASH TILT %ld %ld %ld %ld %ld",(long)c.wash_tilt[0],(long)c.wash_tilt[1],(long)c.wash_tilt[2],(long)c.wash_tilt[3],(long)c.wash_tilt[4]);
+            require(request(w,12),std::string("refused: ")+w);
+        }
+    }
+    for(int i=0;i<6;++i)if(c.ax_gain_milli[i]!=1000 || c.ax_lp_mhz[i]!=-1)
+        require(request(std::string("COM:CUEAX ")+kAx[i]+" "+std::to_string(c.ax_gain_milli[i])+" "+std::to_string(c.ax_lp_mhz[i]),12),"COM:CUEAX axis refused");
+}
+bool prof_bind(uint32_t token,uint32_t game,uint32_t dig){return request("COM:PROFILE "+std::to_string(token)+" "+std::to_string(game)+" "+hex(dig),43);}
+Fields prof_bind_line(){return fields(last_line("PROFILE:bind "));}
+bool saw_since(size_t mark,const std::string& prefix){for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind(prefix,0)==0)return true;return false;}
+const char* const kLive6Src1=" 1 10500 500000 3800 3800 0 50 60 63";
+std::string raw_tagged(uint32_t n,long roll,long pitch,long heave,uint32_t tag) {
+    char t[220];
+    if(tag)std::snprintf(t,sizeof(t),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0 %lu",ids().c_str(),(unsigned long)n,heave,roll,pitch,(unsigned long)tag);
+    else std::snprintf(t,sizeof(t),"COM:RAW %s 10 %lu 0 0 %ld %ld %ld 0",ids().c_str(),(unsigned long)n,heave,roll,pitch);
+    return t;
+}
+long cue_frames(){return num(query("COM:CUE?","CUE:"),"frames");}
+
+void profile_handshake() {
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()==m+1 && lines.back().find(" profile=1")!=std::string::npos && lines.back().find(" homing=41 ")!=std::string::npos,"COM:BUILD? profile=1 beside homing=41: "+lines.back());lines.pop_back();}
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="BOOT" && num(q.f,"gate")==1 && num(q.f,"binds")==0,"boot: no binding");}
+    require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
+    const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
+    require(D==0xafda4597u,"the AC digest is the shared vector's");
+    prof_send(ac);
+    // The board's readback (game 0 while unbound) is the canon of what it holds: the profile's text exactly.
+    {
+        const ProfQ q=prof_q();char t[prf::kTextMax+64];prf::text(0,ac,t,sizeof(t));
+        require(q.canon==t,"board canon after the AC setup: "+q.canon);
+        require(q.f.at("board")==hex(prf::digest(0,ac)),"board digest (game 0) "+q.f.at("board"));
+    }
+    // No profile bound: the game stream is refused, named.
+    arm();
+    {const size_t m=lines.size();require(!request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 src 1 taken without a profile");
+     require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_NOT_BOUND "),"PROFILE_NOT_BOUND not named");}
+    require(phase()==Model::ARMED,"a refused stream changed the phase");
+    // A bind while armed is refused (disarmed only); grammar refusals.
+    require(!prof_bind(kToken,1,D) && num(prof_bind_line(),"ok")==0,"bind while armed");
+    for(const char* bad:{"COM:PROFILE 7 0 3f6ff85f","COM:PROFILE 7 65536 3f6ff85f","COM:PROFILE 0 1 3f6ff85f","COM:PROFILE 7 1 3f6ff85","COM:PROFILE 7 1 zzzzzzzz","COM:PROFILE"})expect_err(bad);
+    require(request("COM:DISARM "+ids(),6),"disarm 2");
+    // Wrong digest: bound, the board names the mismatch at the bind and refuses the stream PROFILE_MISMATCH.
+    require(prof_bind(kToken,1,D^0x10u),"bind (wrong digest) refused");
+    {const Fields b=prof_bind_line();require(num(b,"match")==0 && b.at("board")==hex(D) && b.at("digest")==hex(D^0x10u),"bind line of a wrong digest");}
+    arm();
+    {const size_t m=lines.size();require(!request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 on a mismatched profile");
+     require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_MISMATCH "),"PROFILE_MISMATCH not named");}
+    require(request("COM:DISARM "+ids(),6),"disarm 3");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="DISARM","a disarm ends the binding: "+q.f.at("cleared"));}
+    // Right digest, then a digested value changes after the bind (COM:CUE gain): the binding ends; set back, still none.
+    require(prof_bind(kToken,1,D) && num(prof_bind_line(),"match")==1,"bind (AC) not matched");
+    require(request("COM:CUE 451 100000 0 100",12),"COM:CUE after bind");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="CHANGED_AFTER_BIND","COM:CUE after the bind ends it");}
+    require(request("COM:CUE 450 100000 0 100",12),"COM:CUE back");
+    arm();
+    {const size_t m=lines.size();require(!request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"stream after a change (set back) taken");require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_NOT_BOUND "),"not bound after change");}
+    require(request("COM:DISARM "+ids(),6),"disarm 4");
+    // Each other digested setting after a bind ends it as well (COM:TUNE, COM:TILT, COM:CUEAX, MCA:preset).
+    for(const char* l:{"COM:TUNE 20000 10500 40000 707 1 8 0 0 0 0 3000 3000 100 50000 500000","COM:TILT OFF","COM:CUEAX RESET","MCA:preset:moderate"}) {
+        require(prof_bind(kToken,1,D),"bind");
+        command(l);run_ms(10);
+        const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="CHANGED_AFTER_BIND",std::string("a setting after the bind ends it: ")+l);
+    }
+    // Another token bound: the stream of this session's token is refused PROFILE_TOKEN.
+    require(prof_bind(kToken+1,1,D),"bind other token");arm();
+    {const size_t m=lines.size();require(!request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"stream with another token's binding");require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_TOKEN "),"PROFILE_TOKEN not named");}
+    require(request("COM:DISARM "+ids(),6),"disarm 5");
+    // Bound and matching: the run is taken; at its end the binding is gone and the next stream needs a new handshake.
+    require(prof_bind(kToken,1,D) && num(prof_bind_line(),"match")==1,"bind AC");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==1 && num(q.f,"match")==1 && q.f.at("digest")==hex(D) && q.f.at("board")==hex(D) && num(q.f,"game")==1,"COM:PROFILE? bound");
+     char t[prf::kTextMax+64];prf::text(1,ac,t,sizeof(t));require(q.canon==t,"bound canon");}
+    arm();
+    size_t mark=lines.size();
+    require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23) && phase()==Model::STREAM,"LIVE6 on the bound AC profile refused: "+reason());
+    live6_wait_open();
+    for(uint32_t n=1;n<=100;++n){command(raw_tagged(n,long(lroundf(4000.0f*sinf(float(n)*0.06f))),0,0,1));run_ms(10);}
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,12000);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="RUN_END" && num(q.f,"frames")==100,"after the run: cleared RUN_END, 100 frames: "+q.f.at("cleared"));}
+    (void)mark;
+    arm();
+    {const size_t m=lines.size();require(!request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"a second run on the spent binding");require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_NOT_BOUND "),"spent binding");}
+    // Tag grammar: 0 and 65536 are refused (COM:ERR), 65535 parses.
+    expect_err("COM:RAW "+ids()+" 10 1 0 0 0 0 0 0 0");
+    expect_err("COM:RAW "+ids()+" 10 1 0 0 0 0 0 0 65536");
+    expect_err("COM:RAW "+ids()+" 10 1 0 0 0 0 0 0 1 1");
+    std::printf("profile_handshake: unbound / mismatch / token / changed-after-bind / armed bind refused, bound AC run taken, RUN_END clears\n");
+}
+void profile_frames() {
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
+    prof_send(ac);
+    require(prof_bind(kToken,1,D) && num(prof_bind_line(),"match")==1,"bind AC");
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 refused: "+reason());
+    live6_wait_open();
+    // 1. The bound game's frames (tag 1): cued, the lanes move.
+    long moved=0;const long f0=cue_frames();
+    uint32_t n=0;
+    for(int i=0;i<150;++i){++n;command(raw_tagged(n,long(lroundf(6000.0f*sinf(float(n)*0.06f))),long(lroundf(4000.0f*sinf(float(n)*0.05f))),0,1));run_ms(10);
+        for(int a=0;a<6;++a)moved=std::max(moved,std::labs(long(m0f.linked6[a])));}
+    require(moved>50,"the bound game's frames did not move a lane");
+    require(cue_frames()-f0==150,"150 tagged frames cued: "+std::to_string(cue_frames()-f0));
+    // 2. Another game's frames (tag 2) and untagged frames, large values: none cued; the board holds (build 41, no fault).
+    const long f1=cue_frames();
+    for(int i=0;i<60;++i){++n;command(raw_tagged(n,30000,-30000,20000,i%2?2:0));run_ms(10);}
+    run_ms(2000);   // the hold settles (gap_ms 100, the pose stage at rest, the lanes at their last target)
+    int32_t at[6];for(int a=0;a<6;++a)at[a]=m0f.linked6[a];
+    for(int i=0;i<200;++i){++n;command(raw_tagged(n,30000,-30000,20000,i%3==0?0:(i%3==1?2:65535)));run_ms(10);
+        require(phase()==Model::STREAM,"wrong-tag frames ended the run: "+reason());
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==at[a],"lane "+std::to_string(a)+" moved on another game's frames: "+std::to_string(at[a])+" -> "+
+            std::to_string(m0f.linked6[a])+" at frame "+std::to_string(i)+" eng "+std::to_string(num(pose_status(),"eng")));}
+    require(cue_frames()==f1,"another game's frames reached the cue stage");
+    require(num(pose_status(),"eng")==r14::PoseStage::HOLD,"the pose stage does not hold on dropped frames");
+    {const ProfQ q=prof_q();require(num(q.f,"rej")==260 && num(q.f,"untagged")==30+67 && num(q.f,"wrong")==260-97 && num(q.f,"frames")==150,
+        "COM:PROFILE? counts: rej "+q.f.at("rej")+" untagged "+q.f.at("untagged")+" wrong "+q.f.at("wrong")+" frames "+q.f.at("frames"));}
+    // 3. Interleaved frames of the two games (a plugin switch in flight): only the bound game's are cued.
+    const long f2=cue_frames();int sent1=0;
+    for(int i=0;i<200;++i){++n;const bool mine=i%2==0;if(mine)++sent1;command(raw_tagged(n,mine?2000:-30000,0,0,mine?1:2));run_ms(10);}
+    require(cue_frames()-f2==sent1,"interleaved: cued "+std::to_string(cue_frames()-f2)+" of "+std::to_string(sent1)+" own frames");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,12000);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="RUN_END","cleared at the run's end");}
+    std::printf("profile_frames: tagged frames cued, wrong-tag / untagged dropped and counted with the lanes still (HOLD), interleaved games\n");
+}
+void profile_clears() {
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
+    prof_send(ac);
+    // COM:PROFILE CLEAR.
+    require(prof_bind(kToken,1,D),"bind");require(request("COM:PROFILE CLEAR",43),"clear");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="CLEAR","CLEAR");}
+    // A new bind replaces the old (iRacing's digest bound over AC's: the AC values held do not match it).
+    require(prof_bind(kToken,1,D) && prof_bind(kToken,2,prf::digest(2,ac)),"two binds");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==1 && num(q.f,"game")==2 && num(q.f,"match")==1,"rebind: game 2 bound");}
+    require(request("COM:PROFILE CLEAR",43),"clear 2");
+    // COM:STOP (idle): ends it.
+    require(prof_bind(kToken,1,D),"bind 3");
+    command("COM:STOP");run_ms(20);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="STOP","COM:STOP clears: "+q.f.at("cleared"));}
+    // A fault: armed, the field lost (the reference dropped, FAULT).
+    require(prof_bind(kToken,1,D),"bind 4");
+    arm();board.field=false;run_ms(100);
+    for(int i=0;i<100 && phase()!=Model::FAULT && phase()!=Model::OFF;++i)run_ms(10);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && (q.f.at("cleared")=="FAULT" || q.f.at("cleared")=="DISARM"),"a fault ends it: "+q.f.at("cleared"));}
+    std::printf("profile_clears: CLEAR, rebind, COM:STOP, a fault\n");
+}
+void profile_dry() {
+    // The spare board's path: no reference (field off), COM:STREAM LIVE DRY with src 1 on a bound profile.
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
+    prof_send(ac);
+    r14_commission_abort();board.field=false;run_ms(100);
+    m0f.dry_ok=true;
+    for(int i=0;i<200 && (phase()!=Model::OFF || num(status(),"ref")!=0);++i)run_ms(5);
+    const uint32_t dry=11;
+    const std::string run="COM:STREAM LIVE DRY "+std::to_string(dry)+" 1 10500 500000 3800 3800 0 50 60 63 0";
+    {const size_t m=lines.size();require(!request(run,24),"dry src 1 stream without a profile");require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_NOT_BOUND "),"dry: not bound named");}
+    require(prof_bind(dry,1,D) && num(prof_bind_line(),"match")==1,"dry bind");
+    require(request(run,24),"dry src 1 stream on the bound profile refused: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    live6_wait_open();
+    auto raw=[&](uint32_t n,long v,uint32_t tag){char t[200];
+        if(tag)std::snprintf(t,sizeof(t),"COM:RAW %lu %lu 10 %lu 0 0 %ld 0 0 0 %lu",(unsigned long)dry,(unsigned long)arm_id,(unsigned long)n,v,(unsigned long)tag);
+        else std::snprintf(t,sizeof(t),"COM:RAW %lu %lu 10 %lu 0 0 %ld 0 0 0",(unsigned long)dry,(unsigned long)arm_id,(unsigned long)n,v);
+        command(t);run_ms(10);};
+    const long f0=cue_frames();uint32_t n=0;
+    for(int i=0;i<50;++i)raw(++n,0,1);
+    require(cue_frames()-f0==50,"dry: 50 tagged frames cued");
+    for(int i=0;i<50;++i)raw(++n,20000,2);
+    for(int i=0;i<50;++i)raw(++n,20000,0);
+    require(cue_frames()-f0==50,"dry: wrong-tag frames reached the cue");
+    for(int a=0;a<6;++a)require(m0f.linked6[a]==0,"dry: lane "+std::to_string(a)+" moved (zero frames and dropped frames only)");
+    {const ProfQ q=prof_q();require(num(q.f,"rej")==100 && num(q.f,"wrong")==50 && num(q.f,"untagged")==50,"dry counters");}
+    require(request("COM:STREAM STOP "+std::to_string(dry)+" "+std::to_string(arm_id),22),"dry stop");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i)run_ms(1);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && (q.f.at("cleared")=="RUN_END"),"dry: cleared at the end: "+q.f.at("cleared"));}
+    std::printf("profile_dry: the spare board's dry path refused unbound, tagged frames cued, others dropped, cleared at the end\n");
+}
+// Build 43: a custom washout (COM:CUEWASH) reaches the board, is digested, refused out of bounds, and the board's own cue
+// (COM:CUEDRY, the read-only shadow of the stage with the settings in force) equals the host replay of the same settings.
+void profile_wash() {
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    prf::Canon cw=ac_canon();
+    const int32_t wash[30]={1500,800,1000,500,500,0, 12000,9000,10000,8000,0,10000, 1000,1300,800,1000,1000,500, 600,700,600,500,500,600, 707,707,900,707,707,707};
+    for(int i=0;i<30;++i)cw.wash[i]=wash[i];
+    const int32_t wt[5]={1,800,707,100,200};for(int i=0;i<5;++i)cw.wash_tilt[i]=wt[i];
+    prof_send(cw);
+    {
+        const Fields w=query("COM:CUEWASH?","WASH:");
+        require(num(w,"set")==1 && w.at("hp")=="1500,800,1000,500,500,0" && w.at("lp")=="12000,9000,10000,8000,0,10000" && w.at("gain")=="1000,1300,800,1000,1000,500" &&
+                w.at("hpq")=="600,700,600,500,500,600" && w.at("lpq")=="707,707,900,707,707,707" && w.at("tilt")=="1,800,707,100,200","COM:CUEWASH? readback");
+    }
+    const uint32_t D=prf::digest(1,cw);
+    require(D!=prf::digest(1,ac_canon()),"the custom washout changes the digest");
+    {const ProfQ q=prof_q();char t[prf::kTextMax+64];prf::text(0,cw,t,sizeof(t));require(q.canon==t,"board canon with the custom washout: "+q.canon);}
+    require(prof_bind(kToken,1,D) && num(prof_bind_line(),"match")==1,"bind with the custom washout");
+    require(request("COM:CUEWASH surge 1500 12000 1000 600 707",12),"wash line after bind");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="CHANGED_AFTER_BIND","a washout change after the bind ends it");}
+    for(const char* bad:{"COM:CUEWASH surge 49 12000 1000 600 707","COM:CUEWASH sway 800 40001 1000 600 707","COM:CUEWASH heave 800 12000 3001 600 707",
+                         "COM:CUEWASH roll 800 12000 1000 299 707","COM:CUEWASH TILT 1 99 707 100 200","COM:CUEWASH 6 800 12000 1000 600 707"})expect_err(bad);
+    require(request("COM:CUEWASH heave 800 40000 1000 600 707",12),"lp 40 Hz at 100 Hz");
+    require(!request("COM:CUE 450 100000 0 50",12),"50 Hz with a 40 Hz washout low-pass taken");
+    require(request("COM:CUEWASH heave 1000 10000 800 600 900",12),"heave back");
+    auto shadow=[&](std::vector<long>& out){
+        out.clear();{const size_t m=lines.size();command("COM:CUEDRY RESET");require(lines.size()==m+1 && lines.back().rfind("CUEDRY:reset ",0)==0,"CUEDRY RESET");lines.pop_back();}
+        for(uint32_t n=1;n<=300;++n) {
+            long s[6];for(int i=0;i<6;++i)s[i]=long(lroundf(40000.0f*sinf(float(n)*(0.02f+0.009f*float(i)))));
+            char t[200];std::snprintf(t,sizeof(t),"COM:CUEDRY %lu %ld %ld %ld %ld %ld %ld",(unsigned long)n,s[0],s[1],s[2],s[3],s[4],s[5]);
+            const Fields f=query(t,"CUEDRY:n=");
+            for(const char* k:{"x","y","z","roll","pitch","yaw"})out.push_back(num(f,k));
+        }
+    };
+    std::vector<long> board_custom;shadow(board_custom);
+    {
+        r14::CueTune t;t.preset=2;t.gain=450/1000.0f;t.lim_pct=100.0f;t.in_lp_hz=0;t.hz=100;
+        r14::cuewash::Req q;
+        for(int i=0;i<6;++i){q.op=0;q.axis=i;q.v[0]=cw.wash[i];q.v[1]=cw.wash[6+i];q.v[2]=cw.wash[12+i];q.v[3]=cw.wash[18+i];q.v[4]=cw.wash[24+i];r14::cuewash::take(t.preset,t.wo,q);}
+        q.op=1;for(int i=0;i<5;++i)q.v[i]=cw.wash_tilt[i];r14::cuewash::take(t.preset,t.wo,q);
+        t.wo.hp_mhz[2]=1000;t.wo.lp_mhz[2]=10000;t.wo.gain_milli[2]=800;t.wo.hp_q_milli[2]=600;t.wo.lp_q_milli[2]=900;   // the heave line above
+        t.wo.hp_mhz[0]=1500;t.wo.lp_mhz[0]=12000;t.wo.gain_milli[0]=1000;t.wo.hp_q_milli[0]=600;t.wo.lp_q_milli[0]=707;   // the surge line above
+        float scale[6];raw_scales(scale);r14::CueStage c;c.start(t,scale,1000000);
+        size_t k=0;int bad=0;
+        for(uint32_t n=1;n<=300;++n) {
+            float pct[6],pose[6];for(int i=0;i<6;++i)pct[i]=float(int32_t(lroundf(40000.0f*sinf(float(n)*(0.02f+0.009f*float(i))))))*1e-3f;
+            require(c.feed(n,pct,0,pose),"host replay not finite");
+            const long e[6]={lroundf(pose[0]*1000),lroundf(pose[1]*1000),lroundf(pose[2]*1000),lroundf(pose[3]*1000000),lroundf(pose[4]*1000000),lroundf(pose[5]*1000000)};
+            for(int i=0;i<6;++i)if(board_custom[k++]!=e[i])++bad;
+        }
+        require(bad==0,"board shadow != host replay with the custom washout: "+std::to_string(bad)+" values");
+    }
+    require(request("COM:CUEWASH PRESET",12),"CUEWASH PRESET");
+    require(num(query("COM:CUEWASH?","WASH:"),"set")==0,"PRESET drops the override");
+    std::vector<long> board_preset;shadow(board_preset);
+    require(board_preset!=board_custom,"the custom washout did not change the cue output");
+    require(request("COM:CUEWASH yaw 0 0 1000 707 707",12),"yaw line");
+    command("MCA:preset:moderate");run_ms(10);
+    require(num(query("COM:CUEWASH?","WASH:"),"set")==0,"MCA:preset drops the override");
+    std::printf("profile_wash: custom washout read back, digested, bounds refused, board shadow = host replay, PRESET / MCA:preset drop it\n");
+}
+void profile_six() {
+    // The cued arm of engine 0 (COM:RAW straight after COM:ARM, no COM:STREAM): its first frame needs the bound profile too.
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
+    prof_send(ac);
+    arm();
+    {const size_t m=lines.size();command(raw_tagged(1,0,0,0,1));run_ms(10);
+     require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_NOT_BOUND ") && saw_since(m,"COM:REJECT kind=11 "),"cued arm without a profile");}
+    require(request("COM:DISARM "+ids(),6),"disarm 2");
+    require(prof_bind(kToken,1,D),"bind");arm();
+    {const size_t m=lines.size();command(raw_tagged(1,0,0,0,2));run_ms(10);require(saw_since(m,"COM:REJECT kind=11 "),"cued arm: first frame of another game");}
+    {const size_t m=lines.size();command(raw_tagged(2,0,0,0,1));run_ms(10);require(!saw_since(m,"COM:REJECT kind=11 ") && phase()==Model::TRACKING,"cued arm: the bound game's first frame: "+reason());}
+    for(uint32_t n=3;n<30;++n){command(raw_tagged(n,1000,0,0,1));run_ms(20);}
+    {const size_t m=lines.size();command(raw_tagged(30,1000,0,0,2));run_ms(20);require(saw_since(m,"COM:REJECT kind=11 "),"cued arm: another game's frame");}
+    require(request("COM:PARK "+ids(),9),"park");
+    for(int i=0;i<1000 && phase()!=Model::OFF;++i){if(i%10==0)keep();run_ms(10);}
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="DISARM","cued arm: the park's end clears: "+q.f.at("cleared"));}
+    std::printf("profile_six: the cued engine-0 arm needs the profile and the tag as the LIVE runs do\n");
+}
+}  // namespace
+
 int main(int argc,char** argv) {
     std::string name=argc>1?argv[1]:"";
+    // Build 43: the profile rule is off for every scenario but profile_* (they predate it; the rule is on at boot on the board).
+    r14_commission_profile_gate(false);
+    r14_commission_home_gate(false);   // the profile_* scenarios run with the needs-home gate off as the others (set again below)
+    if(name=="profile_handshake"){try{profile_handshake();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    if(name=="profile_frames"){try{profile_frames();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    if(name=="profile_clears"){try{profile_clears();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    if(name=="profile_dry"){try{profile_dry();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    if(name=="profile_wash"){try{profile_wash();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    if(name=="profile_six"){try{profile_six();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
     // Build 39: the needs-home gate is off for every scenario but home_gate_* (they predate it; the gate is on at boot on the board).
     r14_commission_home_gate(false);
     // pads1_<scenario or row/case>, pads2_...: the same run with that pad set counted.

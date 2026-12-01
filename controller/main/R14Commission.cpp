@@ -31,6 +31,7 @@
 #include "R14StreamEngine.h"
 #include "R14Gear.h"
 #include "R14Hardware.h"
+#include "R14ProfileBoard.h"   // build 43: per-game cue profiles, the handshake and the per-frame tag
 #include "CobsTransport.h"
 #include "debug_uart.h"
 #include "driver/gpio.h"
@@ -61,7 +62,8 @@
 namespace {
 using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
-    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp; };
+    uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp;
+    uint32_t tag=0; };   // build 43: COM:RAW's game tag (0 = none given); COM:PROFILE's digest rides in interval, its game in n
 std::atomic<const R14CommissionOps*> ops{nullptr};
 // Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
 // (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
@@ -996,11 +998,61 @@ void live_cue(const CueJob& j) {
     portEXIT_CRITICAL(&track_lock);
     cue_live.forwarded(t1);
 }
+// ---- Build 43: per-game cue profiles (R14Profile.h) ----
+// The binding lives in the poll task (prof); the console reads the copy published under track_lock (prof_pub). The rule is
+// on at boot (r14_profile_gate); the host tests that predate build 43 switch it off (r14_commission_profile_gate).
+std::atomic<bool> r14_profile_gate{true};
+r14::profile::Binding prof;
+r14::profile::Binding prof_pub;
+int prof_phase_prev=Model::OFF;
+// The board's own digest of what it holds now (cue_tune and the COM:TUNE tune), for a game id. Poll task (tune is its own).
+uint32_t prof_board_digest(uint32_t game) {
+    portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;portEXIT_CRITICAL(&track_lock);
+    return r14::profile::board_digest(game,t,tune);
+}
+void prof_publish(){portENTER_CRITICAL(&track_lock);prof_pub=prof;portEXIT_CRITICAL(&track_lock);}
+void prof_clear(const char* why){if(prof.bound){prof.clear(why);prof_publish();serial_printf("PROFILE:cleared why=%s\r\n",why);}}
+// nullptr: a game stream (or a cued COM:RAW arm) may start now; else its refusal, printed and counted.
+const char* prof_start_refusal(uint32_t token) {
+    if(!r14_profile_gate.load())return nullptr;
+    const uint32_t board=prof.bound?prof_board_digest(prof.game):0;
+    const char* why=prof.stream_refusal(token,board);
+    if(why) {
+        prof.refuse(why);prof_publish();
+        char d[9],b[9];r14::profile::hex8(prof.digest,d);r14::profile::hex8(board,b);
+        serial_printf("PROFILE:REFUSED reason=%s bound=%d game=%lu digest=%s board=%s cleared=%s\r\n",why,prof.bound?1:0,
+            (unsigned long)prof.game,d,b,prof.cleared);
+    }
+    return why;
+}
+// A binding ends when the board leaves the run it was made for: back in phase OFF (a disarm, the walk home of an ended run,
+// a park), a fault, a held stop or a seek. ARMED, STREAM, TRACKING, PARKING keep it. Poll task, every tick.
+void prof_watch() {
+    const int ph=int(model.phase);
+    if(ph==prof_phase_prev)return;
+    prof_phase_prev=ph;
+    if(!prof.bound)return;
+    if(ph==Model::OFF)prof_clear("DISARM");
+    else if(ph==Model::FAULT)prof_clear("FAULT");
+    else if(ph==Model::HELD)prof_clear("HELD");
+    else if(ph==Model::SEEK || ph==Model::SEEK6)prof_clear("SEEK");
+}
+// One game frame: true = it may be cued. With the rule off every frame is taken as before build 43 (tag ignored).
+bool prof_frame(const Request& r) {
+    if(!r14_profile_gate.load())return true;
+    const bool ok=prof.frame(r.tag);
+    prof_publish();   // a copy of a few dozen bytes under track_lock per frame (the console's COM:PROFILE? reads it)
+    return ok;
+}
+
 // Build 26: one COM:RAW into the LIVE run in hand (src 1), poll task. Checked and taken
 // (model.stream_feed) as in build 25, then queued for the cue stage in the pose task (live_cue).
 // The first frame of the run carries the values the cue and pose stages start with (live_setup);
 // it stays the first until its job is queued.
+// Build 43: a frame whose tag is not the bound game is dropped here before anything takes it (no stream_feed: the
+// board sees missing data and holds, build 41), counted in COM:PROFILE? rej, and answered with nothing (true: taken).
 bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
+    if(!prof_frame(r))return true;
     if(!(cue_set && p->axis_scales && cue_tune.interval_ok(r.interval) && model.stream_feed(r.token,r.id,1,now)))return false;
     CueJob j;j.run=live_run.load();j.first=live_first;j.n=r.n;j.interval=r.interval;j.rx=r.rx;
     for(int i=0;i<6;++i)j.pct[i]=float(r.pose[i])*1e-3f;
@@ -1062,6 +1114,8 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
 }
 // Build 39: the host tests' switch of the needs-home gate (on at boot; nothing on the board calls this).
 void r14_commission_home_gate(bool on){r14_home_gate.store(on);}
+// Build 43: the host tests' switch of the profile rule (on at boot; nothing on the board calls this).
+void r14_commission_profile_gate(bool on){r14_profile_gate.store(on);}
 bool r14_commission_busy() {
     if(!ready.load() || !requests)return false;
     // Build 37: a seek runs at the 1 ms pass (edge resolution, the follow bound).
@@ -1078,6 +1132,7 @@ void r14_commission_abort() {
 }
 void r14_commission_tick() {
     if(!ready.load())return;
+    prof_watch();   // build 43: a phase change since the last tick (an early return of the last tick included)
     const uint64_t now=esp_timer_get_time();r14::BoardInputs board;
     // The stream of motor 0: what it has linked is the booked count of axis 0. Its result
     // (the engine has given the pads back) is taken before the sample of this tick.
@@ -1128,6 +1183,7 @@ void r14_commission_tick() {
             if(six)for(int i=1;i<6;++i)stop_pos[i]=p->position(i);
         }
         if(m0r.live){track_off();stream=0;live_first=false;live_run.fetch_add(1);}   // build 26: its queued cue jobs are void
+        if(m0r.live)prof_clear("RUN_END");   // build 43: a run's binding ends with it; the next run binds afresh
         M0Pub m=m0_pub;m.r=m0r;m.have=true;m.end=model.phase==Model::STREAM || model.phase==Model::HELD?model.stream_end:model.reason;
         m.pad_axes=in.pad_axes;for(int i=0;i<6;++i)m.pin_other[i]=pad_pin[i];
         portENTER_CRITICAL(&status_lock);m0_pub=m;portEXIT_CRITICAL(&status_lock);
@@ -1156,6 +1212,7 @@ void r14_commission_tick() {
     }
     if(abort_requested.exchange(false)) {
         aborted(in);
+        prof_clear("STOP");   // build 43: COM:STOP ends a binding in every phase
         in=inputs(board,esp_timer_get_time(),model.mask);publish(in);return;
     }
     if(track_failed.exchange(false)) {
@@ -1285,6 +1342,8 @@ void r14_commission_tick() {
                 }
             }
             if(live && r.lp.src==1 && !pose_task_h)ok=false;   // no task for the pose stage: no COM:RAW run
+            // Build 43: a game stream (COM:RAW, src 1) only on a bound profile whose digest the board holds now (PROFILE:REFUSED).
+            if(ok && live && r.lp.src==1 && prof_start_refusal(r.token))ok=false;
             if(live)ok=ok && (dry?model.stream_live_dry_start(r.token,r.lp,now,in):model.stream_live_start(r.token,r.id,r.lp,now,in));
             else ok=ok && (dry?model.stream_dry_start(r.token,r.sp,now,in):model.stream(r.token,r.id,r.sp,now,in));
             if(ok && six)model.stream_counted=uint8_t(expect);
@@ -1400,7 +1459,7 @@ void r14_commission_tick() {
             accepted=!model.active() && r.tune.valid() && r.tune.rate<=rate_limit.cur;
             for(int i=0;i<6 && model.away;++i)
                 if(((model.mask>>i)&1) && (stop_pos[i]>r.tune.window || stop_pos[i] < -r.tune.window))accepted=false;
-            if(accepted){tune=r.tune;model.in_ms=uint32_t(tune.in_ms);model.out_ms=uint32_t(tune.out_ms);}
+            if(accepted){tune=r.tune;model.in_ms=uint32_t(tune.in_ms);model.out_ms=uint32_t(tune.out_ms);prof_clear("CHANGED_AFTER_BIND");}   // build 43
         } else if(r.kind==8) {
             // The first pose of an arm starts the stage, at the reference or at held counts.
             // An arm that streams COM:RAW takes no COM:POSE.
@@ -1421,7 +1480,9 @@ void r14_commission_tick() {
             // and after a prime inside a run the frames are withheld until the pose stage has
             // seen a stream gap, so it eases out and rejoins at gain 0.
             const bool first=model.phase==Model::ARMED;
-            accepted=cue_set && p->axis_scales && (first || stream!=8) && cue_tune.interval_ok(r.interval) &&
+            // Build 43: the first frame of a cued arm needs the bound, verified profile; every frame the bound game's tag.
+            const bool prof_ok=(!first || !prof_start_refusal(r.token)) && prof_frame(r);
+            accepted=prof_ok && cue_set && p->axis_scales && (first || stream!=8) && cue_tune.interval_ok(r.interval) &&
                      model.pose(r.token,r.id,r.interval,now,in);
             if(accepted) {
                 if(first || stream!=11) {
@@ -1466,7 +1527,12 @@ void r14_commission_tick() {
         } else if(r.kind==12) {
             // Cue settings change only between runs, as the tune does (kind 7).
             r14::CueTune t=cue_tune;
-            if(r.cue_what==1)t.preset=r.cue.preset;
+            if(r.cue_what==1){t.preset=r.cue.preset;t.wo=r14::CueWash{};}   // build 43: a preset drops a COM:CUEWASH override
+            else if(r.cue_what==8) {
+                // Build 43, COM:CUEWASH (R14CueWash.h): op 0 an axis (count), 1 TILT, 2 PRESET; values in pose[0..4]. RAM only.
+                r14::cuewash::Req q;q.op=r.op;q.axis=r.count;for(int i=0;i<5;++i)q.v[i]=r.pose[i];
+                r14::cuewash::take(t.preset,t.wo,q);
+            }
             else if(r.cue_what==3)t.tilt=r.cue.tilt;   // COM:TILT (build 26d); does not set cue_set
             else if(r.cue_what==4) {
                 // Build 35, COM:CUEAX <axis> g lp (op = axis) or RESET (op 6); does not set cue_set.
@@ -1487,6 +1553,21 @@ void r14_commission_tick() {
             } else if(accepted) {
                 portENTER_CRITICAL(&track_lock);cue_tune=t;if(r.cue_what==2)cue_set=true;portEXIT_CRITICAL(&track_lock);
                 if(r.cue_what==1)serial_printf("MCA:preset=%s\r\n",kCuePresets[t.preset]);
+                prof_clear("CHANGED_AFTER_BIND");   // build 43: a digested value was set after the bind
+            }
+        } else if(r.kind==43) {
+            // Build 43, COM:PROFILE <token> <game> <digest> (op 0) / COM:PROFILE CLEAR (op 1). A bind is taken disarmed only
+            // (phase OFF, nothing active, no stream open), after the setup lines before it in this queue: the board's own digest
+            // of what it holds then is reported beside the one bound (match=1 when equal). It binds either way; a game stream
+            // starts only on match (prof_start_refusal), so the host's refusal and the board's are the same comparison.
+            if(r.op==1){accepted=true;prof_clear("CLEAR");}
+            else {
+                accepted=model.phase==Model::OFF && !model.active() && r14_stream_m0_state()==0 && r.token && r14::profile::game_ok(r.n);
+                const uint32_t board=prof_board_digest(r.n);
+                if(accepted){prof.bind(r.token,r.n,r.interval,board);prof_phase_prev=model.phase;prof_publish();}
+                char d[9],b[9];r14::profile::hex8(r.interval,d);r14::profile::hex8(board,b);
+                serial_printf("PROFILE:bind ok=%d token=%lu game=%lu digest=%s board=%s match=%d phase=%d\r\n",accepted?1:0,(unsigned long)r.token,
+                    (unsigned long)r.n,d,b,accepted && board==r.interval?1:0,int(model.phase));
             }
         } else if(r.kind==9) {
             // COM:PARK: ease home and stay. Armed with no run yet, the stage starts at the
@@ -1522,7 +1603,9 @@ void r14_commission_tick() {
                 else accepted=rate_limit.recall(r.count);
             }
             if(accepted) {
+                const int32_t rate_was=tune.rate;
                 tune.rate=rate_limit.bound(tune.rate);
+                if(tune.rate!=rate_was)prof_clear("CHANGED_AFTER_BIND");   // build 43: the digested COM:TUNE rate came down
                 serial_printf("RATEMAX:cur=%ld hard=%ld tune_rate=%ld\r\n",(long)rate_limit.cur,(long)r14::PoseTune::kRateCeiling,(long)tune.rate);
             }
         } else if(r.kind==16) {
@@ -1743,6 +1826,7 @@ void r14_commission_tick() {
     portENTER_CRITICAL(&track_lock);pose_in.park=model.phase==Model::PARKING;portEXIT_CRITICAL(&track_lock);
     // The sample COM:STATUS reports is held as well, so no published perr is above the peak.
     in=inputs(board,esp_timer_get_time(),model.mask);hold_peak(in);publish(in);
+    prof_watch();   // build 43
 }
 
 bool r14_commission_command(const char* command,int source) {
@@ -1861,8 +1945,8 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
-            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag);   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
+            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag);   // build 43: " profile=1" last   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
@@ -2196,6 +2280,56 @@ bool r14_commission_command(const char* command,int source) {
             return true;
         }
         serial_printf("MCA:ERR commissioning profile takes MCA? and MCA:preset:<name> only\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:PROFILE?")) {
+        // Build 43 (R14Profile.h), read-only, any phase: the binding, the board's own digest of the cue values it holds now
+        // (for the bound game, else game 0), whether they match, the counters; then the canonical text that digest is of.
+        static r14::profile::Binding b;static r14::CueTune t;static char text[r14::profile::kTextMax+64];   // static: no stack grows
+        portENTER_CRITICAL(&track_lock);b=prof_pub;t=cue_tune;portEXIT_CRITICAL(&track_lock);
+        const r14::PoseTune pt=tune;
+        const uint32_t g=b.bound?b.game:0;const r14::profile::Canon k=r14::profile::canon_of(t,pt);
+        const int n=r14::profile::text(g,k,text,sizeof(text));
+        const uint32_t board=n<0?0u:r14::profile::fnv1a32(text,size_t(n));
+        char d[9],bd[9],ab[9];r14::profile::hex8(b.digest,d);r14::profile::hex8(board,bd);r14::profile::hex8(b.board_at_bind,ab);
+        wide_printf("PROFILE:bound=%d token=%lu game=%lu digest=%s board=%s match=%d at_bind=%s cleared=%s gate=%d binds=%lu clears=%lu frames=%lu"
+            " rej=%lu untagged=%lu wrong=%lu unbound=%lu last_wrong=%lu refusals=%lu last_refusal=%s\r\n",
+            b.bound?1:0,(unsigned long)b.token,(unsigned long)b.game,d,bd,b.bound && b.digest==board?1:0,ab,b.cleared,r14_profile_gate.load()?1:0,
+            (unsigned long)b.binds,(unsigned long)b.clears,(unsigned long)b.frames,(unsigned long)b.rej,(unsigned long)b.rej_untagged,
+            (unsigned long)b.rej_wrong,(unsigned long)b.rej_unbound,(unsigned long)b.last_wrong_tag,(unsigned long)b.refusals,b.last_refusal);
+        // The text in two lines (one COBS frame carries 448 bytes): up to the washout, then from " w=" (joined by one space).
+        char* w=n<0?nullptr:std::strstr(text," w=");
+        if(w)*w=0;
+        wide_printf("PROFILE:CANON %s\r\n",n<0?"TOO_LONG":text);
+        wide_printf("PROFILE:CANONW %s\r\n",w?w+1:"NONE");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:CUEWASH?")) {
+        // Build 43, read-only, any phase: the washout in force (the override, else the preset's compiled table) and whether
+        // an override is set. Lists in app axis order.
+        portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;portEXIT_CRITICAL(&track_lock);
+        const r14::CueWash w=r14::cuewash::in_force(t.preset,t.wo);
+        auto l6=[](const int32_t* v,char* o,size_t n){std::snprintf(o,n,"%ld,%ld,%ld,%ld,%ld,%ld",(long)v[0],(long)v[1],(long)v[2],(long)v[3],(long)v[4],(long)v[5]);};
+        char a[80],b[80],c[80],d[80],e[80];l6(w.hp_mhz,a,80);l6(w.lp_mhz,b,80);l6(w.gain_milli,c,80);l6(w.hp_q_milli,d,80);l6(w.lp_q_milli,e,80);
+        wide_printf("WASH:set=%d preset=%s hp=%s lp=%s gain=%s hpq=%s lpq=%s tilt=%ld,%ld,%ld,%ld,%ld\r\n",t.wo.set?1:0,kCuePresets[t.preset],a,b,c,d,e,
+            (long)w.tilt[0],(long)w.tilt[1],(long)w.tilt[2],(long)w.tilt[3],(long)w.tilt[4]);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CUEWASH ",12)) {
+        // Build 43. COM:CUEWASH <axis> hp lp gain hpq lpq | TILT on fc q surge sway | PRESET (R14CueWash.h): request kind 12
+        // (cue_what 8), between runs only, as COM:CUE; the rate-bound limits are CueTune::valid's at the request.
+        r14::cuewash::Req q;
+        if(!r14::cuewash::parse(command+12,q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=12;c.cue_what=8;c.op=q.op;c.count=q.axis;for(int i=0;i<5;++i)c.pose[i]=q.v[i];
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strncmp(command,"COM:PROFILE ",12)) {
+        // Build 43: COM:PROFILE <token> <game 1..65535> <digest 8 hex> | CLEAR: request kind 43 (op 0 bind, op 1 clear).
+        Request c;c.kind=43;
+        if(!std::strcmp(command+12,"CLEAR"))c.op=1;
+        else if(!r14::profile::parse_bind(command+12,c.token,c.n,c.interval)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
     if(!std::strcmp(command,"COM:CUE?")) {
@@ -2777,6 +2911,8 @@ bool r14_commission_command(const char* command,int source) {
         // values in milli-percent, app order surge sway heave roll pitch yaw.
         valid=unsigned_value(p,r.interval) && unsigned_value(p,r.n) && r.n;
         for(int i=0;i<6 && valid;++i)valid=signed_value(p,r.pose[i],-100000,100000);
+        // Build 43: then [tag]: the game id of the profile the frame belongs to (1..65535; R14Profile.h tag_ok). Not given: 0.
+        if(valid && !ending(p))valid=unsigned_value(p,r.tag) && r14::profile::tag_ok(r.tag);
     }
     if(valid && r.kind==25) {
         // COM:LT token arm_id seq count (build 25): seq is the driver's, count the target of axis 0.

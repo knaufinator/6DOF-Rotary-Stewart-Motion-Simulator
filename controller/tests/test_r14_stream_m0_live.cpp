@@ -187,12 +187,14 @@ void bounds() {
         {with([](r14m0::LiveParams& p){p.w100=3901;}),"W100"},
         {with([](r14m0::LiveParams& p){p.stale_ms=9;}),"STALE"},
         {with([](r14m0::LiveParams& p){p.stale_ms=251;}),"STALE"},
-        {with([](r14m0::LiveParams& p){p.max_s=0;}),"MAX_S"},
-        {with([](r14m0::LiveParams& p){p.max_s=241;}),"MAX_S"},
+        {with([](r14m0::LiveParams& p){p.max_s=-1;}),"MAX_S"},   // build 45: only a negative max_s is refused
         {with([](r14m0::LiveParams& p){p.src=2;}),"SRC"},
     };
     for(const B& b:bad){const char* w=r14m0::live_refusal(b.p);require(w && std::string(w)==b.why,std::string("refusal ")+b.why);}
     r14m0::LiveParams ok=lp(29000,2000,1,1,3900,250,1);ok.max_s=240;require(r14m0::live_bounds(ok),"the edges allowed");
+    // Build 45 (owner A39): 0 = no limit (the build-45 host), and any positive value (an old host) is accepted.
+    for(int32_t s:{0,1,240,241,3600,86400,2147483647}){r14m0::LiveParams x=ok;x.max_s=s;require(r14m0::live_bounds(x),"build 45: max_s "+std::to_string(s)+" accepted");}
+    require(r14m0::LiveParams().max_s==0,"build 45: the default max_s is 0 (no limit)");
 }
 
 void steps() {
@@ -335,20 +337,23 @@ void model() {
     require(!m.stream_feed(7,m.arm_id,1,now),"COM:RAW into a src 0 run");
     require(m.stream_feed(7,m.arm_id,0,now+100000) && m.live_feeds==1,"COM:LT taken");
     require(!m.stream_feed(7,m.arm_id+1,0,now),"COM:LT with another arm");
-    // Build 41 (was: 250 ms without a feed or KEEP is the ordered end HOST_SILENT): no lease. Silence to the end of
-    // the run's own time is nothing; a feed after it is still taken; its own time ends it (TIME_BUDGET).
-    for(uint64_t t=300000;t<uint64_t(p.max_s)*1000000u;t+=250000)
-        require(m.tick(now+t,in)==Model::NONE && m.stream_stage==Model::S_RUN,"build 41: silence ended a LIVE run");
-    require(m.stream_feed(7,m.arm_id,0,now+uint64_t(p.max_s)*1000000u-1000) && m.live_feeds==2,"a feed after a long silence");
-    require(m.tick(now+uint64_t(p.max_s)*1000000u+1,in)==Model::STREAM_HALT && m.stream_stage==Model::S_END && std::string(m.stream_end)=="TIME_BUDGET","build 41: its own time");
-    require(!m.stream_feed(7,m.arm_id,0,now+uint64_t(p.max_s)*1000000u+2000),"a feed after the end");
-    // The time of the run.
+    // Build 41 (was: 250 ms without a feed or KEEP is the ordered end HOST_SILENT): no lease. Build 45 (owner A39): no
+    // run time limit either: one virtual hour of silence is nothing, a feed after it is still taken, the run stays S_RUN.
+    const uint64_t hour=3600ull*1000000u;
+    for(uint64_t t=300000;t<hour;t+=250000)
+        require(m.tick(now+t,in)==Model::NONE && m.stream_stage==Model::S_RUN,"build 45: silence or time ended a LIVE run");
+    require(m.stream_feed(7,m.arm_id,0,now+hour) && m.live_feeds==2,"a feed after an hour of silence");
+    require(m.tick(now+hour+1,in)==Model::NONE && m.stream_stage==Model::S_RUN,"build 45: still running after an hour");
+    bool taken_m=false;
+    require(m.stream_stop(7,m.arm_id,now+hour+2,taken_m,"STOP")==Model::STREAM_HALT && taken_m && m.stream_stage==Model::S_END,"build 45: an ordered end still ends it");
+    require(!m.stream_feed(7,m.arm_id,0,now+hour+2000),"a feed after the end");
+    // The time of the run: an old host's max_s (2 s here, at most 240 before) is accepted and NOT applied (build 45).
     Model k;require(k.reference(7,now,in0,1) && k.arm(7,now,in0),"ref 2");k.phase=Model::ARMED;
     r14m0::LiveParams q=p;q.max_s=2;
     require(k.stream_live_start(7,k.arm_id,q,now,in),"LIVE 2");
     uint64_t t=now;Model::Action a=Model::NONE;
-    while(a==Model::NONE && t<now+3000000){t+=100000;k.stream_feed(7,k.arm_id,0,t);a=k.tick(t,in);}
-    require(a==Model::STREAM_HALT && std::string(k.stream_end)=="TIME_BUDGET" && t>=now+2000000,"TIME_BUDGET");
+    while(a==Model::NONE && t<now+600000000ull){t+=100000;k.stream_feed(7,k.arm_id,0,t);a=k.tick(t,in);}
+    require(a==Model::NONE && k.stream_stage==Model::S_RUN && k.live_feeds>5999,"build 45: max_s 2 did not end a fed run in 600 s");
     // A named ordered end.
     Model c;require(c.reference(7,now,in0,1) && c.arm(7,now,in0),"ref 3");c.phase=Model::ARMED;
     require(c.stream_live_start(7,c.arm_id,p,now,in),"LIVE 3");

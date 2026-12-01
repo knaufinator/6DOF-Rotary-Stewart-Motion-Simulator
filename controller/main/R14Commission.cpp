@@ -2149,8 +2149,8 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
-            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag);   // build 43: " profile=1" last   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
+            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag);   // build 45: " run_cap=0" last (no LIVE run time limit); build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
@@ -2352,7 +2352,8 @@ bool r14_commission_command(const char* command,int source) {
         // vmax: pulses/s, 2000..500000 in steps of 2000; w20: net pulses in any 20 ms (1..3900);
         // acc: |S40_b - S40_(b-20)| (1..7800); w100: net pulses in any 100 ms (0 off, ..3900);
         // build 33: w20 / acc / w100 up to the COM:LIVECFG ceilings (at boot the three bounds above).
-        // stale_ms: 10..250; max_s: 1..240. r14m0::live_refusal, named in STREAM:REFUSED.
+        // stale_ms: 10..250; max_s: build 45 >= 0, 0 = no limit, a positive value is accepted and not applied (builds 25..43:
+        // 1..240, the run's TIME_BUDGET). r14m0::live_refusal, named in STREAM:REFUSED.
         const bool dry=!std::strncmp(command+16,"DRY ",4);
         const char* q=command+(dry?20:16);Request c;c.kind=dry?24:23;c.rx=esp_timer_get_time();
         // Build 28: then [axes [div_max [canary]]]: 1 (not given) is build 26c; 63 all six (LiveGen6).

@@ -947,6 +947,7 @@ private:
     }
     uint64_t entered=0,last_keep=0,next_step=0,deadline=0;
     uint64_t burst_period=0,burst_start=0,burst_deadline=0,burst_t=0,burst_home=0;
+    static constexpr uint64_t kNoDeadline=~uint64_t(0);   // build 45: a LIVE run's S_RUN has no deadline
     uint64_t stream_deadline=0,stream_t=0;
     uint64_t seek_deadline=0;
     uint64_t seek6_deadline=0;
@@ -961,8 +962,9 @@ private:
         stream_p=p;stream_lp=lp;stream_live=true;live_feeds=0;
         stream_dry=dry;stream_stage=S_RUN;stream_end="LIVE";stream_linked=stream_pin=0;
         stream_axes=uint8_t(lp.axes);stream_counted=1;stream_bad_axis=-1;for(int a=0;a<6;++a){issued6[a]=stream_linked6[a]=stream_pin6[a]=0;}
-        // The open of the engine (up to about 0.3 s) comes out of the run's own time.
-        phase=STREAM;last_keep=now;stream_deadline=now+uint64_t(lp.max_s)*1000000u;
+        // Build 45 (owner A39): no run time limit. lp.max_s is not applied; the S_RUN deadline is never reached
+        // (builds 25..43: now + max_s, then TIME_BUDGET and the walk home).
+        phase=STREAM;last_keep=now;stream_deadline=kNoDeadline;
         reason=lp.axes==1?(dry?"STREAM_LIVE_DRY_AXIS0":"STREAM_LIVE_AXIS0"):lp.axes==63?(dry?"STREAM_LIVE6_DRY":"STREAM_LIVE6"):(dry?"STREAM_LIVE_DRY_ONE_AXIS":"STREAM_LIVE_ONE_AXIS");
     }
     int direction=1;

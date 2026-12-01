@@ -93,7 +93,10 @@ static r14m0::LiveParams random_params(std::mt19937& rng) {
     p.acc = edge(rng, {0, 1, 3800, 5000, 7800, 10000, 10001});
     p.w100 = edge(rng, {0, 1, 3800, 3900, 20000, 50000, 50001});
     p.stale_ms = edge(rng, {10, 50, 250});
-    p.max_s = edge(rng, {1, 60, 240});
+    // Build 45: max_s no longer bounds a run (0 = no limit, positive accepted, negative refused). The frozen build-32
+    // refusal above still bounds 1..240, so the comparison draws max_s only where both agree; the build-45 rule
+    // has its own checks in test_r14_stream_m0_live.cpp (bounds).
+    p.max_s = 1 + int32_t(rng() % 240);
     p.src = int32_t(rng() % 3) - (rng() % 7 == 0 ? 1 : 0);
     static const int32_t axes[] = {1, 63, 2, 4, 8, 16, 32, 3, 0, 64};
     p.axes = axes[rng() % 10];

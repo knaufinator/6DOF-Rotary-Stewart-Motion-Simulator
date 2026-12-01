@@ -241,7 +241,13 @@ inline bool live_caps_set(const LiveCaps& c) {
     std::atomic<int32_t>* s=live_cap_slots();s[0].store(c.w20);s[1].store(c.acc);s[2].store(c.w100);return true;
 }
 constexpr int32_t kLiveStaleMin=10,kLiveStaleMax=250;
-constexpr int32_t kLiveMaxS=240;              // the longest LIVE run, s (a lap and its tail; gate item)
+// Build 45 (owner A39, 2026-12-01: "No cap"): a LIVE run has NO time limit. max_s stays in the grammar so old
+// hosts parse and are accepted: 0 = no limit (what a build-45 host sends), any positive value is accepted and
+// ignored (it no longer ends the run: no TIME_BUDGET, no walk home at expiry). Only a negative value is refused
+// (MAX_S). A LIVE run ends by COM:STREAM STOP, COM:STOP, a fault, a divergence / clip end, or the rules of
+// builds 42b / 43 (profile binding). kLiveMaxS is the build-25..43 bound, kept as a name for the tests only.
+constexpr int32_t kLiveMaxS=240;              // builds 25..43: the longest LIVE run, s. Build 45: not applied.
+constexpr const char* kLiveRunCapTag=" run_cap=0";   // COM:BUILD? marker of build 45: no LIVE run time limit
 // Build 28: the divergence ceiling of a six-axis LIVE run (LiveGen6), pulses: the default and the bound.
 constexpr int32_t kLiveDivDefault=2000,kLiveDivMax=21000;
 // Build 30: at the gear in force (a divergence is a position).
@@ -256,7 +262,7 @@ struct LiveParams {
     int32_t acc=3800;            // |S40_b - S40_(b-20)|
     int32_t w100=0;              // net pulses in any 100 ms; 0: not applied
     int32_t stale_ms=50;
-    int32_t max_s=60;            // the run ends (TIME_BUDGET) after this
+    int32_t max_s=0;             // build 45: informational only, 0 = no limit (builds 25..43: the run ended TIME_BUDGET after this)
     int32_t src=0;               // 0: COM:LT writes the mailbox; 1: COM:RAW (the pose stage)
     // Build 28 (LIVE6). axes: the lanes the run drives; 1 is build 26c exactly (LiveGen, axis 0
     // alone); 63 all six (LiveGen6); 1<<k one lane k (the bench ladder B1). div_max: the
@@ -285,7 +291,7 @@ inline const char* live_refusal(const LiveParams& p,const LiveCaps& caps=live_ca
     if(p.acc<1 || p.acc>caps.acc)return "ACC";
     if(p.w100<0 || p.w100>caps.w100)return "W100";
     if(p.stale_ms<kLiveStaleMin || p.stale_ms>kLiveStaleMax)return "STALE";
-    if(p.max_s<1 || p.max_s>kLiveMaxS)return "MAX_S";
+    if(p.max_s<0)return "MAX_S";   // build 45: 0 = no limit, any positive value accepted and not applied (was 1..kLiveMaxS)
     if(p.src<0 || p.src>1)return "SRC";
     if(!live_axes_ok(p.axes))return "AXES";
     if(p.div_max<0 || p.div_max>div_max_now())return "DIV_MAX";

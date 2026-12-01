@@ -1722,7 +1722,7 @@ void stream_m0_live() {
                       Bad{" 0 0 500000 3800 3800 0 50 60","LIMIT_OVER_CEILING"},Bad{" 0 13888 502000 3800 3800 0 50 60","RATE"},
                       Bad{" 0 13888 499000 3800 3800 0 50 60","RATE"},Bad{" 0 13888 500000 3901 3800 0 50 60","W20"},
                       Bad{" 0 13888 500000 3800 0 0 50 60","ACC"},Bad{" 0 13888 500000 3800 3800 3901 50 60","W100"},
-                      Bad{" 0 13888 500000 3800 3800 0 9 60","STALE"},Bad{" 0 13888 500000 3800 3800 0 50 241","MAX_S"},
+                      Bad{" 0 13888 500000 3800 3800 0 9 60","STALE"},Bad{" 0 13888 500000 3800 3800 0 50 -1","MAX_S"},   // build 45: only negative
                       Bad{" 2 13888 500000 3800 3800 0 50 60","SRC"}}) {
         const size_t mark=lines.size();
         require(r14_commission_command(("COM:STREAM LIVE "+ids()+b.tail).c_str(),COBS_SRC_SERIAL),"command not taken");
@@ -1780,13 +1780,27 @@ void stream_m0_live() {
     require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     stream_wait(Model::OFF,3000,false);
     stream_home_kept("CONSOLE_STOP");
-    // 3. The time of the run: max_s 1.
+    // 3. The time of the run. Build 45 (owner A39): an old host's max_s 1 is accepted and NOT applied: 5 s later the
+    //    run still streams and follows COM:LT; COM:STREAM STOP is the end (builds 25..43: TIME_BUDGET after 1 s).
+    //    max_s 241 (refused before) and 0 (no limit, what the build-45 app sends) are accepted too.
     arm();
     require(request("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50 1",23),"LIVE refused");
     live_wait_open();
     lt_follow(-1500,200);
+    for(int t=0;t<5000;t+=100){run_ms(100);require(phase()==Model::STREAM,"build 45: max_s 1 ended the run: "+reason());}
+    require(lt_follow(-500,600)==-500,"build 45: COM:LT followed after max_s");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     stream_wait(Model::OFF,3000);
-    stream_home_kept("TIME_BUDGET");
+    stream_home_kept("CONSOLE_STOP");
+    for(const char* s:{" 241"," 0"}) {
+        arm();
+        require(request("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50"+std::string(s),23),std::string("build 45: max_s")+s+" refused: "+reason());
+        live_wait_open();
+        require(lt_follow(800,300)==800,"COM:LT");
+        require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+        stream_wait(Model::OFF,3000);
+        stream_home_kept("CONSOLE_STOP");
+    }
     // 4. COM:RAW (src 1): the cue stage, the pose stage, the stream.
     require(request("COM:CUE 1000 100000 0 100",12),"cue settings");
     arm();
@@ -8096,7 +8110,10 @@ long cue_frames(){return num(query("COM:CUE?","CUE:"),"frames");}
 void profile_handshake() {
     r14_commission_profile_gate(true);
     live6_up(1);
-    {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()==m+1 && lines.back().find(" profile=1")!=std::string::npos && lines.back().find(" homing=41 ")!=std::string::npos,"COM:BUILD? profile=1 beside homing=41: "+lines.back());lines.pop_back();}
+    // Build 45: the homing tag of 42b (homing=42 ... hint=1 drop=1) beside profile=1 and the run_cap=0 marker.
+    {const size_t m=lines.size();command("COM:BUILD?");const std::string b=lines.back();
+     require(lines.size()==m+1 && b.find(" profile=1")!=std::string::npos && b.find(" homing=42 seek_keep_ms=0 keep_ms=0 hint=1 drop=1")!=std::string::npos &&
+             b.size()>=10 && b.compare(b.size()-10,10," run_cap=0")==0,"COM:BUILD? build 45 capabilities: "+b);lines.pop_back();}
     {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="BOOT" && num(q.f,"gate")==1 && num(q.f,"binds")==0,"boot: no binding");}
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
@@ -8345,6 +8362,135 @@ void profile_six() {
     {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="DISARM","cued arm: the park's end clears: "+q.f.at("cleared"));}
     std::printf("profile_six: the cued engine-0 arm needs the profile and the tag as the LIVE runs do\n");
 }
+
+// ---- Build 45: no LIVE run time limit (owner A39), and builds 42b + 43 together ----
+// A bound AC run of all six (LIVE6, src 1) with max_s 0 (what the build-45 app sends) or an old host's max_s.
+std::string live6_src1(int max_s){return " 1 10500 500000 3800 3800 0 50 "+std::to_string(max_s)+" 63";}
+void bind_ac_and_arm(uint32_t& D) {
+    if(phase()!=Model::OFF)require(request("COM:DISARM "+ids(),6),"disarm");
+    const prf::Canon ac=ac_canon();D=prf::digest(1,ac);
+    prof_send(ac);
+    require(prof_bind(kToken,1,D) && num(prof_bind_line(),"match")==1,"bind AC");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference: "+reason());
+    arm();
+}
+long lanes_moved(){long m=0;for(int a=0;a<6;++a)m=std::max(m,std::labs(long(m0f.linked6[a])));return m;}
+long moved45=0;   // the largest lane count seen while feeding (feed45)
+// One frame of a slow roll / pitch sine (game 1), 100 Hz.
+void frame45(uint32_t n){command(raw_tagged(n,long(lroundf(5000.0f*sinf(float(n)*0.01f))),long(lroundf(3000.0f*sinf(float(n)*0.007f))),0,1));run_ms(10);}
+// A run of `secs` virtual seconds fed at 100 Hz; the phase is checked every second.
+void feed45(uint32_t& n,int secs,const char* what) {
+    for(int s=0;s<secs;++s) {
+        for(int i=0;i<100;++i){frame45(++n);if(i%10==0)moved45=std::max(moved45,lanes_moved());}
+        require(phase()==Model::STREAM,std::string(what)+": the run ended at "+std::to_string(s)+" s: "+reason());
+    }
+}
+void run45_long() {
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    uint32_t D=0;bind_ac_and_arm(D);
+    // 1. max_s 0 (no limit): one virtual hour fed, still STREAM, then COM:STREAM STOP is the end, RUN_END clears.
+    require(request("COM:STREAM LIVE "+ids()+live6_src1(0),23) && phase()==Model::STREAM,"LIVE6 max_s 0 refused: "+reason());
+    live6_wait_open();
+    {const Fields l=query("COM:LIVE?","LIVE:");require(num(l,"max_s")==0,"COM:LIVE? max_s "+l.at("max_s"));}
+    uint32_t n=0;feed45(n,3600,"max_s 0");
+    require(moved45>50,"the hour of frames did not move a lane: "+std::to_string(moved45));
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==1 && num(q.f,"frames")==360000,"bound after an hour, frames "+q.f.at("frames"));}
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,30000);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="RUN_END","RUN_END after the hour: "+q.f.at("cleared"));}
+    // 2. An old host's max_s 240 (the build-25..43 maximum): accepted and not applied: 300 s fed, still STREAM.
+    bind_ac_and_arm(D);
+    require(request("COM:STREAM LIVE "+ids()+live6_src1(240),23),"LIVE6 max_s 240 refused: "+reason());
+    live6_wait_open();
+    n=0;feed45(n,300,"max_s 240");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop 2");
+    stream_wait(Model::OFF,30000);
+    std::printf("run45_long: max_s 0 ran 3600 virtual s (360000 tagged frames) to COM:STREAM STOP; an old host's max_s 240 ran 300 s; no TIME_BUDGET\n");
+}
+void hold45_long() {
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    uint32_t D=0;bind_ac_and_arm(D);
+    require(request("COM:STREAM LIVE "+ids()+live6_src1(0),23),"LIVE6 refused: "+reason());
+    live6_wait_open();
+    uint32_t n=0;feed45(n,20,"before the hold");
+    // Data lost: 15 virtual minutes of silence. The run stays, the pose stage holds, no lane moves.
+    run_ms(2000);
+    int32_t at[6];for(int a=0;a<6;++a)at[a]=m0f.linked6[a];
+    for(int s=0;s<900;++s) {
+        run_ms(1000);
+        require(phase()==Model::STREAM,"the hold ended the run at "+std::to_string(s)+" s: "+reason());
+        if(s%60==0)require(num(pose_status(),"eng")==r14::PoseStage::HOLD,"not HOLD at "+std::to_string(s)+" s");
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==at[a],"lane "+std::to_string(a)+" moved in the hold at "+std::to_string(s)+" s");
+    }
+    // Data returns: the pose stage rejoins (rejoin cross-fade), the lanes follow again.
+    feed45(n,10,"after the hold");
+    require(num(pose_status(),"eng")!=r14::PoseStage::HOLD,"still HOLD after 10 s of data");
+    bool moved=false;for(int a=0;a<6;++a)if(m0f.linked6[a]!=at[a])moved=true;
+    require(moved,"no lane moved after the data returned");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,30000);
+    std::printf("hold45_long: 900 virtual s without data: STREAM kept, HOLD, lanes still; data back: rejoined and moving\n");
+}
+// Builds 42b + 43 together: home -> bind -> arm; a board that needs home refuses the stream (NEEDS_HOME) whatever the
+// binding; a seek and a torque-drop homing clear a binding; DROP:BUSY refuses a bind; the refusal names of both builds.
+void combo45() {
+    r14_commission_profile_gate(true);r14_commission_home_gate(true);
+    hall_reset();store.clear();pads_boot=1;bring_up();pads_boot=0;auto_below=false;zones42();
+    {const Fields h=home_q();require(num(h,"needs_home")==1,"boot: needs home");}
+    uint32_t D=0;
+    // 1. Bound and armed but not homed: the game stream is refused NEEDS_HOME (the home gate comes first).
+    bind_ac_and_arm(D);
+    {const size_t m=lines.size();require(!request("COM:STREAM LIVE "+ids()+live6_src1(0),23),"a stream taken before homing");
+     require(saw_since(m,"HOME:REFUSED reason=NEEDS_HOME "),"NEEDS_HOME not named");}
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="DISARM","disarm clears: "+q.f.at("cleared"));}
+    // 2. Bound, then homing (COM:SEEK6, BELOW: the fallen arms): the seek clears the binding (cleared=SEEK).
+    for(int a=0;a<6;++a){require(homecal(std::to_string(a)+" MAX "+std::to_string(kMx42[a])),"HOMECAL MAX");require(homecal(std::to_string(a)+" "+std::to_string(kOff42[a])+" 1 0"),"HOMECAL set");}
+    require(prof_bind(kToken,1,D) && num(prof_bind_line(),"match")==1,"bind before the seek");
+    ref_arm42();
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==1,"armed keeps the binding");}
+    watch.rate=200000;
+    const Seek6End e=seek6_run(six42(1," BELOW"),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","homing: "+reason());
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="SEEK","a seek clears the binding: "+q.f.at("cleared"));}
+    for(int a=0;a<6;++a)hp42[a]=plant::axes[a].physical;
+    // 3. Homed: unbound stream refused PROFILE_NOT_BOUND; home -> bind -> arm -> stream (max_s 0) taken; STOP; RUN_END.
+    if(phase()!=Model::OFF)require(request("COM:DISARM "+ids(),6),"disarm after homing");
+    ref_arm42();
+    {const size_t m=lines.size();require(!request("COM:STREAM LIVE "+ids()+live6_src1(0),23),"unbound stream taken");
+     require(saw_since(m,"PROFILE:REFUSED reason=PROFILE_NOT_BOUND "),"PROFILE_NOT_BOUND not named");}
+    bind_ac_and_arm(D);
+    require(request("COM:STREAM LIVE "+ids()+live6_src1(0),23) && phase()==Model::STREAM,"home -> bind -> arm -> stream refused: "+reason());
+    live6_wait_open();
+    uint32_t n=0;feed45(n,5,"combo run");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,30000);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="RUN_END","RUN_END: "+q.f.at("cleared"));}
+    // 4. Torque-drop homing on a bound board: DROP:BUSY refuses a bind in the dwell; the drop clears the binding; it homes.
+    run_ms(1500);
+    loaded42(true);
+    bind_ac_and_arm(D);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==1,"bound before the drop");}
+    require(request(six42(1," DROP 3000"),33),"drop refused: "+reason());
+    run_ms(500);
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && (q.f.at("cleared")=="FAULT" || q.f.at("cleared")=="SEEK"),"the drop clears the binding: "+q.f.at("cleared"));}
+    {const size_t m=lines.size();require(!prof_bind(kToken,1,D) && said(m,"DROP:BUSY kind=43 state=DWELL"),"a bind in the dwell");}
+    std::string st;
+    for(int t=0;t<120000;t+=10){st=drop_q().at("state");if(st=="DONE" || st=="FAIL")break;run_ms(10);}
+    {const Fields d=drop_q();require(d.at("state")=="DONE" && d.at("result")=="HOMED","drop: "+d.at("result")+" "+d.at("reason"));}
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0,"bound after the drop");}
+    // 5. After the drop: bind -> arm -> stream again.
+    loaded42(false);
+    bind_ac_and_arm(D);
+    require(request("COM:STREAM LIVE "+ids()+live6_src1(0),23),"stream after the drop refused: "+reason());
+    live6_wait_open();
+    feed45(n,3,"after the drop");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop 2");
+    stream_wait(Model::OFF,30000);
+    std::printf("combo45: NEEDS_HOME before homing (bound or not), SEEK clears, PROFILE_NOT_BOUND unbound, home->bind->arm->stream, DROP:BUSY kind=43, drop clears and homes, stream after\n");
+}
 }  // namespace
 
 int main(int argc,char** argv) {
@@ -8358,6 +8504,11 @@ int main(int argc,char** argv) {
     if(name=="profile_dry"){try{profile_dry();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
     if(name=="profile_wash"){try{profile_wash();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
     if(name=="profile_six"){try{profile_six();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    // Build 45: no LIVE run time limit; builds 42b + 43 together.
+    for(const char* s:{"run45_long","hold45_long","combo45"}) if(name==s) {
+        try{if(name=="run45_long")run45_long();else if(name=="hold45_long")hold45_long();else combo45();return 0;}
+        catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>24?lines.size()-24:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}
+    }
     // Build 39: the needs-home gate is off for every scenario but home_gate_* (they predate it; the gate is on at boot on the board).
     r14_commission_home_gate(false);
     // pads1_<scenario or row/case>, pads2_...: the same run with that pad set counted.

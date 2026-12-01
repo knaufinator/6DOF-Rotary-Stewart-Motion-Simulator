@@ -491,3 +491,9 @@ foreach(scenario profile_handshake profile_frames profile_clears profile_six pro
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 300)
 endforeach()
+# Build 45: no LIVE run time limit (owner A39): a bound LIVE6 run fed one virtual hour (max_s 0) and 300 s with an old host's
+# max_s 240; a 15-minute hold on lost data; builds 42b + 43 together (needs home, seek / drop clear the binding, DROP:BUSY).
+foreach(scenario run45_long hold45_long combo45)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
+endforeach()

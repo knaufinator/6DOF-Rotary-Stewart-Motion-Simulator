@@ -105,9 +105,6 @@ uint64_t next_timer=0,next_tick=0;
 // delayed by late_us[i] (a busy core, for the tick-lateness tests); 0 = on time.
 struct ExtraTimer { void (*cb)(void*)=nullptr; uint64_t period=0,next=0; bool on=false; uint32_t starts=0,fires=0; uint64_t late_us=0; std::string name; };
 ExtraTimer extra_timers[4];
-// build 44: the cue task's vTaskDelayUntil wake (task: its handle)
-struct PlantDelay { bool pending=false,ready=false; uint64_t at_us=0; void* task=nullptr; };
-PlantDelay plant_delay;
 int extra_n=0;
 uint64_t now_us(){return plant::cycle/240;}
 // Hooks into calls the firmware makes: the inhibit pin as it was at the last engine stop, a
@@ -7402,7 +7399,7 @@ void xTaskNotifyGive(TaskHandle_t h) {
 uint32_t ulTaskNotifyTake(int,uint32_t){PlantTask* t=plant_current?plant_current:&plant_task;if(t->takes++)throw TaskPassEnd();return 1;}
 // Build 44: vTaskDelayUntil of the cue task. The first call of a pass schedules the wake (previous += increment) and ends the pass;
 // the pass run_us starts at that tick returns from it at once (delay_ready), so the task body runs once per wake.
-
+struct PlantDelay { bool pending=false,ready=false; uint64_t at_us=0; PlantTask* task=nullptr; } plant_delay;
 TickType_t xTaskGetTickCount(){return TickType_t(now_us()/1000);}
 void vTaskDelayUntil(TickType_t* previous,TickType_t increment) {
     if(plant_delay.ready){plant_delay.ready=false;return;}

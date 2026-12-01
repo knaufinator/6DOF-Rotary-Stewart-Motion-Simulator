@@ -36,6 +36,7 @@
 #include "R14StreamModel.h"   // build 28: kDirInverted for the LIVE6 stand-in
 #include "R14Hardware.h"
 #include "R14Profile.h"   // build 43
+#include "R14CueBench.h"  // build 44 (stubs below)
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
 #include <glue_sdk.h>
@@ -7431,6 +7432,10 @@ bool r14_burst_fire(uint32_t n,uint32_t sym) {
     return true;
 }
 void r14_probe_abort(){++probe_aborts;}
+// Build 44: the bench and the CPU meter are board-only (main/R14CueBench.cpp): the plant refuses the bench and reports no meter.
+bool r14_cuebench_start(const R14CueBenchArgs&){return false;}
+bool r14_cpu_meter(int){sent("CPU:on=0 busy0_pm=-1 busy1_pm=-1 span_ms=0 gap_us=30");return true;}
+void r14_cpu_meter_read(int32_t b[2],int64_t* s){b[0]=b[1]=-1;if(s)*s=0;}
 // The stream engine on motor 0 as the commissioning side sees it (R14StreamEngine.h): the stand-in above.
 int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0f.state!=0 || !r14m0::bounds(p))return 1;

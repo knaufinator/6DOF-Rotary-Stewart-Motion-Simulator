@@ -32,6 +32,7 @@
 #include "R14Gear.h"
 #include "R14Hardware.h"
 #include "R14ProfileBoard.h"   // build 43: per-game cue profiles, the handshake and the per-frame tag
+#include "R14CueBench.h"       // build 44: COM:CUEBENCH, COM:CPU (board: main/R14CueBench.cpp; the plant links stubs)
 #include "CobsTransport.h"
 #include "debug_uart.h"
 #include "driver/gpio.h"
@@ -2570,6 +2571,28 @@ bool r14_commission_command(const char* command,int source) {
             (unsigned long)n,lroundf(pose[0]*1000),lroundf(pose[1]*1000),lroundf(pose[2]*1000),lroundf(pose[3]*1000000),
             lroundf(pose[4]*1000000),lroundf(pose[5]*1000000),(long)c[0],(long)c[1],(long)c[2],(long)c[3],(long)c[4],(long)c[5],
             limited,(unsigned long)cue_dry.soft);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:CUEBENCH",12) && (command[12]==0 || command[12]==' ')) {
+        // Build 44 step 1 (R14CueBench.h): the chip cost of a cue step, a pose evaluation and the IK with the settings the
+        // board holds now, on core 1 in a task of its own. No run, no motion; refused while anything is armed or streams.
+        const char* q=command+12;uint32_t n=2000,prio=4;
+        bool ok=true;while(*q==' ')++q;
+        if(*q)ok=unsigned_value(q,n);
+        if(ok){while(*q==' ')++q;if(*q)ok=unsigned_value(q,prio);}
+        const R14CommissionOps* o=ops.load();
+        if(!ok || !ending(q) || n<10 || n>4000 || prio<1 || prio>20 || !o || !o->axis_scales || !o->ik){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(phase.load()!=Model::OFF || r14_stream_m0_state()!=0){serial_printf("COM:ERR cuebench: not idle\r\n");return true;}
+        R14CueBenchArgs a;
+        portENTER_CRITICAL(&track_lock);a.cue=cue_tune;portEXIT_CRITICAL(&track_lock);
+        a.pose=tune;o->axis_scales(a.scale);a.ik=o->ik;a.n=int(n);a.prio=int(prio);
+        if(!r14_cuebench_start(a))serial_printf("COM:ERR cuebench: busy or no task\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:CPU START") || !std::strcmp(command,"COM:CPU STOP") || !std::strcmp(command,"COM:CPU?")) {
+        // Build 44: the idle-hook CPU meter of both cores (R14CueBench.h).
+        const int op=command[8]=='S' && command[9]=='T' && command[10]=='A'?0:command[8]=='S'?1:2;
+        if(!r14_cpu_meter(op))serial_printf("COM:ERR cpu meter: no hook\r\n");
         return true;
     }
     if(!std::strcmp(command,"COM:POSE?")) {

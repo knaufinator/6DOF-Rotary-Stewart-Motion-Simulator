@@ -54,6 +54,7 @@ using esp_timer_handle_t=void*;
 struct esp_timer_create_args_t {void (*callback)(void*)=nullptr;void* arg=nullptr;const char* name=nullptr;bool skip_unhandled_events=false;};
 int esp_timer_create(const esp_timer_create_args_t*,esp_timer_handle_t*);
 int esp_timer_start_periodic(esp_timer_handle_t,uint64_t period_us);
+int esp_timer_stop(esp_timer_handle_t);   // build 44: the two timers of a TICK run
 int64_t esp_timer_get_time(); // model time: plant cycles / 240
 
 struct GlueMcpwmSignals {struct{struct{struct{int pwm_sig=0;}generators[2];}operators[3];}groups[1];};

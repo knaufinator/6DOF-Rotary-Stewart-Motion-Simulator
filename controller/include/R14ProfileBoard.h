@@ -34,6 +34,8 @@ inline Canon canon_of(const CueTune& c,const PoseTune& t) {
     const CueWash w=cuewash::in_force(c.preset,c.wo);
     for(int i=0;i<6;++i){k.wash[i]=w.hp_mhz[i];k.wash[6+i]=w.lp_mhz[i];k.wash[12+i]=w.gain_milli[i];k.wash[18+i]=w.hp_q_milli[i];k.wash[24+i]=w.lp_q_milli[i];}
     for(int i=0;i<kWashTiltN;++i)k.wash_tilt[i]=w.tilt[i];
+    // Build 44: the cue mode (COM:CUEMODE); per frame keeps both 0, so the text is format 1 exactly (R14Profile.h).
+    k.mode[0]=int32_t(c.mode);k.mode[1]=c.mode!=0?int32_t(c.tick_hz):0;
     return k;
 }
 inline uint32_t board_digest(uint32_t game,const CueTune& c,const PoseTune& t){return digest(game,canon_of(c,t));}

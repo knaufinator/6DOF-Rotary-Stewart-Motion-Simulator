@@ -270,6 +270,27 @@ bool home_gated(const Request& r) {
     }
 }
 std::atomic<uint8_t> hall_pub{0},homed_pub{0};
+// Build 42 (owner 2026-12-01): the position hint of every axis (R14Homing.h HintKeeper), owned by the poll task.
+// hint_before: the hints when the seek in hand started; hint_homed0: the axes homed then (their hint follows the
+// count all along); hint_seek: a seek runs whose end is still to be taken into the hints. last_plan: the row of
+// the decision table each axis took at the last seek start ('-' none); last_refusal / last_refused: the last start
+// refused by the guard. Published as HintPub under status_lock for COM:HINT?.
+r14home::HintKeeper hints;
+r14home::Hint hint_before[6];
+uint8_t hint_homed0=0;
+bool hint_seek=false,hint_six=false;
+// Build 42 (owner idea 2026-12-01, the app's loaded-rig rule): torque enable off continuously since torque_off_since
+// (boot counts as off), and the length of the last off span that ended at a torque-on. COM:HINT? / COM:HOME? report them.
+bool torque_off=true,torque_ever_on=false;
+uint64_t torque_off_since=0,torque_last_off_us=0;
+char last_plan[6]={'-','-','-','-','-','-'};
+const char* last_refusal="NONE";
+uint8_t last_refused=0;
+struct HintPub {
+    r14home::Hint ram[6],nvs[6]; bool moving=false; int stored=r14home::NONE; uint32_t writes=0,fails=0,saves=0,marks=0;
+    int32_t off[6]={}; int32_t gear=0; char plan[6]={'-','-','-','-','-','-'}; const char* refusal="NONE"; uint8_t refused=0;
+    bool torque_off=true,torque_ever_on=false; uint64_t torque_off_us=0,torque_last_off_us=0;
+} hint_pub;
 std::atomic<bool> away{false},exact{false};
 // Capture of the lowest driven axis at the stage rate, for the host's timing analysis.
 // Build 31: want, last and pos are int32 (int16 wrapped at 32767 pulses: 23.6 degrees at gear 1, 47.2 at
@@ -786,6 +807,15 @@ void publish(const Model::Inputs& in) {
     if(cal_dirty){CalPub c;c.cal=home_cal;c.nvs=home_nvs;c.stored=home_stored;portENTER_CRITICAL(&status_lock);cal_pub=c;portEXIT_CRITICAL(&status_lock);cal_dirty=false;}
     for(int i=0;i<6;++i){pub_pos[i].store(now_pos[i]);pub_tgt[i].store(now_tgt[i]);pub_stop[i].store(stop_pos[i]);pub_unc[i].store(unc[i]);}
     away.store(model.away);exact.store(in.exact && !model.inexact);
+    // Build 42: the hints and the torque-off dwell for COM:HINT? / COM:HOME?.
+    {
+        HintPub h;const uint64_t t=esp_timer_get_time();
+        for(int i=0;i<6;++i){h.ram[i]=hints.ram[i];h.nvs[i]=hints.nvs[i];h.off[i]=home_cal.ax[i].set?home_cal.ax[i].offset:0;h.plan[i]=last_plan[i];}
+        h.moving=hints.moving;h.stored=hints.stored;h.writes=hints.writes;h.fails=hints.fails;h.saves=hints.saves;h.marks=hints.marks;
+        h.gear=r14gear::now();h.refusal=last_refusal;h.refused=last_refused;
+        h.torque_off=torque_off;h.torque_ever_on=torque_ever_on;h.torque_off_us=torque_off&&t>torque_off_since?t-torque_off_since:0;h.torque_last_off_us=torque_last_off_us;
+        portENTER_CRITICAL(&status_lock);hint_pub=h;portEXIT_CRITICAL(&status_lock);
+    }
 }
 // Peak hold of the pad error on one sample of a run (tracking or parking).
 void hold_peak(const Model::Inputs& in) {
@@ -861,7 +891,10 @@ void apply(Model::Action action,bool hard=false) {
             gpio_set_level(GPIO_NUM_48,1);esp_rom_delay_us(50);gpio_set_level(GPIO_NUM_48,0);
         }
         portEXIT_CRITICAL(&permission_lock);break;
-    case Model::RESUME:ok=p->resume();break;
+    case Model::RESUME:
+        // Build 42: the axes leave a saved rest: hn_mv = 1 first (one write, the engine still stopped).
+        hints.before_motion(p->setting_set);
+        ok=p->resume();break;
     case Model::STEP:ok=p->set_axis0(model.issued);break;
     case Model::STOP:stopped(hard);break;
     case Model::STREAM_HALT:r14_stream_m0_halt();break;
@@ -1058,6 +1091,9 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
      r14limit::slot().store(limit_stored?md:r14limit::kDefaultMilli);}
     // Build 37: the home calibration and max steps (R14Homing.h), RAM = store at boot.
     home_stored=r14home::load(callbacks->setting_get,home_cal);home_nvs=home_cal;cal_dirty=true;
+    // Build 42: the position hints of the last rest save (none without the keys; STALE when the axes moved after it).
+    hints.boot(callbacks->setting_get);hint_seek=false;torque_off=true;torque_ever_on=false;torque_off_since=esp_timer_get_time();torque_last_off_us=0;hint_homed0=0;last_refusal="NONE";last_refused=0;
+    for(int i=0;i<6;++i)last_plan[i]='-';
     ops.store(&booked_ops);ready.store(true);
 }
 // Build 39: the host tests' switch of the needs-home gate (on at boot; nothing on the board calls this).
@@ -1102,6 +1138,9 @@ void r14_commission_tick() {
     }
     m0_dry_wanted=model.phase==Model::STREAM && model.stream_dry;
     auto in=inputs(board,now,model.mask);auto p=ops.load();
+    // Build 42: the hint of every homed axis follows its count (homed as the last pass left it, so the pass that
+    // drops the reference still has the counts of the pass before it); the rest timer of the saves.
+    hints.track(now,homed,now_pos,now_tgt,in.hall_closed,home_cal,r14gear::now());
     if(m0_ended) {
         const bool opened=!m0r.open_step;
         // An underrun is silence with exact books; every other fault of the engine, a block
@@ -1563,44 +1602,72 @@ void r14_commission_tick() {
             // in the fields of Request: count axis, op dir, cue_what mode, pose speed approach travel reps
             // timeout flags (1 FAR, 2 DOWN).
             r14home::Request q;q.axis=r.count;q.dir=r.op;q.mode=r.cue_what;q.speed=r.pose[0];q.approach=r.pose[1];q.travel=r.pose[2];
-            q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=(r.pose[5]&1)!=0;q.down=(r.pose[5]&2)!=0;
-            r14home::Params sp;const char* why=nullptr;
+            q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=(r.pose[5]&1)!=0;q.down=(r.pose[5]&2)!=0;q.below=(r.pose[5]&4)!=0;
+            r14home::Params sp;const char* why=nullptr;const char* guard=nullptr;
             if(!books_zero() || m0_wide)why="BOOKS";
-            else if(!(why=r14home::make_params(q,r14gear::now(),r14limit::now_counts(),home_cal,sp)) && !model.seek_start(r.token,r.id,sp,now,in))why="STATE";
+            else if(!(why=r14home::make_params(q,r14gear::now(),r14limit::now_counts(),home_cal,sp))) {
+                // Build 42: the start guard on the sensor now and the axis' hint (R14Homing.h plan_start).
+                const int a=sp.axis;
+                guard=why=r14home::plan_start(sp,((in.hall_closed>>a)&1)!=0,hints.ram[a],r14gear::now(),home_cal.ax[a].set?home_cal.ax[a].offset:0);
+                if(guard){last_refusal=guard;last_refused=uint8_t(1u<<a);}
+                else if(!model.seek_start(r.token,r.id,sp,now,in))why="STATE";
+                else {
+                    for(int i=0;i<6;++i){hint_before[i]=hints.ram[i];last_plan[i]=i==a?r14home::plan_code(sp.plan):'-';}
+                    hint_homed0=homed;hint_seek=true;hint_six=false;last_refusal="NONE";last_refused=0;
+                }
+            }
             if(!why) {
                 // The engine stops for the soft limit of the axis (the search bound and a margin), then
                 // goes on; the end of the run brings the limit back (m0_wide, as after a stream).
-                const int32_t w=sp.bound+64;
+                // Build 42: the limit is the plan's (up / down about the start; symmetric before build 42).
+                const int32_t wu=sp.up_bound+64,wd=sp.dn_bound+64;
                 p->stop();
-                bool up=p->ready() && p->set_limits(sp.axis,-w,w);
+                bool up=p->ready() && (sp.dir>0?p->set_limits(sp.axis,-wd,wu):p->set_limits(sp.axis,-wu,wd));
                 if(up){m0_wide=true;m0_wide_mask=uint8_t(1u<<sp.axis);}
+                hints.before_motion(p->setting_set);   // build 42: the engine is stopped here
                 up=up && p->resume();
                 if(!up){model.fault("SEEK_SETUP_FAILED");stopped(true);}
                 else {accepted=true;pad_peak=PadPeak{};}
             }
             if(why)serial_printf("SEEK:REFUSED reason=%s\r\n",why);
+            if(guard)serial_printf("SEEK:GUARD axis=%d hall=0x%02x hint=%s\r\n",(int)q.axis,(unsigned)in.hall_closed,r14home::hint_class_name(hints.ram[q.axis].cls));
         } else if(r.kind==33) {
             // Build 39, COM:SEEK6: the homing seek of every axis of a mask at the same time (R14Homing.h,
             // Model::seek6_start). Fields: count mask, op down mask, cue_what mode, pose speed approach travel
             // reps timeout far. Each axis's dir and offset come from its calibration.
             r14home::Request6 q;q.mask=r.count;q.down_mask=r.op;q.mode=r.cue_what;q.speed=r.pose[0];q.approach=r.pose[1];q.travel=r.pose[2];
-            q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=r.pose[5]!=0;
-            r14home::Params sp[6];const char* why=nullptr;int bad=-1;
+            // Build 42: pose[5] bit 0 FAR, bits 8-13 the BELOW mask.
+            q.reps=r.pose[3];q.timeout_s=r.pose[4];q.beyond=(r.pose[5]&1)!=0;q.below_mask=(r.pose[5]>>8)&0x3f;
+            r14home::Params sp[6];const char* why=nullptr;int bad=-1;uint8_t refused=0;
             if(!books_zero() || m0_wide)why="BOOKS";
-            else if(!(why=r14home::make_params6(q,r14gear::now(),r14limit::now_counts(),home_cal,sp,&bad)) &&
-                    !model.seek6_start(r.token,r.id,uint8_t(q.mask),sp,now,in))why="STATE";
+            else if(!(why=r14home::make_params6(q,r14gear::now(),r14limit::now_counts(),home_cal,sp,&bad))) {
+                // Build 42: the start guard of every axis of the mask; all or nothing.
+                why=r14home::plan_start6(sp,uint8_t(q.mask),in.hall_closed,hints.ram,r14gear::now(),home_cal,&bad,&refused);
+                if(why){last_refusal=why;last_refused=refused;}
+                else if(!model.seek6_start(r.token,r.id,uint8_t(q.mask),sp,now,in))why="STATE";
+                else {
+                    for(int i=0;i<6;++i){hint_before[i]=hints.ram[i];last_plan[i]=((q.mask>>i)&1)?r14home::plan_code(sp[i].plan):'-';}
+                    hint_homed0=homed;hint_seek=true;hint_six=true;last_refusal="NONE";last_refused=0;
+                }
+            }
             if(!why) {
                 // The engine stops for the soft limit of every axis of the mask (its own search bound and a
                 // margin), then goes on; the end of the run brings every one back (m0_wide_mask).
+                // Build 42: each the plan's bounds (up / down about the start).
                 p->stop();
                 bool up=p->ready();
-                for(int i=0;i<6 && up;++i)if((q.mask>>i)&1)up=p->set_limits(i,-(sp[i].bound+64),sp[i].bound+64);
+                for(int i=0;i<6 && up;++i)if((q.mask>>i)&1) {
+                    const int32_t wu=sp[i].up_bound+64,wd=sp[i].dn_bound+64;
+                    up=sp[i].dir>0?p->set_limits(i,-wd,wu):p->set_limits(i,-wu,wd);
+                }
                 m0_wide=true;m0_wide_mask=uint8_t(q.mask);
+                hints.before_motion(p->setting_set);   // build 42: the engine is stopped here
                 up=up && p->resume();
                 if(!up){model.fault("SEEK_SETUP_FAILED");stopped(true);}
                 else {accepted=true;pad_peak=PadPeak{};}
             }
             if(why)serial_printf("SEEK6:REFUSED reason=%s axis=%d\r\n",why,bad);
+            if(refused)serial_printf("SEEK6:GUARD refused=0x%02x hall=0x%02x\r\n",(unsigned)refused,(unsigned)in.hall_closed);
         } else if(r.kind==32) {
             // Build 37, COM:HOMECAL: the home calibration and max steps (count axis, op, pose offset dir clock max).
             // Set / off / max between runs only (not active); SAVE and LOAD disarmed (phase OFF: a flash access).
@@ -1710,8 +1777,30 @@ void r14_commission_tick() {
             power_bad=true;home_events.fetch_add(1);
             const char* why=!in.power_ok?"FIELD_OR_POWER_LOST":board.alarm_mask==0x3f?"DRIVE_POWER_LOST_ALARMS_3F":"DRIVE_ALARM";
             homed=0;home_lost.store(why);
+            hints.power_event();   // build 42: a loaded arm may fall from here on: the RAM hints become POWER
         } else if(!bad)power_bad=false;
     }
+    // Build 42: torque enable off (continuously) since when; the length of the last off span that ended.
+    if(!in.torque){if(!torque_off)torque_off_since=now;torque_off=true;}
+    else if(torque_off){torque_last_off_us=now-torque_off_since;torque_off=false;torque_ever_on=true;}
+    // Build 42: the end of a seek taken into the hints. An axis homed at the start had its hint follow its count;
+    // an axis re-zeroed now is homed and follows from the next pass; every other axis of the mask: hint_after_seek.
+    if(hint_seek && model.phase!=Model::SEEK && model.phase!=Model::SEEK6) {
+        hint_seek=false;
+        const int g=r14gear::now();
+        for(int a=0;a<6;++a) {
+            if(last_plan[a]=='-' || ((hint_homed0>>a)&1) || ((homed>>a)&1))continue;
+            const r14home::Seeker& k=hint_six?model.seek6[a]:model.seek;
+            hints.ram[a]=r14home::hint_after_seek(hint_before[a],k,p?p->position(a):0,((in.hall_closed>>a)&1)!=0,g);
+        }
+    }
+    // Build 42: a rest save of the hints (R14Homing.h HintKeeper): only outside a run (not active: OFF, FAULT, HELD - a
+    // COM:STOP pause where the arms stand), every count still for kHintRestUs, at most one save per kHintGapUs, only when a
+    // hint moved by more than kHintSaveMd or the store says the axes moved since the last save. The store refuses a write
+    // while the step engine runs (StepDirRuntime.cpp: a flash write would stop it); a refused write counts in fails and
+    // is tried again after kHintGapUs.
+    if(p && !model.active() && !probe_hold.load() && r14_stream_m0_state()==0)
+        hints.maybe_save(now,p->setting_set,true);
     // A cued run that reaches the arm window or an IK servo limit is ended by the firmware: it
     // eases home as on COM:PARK and stays there. The cue output is checked per axis only, so
     // this is the firmware's own guard against a gain the arms cannot follow.
@@ -2631,8 +2720,36 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:HOME?")) {
         // Build 39: the homed mask, whether motion needs a home first, the last thing that cleared it.
         const unsigned h=homed_pub.load();
-        serial_printf("HOME:homed=0x%02x needs_home=%d gate=%d lost=%s power_events=%lu refused=%lu\r\n",h,(h&0x3f)==0x3f?0:1,r14_home_gate.load()?1:0,
-            home_lost.load(),(unsigned long)home_events.load(),(unsigned long)home_refusals.load());
+        // Build 42: + the torque-off dwell (ms; saturating at 2^31-1): torque_off now, off_ms its span so far, last_off_ms the
+        // span that ended at the last torque-on (boot counts as off), ever_on (torque seen on since boot).
+        HintPub t;portENTER_CRITICAL(&status_lock);t=hint_pub;portEXIT_CRITICAL(&status_lock);
+        auto ms=[](uint64_t us)->unsigned long{const uint64_t m=us/1000;return (unsigned long)(m>0x7fffffffu?0x7fffffffu:m);};
+        serial_printf("HOME:homed=0x%02x needs_home=%d gate=%d lost=%s power_events=%lu refused=%lu torque_off=%d off_ms=%lu last_off_ms=%lu ever_on=%d\r\n",h,(h&0x3f)==0x3f?0:1,r14_home_gate.load()?1:0,
+            home_lost.load(),(unsigned long)home_events.load(),(unsigned long)home_refusals.load(),t.torque_off?1:0,ms(t.torque_off_us),ms(t.torque_last_off_us),t.torque_ever_on?1:0);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:HINT?")) {
+        // Build 42: the position hint of every axis (R14Homing.h Hint): cls RAM / POWER / NVS / STALE / NONE, e counts from
+        // the fine edge, h counts from home (e - the offset in force), the Hall bit when it was taken, the store (none / ok /
+        // bad, moving = hn_mv), the counters of the store's writes (the stored values: COM:HINT? lists them only by mask), the plan of the last seek start per axis (T D M B U A,
+        // R14Homing.h PlanRow) and the last start the guard refused, the torque-off dwell, and the margins in counts.
+        HintPub t;portENTER_CRITICAL(&status_lock);t=hint_pub;portEXIT_CRITICAL(&status_lock);
+        char cls[48],e[96],hh[96];size_t a=0,b=0,c=0;uint8_t cl=0,nm=0;
+        for(int i=0;i<6;++i) {
+            const char* sep=i?",":"";const r14home::Hint& x=t.ram[i];
+            a+=size_t(snprintf(cls+a,sizeof(cls)-a,"%s%s",sep,r14home::hint_class_name(x.valid?x.cls:r14home::H_NONE)));
+            b+=size_t(snprintf(e+b,sizeof(e)-b,"%s%ld",sep,(long)(x.valid?x.e:0)));
+            c+=size_t(snprintf(hh+c,sizeof(hh)-c,"%s%ld",sep,(long)(x.valid?x.e-t.off[i]:0)));
+            if(x.valid && x.closed)cl|=uint8_t(1u<<i);
+            if(t.nvs[i].valid)nm|=uint8_t(1u<<i);
+        }
+        static const char* const kSt[3]={"none","ok","bad"};
+        auto ms=[](uint64_t us)->unsigned long{const uint64_t m=us/1000;return (unsigned long)(m>0x7fffffffu?0x7fffffffu:m);};
+        wide_printf("HINT:cls=%s e=%s h=%s closed=0x%02x gear=%ld store=%s moving=%d nvs=0x%02x writes=%lu fails=%lu saves=%lu marks=%lu plan=%c%c%c%c%c%c"
+            " refused=0x%02x refusal=%s torque_off=%d off_ms=%lu last_off_ms=%lu ever_on=%d\r\n",
+            cls,e,hh,(unsigned)cl,(long)t.gear,kSt[t.stored>=0 && t.stored<3?t.stored:2],t.moving?1:0,(unsigned)nm,(unsigned long)t.writes,(unsigned long)t.fails,
+            (unsigned long)t.saves,(unsigned long)t.marks,t.plan[0],t.plan[1],t.plan[2],t.plan[3],t.plan[4],t.plan[5],(unsigned)t.refused,t.refusal,
+            t.torque_off?1:0,ms(t.torque_off_us),ms(t.torque_last_off_us),t.torque_ever_on?1:0);
         return true;
     }
     if(!std::strcmp(command,"COM:SEEK6?")) {
@@ -2690,22 +2807,22 @@ bool r14_commission_command(const char* command,int source) {
         return true;
     }
     if(!std::strncmp(command,"COM:SEEK6 ",10)) {
-        // Build 39: COM:SEEK6 token arm_id mask mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN [mask]]
+        // Build 39: COM:SEEK6 token arm_id mask mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN [mask]] [BELOW [mask]]
         // (R14Homing.h parse_tail6): request kind 33.
         const char* q=command+10;Request c;c.kind=33;c.rx=esp_timer_get_time();r14home::Request6 h;
         if(!(unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && r14home::parse_tail6(q,h))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         c.count=h.mask;c.op=h.down_mask;c.cue_what=h.mode;c.pose[0]=h.speed;c.pose[1]=h.approach;c.pose[2]=h.travel;c.pose[3]=h.reps;c.pose[4]=h.timeout_s;
-        c.pose[5]=h.beyond?1:0;
+        c.pose[5]=(h.beyond?1:0)|(h.below_mask<<8);   // build 42: bits 8-13 the BELOW mask
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
     if(!std::strncmp(command,"COM:SEEK ",9)) {
-        // Build 37: COM:SEEK token arm_id axis dir mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN]
+        // Build 37: COM:SEEK token arm_id axis dir mode speed_mdps approach_mdps travel_md reps timeout_s [FAR] [DOWN] [BELOW]
         // (R14Homing.h): request kind 31, carried in the fields of Request (see the poll task).
         const char* q=command+9;Request c;c.kind=31;c.rx=esp_timer_get_time();r14home::Request h;
         if(!(unsigned_value(q,c.token) && c.token && unsigned_value(q,c.id) && c.id && r14home::parse_tail(q,h))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         c.count=h.axis;c.op=h.dir;c.cue_what=h.mode;c.pose[0]=h.speed;c.pose[1]=h.approach;c.pose[2]=h.travel;c.pose[3]=h.reps;c.pose[4]=h.timeout_s;
-        c.pose[5]=(h.beyond?1:0)|(h.down?2:0);
+        c.pose[5]=(h.beyond?1:0)|(h.down?2:0)|(h.below?4:0);   // build 42: 4 BELOW
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }

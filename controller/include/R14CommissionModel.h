@@ -603,16 +603,14 @@ public:
         const int64_t lag=int64_t(in.tgt6[a])-pos,lag_max=4*int64_t(seek.max_tick_step())+kSeekLagMin;
         if(lag>lag_max || lag< -lag_max) return seek_fault("SEEK_FOLLOW_LOST");
         // The hard bounds, behind the seeker's own: never past the search bound about the start.
-        const int64_t far_=int64_t(seek.p.bound)+kSeekLagMin;
-        if(pos>far_ || pos< -far_) return seek_fault(seek.p.max_steps<=seek.p.travel?"SEEK_MAX_STEPS":"SEEK_TRAVEL_EXCEEDED");
+        // Build 42: the bounds of the plan (up / down about the start; both = bound before build 42).
+        if(seek.p.outside(pos,kSeekLagMin)) return seek_fault(seek.p.outside_reason(pos));
         if(a==0 && in.pad_error>kTrackPadTolerance) return seek_fault("TRACK_PAD_MISMATCH");
         if(a!=0 && ((in.pad_axes>>a)&1)) if(const int o=pad_off(in,kTrackPadTolerance,true,bit)) {seek.result=r14home::R_FAULT;seek.stage=r14home::DONE;seek_reason="SEEK_PAD";return pad_fault(o,PAD_TRACK);}
         const int32_t t=seek.step(now,pos,((in.hall_closed>>a)&1)!=0);
         if(seek.stage==r14home::DONE) {
             if(r14home::result_faults(seek.result)) {
-                static const char* const why[]={"SEEK_FAULT","SEEK_FAULT","SEEK_FAULT","SEEK_NO_EDGE","SEEK_MAX_STEPS","SEEK_START_OPEN",
-                    "SEEK_NO_RECLOSE","SEEK_EDGE_LOST","SEEK_HOME_RANGE","SEEK_FAULT"};
-                const char* w=seek.result>=0 && seek.result<=r14home::R_FAULT?why[seek.result]:"SEEK_FAULT";
+                const char* w=r14home::fault_reason(seek.result);   // build 42: one table in R14Homing.h
                 seek_reason=w;return fault(w);
             }
             // At rest: the count of the axis must be exact against its pad.
@@ -699,8 +697,7 @@ public:
             const int32_t pos=in.pos6[a];
             const int64_t lag=int64_t(in.tgt6[a])-pos,lag_max=4*int64_t(k.max_tick_step())+kSeekLagMin;
             if(lag>lag_max || lag< -lag_max) return seek6_fault("SEEK_FOLLOW_LOST",a);
-            const int64_t far_=int64_t(k.p.bound)+kSeekLagMin;
-            if(pos>far_ || pos< -far_) return seek6_fault(k.p.max_steps<=k.p.travel?"SEEK_MAX_STEPS":"SEEK_TRAVEL_EXCEEDED",a);
+            if(k.p.outside(pos,kSeekLagMin)) return seek6_fault(k.p.outside_reason(pos),a);   // build 42: the plan's bounds
             if((seek6_done>>a)&1) {
                 if(pos!=seek6_target[a]) return seek6_fault("SEEK_HOLD_MOVED",a);
                 if(a==0 && in.pad_count!=in.position) return seek6_fault("SEEK_END_PAD_MISMATCH",0);
@@ -708,8 +705,6 @@ public:
             }
         }
         // Every seeker of the mask steps in this one tick.
-        static const char* const why[]={"SEEK_FAULT","SEEK_FAULT","SEEK_FAULT","SEEK_NO_EDGE","SEEK_MAX_STEPS","SEEK_START_OPEN",
-            "SEEK_NO_RECLOSE","SEEK_EDGE_LOST","SEEK_HOME_RANGE","SEEK_FAULT"};
         int32_t t[6];bool change=false;
         for(int a=0;a<6;++a) {
             t[a]=seek6_target[a];
@@ -720,7 +715,7 @@ public:
             // Any failed result of any axis ends the whole run at once. The failing axis is at rest (the
             // Seeker takes every failure on arrival); the others stop with the gate.
             if(r14home::result_faults(k.result)) {
-                const char* w=k.result>=0 && k.result<=r14home::R_FAULT?why[k.result]:"SEEK_FAULT";
+                const char* w=r14home::fault_reason(k.result);
                 return seek6_fault(w,a);
             }
             if(k.stage==r14home::DONE) {

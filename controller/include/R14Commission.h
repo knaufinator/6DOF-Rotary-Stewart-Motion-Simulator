@@ -89,7 +89,11 @@ constexpr const char* kR14CommissionMark="b";
 // Build 41 (owner 2026-11-30): build 40 (f922b5e) with no host lease anywhere (R14CommissionModel.h kHostLeaseUs) and a
 // lost game stream that holds in place and ramps in again (R14PoseStage.h HOLD). The tag is homing=41, seek_keep_ms=0 as
 // build 40 and keep_ms=0 (no lease in any phase) after it; every other field of build 40 stays where it was.
-constexpr const char* kR14HomingTag=" homing=41 seek_keep_ms=0 keep_ms=0";
+// Build 42 (owner 2026-12-01): build 41 (c292fd5) with the homing start guard (R14Homing.h plan_start, HintKeeper:
+// an OPEN start goes down through the magnet by itself; a CLOSED start needs a usable position hint or the owner's
+// BELOW, else it is refused with no motion; hint-bounded searches; the hint kept in RAM and in NVS at rest; COM:HINT?).
+// The tag is homing=42 hint=1; every field of build 41 stays where it was.
+constexpr const char* kR14HomingTag=" homing=42 seek_keep_ms=0 keep_ms=0 hint=1";
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

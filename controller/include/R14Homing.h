@@ -34,6 +34,25 @@
 // about the start (and the travel bound).
 // Pure: no IO. Shared by the firmware (R14CommissionModel), the plant, host tests and the app's
 // simulated board. Integers only.
+//
+// Build 42 (owner 2026-12-01: "protect against an arm already at or above home, loaded or unloaded").
+// CLOSED is ambiguous: below the magnet (a loaded arm that fell) or ABOVE it (an unloaded arm left where
+// the game put it, up to the 60 degree LIMIT above home). The start of every seek of a homing=42 board is
+// decided by plan_start() from the sensor at the start, the position hint of the axis (Hint, HintKeeper:
+// the last known position relative to the fine edge, in RAM while the PCB stays on and in NVS from the
+// last rest) and the owner's BELOW confirmation. Decision table (docs/HOMING42_START.md):
+//   DOWN flag (owner: above)            -> down first as build 37 (bounds as today), up re-find bounded.
+//   OPEN (in the magnet)                -> down through it, CLEAR_OUT, up re-find; no flag needed.
+//                                          hint below the edge: refused (HINT_BELOW_BUT_OPEN).
+//   CLOSED + BELOW (owner: below)       -> up as today (max steps), hint ignored.
+//   CLOSED + hint below / at the edge   -> up, bounded by the distance to the edge / home + margin.
+//   CLOSED + hint above the edge        -> down first, bounded by the hint + margin, never above the start.
+//   CLOSED + hint was in the magnet     -> refused (HINT_LEFT_MAGNET): the arm moved, which way unknown.
+//   CLOSED + no hint / stale / gear     -> refused, no motion (CLOSED_NO_HINT / CLOSED_HINT_STALE / CLOSED_HINT_GEAR).
+// After any pass down through the magnet the up search ends kRefindMd above where the sensor closed again
+// (REFIND_LOST past it), so no down path can carry an arm far above the magnet. A sensor that changes
+// between the plan and the first tick ends the seek with no motion (START_CHANGED). make_params alone
+// (builds 37-41) keeps every old behaviour: guard off, symmetric bounds.
 #pragma once
 #include <cstdint>
 #include <cstring>
@@ -86,12 +105,14 @@ inline bool tok_end(const char* p){while(*p==' ')++p;return !*p;}
 // dir: the "up" of the motor (the side the fine edge is taken from). mode 0 measure (ends at the
 // start), mode 1 sensor reference (ends at edge + stored offset). FAR: travel past the game LIMIT,
 // this command only. DOWN: the first pass goes down (arm above home), this command only.
+// Build 42: [BELOW] last: the owner asserts the arm is below home (not with DOWN).
 struct Request {
     int32_t axis=0,dir=1,mode=0,speed=0,approach=0,travel=0,reps=1,timeout_s=0;
     bool beyond=false;   // FAR (not "far": <windows.h> defines it as a macro)
     bool down=false;
+    bool below=false;    // build 42: BELOW
 };
-// The part after token and arm id. FAR before DOWN when both are given.
+// The part after token and arm id. FAR before DOWN before BELOW; DOWN and BELOW together are malformed.
 inline bool parse_tail(const char* p,Request& r) {
     int64_t v[8];
     static const int64_t lo[8]={0,-1,0,kSpeedMinMdps,kApproachMinMdps,kTravelMinMd,kRepsMin,kTimeoutMinS};
@@ -102,7 +123,8 @@ inline bool parse_tail(const char* p,Request& r) {
     q.approach=int32_t(v[4]);q.travel=int32_t(v[5]);q.reps=int32_t(v[6]);q.timeout_s=int32_t(v[7]);
     if(tok_word(p,"FAR"))q.beyond=true;
     if(tok_word(p,"DOWN"))q.down=true;
-    if(!tok_end(p))return false;
+    if(tok_word(p,"BELOW"))q.below=true;
+    if(!tok_end(p) || (q.down && q.below))return false;
     r=q;return true;
 }
 
@@ -249,6 +271,26 @@ struct Params {
     int32_t bound=0;                        // min(travel, max_steps)
     int32_t home_offset=0;                  // mode 1
     uint64_t timeout_us=0;
+    // Build 42. Every commanded position u (counts from the start, + = up) lies in [-dn_bound, up_bound];
+    // make_params sets both to bound (the symmetric bound of builds 37-41). up_hint / dn_hint: that bound
+    // came from the hint (reaching it is HINT_BOUND). guard: a homing=42 start (plan_start): the sensor at
+    // the first tick must read start_closed, an OPEN start goes down through the magnet, and refind
+    // bounds the up search after a down pass to refind_counts above where the sensor closed again.
+    int32_t up_bound=0,dn_bound=0;
+    bool up_hint=false,dn_hint=false,guard=false,start_closed=false,refind=false,below=false;
+    int32_t refind_counts=0;
+    int plan=0;                             // PlanRow, for the status lines
+    // Outside the bounds about the start by more than slack (the model's hard check behind the Seeker).
+    bool outside(int64_t pos,int64_t slack) const {
+        const int64_t u=pos*int64_t(dir);
+        return u>int64_t(up_bound)+slack || u< -int64_t(dn_bound)-slack;
+    }
+    // The fault name of the hard check: the bound that was passed.
+    const char* outside_reason(int64_t pos) const {
+        const bool up=pos*int64_t(dir)>0;
+        if(up?up_hint:dn_hint)return "SEEK_HINT_BOUND";
+        return max_steps<=travel?"SEEK_MAX_STEPS":"SEEK_TRAVEL_EXCEEDED";
+    }
 };
 // The request at the gear in force, against the travel LIMIT (counts) and the calibration.
 // nullptr when it may run, else the refusal.
@@ -271,6 +313,7 @@ inline const char* make_params(const Request& r,int gear,int32_t limit_counts,co
     if(cal.gear!=gear)return "CAL_GEAR_MISMATCH";
     p.max_steps=cal.max_steps[r.axis];
     p.bound=p.travel<p.max_steps?p.travel:p.max_steps;
+    p.up_bound=p.dn_bound=p.bound;p.below=r.below;
     if(r.mode==1) {
         const AxisCal& a=cal.ax[r.axis];
         if(!a.set)return "NO_CALIBRATION";
@@ -287,8 +330,10 @@ inline const char* make_params(const Request& r,int gear,int32_t limit_counts,co
 // direction (and, mode 1, its home offset) from its stored calibration, so each one must be set
 // (COM:HOMECAL n offset dir clock) and have its max steps. DOWN alone: every axis of the mask goes down
 // first; DOWN <m>: the axes of m (inside the mask) only.
+// Build 42: [BELOW [<below_mask>]] last. BELOW alone: every axis of the mask not in the down mask; the two
+// masks never share an axis (malformed otherwise).
 struct Request6 {
-    int32_t mask=0,mode=0,speed=0,approach=0,travel=0,reps=1,timeout_s=0,down_mask=0;
+    int32_t mask=0,mode=0,speed=0,approach=0,travel=0,reps=1,timeout_s=0,down_mask=0,below_mask=0;
     bool beyond=false;
 };
 inline bool parse_tail6(const char* p,Request6& r) {
@@ -301,11 +346,22 @@ inline bool parse_tail6(const char* p,Request6& r) {
     q.travel=int32_t(v[4]);q.reps=int32_t(v[5]);q.timeout_s=int32_t(v[6]);
     if(tok_word(p,"FAR"))q.beyond=true;
     if(tok_word(p,"DOWN")) {
+        // Build 42: a mask only when a number follows (BELOW may follow DOWN).
         int64_t m=0;const char* s=p;
-        if(!tok_end(p)) {
-            if(!tok_int(s,m,1,63) || (m&~int64_t(q.mask)))return false;
+        if(tok_int(s,m,1,63)) {
+            if(m&~int64_t(q.mask))return false;
             p=s;q.down_mask=int32_t(m);
         } else q.down_mask=q.mask;
+    }
+    if(tok_word(p,"BELOW")) {
+        int64_t m=0;const char* s=p;
+        if(tok_int(s,m,1,63)) {
+            if((m&~int64_t(q.mask)) || (m&q.down_mask))return false;
+            p=s;q.below_mask=int32_t(m);
+        } else {
+            q.below_mask=q.mask&~q.down_mask;
+            if(!q.below_mask)return false;
+        }
     }
     if(!tok_end(p))return false;
     r=q;return true;
@@ -314,14 +370,14 @@ inline bool parse_tail6(const char* p,Request6& r) {
 // mask), else the refusal and *bad the axis it names (-1 for the request as a whole).
 inline const char* make_params6(const Request6& r,int gear,int32_t limit_counts,const Cal& cal,Params out[kAxes],int* bad=nullptr) {
     if(bad)*bad=-1;
-    if(r.mask<1 || r.mask>63 || (r.down_mask&~r.mask))return "BAD_REQUEST";
+    if(r.mask<1 || r.mask>63 || (r.down_mask&~r.mask) || (r.below_mask&~r.mask) || (r.below_mask&r.down_mask))return "BAD_REQUEST";
     Params tmp[kAxes];
     for(int a=0;a<kAxes;++a) {
         if(!((r.mask>>a)&1))continue;
         if(bad)*bad=a;
         if(!cal.ax[a].set)return "NO_CALIBRATION";
         Request q;q.axis=a;q.dir=cal.ax[a].dir;q.mode=r.mode;q.speed=r.speed;q.approach=r.approach;q.travel=r.travel;
-        q.reps=r.reps;q.timeout_s=r.timeout_s;q.beyond=r.beyond;q.down=((r.down_mask>>a)&1)!=0;
+        q.reps=r.reps;q.timeout_s=r.timeout_s;q.beyond=r.beyond;q.down=((r.down_mask>>a)&1)!=0;q.below=((r.below_mask>>a)&1)!=0;
         if(const char* w=make_params(q,gear,limit_counts,cal,tmp[a]))return w;
     }
     if(bad)*bad=-1;
@@ -330,17 +386,29 @@ inline const char* make_params6(const Request6& r,int gear,int32_t limit_counts,
 }
 
 enum Stage : int { IDLE=0, DFAST, DTHRU, CLEAR_OUT, FAST, STOP1, BACK, APPROACH, STOPN, RETURN, GOHOME, SETTLE, STOPF, DONE };
-enum Result : int { R_NONE=0, R_RUNNING, R_OK, R_NO_EDGE, R_MAX_STEPS, R_START_OPEN, R_NO_RECLOSE, R_EDGE_LOST, R_HOME_RANGE, R_FAULT };
+// Build 42 appends HINT_BOUND (a bound set from the hint reached without the edge), REFIND_LOST (no edge
+// within kRefindMd above where the sensor closed again after a down pass) and START_CHANGED (the sensor
+// at the first tick is not the one the start was planned on; nothing moved).
+enum Result : int { R_NONE=0, R_RUNNING, R_OK, R_NO_EDGE, R_MAX_STEPS, R_START_OPEN, R_NO_RECLOSE, R_EDGE_LOST, R_HOME_RANGE, R_FAULT,
+                    R_HINT_BOUND, R_REFIND_LOST, R_START_CHANGED, R_COUNT };
 inline const char* stage_name(int s) {
     static const char* const n[]={"IDLE","DFAST","DTHRU","CLEAR_OUT","FAST","STOP1","BACK","APPROACH","STOPN","RETURN","GOHOME","SETTLE","STOPF","DONE"};
     return s>=0 && s<=DONE?n[s]:"?";
 }
 inline const char* result_name(int r) {
-    static const char* const n[]={"NONE","RUNNING","OK","NO_EDGE","MAX_STEPS","START_OPEN","NO_RECLOSE","EDGE_LOST","HOME_RANGE","FAULT"};
-    return r>=0 && r<=R_FAULT?n[r]:"?";
+    static const char* const n[]={"NONE","RUNNING","OK","NO_EDGE","MAX_STEPS","START_OPEN","NO_RECLOSE","EDGE_LOST","HOME_RANGE","FAULT",
+                                  "HINT_BOUND","REFIND_LOST","START_CHANGED"};
+    return r>=0 && r<R_COUNT?n[r]:"?";
 }
 // A result that ends the seek as a latched fault (every failure but START_OPEN, which moved nothing).
-inline bool result_faults(int r){return r==R_NO_EDGE || r==R_MAX_STEPS || r==R_NO_RECLOSE || r==R_EDGE_LOST || r==R_HOME_RANGE || r==R_FAULT;}
+inline bool result_faults(int r){return r==R_NO_EDGE || r==R_MAX_STEPS || r==R_NO_RECLOSE || r==R_EDGE_LOST || r==R_HOME_RANGE || r==R_FAULT ||
+                                        r==R_HINT_BOUND || r==R_REFIND_LOST || r==R_START_CHANGED;}
+// The model's latched fault name of a failed result.
+inline const char* fault_reason(int r) {
+    static const char* const why[]={"SEEK_FAULT","SEEK_FAULT","SEEK_FAULT","SEEK_NO_EDGE","SEEK_MAX_STEPS","SEEK_START_OPEN",
+        "SEEK_NO_RECLOSE","SEEK_EDGE_LOST","SEEK_HOME_RANGE","SEEK_FAULT","SEEK_HINT_BOUND","SEEK_REFIND_LOST","SEEK_START_CHANGED"};
+    return r>=0 && r<R_COUNT?why[r]:"SEEK_FAULT";
+}
 inline int64_t isqrt64(int64_t v) {
     if(v<=0)return 0;
     int64_t x=int64_t(1)<<31;   // >= sqrt(INT64_MAX)
@@ -358,8 +426,13 @@ public:
     int32_t edges[kRepsMax]={};
     int n=0;
     int32_t peak=0;   // largest |target| commanded
+    // Build 42: the highest target commanded, in up counts from the start (u = target * dir).
+    int32_t peak_up=0;
+    bool have_coarse=false;   // a coarse edge was taken (the hint after a failed seek can be measured from it)
+    bool refinding=false;     // the up search after a down pass, bounded by the re-find window
+    int32_t reclose=0;        // where the sensor closed again below the magnet (a down pass)
     void begin(const Params& q,uint64_t now) {
-        p=q;stage=IDLE;result=R_RUNNING;coarse=edge=spread=home=target=0;n=0;peak=0;
+        p=q;stage=IDLE;result=R_RUNNING;coarse=edge=spread=home=target=0;n=0;peak=0;peak_up=0;have_coarse=false;refinding=false;reclose=0;
         for(auto& e:edges)e=0;
         x_uc=0;v_mcs=0;goal=0;vmax=0;arrived=true;last=now;closed_run=open_run=0;first_closed=first_open=0;settle_t=0;
     }
@@ -375,26 +448,32 @@ public:
         const int64_t up=p.dir,dn=-int64_t(p.dir);
         switch(stage) {
         case IDLE:
-            if(p.down) {
-                if(closed)go(DFAST,dn*p.bound,p.speed);
-                else go(DTHRU,dn*p.bound,p.speed);   // in the magnet already: on down out of it
-            } else if(closed)go(FAST,up*p.bound,p.speed);
+            // Build 42: the sensor must read what the start was planned on; otherwise nothing moves.
+            if(p.guard && closed!=p.start_closed){result=R_START_CHANGED;stage=DONE;break;}
+            if(p.down || (p.guard && !closed)) {     // build 42: an OPEN start goes down through the magnet by itself
+                if(closed)go(DFAST,dn*p.dn_bound,p.speed);
+                else go(DTHRU,dn*p.dn_bound,p.speed);   // in the magnet already: on down out of it
+            } else if(closed)go(FAST,up*p.up_bound,p.speed);
             else {result=R_START_OPEN;stage=DONE;}   // no motion at all
             break;
         case DFAST:
             if(is_open)stage=DTHRU;                  // in the magnet from above; on down through it
-            else if(arrived)fail_bound();
+            else if(arrived)fail_bound(false);
             break;
         case DTHRU:
-            if(is_closed)go(CLEAR_OUT,int64_t(first_closed)+dn*p.backoff,p.speed);
-            else if(arrived)fail_bound();
+            if(is_closed){reclose=first_closed;go(CLEAR_OUT,int64_t(first_closed)+dn*p.backoff,p.speed);}
+            else if(arrived)fail_bound(false);
             break;
         case CLEAR_OUT:
-            if(arrived){if(is_closed)go(FAST,up*p.bound,p.speed);else fail(R_NO_RECLOSE);}
+            if(arrived) {
+                if(!is_closed)fail(R_NO_RECLOSE);
+                else if(p.refind){refinding=true;go(FAST,int64_t(reclose)+up*p.refind_counts,p.speed);}   // build 42
+                else go(FAST,up*p.up_bound,p.speed);
+            }
             break;
         case FAST:
-            if(is_open){coarse=first_open;stop_here(STOP1);}
-            else if(arrived)fail_bound();
+            if(is_open){coarse=first_open;have_coarse=true;stop_here(STOP1);}
+            else if(arrived){if(refinding)fail(R_REFIND_LOST);else fail_bound(true);}
             break;
         case STOP1:
             if(arrived)go(BACK,int64_t(coarse)+dn*p.backoff,p.speed);
@@ -428,7 +507,15 @@ public:
         const int64_t t=x_uc>=0?(x_uc+500000)/1000000:-((-x_uc+500000)/1000000);
         target=int32_t(t);
         const int32_t a=target<0?-target:target;if(a>peak)peak=a;
+        const int32_t u=target*p.dir;if(u>peak_up)peak_up=u;
         return target;
+    }
+    // Build 42: the best estimate of the fine edge (counts from the start) a seek has seen; false if none.
+    bool edge_seen(int32_t& e) const {
+        if(result==R_OK && n>0){e=edge;return true;}
+        if(n>0){int64_t s=0;for(int i=0;i<n;++i)s+=edges[i];e=int32_t(s>=0?(s+n/2)/n:-((-s+n/2)/n));return true;}
+        if(have_coarse){e=coarse;return true;}
+        return false;
     }
     // Largest change of the target in one tick (counts), for the caller's follow bound.
     int32_t max_tick_step() const {return int32_t(int64_t(p.speed)*int64_t(kMaxDtUs)/1000000)+2;}
@@ -439,7 +526,13 @@ private:
     uint64_t last=0,settle_t=0;
     int closed_run=0,open_run=0;
     int32_t first_closed=0,first_open=0;
-    int32_t clip(int64_t g) const {return int32_t(g>p.bound?p.bound:g< -int64_t(p.bound)?-p.bound:g);}
+    // Build 42: inside [-dn_bound, up_bound] in up counts (both = bound before build 42: as then).
+    int32_t clip(int64_t g) const {
+        int64_t u=g*p.dir;
+        if(u>p.up_bound)u=p.up_bound;
+        if(u< -int64_t(p.dn_bound))u=-int64_t(p.dn_bound);
+        return int32_t(u*p.dir);
+    }
     void go(int s,int64_t g,int32_t v){stage=s;goal=clip(g);vmax=v;arrived=false;}
     // Decelerate at accel from the present speed: the goal is the stopping point, rounded away.
     void stop_here(int s) {
@@ -454,7 +547,8 @@ private:
         go(s,g,vmax);
     }
     // At the search bound without the edge: the bound was the max steps or the travel.
-    void fail_bound(){fail(p.max_steps<=p.travel?R_MAX_STEPS:R_NO_EDGE);}
+    // Build 42: a bound set from the hint is HINT_BOUND (up: moving up, else moving down).
+    void fail_bound(bool up){if(up?p.up_hint:p.dn_hint)fail(R_HINT_BOUND);else fail(p.max_steps<=p.travel?R_MAX_STEPS:R_NO_EDGE);}
     // Stop where it is (deceleration first); the model faults on the result. Never reverses.
     void fail(int r){result=r;stop_here(STOPF);}
     void finish() {
@@ -462,8 +556,8 @@ private:
         for(int i=0;i<n;++i){sum+=edges[i];if(edges[i]<lo)lo=edges[i];if(edges[i]>hi)hi=edges[i];}
         edge=int32_t(sum>=0?(sum+n/2)/n:-((-sum+n/2)/n));spread=hi-lo;
         if(p.mode==0){result=R_OK;go(RETURN,0,p.speed);return;}
-        const int64_t h=int64_t(edge)+p.home_offset;
-        if(h>p.bound || h< -int64_t(p.bound)){fail(R_HOME_RANGE);return;}
+        const int64_t h=int64_t(edge)+p.home_offset,hu=h*p.dir;
+        if(hu>p.up_bound || hu< -int64_t(p.dn_bound)){fail(R_HOME_RANGE);return;}
         home=int32_t(h);result=R_OK;go(GOHOME,h,p.approach);   // build 37b: the last move to home is the slow ramp
     }
     void motion(uint64_t dt) {
@@ -483,6 +577,205 @@ private:
         if(st<0)st=0;
         if(st>=ra){x_uc=g;v_mcs=0;arrived=true;return;}
         x_uc+=sg*st;v_mcs=sg*vs;
+    }
+};
+
+// ======================= Build 42: position hint and start guard =======================
+// Margins (milli-degrees of arm). kHintMarginMd: how far past the hinted distance a hint-bounded search
+// may go (hint error: an arm that sagged or was nudged, count uncertainty after a hard stop). kHintTolMd:
+// a hint within this of the edge counts as below it (up). kRefindMd: the up search after a down pass ends
+// this far above where the sensor closed again. kHintSaveMd: a rest save is written only when a hint moved
+// by more than this (or its valid / sensor bit / gear changed).
+constexpr int32_t kHintMarginMd=10000;   // 10 deg
+constexpr int32_t kHintTolMd=1000;       // 1 deg
+constexpr int32_t kRefindMd=6000;        // 6 deg (2 x kBackoffMd)
+constexpr int32_t kHintSaveMd=1000;      // 1 deg
+constexpr uint64_t kHintRestUs=1000000;  // every count and target still this long before a rest save
+constexpr uint64_t kHintGapUs=10000000;  // at least this long between two rest saves
+// The class (age) of a hint. RAM: taken this boot, no drive power event since. POWER: taken this boot,
+// a drive power / alarm event since (a loaded arm may have fallen). NVS: loaded at boot from a rest save.
+// STALE: loaded at boot but the store says the axes moved after that save (power lost in motion, or a
+// save cut short): shown, never used for a direction.
+enum HintClass : int { H_NONE=0, H_RAM=1, H_POWER=2, H_NVS=3, H_STALE=4 };
+inline const char* hint_class_name(int c){static const char* const n[]={"NONE","RAM","POWER","NVS","STALE"};return c>=0 && c<=H_STALE?n[c]:"?";}
+// e: counts from the fine edge (the sensor's lower edge taken moving up) at `gear`, in the axis' count
+// direction (u = e * dir: + above the edge). closed: the Hall bit when the hint was taken.
+struct Hint { bool valid=false; int cls=H_NONE; int32_t gear=0; int32_t e=0; bool closed=false; };
+inline bool hint_usable(const Hint& h,int gear){return h.valid && h.gear==gear && (h.cls==H_RAM || h.cls==H_POWER || h.cls==H_NVS);}
+
+// The row of the decision table a seek start took (status lines; one letter each in SEEK6 lists).
+enum PlanRow : int { PL_TODAY=0, PL_DOWN_FLAG, PL_MAGNET, PL_BELOW, PL_HINT_UP, PL_HINT_DOWN };
+inline const char* plan_name(int r) {
+    static const char* const n[]={"TODAY","DOWN_FLAG","MAGNET_DOWN","BELOW_CONFIRMED","HINT_BELOW_UP","HINT_ABOVE_DOWN"};
+    return r>=0 && r<=PL_HINT_DOWN?n[r]:"?";
+}
+inline char plan_code(int r){return r>=0 && r<=PL_HINT_DOWN?"TDMBUA"[r]:'?';}
+
+// The homing=42 start of one axis: p from make_params (p.down = DOWN flag, p.below = BELOW), closed the
+// Hall bit now, h the axis' hint, offset its home offset (0 if not set). nullptr when it may run (p set:
+// guard, bounds, plan), else the refusal (nothing moves).
+inline const char* plan_start(Params& p,bool closed,const Hint& h,int gear,int32_t offset) {
+    p.guard=true;p.start_closed=closed;p.refind=true;p.refind_counts=int32_t(md_counts(kRefindMd,gear));
+    const int64_t margin=md_counts(kHintMarginMd,gear),tol=md_counts(kHintTolMd,gear);
+    const bool use=hint_usable(h,gear);
+    const int64_t eu=int64_t(h.e)*p.dir,hu=(int64_t(h.e)-offset)*p.dir;   // above the edge / above home (up counts)
+    const int64_t cap_to=p.bound;
+    auto cap=[cap_to](int64_t v)->int32_t{return int32_t(v<0?0:v>cap_to?cap_to:v);};
+    if(p.down){p.plan=PL_DOWN_FLAG;return nullptr;}   // the owner says above: build 37's DOWN (re-find bounded)
+    if(!closed) {
+        // In the magnet (or a dead / unplugged sensor: OPEN). A hint below the edge cannot be in the magnet.
+        if(use && eu< -tol)return "HINT_BELOW_BUT_OPEN";
+        p.plan=PL_MAGNET;
+        if(use){p.dn_bound=cap((eu>0?eu:0)+margin);p.dn_hint=p.dn_bound<p.bound;}
+        return nullptr;
+    }
+    if(p.below){p.plan=PL_BELOW;return nullptr;}       // the owner says below: as builds 37-41
+    if(!h.valid)return "CLOSED_NO_HINT";
+    if(h.cls==H_STALE)return "CLOSED_HINT_STALE";
+    if(!use)return "CLOSED_HINT_GEAR";
+    if(!h.closed)return "HINT_LEFT_MAGNET";             // was in the magnet, is not now: moved, which way unknown
+    if(eu<=tol) {
+        // Below (or at) the edge: up, far enough for the edge and for home, plus the margin.
+        int64_t need=-eu;if(-hu>need)need=-hu;if(need<0)need=0;
+        p.up_bound=cap(need+margin);p.up_hint=p.up_bound<p.bound;p.plan=PL_HINT_UP;return nullptr;
+    }
+    // Above the magnet: down first, as far as the hint and the margin; up never above the start
+    // (unless home itself or the hint margin needs it).
+    p.down=true;p.plan=PL_HINT_DOWN;
+    p.dn_bound=cap(eu+margin);p.dn_hint=p.dn_bound<p.bound;
+    const int64_t lo=eu<hu?eu:hu;
+    p.up_bound=cap(margin-lo);p.up_hint=true;
+    return nullptr;
+}
+// Every axis of a six-axis seek; all or nothing. *bad the first refused axis, *refused every one.
+inline const char* plan_start6(Params sp[kAxes],uint8_t mask,uint8_t hall_closed,const Hint h[kAxes],int gear,const Cal& cal,int* bad=nullptr,uint8_t* refused=nullptr) {
+    const char* first=nullptr;uint8_t r=0;if(bad)*bad=-1;
+    Params tmp[kAxes];
+    for(int a=0;a<kAxes;++a) {
+        if(!((mask>>a)&1))continue;
+        tmp[a]=sp[a];
+        const char* w=plan_start(tmp[a],((hall_closed>>a)&1)!=0,h[a],gear,cal.ax[a].set?cal.ax[a].offset:0);
+        if(w){r|=uint8_t(1u<<a);if(!first){first=w;if(bad)*bad=a;}}
+    }
+    if(refused)*refused=r;
+    if(first)return first;
+    for(int a=0;a<kAxes;++a)if((mask>>a)&1)sp[a]=tmp[a];
+    return nullptr;
+}
+// The hint of an axis after a seek that did not re-zero it (pos: its count now, counted from the seek's
+// start). An edge seen gives a fresh RAM hint; else a usable hint carried by the counts moved; else none
+// (or the old one when nothing moved).
+inline Hint hint_after_seek(const Hint& before,const Seeker& k,int32_t pos,bool closed,int gear) {
+    Hint h;int32_t e=0;
+    if(k.edge_seen(e)){h.valid=true;h.cls=H_RAM;h.gear=gear;h.e=pos-e;h.closed=closed;return h;}
+    if(hint_usable(before,gear)){h=before;h.e=before.e+pos;h.closed=closed;return h;}
+    if(pos==0)return before;
+    return Hint{};
+}
+
+// ---- the hint store (NVS) ----
+// hn_m: bits 0-5 valid, 8-13 the Hall bit at the save, 16-17 gear, 24-31 = 1 (format). hn_e0..5: e.
+// hn_mv: 1 = the axes may have moved since the last rest save (written before any motion from a saved
+// rest, and first in every save), 0 = the save is whole and nothing moved since. A board without the
+// keys has no hint.
+constexpr const char* kHintMaskKey="hn_m";
+constexpr const char* kHintMoveKey="hn_mv";
+inline const char* hint_key(int i){static const char* const k[kAxes]={"hn_e0","hn_e1","hn_e2","hn_e3","hn_e4","hn_e5"};return k[i];}
+constexpr int kHintKeys=8;   // hn_m, hn_mv, hn_e0..5
+inline int hint_load(Get get,Hint out[kAxes],bool& moving) {
+    for(int i=0;i<kAxes;++i)out[i]=Hint{};
+    moving=false;
+    int32_t m=0;
+    if(!get || !get(kHintMaskKey,&m))return NONE;
+    if(((uint32_t(m)>>24)&0xff)!=1)return BAD;
+    int32_t mv=1;if(!get(kHintMoveKey,&mv))mv=1;
+    const int g=(m>>16)&3;
+    if((m&0x3f) && g!=1 && g!=2)return BAD;
+    const int64_t lim=md_counts(360000,1);
+    Hint t[kAxes];
+    for(int i=0;i<kAxes;++i) {
+        if(!((m>>i)&1))continue;
+        int32_t e=0;
+        if(!get(hint_key(i),&e) || e>lim || e< -lim)return BAD;
+        t[i].valid=true;t[i].gear=g;t[i].e=e;t[i].closed=((m>>(8+i))&1)!=0;t[i].cls=mv?H_STALE:H_NVS;
+    }
+    moving=mv!=0;
+    for(int i=0;i<kAxes;++i)out[i]=t[i];
+    return OK;
+}
+// Keeps the RAM hints and writes the rest saves. The firmware's poll task (and the app's simulated board)
+// calls track() every pass, power_event() on a drive power event, before_motion() right before the step
+// engine starts (engine still stopped) and maybe_save() at rest with the engine stopped.
+class HintKeeper {
+public:
+    Hint ram[kAxes],nvs[kAxes];
+    bool moving=false;         // the store's hn_mv as last written / read
+    int stored=NONE;           // what boot() found: NONE / OK / BAD (BAD is taken as none)
+    uint32_t writes=0,fails=0,saves=0,marks=0;
+    uint64_t rest_since=0,last_save=0;bool saved_once=false,seen=false;
+    int32_t last_pos[kAxes]={},last_tgt[kAxes]={};
+    void boot(Get get) {
+        *this=HintKeeper{};
+        stored=hint_load(get,nvs,moving);
+        if(stored!=OK){for(auto& h:nvs)h=Hint{};moving=false;}
+        for(int i=0;i<kAxes;++i)ram[i]=nvs[i];
+    }
+    bool store_holds() const {for(const auto& h:nvs)if(h.valid)return true;return false;}
+    // Every pass: the hint of each homed axis follows its count (home = count 0, the edge at -offset).
+    void track(uint64_t now,uint8_t homed,const int32_t pos[kAxes],const int32_t tgt[kAxes],uint8_t hall_closed,const Cal& cal,int gear) {
+        bool still=seen;
+        for(int i=0;i<kAxes;++i) {
+            if(pos[i]!=last_pos[i] || tgt[i]!=last_tgt[i] || pos[i]!=tgt[i])still=false;
+            last_pos[i]=pos[i];last_tgt[i]=tgt[i];
+            if((homed>>i)&1) {
+                Hint h;h.valid=true;h.cls=H_RAM;h.gear=gear;h.e=pos[i]+(cal.ax[i].set?cal.ax[i].offset:0);h.closed=((hall_closed>>i)&1)!=0;
+                ram[i]=h;
+            }
+        }
+        if(!still)rest_since=now;
+        seen=true;
+    }
+    void power_event(){for(auto& h:ram)if(h.valid && h.cls==H_RAM)h.cls=H_POWER;}
+    bool differs() const {
+        for(int i=0;i<kAxes;++i) {
+            const Hint& a=ram[i];const Hint& b=nvs[i];
+            if(a.valid!=b.valid)return true;
+            if(!a.valid)continue;
+            if(a.gear!=b.gear || a.closed!=b.closed)return true;
+            const int64_t d=int64_t(a.e)-b.e,t=md_counts(kHintSaveMd,a.gear);
+            if(d>t || d< -t)return true;
+        }
+        return false;
+    }
+    // Right before the engine starts from a saved rest: hn_mv = 1 (one write). false: the write failed.
+    bool before_motion(Set set) {
+        if(moving || !store_holds())return true;
+        if(set && set(kHintMoveKey,1)){moving=true;++marks;++writes;return true;}
+        ++fails;return false;
+    }
+    // At rest with the engine stopped: 0 nothing to do, 1 saved, -1 a write failed.
+    int maybe_save(uint64_t now,Set set,bool engine_stopped) {
+        if(!engine_stopped || !seen || now-rest_since<kHintRestUs)return 0;
+        if(saved_once && now-last_save<kHintGapUs)return 0;
+        const bool d=differs();
+        if(!d && !moving)return 0;
+        last_save=now;saved_once=true;
+        if(!set){++fails;return -1;}
+        auto w=[&](const char* k,int32_t v){if(!set(k,v)){++fails;return false;}++writes;return true;};
+        if(d) {
+            if(!moving){if(!w(kHintMoveKey,1))return -1;moving=true;}
+            int g=0;for(const auto& h:ram)if(h.valid){g=h.gear;break;}
+            int32_t m=int32_t(1u<<24)|int32_t(g<<16);
+            for(int i=0;i<kAxes;++i) {
+                const bool v=ram[i].valid && ram[i].gear==g;
+                if(!w(hint_key(i),v?ram[i].e:0))return -1;
+                if(v){m|=int32_t(1u<<i);if(ram[i].closed)m|=int32_t(1u<<(8+i));}
+            }
+            if(!w(kHintMaskKey,m))return -1;
+            for(int i=0;i<kAxes;++i){nvs[i]=ram[i];if(nvs[i].valid && nvs[i].gear!=g)nvs[i]=Hint{};}
+        }
+        if(!w(kHintMoveKey,0))return -1;
+        moving=false;++saves;return 1;
     }
 };
 }

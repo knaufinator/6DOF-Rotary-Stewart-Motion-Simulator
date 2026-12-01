@@ -174,7 +174,8 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         limit_cmd limit_boot limit_boot_bad live6_css live_cfg cue_live cue_live_boot cue_live_boot_bad
         seek_measure seek_sensor_ref seek_max_steps seek_max_inside seek_refusals seek_fault_0 seek_fault_1 seek_fault_2 seek_fault_3 seek_fault_4 seek_up_above seek_down homecal_cmd homecal_boot homecal_boot_bad
         seek6_all seek6_measure seek6_start_open seek6_down seek6_max_steps seek6_fault_0 seek6_fault_1 seek6_fault_2 seek6_fault_3 seek6_fault_4 seek6_fault_5
-        seek6_refusals seek6_far home_gate_0 home_gate_1 home_gate_2)
+        seek6_refusals seek6_far home_gate_0 home_gate_1 home_gate_2
+        hint42_noh hint42_magnet hint42_above hint42_reboot hint42_moving hint42_fell hint42_left hint42_mixed hint42_torque)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -469,3 +470,8 @@ target_include_directories(r14-homing PRIVATE ../include ${CMAKE_CURRENT_SOURCE_
 target_link_libraries(r14-homing PRIVATE stewart_math)
 add_test(NAME commission_homing COMMAND r14-homing)
 set_tests_properties(commission_homing PROPERTIES TIMEOUT 900)
+# Build 42: the homing start guard (plan_start, the hint, its store) on a modelled arm, per axis and six at once.
+add_executable(r14-homing42 test_r14_homing42.cpp)
+target_include_directories(r14-homing42 PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME commission_homing42 COMMAND r14-homing42)
+set_tests_properties(commission_homing42 PROPERTIES TIMEOUT 900)

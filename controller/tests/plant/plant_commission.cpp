@@ -1113,8 +1113,8 @@ void rate_max_setting() {
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
     require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==37 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
-    require(b.count("homing") && b.at("homing")=="41" && b.count("seek_keep_ms") && b.at("seek_keep_ms")=="0" && b.count("keep_ms") && b.at("keep_ms")=="0" &&
-            b.count("net") && b.count("gear") && b.count("limit_md"),"build 41: COM:BUILD? names homing=41 seek_keep_ms=0 keep_ms=0 (every build-40 field kept)");
+    require(b.count("homing") && b.at("homing")=="42" && b.count("hint") && b.at("hint")=="1" && b.count("seek_keep_ms") && b.at("seek_keep_ms")=="0" && b.count("keep_ms") && b.at("keep_ms")=="0" &&
+            b.count("net") && b.count("gear") && b.count("limit_md"),"build 42: COM:BUILD? names homing=42 seek_keep_ms=0 keep_ms=0 hint=1 (every build-41 field kept)");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -2244,9 +2244,15 @@ void seek_ready(int a,int32_t max_counts,bool home=false,int32_t off=0) {
     watch.rate=200000;
 }
 Fields seek_q(){return query("COM:SEEK?","SEEK:");}
+// Build 42: the scenarios of builds 37-41 seek from arms the owner knows are below home (the fallen start). On a
+// homing=42 board a CLOSED start needs a hint or BELOW, so their lines carry BELOW (owner confirmation) unless they
+// carry DOWN; auto_below false (the build-42 scenarios) leaves the line exactly as given.
+bool auto_below=true;
 std::string seek_line(int a,int mode,int speed,int appr,int travel,int reps,int timeout,const char* flags="") {
+    std::string f=flags;
+    if(auto_below && f.find("DOWN")==std::string::npos && f.find("BELOW")==std::string::npos)f+=" BELOW";
     return "COM:SEEK "+ids()+" "+std::to_string(a)+" 1 "+std::to_string(mode)+" "+std::to_string(speed)+" "+std::to_string(appr)+" "+
-        std::to_string(travel)+" "+std::to_string(reps)+" "+std::to_string(timeout)+flags;
+        std::to_string(travel)+" "+std::to_string(reps)+" "+std::to_string(timeout)+f;
 }
 // Runs a seek to its end, renewing the lease every 50 ms (keep false: never); the largest and smallest
 // physical count of the axis on the way.
@@ -2354,18 +2360,21 @@ void seek_refusals() {
         require(lines.size()==m+1 && lines.back().rfind("COM:ERR",0)==0,std::string("malformed taken: ")+b);lines.pop_back();
     }
     require(phase()==Model::ARMED,"still armed after the refusals");
-    // Started in the magnet: no motion, OFF, the reference kept.
+    // Started in the magnet. Builds 37-41: START_OPEN, no motion. Build 42: down through the magnet by itself, out
+    // below it, the edge re-found upward (re-find window), back at the start (measure), OFF, the reference kept.
     hall_zone(0,-2,2);
-    const uint64_t r0=plant::axes[0].rising_edges;
-    const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),5000);
-    require(e.end.at("result")=="START_OPEN" && e.phase==Model::OFF && reason()=="SEEK_START_OPEN_NO_MOTION" && plant::axes[0].rising_edges==r0 && num(status(),"ref")==1,"start open: "+reason());
+    const SeekEnd e=seek_run(0,seek_line(0,0,5000,1000,30000,1,60),60000);
+    require(e.end.at("result")=="OK" && e.phase==Model::OFF && reason()=="SEEK_DONE_REFERENCE_KEPT" && num(status(),"ref")==1,"start open (build 42): "+reason());
+    require(std::abs(num(e.end,"edge")+deg2(2))<=8 && e.lo>=-deg2(5)-16 && e.hi<=deg2(1)+16 && plant::axes[0].physical==0,"start open: edge "+e.end.at("edge")+
+            " lo "+std::to_string(e.lo)+" hi "+std::to_string(e.hi));
     // FAR with the travel past the LIMIT is taken (the edge at 70 degrees, max 80).
     require(homecal("0 MAX "+std::to_string(deg2(80))),"max 80");arm();
     hall_zone(0,70,74);
     const SeekEnd f=seek_run(0,seek_line(0,0,10000,2000,90000,1,60," FAR"),120000);
     require(f.end.at("result")=="OK" && std::abs(num(f.end,"edge")-deg2(70))<=12 && f.hi>deg2(59.04),"FAR seek past the LIMIT: "+f.end.at("result"));
     at_home(true);
-    std::printf("seek_refusals: NO_MAX_STEPS, STATE, FAR_REQUIRED, NO_CALIBRATION, malformed; START_OPEN moves nothing; FAR found the edge at %ld\n",num(f.end,"edge"));
+    std::printf("seek_refusals: NO_MAX_STEPS, STATE, FAR_REQUIRED, NO_CALIBRATION, malformed; in the magnet (build 42): down through it, edge %ld; FAR found the edge at %ld\n",
+        num(e.end,"edge"),num(f.end,"edge"));
 }
 // Every stop mid-seek ends in a fault with the gate closed and nothing stepped after it.
 uint64_t fault_ms=0;int fault_kind=0;
@@ -2441,8 +2450,15 @@ std::vector<std::string> names(const Fields& f,const std::string& k) {
     v.push_back(c);return v;
 }
 std::string seek6_line(int m,int mode,int speed,int appr,int travel,int reps,int timeout,const char* flags="") {
+    std::string f=flags;
+    // Build 42 (see seek_line): BELOW for every axis of the mask outside the DOWN mask.
+    if(auto_below && f.find("BELOW")==std::string::npos) {
+        int down=0;const size_t d=f.find("DOWN");
+        if(d!=std::string::npos){down=m;const char* s=f.c_str()+d+4;while(*s==' ')++s;if(*s>='0' && *s<='9')down=std::atoi(s);}
+        if(m&~down)f+=" BELOW";
+    }
     return "COM:SEEK6 "+ids()+" "+std::to_string(m)+" "+std::to_string(mode)+" "+std::to_string(speed)+" "+std::to_string(appr)+" "+
-        std::to_string(travel)+" "+std::to_string(reps)+" "+std::to_string(timeout)+flags;
+        std::to_string(travel)+" "+std::to_string(reps)+" "+std::to_string(timeout)+f;
 }
 // Runs a six-axis seek to its end (lease every 50 ms unless keep_on is false). hi / lo per axis; together:
 // the most axes seen moving (physical count changed) in one 10 ms window.
@@ -2450,7 +2466,7 @@ struct Seek6End { Fields end; int phase=0; int64_t hi[6]={},lo[6]={}; uint64_t m
 Seek6End seek6_run(const std::string& line,uint64_t timeout_ms,bool keep_on=true,void(*mid)(uint64_t)=nullptr) {
     Seek6End r;const size_t mark=lines.size();
     require(request(line,33),"seek6 refused: "+line+" -> "+reason());
-    int64_t last[6];for(int a=0;a<6;++a)last[a]=plant::axes[a].physical;
+    int64_t last[6];for(int a=0;a<6;++a){last[a]=plant::axes[a].physical;r.hi[a]=r.lo[a]=last[a];}   // build 42: from the start (arms may start below 0)
     for(uint64_t t=0;t<timeout_ms;t+=10) {
         int moving=0;
         for(int a=0;a<6;++a){const int64_t x=plant::axes[a].physical;r.hi[a]=std::max(r.hi[a],x);r.lo[a]=std::min(r.lo[a],x);if(x!=last[a])++moving;last[a]=x;}
@@ -2517,12 +2533,14 @@ void seek6_start_open() {
     const double lo[6]={10,12,-2,16,18,20},hi[6]={14,16,2,20,22,24};hall_zones(lo,hi);
     const int64_t mx[6]={deg2(30),deg2(30),deg2(30),deg2(30),deg2(30),deg2(30)};const int32_t off[6]={};
     seek6_ready(63,mx,off);
-    const uint64_t r2=plant::axes[2].rising_edges;
+    // Build 42: the axis in its magnet goes down through it by itself and homes with the others (builds 39-41: START_OPEN, 0 steps).
     const Seek6End e=seek6_run(seek6_line(63,1,5000,1000,30000,1,60),90000);
-    require(e.end.at("result")=="OK" && e.phase==Model::OFF && e.end.at("open")=="0x04" && e.end.at("rebased")=="0x3b","start open: "+e.end.at("open")+" "+e.end.at("rebased"));
-    require(plant::axes[2].rising_edges==r2 && plant::axes[2].physical==0 && e.hi[2]==0 && e.lo[2]==0,"the open axis moved");
-    require(seek6_q().at("homed")=="0x3b","homed 0x3b");
-    std::printf("seek6_start_open: axis 2 in its magnet: START_OPEN, 0 steps; the other five homed (0x3b)\n");
+    require(e.end.at("result")=="OK" && e.phase==Model::OFF && e.end.at("open")=="0x00" && e.end.at("rebased")=="0x3f","start open: "+e.end.at("open")+" "+e.end.at("rebased"));
+    require(std::abs(list(e.end,"edge")[2]+deg2(2))<=8 && e.lo[2]>=-deg2(5)-16 && e.hi[2]<=deg2(1)+16 && plant::axes[2].physical==list(e.end,"edge")[2],
+            "the open axis: edge "+std::to_string(list(e.end,"edge")[2])+" lo "+std::to_string(e.lo[2])+" hi "+std::to_string(e.hi[2]));
+    require(seek6_q().at("homed")=="0x3f","homed 0x3f");
+    std::printf("seek6_start_open (build 42): axis 2 in its magnet went down through it (lowest %lld) and homed at %ld with the other five (0x3f)\n",
+        (long long)e.lo[2],list(e.end,"edge")[2]);
 }
 // DOWN for one axis (left above its magnet), the others up, all at once.
 void seek6_down() {
@@ -2729,6 +2747,248 @@ void homecal_boot_run(bool cut) {
 }
 void homecal_boot(){homecal_boot_run(false);}
 void homecal_boot_bad(){homecal_boot_run(true);}
+// ── Build 42: the homing start guard (R14Homing.h plan_start, HintKeeper; COM:HINT?) ─────────────────────
+// The rig's offsets at gear 2 (owner 2026-11-29: M0 +5 deg, M2 -3.93 deg = home below the edge, reads CLOSED at
+// home, M4 +3 deg); each axis' magnet 8 degrees wide, its edge 20..30 degrees above the boot position (the fallen
+// arm). No line here carries BELOW unless the scenario says so (auto_below false). Every seek of a scenario is
+// checked against the stated bound: peak above home <= max(start above home, 0) + max(0, -offset) + margin + tol
+// (6944 + 694 counts at gear 2), and refused starts against zero motion.
+const int32_t kOff42[6]={3472,0,-2732,0,2083,0};
+const double kEdge42[6]={20,22,24,26,28,30};
+constexpr double kW42=8;
+int64_t hp42[6]={};
+void zones42(double w=kW42){double lo[6],hi[6];for(int a=0;a<6;++a){lo[a]=kEdge42[a];hi[a]=kEdge42[a]+w;}hall_zones(lo,hi);}
+const int64_t kMx42[6]={deg2(110),deg2(110),deg2(110),deg2(110),deg2(110),deg2(110)};
+std::string six42(int mode,const std::string& flags){return seek6_line(63,mode,10000,2000,110000,1,120,(" FAR"+flags).c_str());}
+void ref_arm42(){require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference: "+reason());arm();}
+Fields hint_q(){return query("COM:HINT?","HINT:");}
+bool said(size_t from,const std::string& head){for(size_t i=from;i<lines.size();++i)if(lines[i].rfind(head,0)==0)return true;return false;}
+int64_t bound42(int a,int64_t start_rel){return std::max<int64_t>(start_rel,0)+std::max<int64_t>(0,-kOff42[a])+r14home::md_counts(r14home::kHintMarginMd,2)+r14home::md_counts(r14home::kHintTolMd,2);}
+// Every axis of a run against the stated bound (start: physical counts at the start of the run).
+void bound_check42(const Seek6End& e,const int64_t start[6],const char* what) {
+    for(int a=0;a<6;++a) {
+        const int64_t s=start[a]-hp42[a],peak=std::max(e.hi[a],start[a])-hp42[a];
+        require(peak<=bound42(a,s),std::string(what)+": axis "+std::to_string(a)+" peak "+std::to_string(peak)+" above the bound "+std::to_string(bound42(a,s)));
+    }
+}
+void starts(int64_t s[6]){for(int a=0;a<6;++a)s[a]=plant::axes[a].physical;}
+// Boot, home all six with the owner's BELOW (the fallen arms), record home; the board rests 1.5 s (a rest save).
+// pads: the pad set selected at boot (a second boot in one process cannot select a set again: 0 there).
+void home_first42(int pads=1) {
+    hall_reset();store.clear();pads_boot=pads;bring_up();pads_boot=0;auto_below=false;zones42();
+    seek6_ready(63,kMx42,kOff42);
+    const Seek6End e=seek6_run(six42(1," BELOW"),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","first homing: "+reason());
+    for(int a=0;a<6;++a){hp42[a]=plant::axes[a].physical;require(std::llabs(hp42[a]-(deg2(kEdge42[a])+kOff42[a]))<=12,"home of axis "+std::to_string(a));}
+    // M2: home below the edge reads CLOSED; M0 / M4 inside the magnet read OPEN.
+    const uint8_t h=hall_mask_now();require((h&0x04) && !(h&0x01) && !(h&0x10),"hall at home "+std::to_string(h));
+    run_ms(1500);
+    require(store.count("hn_m") && store.at("hn_mv")==0,"no rest save after homing");
+    const Fields q=hint_q();require(q.at("cls")=="RAM,RAM,RAM,RAM,RAM,RAM" && q.at("store")=="none" && q.at("nvs")=="0x3f","hint after homing: "+q.at("cls"));
+    require(list(q,"h")==std::vector<long>(6,0),"hint at home: h "+q.at("h"));
+}
+// From home: the game reference, a heave up (z mm) streamed in small steps and held, then COM:STOP (a fault: the
+// reference dropped where the arms stand). The arms stay there (unloaded).
+void high42(float z,bool stop=true) {
+    ref_arm42();
+    require(store.at("hn_mv")==1,"no marker before the motion");
+    float p[6]={0,0,0,0,0,0};
+    for(int i=1;i<=int(z*4);++i){p[2]=float(i)*0.25f;require(send_pose(p),"pose rejected: "+reason());}
+    stream(p,60);
+    if(!stop)return;
+    // COM:STOP in a run: HELD where the arms stand (the reference kept, still homed): the pause. A rest save follows.
+    command("COM:STOP");run_ms(100);
+    require(phase()==Model::HELD && num(status(),"ref")==1 && home_q().at("homed")=="0x3f","stopped high: "+reason());
+    // The save comes once the arms are still for kHintRestUs (1 s) and kHintGapUs (10 s) after the save before it.
+    run_ms(11000);
+    for(int a=0;a<6;++a)require(store.at("hn_e"+std::to_string(a))==engine.getPosition(a)+kOff42[a],"rest save value of axis "+std::to_string(a));
+    {int32_t m=int32_t(1u<<24)|(2<<16)|0x3f;for(int a=0;a<6;++a)if((hall_mask_now()>>a)&1)m|=1<<(8+a);require(store.at("hn_m")==m,"rest save mask "+std::to_string(store.at("hn_m")));}
+    require(store.at("hn_mv")==0 && store.at("hn_e0")==engine.getPosition(0)+kOff42[0],"no rest save while held high: fails "+hint_q().at("fails")+" saves "+hint_q().at("saves")+" writes "+hint_q().at("writes")+" mv "+std::to_string(store.at("hn_mv"))+" running "+std::to_string(engine.isRunning()));
+    // Then the torque drops at rest (no drive power event, no alarm): the reference and the homed marks go; the arms stay (unloaded).
+    board.torque=false;run_ms(50);board.torque=true;run_ms(50);
+    require(num(status(),"ref")==0 && home_q().at("homed")=="0x00","torque drop high: "+reason());
+}
+void hint42_noh() {
+    hall_reset();store.clear();pads_boot=1;bring_up();pads_boot=0;auto_below=false;zones42();
+    seek6_ready(63,kMx42,kOff42);
+    {const Fields q=hint_q();require(q.at("cls")=="NONE,NONE,NONE,NONE,NONE,NONE" && q.at("store")=="none","hint at boot "+q.at("cls"));}
+    const uint64_t n0=edges_all();size_t m=lines.size();
+    require(!request(six42(1,""),33),"seek6 taken with no hint and no BELOW");
+    require(said(m,"SEEK6:REFUSED reason=CLOSED_NO_HINT axis=0") && said(m,"SEEK6:GUARD refused=0x3f hall=0x3f"),"refusal lines");
+    run_ms(500);require(edges_all()==n0 && phase()==Model::ARMED,"motion after a refusal");
+    {const Fields q=hint_q();require(q.at("refusal")=="CLOSED_NO_HINT" && q.at("refused")=="0x3f","HINT? refusal");}
+    // The single-axis seek: the same guard (one axis referenced).
+    require(request("COM:DISARM "+ids(),6),"disarm");require(request("COM:REF "+std::to_string(kToken)+" 4",1),"ref 2");arm();
+    m=lines.size();require(!request(seek_line(2,1,10000,2000,110000,1,120," FAR"),31),"single seek taken");
+    require(said(m,"SEEK:REFUSED reason=CLOSED_NO_HINT") && said(m,"SEEK:GUARD axis=2 hall=0x3f hint=NONE"),"single refusal lines");
+    require(edges_all()==n0,"motion after the single refusal");
+    // BELOW (owner): homes.
+    seek6_ready(63,kMx42,kOff42);
+    const Seek6End e=seek6_run(six42(1," BELOW"),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f" && hint_q().at("plan")=="BBBBBB","BELOW homes: "+reason());
+    std::printf("hint42_noh: CLOSED with no hint: SEEK6 refused CLOSED_NO_HINT (refused 0x3f, zero steps), single SEEK refused the same; BELOW homes all six\n");
+}
+void hint42_magnet() {
+    hall_reset();store.clear();pads_boot=1;bring_up();pads_boot=0;auto_below=false;zones42();
+    for(int a=0;a<6;++a)plant::axes[a].physical=deg2(kEdge42[a]+kW42/2);   // every arm in its magnet (counts 0 there)
+    seek6_ready(63,kMx42,kOff42);
+    int64_t s[6];starts(s);for(int a=0;a<6;++a)hp42[a]=deg2(kEdge42[a])+kOff42[a];
+    require(hall_mask_now()==0,"not in the magnets");
+    const Seek6End e=seek6_run(six42(1,""),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f" && e.end.at("open")=="0x00","magnet: "+reason());
+    require(hint_q().at("plan")=="MMMMMM","plan "+hint_q().at("plan"));
+    for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
+    bound_check42(e,s,"magnet");
+    std::printf("hint42_magnet: all six started in their magnets, no flag: down through, re-found, homed (plan MMMMMM)\n");
+}
+// Paused high (stopped, reference dropped, PCB on): RAM hints; then the same boot homes without BELOW.
+void hint42_above() {
+    home_first42();high42(25);
+    int64_t s[6];starts(s);
+    std::string up;for(int a=0;a<6;++a)up+=std::to_string(s[a]-hp42[a])+" ";
+    run_ms(1500);
+    require(store.at("hn_mv")==0,"no rest save after the stop high");
+    {const Fields q=hint_q();require(q.at("cls")=="RAM,RAM,RAM,RAM,RAM,RAM","hint after the stop "+q.at("cls"));
+     const std::vector<long> h=list(q,"h");for(int a=0;a<6;++a)require(std::llabs(h[a]-(s[a]-hp42[a]))<=2,"hint of axis "+std::to_string(a)+" "+std::to_string(h[a]));}
+    ref_arm42();
+    const Seek6End e=seek6_run(six42(1,""),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","above: "+reason()+" "+e.end.at("res"));
+    const std::string plan=hint_q().at("plan");
+    for(int a=0;a<6;++a) {
+        require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
+        if(plan[a]=='A')require(e.hi[a]<=s[a],"axis "+std::to_string(a)+" above: rose");
+    }
+    bound_check42(e,s,"above");
+    std::printf("hint42_above: stopped high (start above home, counts: %s), RAM hints, no BELOW: plan %s, all six homed, none above its start\n",up.c_str(),plan.c_str());
+}
+// The store a rest save writes for six arms held `up` counts above home (hint42_above checks the board writes exactly
+// this), and the arms put there. mv: hn_mv (1 = power lost in motion).
+void seed42(int32_t up,int mv) {
+    int32_t m=int32_t(1u<<24)|(2<<16)|0x3f;
+    for(int a=0;a<6;++a) {
+        hp42[a]=deg2(kEdge42[a])+kOff42[a];
+        plant::axes[a].physical=hp42[a]+up;
+        store["hn_e"+std::to_string(a)]=up+kOff42[a];
+        if((hall_mask_now()>>a)&1)m|=1<<(8+a);
+    }
+    store["hn_m"]=m;store["hn_mv"]=mv;
+}
+// PCB power lost while paused high (arms do not move): the rest save is the hint at boot (NVS), homes without BELOW.
+// The plant makes its counters once per process, so the boot is a fresh process seeded with the store hint42_above
+// proves the board writes at that pause (seed42), the arms where they were.
+void hint42_reboot() {
+    hall_reset();store.clear();zones42();
+    plant::initialize();seed42(7000,0);
+    const int64_t at[6]={plant::axes[0].physical,plant::axes[1].physical,plant::axes[2].physical,plant::axes[3].physical,plant::axes[4].physical,plant::axes[5].physical};
+    pads_boot=1;bring_up();pads_boot=0;auto_below=false;
+    for(int a=0;a<6;++a)plant::axes[a].physical=at[a];
+    // (bring_up armed: the marker hn_mv = 1 is written before that motion; the RAM hints stay NVS.)
+    {const Fields q=hint_q();require(q.at("cls")=="NVS,NVS,NVS,NVS,NVS,NVS" && q.at("store")=="ok" && num(q,"moving")==1 && store.at("hn_mv")==1,"hint at boot "+q.at("cls")+" store "+q.at("store")+" moving "+q.at("moving"));
+     const std::vector<long> ev=list(q,"e");for(int a=0;a<6;++a)require(ev[a]==7000+kOff42[a],"hint e at boot "+q.at("e"));}
+    seek6_ready(63,kMx42,kOff42);
+    int64_t phys[6];starts(phys);
+    const Seek6End e=seek6_run(six42(1,""),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","reboot: "+reason());
+    const std::string plan=hint_q().at("plan");
+    for(int a=0;a<6;++a){require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));if(plan[a]=='A')require(e.hi[a]<=phys[a],"rose");}
+    bound_check42(e,phys,"reboot");
+    std::printf("hint42_reboot: PCB power lost paused high (7000 counts), boot hints NVS, no BELOW: plan %s, all six homed\n",plan.c_str());
+}
+// PCB power lost while moving: hn_mv = 1 at boot: STALE, refused with no motion; the owner's DOWN / BELOW homes.
+void hint42_moving() {
+    hall_reset();store.clear();zones42();
+    plant::initialize();seed42(7000,1);
+    const int64_t at[6]={plant::axes[0].physical,plant::axes[1].physical,plant::axes[2].physical,plant::axes[3].physical,plant::axes[4].physical,plant::axes[5].physical};
+    pads_boot=1;bring_up();pads_boot=0;auto_below=false;
+    for(int a=0;a<6;++a)plant::axes[a].physical=at[a];
+    {const Fields q=hint_q();require(q.at("cls")=="STALE,STALE,STALE,STALE,STALE,STALE" && num(q,"moving")==1,"hint at boot "+q.at("cls"));}
+    seek6_ready(63,kMx42,kOff42);
+    const uint8_t hall=hall_mask_now();
+    const uint64_t n0=edges_all();const size_t m=lines.size();
+    if(hall) {
+        require(!request(six42(1,""),33),"seek6 taken on stale hints");
+        require(said(m,"SEEK6:REFUSED reason=CLOSED_HINT_STALE"),"stale refusal");
+        run_ms(300);require(edges_all()==n0,"motion after a stale refusal");
+    }
+    // The owner: DOWN for the closed arms (above home here).
+    std::string f;if(hall)f=" DOWN "+std::to_string(hall);
+    const Seek6End e=seek6_run(six42(1,f),200000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","owner flags: "+reason()+" flags"+f);
+    std::printf("hint42_moving: PCB power lost while moving: STALE at boot, refused CLOSED_HINT_STALE with zero steps (closed 0x%02x); the owner's%s homes all six\n",unsigned(hall),f.c_str());
+}// Held 25 mm up (7000 counts, the track window; with 4 degree magnets every arm above its magnet, CLOSED); drive power event (POWER hints); the loaded arms fall 60 degrees.
+void hint42_fell() {
+    home_first42();
+    zones42(4);   // magnets 4 degrees wide from here on: at the window (7000 counts up) every arm is above its magnet
+    high42(40);run_ms(1500);
+    require(hall_mask_now()==0x3f,"not every arm above its magnet: "+std::to_string(hall_mask_now()));
+    board.alarm=0x3f;run_ms(50);board.alarm=0;run_ms(50);
+    {const Fields q=hint_q();require(q.at("cls")=="POWER,POWER,POWER,POWER,POWER,POWER","after the power event "+q.at("cls"));}
+    for(int a=0;a<6;++a)plant::axes[a].physical-=deg2(60);
+    int64_t s[6];starts(s);
+    ref_arm42();
+    const Seek6End e=seek6_run(six42(1,""),200000);
+    require(e.phase==Model::FAULT && reason()=="SEEK_HINT_BOUND","fell: "+reason()+" "+e.end.at("res"));
+    bound_check42(e,s,"fell");
+    const std::string plan=hint_q().at("plan");
+    for(int a=0;a<6;++a)if(plan[a]=='A')require(e.hi[a]<=s[a],"fell: an above-hint axis rose");
+    // The owner's BELOW: homes.
+    ref_arm42();
+    const Seek6End f=seek6_run(six42(1," BELOW"),300000);
+    require(f.end.at("result")=="OK" && f.end.at("rebased")=="0x3f","fell, BELOW: "+reason());
+    std::printf("hint42_fell: POWER hints, arms fell 60 deg: plan %s, SEEK_HINT_BOUND (fault axis %s), above-hint axes never above the start; BELOW homes\n",
+        plan.c_str(),e.end.at("fault_axis").c_str());
+}
+// Held 25 mm up: four arms still in their magnets (OPEN) when the hint was taken; a drive power event; the loaded arms
+// fall 60 degrees (CLOSED). The hint says "in the magnet", the sensor says no: refused HINT_LEFT_MAGNET, zero motion.
+void hint42_left() {
+    home_first42();high42(25);run_ms(1500);
+    const uint8_t open_at=uint8_t(~hall_mask_now()&0x3f);
+    require(open_at!=0,"no arm in its magnet when held");
+    board.alarm=0x3f;run_ms(50);board.alarm=0;run_ms(50);
+    for(int a=0;a<6;++a)plant::axes[a].physical-=deg2(60);
+    require(hall_mask_now()==0x3f,"fallen arms not closed");
+    ref_arm42();
+    const uint64_t n0=edges_all();const size_t m=lines.size();
+    require(!request(six42(1,""),33),"taken after the arms left their magnets");
+    char g[64];std::snprintf(g,sizeof(g),"SEEK6:GUARD refused=0x%02x hall=0x3f",unsigned(open_at));
+    require(said(m,"SEEK6:REFUSED reason=HINT_LEFT_MAGNET") && said(m,g),"left-magnet refusal lines (want "+std::string(g)+")");
+    run_ms(300);require(edges_all()==n0,"motion after the refusal");
+    const Seek6End f=seek6_run(six42(1," BELOW"),300000);
+    require(f.end.at("result")=="OK" && f.end.at("rebased")=="0x3f","left, BELOW: "+reason());
+    std::printf("hint42_left: hints taken in the magnet (0x%02x), arms fell: refused HINT_LEFT_MAGNET with zero steps; BELOW homes\n",unsigned(open_at));
+}
+// Mixed masks: all or nothing, then every row in one run.
+void hint42_mixed() {
+    hall_reset();store.clear();pads_boot=1;bring_up();pads_boot=0;auto_below=false;zones42();
+    plant::axes[1].physical=deg2(kEdge42[1]+4);                 // M1 in its magnet
+    plant::axes[5].physical=deg2(kEdge42[5]+kW42+15);           // M5 above its magnet (the owner: DOWN)
+    seek6_ready(63,kMx42,kOff42);
+    for(int a=0;a<6;++a)hp42[a]=deg2(kEdge42[a])+kOff42[a];
+    int64_t s[6];starts(s);
+    const uint64_t n0=edges_all();const size_t m=lines.size();
+    require(!request(six42(1," DOWN 32 BELOW 13"),33),"taken with M4 unconfirmed");
+    require(said(m,"SEEK6:REFUSED reason=CLOSED_NO_HINT axis=4") && said(m,"SEEK6:GUARD refused=0x10"),"mixed refusal");
+    run_ms(300);require(edges_all()==n0,"motion after the mixed refusal");
+    const Seek6End e=seek6_run(six42(1," DOWN 32 BELOW 29"),300000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","mixed: "+reason());
+    require(hint_q().at("plan")=="BMBBBD","plan "+hint_q().at("plan"));
+    require(e.hi[5]<=s[5],"M5 rose");
+    for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=12,"home of axis "+std::to_string(a));
+    std::printf("hint42_mixed: M4 unconfirmed refuses the run (0x10, zero steps); BELOW 29 / magnet M1 / DOWN M5: plan BMBBBD, all homed\n");
+}
+// The torque-off dwell (the app's loaded-rig rule) in COM:HOME? and COM:HINT?.
+void hint42_torque() {
+    hall_reset();store.clear();bring_up();
+    {const Fields h=home_q();require(num(h,"torque_off")==0 && num(h,"ever_on")==1 && num(h,"last_off_ms")>0,"after the arm: "+h.at("last_off_ms"));}
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    board.torque=false;run_ms(3000);
+    {const Fields h=home_q();require(num(h,"torque_off")==1 && num(h,"off_ms")>=2900 && num(h,"off_ms")<=3100,"off 3 s: "+h.at("off_ms"));
+     const Fields q=hint_q();require(num(q,"torque_off")==1 && num(q,"off_ms")>=2900,"HINT? off_ms");}
+    board.torque=true;run_ms(100);
+    {const Fields h=home_q();require(num(h,"torque_off")==0 && num(h,"off_ms")==0 && num(h,"last_off_ms")>=2900 && num(h,"last_off_ms")<=3100,"last off "+h.at("last_off_ms"));}
+    {command("COM:HINT?");require(lines.back().size()<448,"HINT? line length "+std::to_string(lines.back().size()));lines.pop_back();}
+    std::printf("hint42_torque: torque-off dwell: off_ms counts while off (3 s), last_off_ms keeps it after torque-on; HINT? line inside 448\n");
+}
 void live_cfg() {
     live6_up(1);
     {const Fields f=query("COM:LIVECFG?","LIVECFG:");
@@ -7659,6 +7919,15 @@ int main(int argc,char** argv) {
         else if(name=="homecal_cmd")homecal_cmd();
         else if(name=="homecal_boot")homecal_boot();
         else if(name=="homecal_boot_bad")homecal_boot_bad();
+        else if(name=="hint42_noh")hint42_noh();
+        else if(name=="hint42_magnet")hint42_magnet();
+        else if(name=="hint42_above")hint42_above();
+        else if(name=="hint42_reboot")hint42_reboot();
+        else if(name=="hint42_moving")hint42_moving();
+        else if(name=="hint42_fell")hint42_fell();
+        else if(name=="hint42_left")hint42_left();
+        else if(name=="hint42_mixed")hint42_mixed();
+        else if(name=="hint42_torque")hint42_torque();
         else if(name=="stream_live6_dry")stream_live6_dry();
         else if(name=="gear_cmd")gear_cmd();
         else if(name=="gear1_live6_dry")gear1_live6_dry();

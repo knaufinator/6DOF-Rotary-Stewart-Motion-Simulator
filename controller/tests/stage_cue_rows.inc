@@ -182,17 +182,20 @@ static void stop_c02(Case& c){
  c.path(m,0,m.log.size(),ease_bound(m,0,shape(kCP),t.in_ms));
  c.ended(m);raw_checks(c,r,"preset_off");}
 
-// stop-and-loss-c03: the frames stop: frozen ramp out to home.
+// stop-and-loss-c03: the frames stop. Build 41 (was: a frozen ramp out to home): the stage holds the frozen pose,
+// the counts stand at IK(pose) for as long as the frames stay away.
 static void stop_c03(Case& c){
  cue_poses();
  for(const PoseTune t:{PoseTune{},fast()}){
   c.tune(t);RawMode r;Sim m(t);
   to_run(c,m,kCP);const size_t at=m.log.size()-10;
+  const Rec was=m.log.back();
   m.quiet(int(t.gap_ms)+t.out_ms+100);
-  c.parked(m);c.counters(m,1,0,0);
+  c.settled(m);c.counters(m,1,0,0);
+  c.req(m.log.back().last==was.last && m.log.back().want==was.want,"build 41: the counts moved when the frames stopped");
   c.path(m,at,m.log.size(),ease_bound(m,0,shape(kCP),t.out_ms));
   c.ended(m);raw_checks(c,r,"preset_off");}
- c.ref="home";}
+ c.ref="held";}
 
 // stop-and-loss-c04: a frame that steps the pose beyond the jump limit.
 static void stop_c04(Case& c){

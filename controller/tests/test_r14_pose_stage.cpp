@@ -124,6 +124,11 @@ struct Run {
  // Bit-identical to the old stage on every tick since RUN.
  bool same() const {return differs==0 && s.gaps==0 && s.jumps==0 && s.rejoins==0;}
 };
+// Build 41: the gap rule of the stages the harnesses below make. The tests written for builds up to 40 run with
+// false (a lost stream eases home, RAMP_OUT): they stay as the regression of the ease-out, brake and rejoin
+// mechanics, which a park and the rejoin from HOLD still use. The firmware never sets it false; the build 41 part at
+// the end runs with true (HOLD) and checks the hold and the ramp in.
+static bool g_gap_hold=false;
 // Six-axis engagement cases: a host that sends a pose every 10 ms while its function says so.
 struct Sim {
  PoseStage s;PoseInput in;int64_t now=0,phase=0;uint32_t n=0;uint8_t mask;
@@ -131,7 +136,7 @@ struct Sim {
  int visited=0;                            // one bit per engagement state seen
  int32_t tick_step=0,over=0;               // largest issued change in one tick; largest |count|
  explicit Sim(const PoseTune& t,const int32_t* pos=nullptr,uint8_t m=0x3f):mask(m){
-  const int32_t zero[6]={};s.start(t,pos?pos:zero,m);}
+  const int32_t zero[6]={};s.start(t,pos?pos:zero,m);s.gap_hold=g_gap_hold;}
  void send(const float* p){
   for(int i=0;i<6;++i){in.from[i]=s.u[i];in.in[i]=p[i];}
   in.t0=now;in.dur=10000;++in.seq;}
@@ -183,7 +188,7 @@ struct LiveSim {
  PoseStage s;PoseInput in;int64_t now=0,phase=0;uint32_t n=0;uint8_t mask=0x3f;
  std::vector<std::array<int32_t,6>> log;int visited=0;
  std::vector<std::array<float,3>> ev;   // eng, g, b of every evaluation (diagnostics)
- LiveSim(const PoseTune& t,bool live){const int32_t zero[6]={};s.start(t,zero,mask);s.live=live;}
+ LiveSim(const PoseTune& t,bool live){const int32_t zero[6]={};s.start(t,zero,mask);s.live=live;s.gap_hold=g_gap_hold;}
  void send(const float* p){for(int i=0;i<6;++i){in.from[i]=s.u[i];in.in[i]=p[i];}in.t0=now;in.dur=10000;++in.seq;}
  void tick(){
   if(n%s.tune.div==0){s.evaluate(in,now,ik,mask);visited|=1<<s.eng;
@@ -746,6 +751,96 @@ int main(){try{
   if(way)require(m.on(p),"start from held counts outside the window did not end on the pose");
   else require(m.s.parked(m.mask) && m.zero(),"park from held counts outside the window did not end at home");}
 
+ // ---- Build 41 (owner 2026-11-30): a lost stream HOLDS (eng HOLD), with no time limit, and the return ramps in.
+ g_gap_hold=true;
+ {PoseStage d;require(d.gap_hold,"build 41: the stage does not hold by default");}
+ // live 1 only: the board's LIVE pose task books want as issued (31css2); without it a rebase is on stale counts (the old
+ // defect the LIVE tests above show), and engine 0 (step(), live 0) is case 5 below.
+ for(int live=1;live>=1;--live)for(int T:{500,3000}){
+  PoseTune t;t.div=2;t.in_ms=t.out_ms=T;
+  // 1. RUN on P, then 5 s of silence: HOLD from one evaluation after gap_ms, the counts never move.
+  auto mk=[&](){return LiveSim(t,live!=0);};
+  LiveSim m=mk();const float P[6]={0,0,20.0f,0,0,0},Q[6]={3,-2,12,0.010f,-0.008f,0.012f};
+  m.run(2*T+500,[&](double,float* q){std::memcpy(q,P,sizeof(P));return true;});
+  require(m.on(P),"build 41: no RUN on P");
+  const std::array<int32_t,6> held=m.log.back();
+  m.quiet(t.gap_ms+2);
+  require(m.s.eng==PoseStage::HOLD && m.s.frozen && m.s.gaps==1 && m.s.jumps==0,"build 41: silence did not hold");
+  const size_t h0=m.log.size();m.quiet(5000);
+  for(size_t k=h0>40?h0-40:0;k<m.log.size();++k)require(m.log[k]==held,"build 41: the counts moved in a hold");
+  require(m.s.eng==PoseStage::HOLD && m.s.g.x==1.0f && m.s.b.x==0 && m.s.rejoins==0,"build 41: hold left after 5 s");
+  // 2. The stream returns at Q (every axis differs): BRAKE, rebase on the held counts, RAMP_IN over in_ms. Each evaluation
+  //    inside the ease speed bound 2/T on the held and on the pose share, the second difference inside 4/T^2 of them
+  //    (with 3 counts for the rounding and the IK); it ends exactly on Q.
+  m.phase=m.now;const size_t r0=m.log.size()-1;
+  m.run(T+300,[&](double,float* q){std::memcpy(q,Q,sizeof(Q));return true;});
+  require(m.on(Q) && m.s.rejoins==1 && m.s.gaps==1 && (m.visited&(1<<PoseStage::BRAKE)) && (m.visited&(1<<PoseStage::HOLD)),"build 41: no rejoin from the hold to Q");
+  int32_t c[6];ik(Q,c);
+  const double dt=t.div*PoseTune::kTickUs*1e-6,Ts=T*1e-3;
+  for(int i=0;i<6;++i){
+   const double span=std::abs(held[i])+std::abs(c[i]);
+   const double vb=2.0*span/Ts*dt*1.02+3,ab=4.0*span/(Ts*Ts)*dt*dt*1.5+3;
+   int32_t vmax=0,amax=0;
+   for(size_t k=r0+1;k<m.log.size();++k){vmax=std::max(vmax,std::abs(m.log[k][i]-m.log[k-1][i]));
+    if(k>=r0+2)amax=std::max(amax,std::abs(m.log[k][i]-2*m.log[k-1][i]+m.log[k-2][i]));}
+   require(m.log[r0+1][i]-m.log[r0][i]==0 || std::abs(m.log[r0+1][i]-m.log[r0][i])<=int32_t(4.0*span/(Ts*Ts)*dt*dt*2+3),"build 41: the first evaluation of the return stepped");
+   if(vmax>vb || amax>ab){std::fprintf(stderr,"axis %d live %d T %d: speed %d (bound %.1f) accel %d (bound %.1f)\n",i,live,T,vmax,vb,amax,ab);
+    throw std::runtime_error("build 41: the return left the ease bounds");}
+   if(i==2 && live==1)std::printf("build 41 hold+return T %d ms: axis 2 held %d -> %d, largest change %d counts/eval (bound %.1f), second difference %d (bound %.1f)\n",T,held[i],c[i],vmax,vb,amax,ab);}
+ }
+ // 3. Lost in the middle of a RAMP_IN: g and b brake to rest (deceleration 4/T^2 of out_ms), then the counts stand.
+ {PoseTune t;t.div=2;t.in_ms=t.out_ms=3000;LiveSim m(t,true);const float P[6]={0,0,20.0f,0,0,0};
+  m.run(1000,[&](double,float* q){std::memcpy(q,P,sizeof(P));return true;});
+  require(m.s.eng==PoseStage::RAMP_IN && m.s.g.x>0.05f && m.s.g.x<0.95f,"build 41: not inside the ramp in");
+  m.quiet(t.gap_ms+2);require(m.s.eng==PoseStage::HOLD,"build 41: a loss in the ramp in did not hold");
+  const size_t a=m.log.size();m.quiet(3000);
+  require(m.s.g.v==0 && m.s.b.v==0,"build 41: the hold did not bring the ease to rest");
+  const std::array<int32_t,6> rest=m.log.back();
+  for(size_t k=m.log.size()-500;k<m.log.size();++k)require(m.log[k]==rest,"build 41: counts moved after the brake");
+  int32_t c[6];ik(P,c);int32_t big=0;for(int i=0;i<6;++i)big=std::max(big,std::abs(c[i]));
+  require(m.step(a)<=int32_t(std::ceil(2.0*big/3.0*t.div*PoseTune::kTickUs*1e-6))+2,"build 41: the brake stepped");}
+ // 4. A refused jump in RUN holds too (no motion with the jump); a park from a hold eases home.
+ {PoseTune t;t.div=2;LiveSim m(t,true);float p[6]={0,0,10.0f,-0.04f,0,0},j[6]={0,0,10.0f,0.02f,0,0};
+  m.run(4000,[&](double,float* q){std::memcpy(q,p,sizeof(p));return true;});
+  require(m.on(p),"build 41: jump case did not reach RUN");const std::array<int32_t,6> at=m.log.back();
+  m.run(10,[&](double,float* q){std::memcpy(q,j,sizeof(j));return true;});m.quiet(4);   // one packet beyond the guard, then nothing
+  require(m.s.eng==PoseStage::HOLD && m.s.jumps==1 && m.log.back()==at,"build 41: a jump was not held");
+  m.quiet(2000);require(m.log.back()==at,"build 41: the jump hold moved");
+  m.in.park=true;m.quiet(t.out_ms+300);
+  require(m.s.parked(m.mask),"build 41: a park from a hold did not end at home");for(int i=0;i<6;++i)require(m.s.want[i]==0 && m.s.last[i]==0,"build 41: a park from a hold is not at home");}
+ // 5. Engine 0 (COM:POSE, step() issues): the hold issues nothing, the return is eased the same way.
+ {PoseTune t;t.in_ms=t.out_ms=500;Sim m(t);const float P[6]={0,0,5.0f,0,0,0},Q[6]={1,-0.5f,-3,0.004f,-0.003f,0.005f};
+  m.run(1500,[&](double,float* q){std::memcpy(q,P,sizeof(P));return true;});require(m.on(P),"build 41: engine 0 not on P");
+  const std::array<int32_t,6> at=m.log.back();m.quiet(3000);
+  require(m.s.eng==PoseStage::HOLD && m.log.back()==at,"build 41: engine 0 moved in a hold");
+  m.tick_step=0;m.phase=m.now;m.run(1500,[&](double,float* q){std::memcpy(q,Q,sizeof(Q));return true;});
+  require(m.on(Q) && m.s.rejoins==1,"build 41: engine 0 did not rejoin");
+  require(m.tick_step<=int32_t(std::ceil(2.0*(peak(P)+peak(Q))/0.5*PoseTune::kTickUs*1e-6))+2,"build 41: engine 0 return stepped");}
+ // 6. LIVE fuzz with the hold: gaps, stalls, jumps, parks: no evaluation beyond the ease bound.
+ {const float lim6[6]={5.0f,5.0f,5.0f,0.008f,0.008f,0.008f};int32_t pk=0,pw=0;
+  const float walk6[6]={0.1f,0.1f,0.1f,0.0002f,0.0002f,0.0002f};
+  for(int sg=0;sg<64;++sg){float q[6],w[6];for(int i=0;i<6;++i){q[i]=((sg>>i)&1)?lim6[i]:-lim6[i];w[i]=((sg>>i)&1)?walk6[i]:-walk6[i];}pk=std::max(pk,peak(q));pw=std::max(pw,peak(w));}
+  long holds=0,rejoins=0;
+  for(int k=0;k<800;++k){std::mt19937 rng(41002+k);auto pick=[&](int a,int b){return std::uniform_int_distribution<int>(a,b)(rng);};
+   PoseTune t;t.div=uint32_t(pick(0,1)?8:2);t.in_ms=t.out_ms=pick(500,3000);LiveSim m(t,true);float p[6]={};double silent_until=-1;
+   const int32_t bound=int32_t(std::ceil((2.0*2*pk/(t.in_ms*1e-3)*t.div*PoseTune::kTickUs*1e-6+pw)*1.5))+4;
+   int hv=0;
+   m.run(6000,[&](double s,float* q){
+    if(m.s.eng==PoseStage::HOLD)hv=1;
+    if(s<silent_until)return false;const int r=pick(0,999);
+    if(r<12){silent_until=s+pick(20,2000)*1e-3;return false;}
+    if(r<14)m.in.park=!m.in.park;
+    for(int i=0;i<6;++i){const float d=(i<3?0.1f:0.0002f)*float(pick(-100,100))*0.01f;p[i]+=d;if(p[i]>lim6[i])p[i]=lim6[i];if(p[i] < -lim6[i])p[i]=-lim6[i];}
+    std::memcpy(q,p,sizeof(p));if(r>=20 && r<26){const int i=pick(0,5);q[i]+=(i<3?3.0f:0.03f)*(p[i]>0?-1.0f:1.0f);}return true;});
+   require(m.step()<=bound,"build 41: LIVE fuzz with the hold stepped beyond the ease bound");
+   holds+=hv;rejoins+=m.s.rejoins;++checks;}
+  require(holds>400 && rejoins>300,"build 41: the hold fuzz did not exercise holds and rejoins");
+  std::printf("build 41 hold fuzz: 800 sequences, %ld with a hold, %ld rejoins, every evaluation inside the ease bound\n",holds,rejoins);}
+ // 7. The test-only switch still gives the build-40 rule (the tests above it rely on it).
+ {g_gap_hold=false;PoseTune t;LiveSim m(t,true);const float P[6]={0,0,10.0f,0,0,0};
+  m.run(7000,[&](double,float* q){std::memcpy(q,P,sizeof(P));return true;});m.quiet(t.gap_ms+2);
+  require(m.s.eng==PoseStage::RAMP_OUT,"gap_hold false is not the build-40 rule");g_gap_hold=true;}
+
  std::printf("PASS R14 pose stage: %d checks; hold, interpolation, even issue, low-pass, slew, lead, window, rate cap, driven-axis mask, "
-             "ease, start, transparency, gap, rejoin, jump, held start, park, fuzz, LIVE rejoin (31css2)\n",checks);return 0;
+             "ease, start, transparency, gap, rejoin, jump, held start, park, fuzz, LIVE rejoin (31css2), build 41 hold and ramp in\n",checks);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

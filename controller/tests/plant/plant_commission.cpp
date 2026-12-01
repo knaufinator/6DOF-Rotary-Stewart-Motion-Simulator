@@ -507,58 +507,74 @@ void start_ramp() {
     park("PARKED_REFERENCE_KEPT",false);
     at_home(true);ends_referenced();
 }
-// A stream gap shorter than the host timeout: ease out, then brake and cross-fade back in.
+// Build 41 (was: a stream gap eases out, then brakes and cross-fades back in): a gap HOLDS. 2 s of silence (no pose,
+// no COM:KEEP): the run stays TRACKING, the stage in HOLD (eng 5), not one edge on any axis, the counts where they were.
+// Then the stream returns with a pose far from the held one: it is approached by the engagement cross-fade (BRAKE,
+// RAMP_IN), never stepped: every tick of the way inside the ease speed bound 2 * distance / in_ms (the bound
+// start_ramp uses), and the stage ends following the new pose exactly.
 void gap_rejoin() {
     bring_up();
-    stream_sine(10);wait_run(1500,nullptr,true);stream_sine(20);
-    // 160 ms of silence with the lease alive: the stage sees it (gap 100 ms), the model does not.
-    for(int i=0;i<8;++i){run_ms(20);wave_t+=0.02;}
-    Fields s=status();
-    require(num(s,"state")==Model::TRACKING,"gap ended the run: "+reason());
-    require(num(s,"gaps")==1 && num(s,"eng")==r14::PoseStage::RAMP_OUT && num(s,"g")<1000,"gap not taken as a gap");
-    bool brake=false;
-    for(int i=0;i<10;++i) {
-        stream_sine(1);
-        if(num(status(),"eng")==r14::PoseStage::BRAKE)brake=true;
+    const float p[6]={0,0,5.0f,0,0,0},q[6]={0.5f,0,-4.0f,0,0.003f,0};
+    int32_t c[6],d[6];require(ik(p,c)==0 && ik(q,d)==0,"poses at a servo limit");
+    stream(p,10);wait_run(1500,p,false);stream(p,10);
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i],"not at the pose, axis "+std::to_string(i));
+    uint64_t e0[6];for(int i=0;i<6;++i)e0[i]=plant::axes[i].rising_edges;
+    for(int t=0;t<2000;t+=20) {
+        run_ms(20);const Fields s=status();
+        require(num(s,"state")==Model::TRACKING,"build 41: a gap ended the run: "+s.at("reason"));
+        if(t>=200)require(num(s,"eng")==r14::PoseStage::HOLD,"build 41: the stage is not holding: eng "+s.at("eng"));
+        for(int i=0;i<6;++i)require(engine.getPosition(i)==c[i] && engine.getTarget(i)==c[i] && plant::axes[i].rising_edges==e0[i],
+            "build 41: motion in a gap, axis "+std::to_string(i));
     }
-    wait_run(1500,nullptr,true);stream_sine(25);
+    Fields s=pose_status();
+    require(num(s,"gaps")==1 && num(s,"rejoins")==0 && num(s,"jumps")==0,"gap counters");
+    int32_t far=0;for(int i=0;i<6;++i)far=std::max(far,std::abs(d[i]-c[i]));
+    require(far>300,"poses too close to show a ramp");
+    watch.limit=int(std::ceil(2.0*far/(kEaseMs*1e-3)*500e-6))+3;watch.worst=0;
+    require(watch.limit<kRate/2000,"ramp bound not below the rate cap");
+    bool brake=false,ramp=false;
+    for(int i=0;i<10;++i){require(send_pose(q),"pose rejected after a gap");const long e=num(status(),"eng");
+        if(e==r14::PoseStage::BRAKE)brake=true;if(e==r14::PoseStage::RAMP_IN)ramp=true;}
+    // 200 ms after the stream came back the counts have not reached the new pose (an unramped rejoin would have).
+    for(int i=0;i<6;++i)if(std::abs(d[i]-c[i])>300)require(std::abs(engine.getPosition(i)-d[i])>std::abs(d[i]-c[i])/4,"rejoin was not eased, axis "+std::to_string(i));
+    wait_run(int(kEaseMs)*2,q,false);stream(q,5);watch.limit=0;
+    require(ramp && watch.worst>0,"no ramp in seen");(void)brake;
     s=status();
     require(num(s,"gaps")==1 && num(s,"rejoins")==1 && num(s,"jumps")==0,"rejoin counters");
     require(num(s,"state")==Model::TRACKING && num(s,"eng")==r14::PoseStage::RUN,"not following after the rejoin");
-    (void)brake;
+    for(int i=0;i<6;++i)require(engine.getPosition(i)==d[i],"not at the new pose after the rejoin, axis "+std::to_string(i));
     counts_agree(true);
-    park("PARKED_REFERENCE_KEPT",true);
+    park("PARKED_REFERENCE_KEPT",false);
     at_home(true);ends_referenced();
 }
-// Host gone: the stage eases home and the run ends parked with the reference kept.
+// Build 41 (was: host gone, the stage eases home and the run ends HOST_LOST_PARKED_REFERENCE_KEPT): the host gone is
+// no end. 5 s of silence with no pose and no COM:KEEP (20 times the old lease): TRACKING, HOLD, the counts at the pose,
+// never PARKING. The same pose again rejoins (no motion: it is where the counts are), and the way out is the commanded
+// park, which needs no host. An E-stop after a long silence is held at once.
 void host_lost_park() {
     bring_up();
     const float p[6]={0,0,5.0f,0,0,0};
     stream(p,10);wait_run(1500,p,false);stream(p,10);
     int32_t c[6];ik(p,c);require(engine.getPosition(0)==c[0] && c[0]!=0,"not at the pose");
-    // Rejoin first: silence past the heartbeat, then the stream returns during the park.
-    bool parking=false;
-    for(int i=0;i<25 && !parking;++i){run_ms(20);parking=phase()==Model::PARKING;}
-    require(parking && reason()=="HOST_LOST_PARKING","host loss did not start a park: "+reason());
-    require(send_pose(p),"pose rejected during a host-lost park");
-    require(phase()==Model::TRACKING,"pose did not rejoin: "+reason());
-    stream(p,10);wait_run(1500,p,false);stream(p,10);
-    Fields s=status();
-    require(num(s,"rejoins")==1 && num(s,"gaps")==1,"rejoin counters after host loss");
-    require(engine.getPosition(0)==c[0],"not back at the pose");
-    // Now the host stays away.
-    bool seen=false;
-    for(int i=0;i<150;++i) {
-        run_ms(20);s=status();
-        if(num(s,"state")==Model::PARKING){seen=true;require(s.at("reason")=="HOST_LOST_PARKING","park reason");}
-        else if(num(s,"state")==Model::OFF)break;
-        else require(num(s,"state")==Model::TRACKING,"host loss ended in phase "+s.at("state")+" "+s.at("reason"));
+    for(int i=0;i<250;++i) {
+        run_ms(20);const Fields s=status();
+        require(num(s,"state")==Model::TRACKING && s.at("reason")=="TRACKING_POSE_IK","build 41: host silence ended the run: "+s.at("state")+" "+s.at("reason"));
+        for(int k=0;k<6;++k)require(engine.getPosition(k)==c[k],"build 41: motion with the host silent, axis "+std::to_string(k));
     }
-    require(seen,"no park phase seen");
-    require(num(s,"state")==Model::OFF && s.at("reason")=="HOST_LOST_PARKED_REFERENCE_KEPT","host loss ended with "+s.at("reason"));
+    require(num(status(),"eng")==r14::PoseStage::HOLD,"build 41: not holding");
+    stream(p,10);wait_run(int(kEaseMs)*2,p,false);stream(p,10);
+    Fields s=status();
+    require(num(s,"rejoins")==1 && num(s,"gaps")==1,"rejoin counters after the silence");
+    require(engine.getPosition(0)==c[0],"not back at the pose");
+    // Silent again, then the commanded park with no host: it completes.
+    for(int i=0;i<50;++i)run_ms(20);
+    require(phase()==Model::TRACKING,"build 41: second silence ended the run");
+    park("PARKED_REFERENCE_KEPT",false);
     at_home(true);ends_referenced();
     // The reference stands: a new arm needs no COM:REF.
     arm();
+    for(int i=0;i<250;++i)run_ms(20);
+    require(phase()==Model::ARMED && num(status(),"ref")==1,"build 41: ARMED did not stay armed with the host silent");
     require(request("COM:DISARM "+ids(),6),"disarm rejected");
     require(phase()==Model::OFF && num(status(),"ref")==1,"disarm lost the reference");
     at_home(true);
@@ -1097,7 +1113,8 @@ void rate_max_setting() {
             num(f,"nvs")==1,"boot value not taken from the store");
     const Fields b=query("COM:BUILD?","BUILD:");
     require(num(b,"rev")==11 && num(b,"build")==kR14CommissionBuild && kR14CommissionBuild==37 && num(b,"gear")==2 && num(b,"limit_md")==59040,"build query");
-    require(b.count("homing") && b.at("homing")=="40" && b.count("seek_keep_ms") && b.at("seek_keep_ms")=="0" && b.count("net") && b.count("gear") && b.count("limit_md"),"build 40: COM:BUILD? names homing=40 seek_keep_ms=0 (every build-39 field kept)");
+    require(b.count("homing") && b.at("homing")=="41" && b.count("seek_keep_ms") && b.at("seek_keep_ms")=="0" && b.count("keep_ms") && b.at("keep_ms")=="0" &&
+            b.count("net") && b.count("gear") && b.count("limit_md"),"build 41: COM:BUILD? names homing=41 seek_keep_ms=0 keep_ms=0 (every build-40 field kept)");
     require(pcnt_watch_points>=2,"build 29: the counter of axis 0 has its two watch points");
     // Build 11: the console link counters and the skip rule, in any phase (armed here).
     Fields l=query("COM:LINK?","LINK:rule=1 rx=11 rxbad=12 rxovf=13 tx=14 skip=15 flap=16 short=17 down=18 rxdrop=19");
@@ -1738,13 +1755,21 @@ void stream_m0_live() {
         const Fields l=live_query();
         require(num(l,"running")==0 && num(l,"n500")>0 && num(l,"upd")>=100,"COM:LIVE? after the run");
     }
-    // 2. Host silence: the ordered end, home, the reference kept.
+    // 2. Build 41 (was: host silence is the ordered end HOST_SILENT, home, the reference kept): no lease. 3 s with no
+    //    target and no COM:KEEP: the run goes on, the count stands (not one edge), then COM:LT is followed again and the
+    //    ordered end is COM:STREAM STOP.
     arm();
     require(request("COM:STREAM LIVE "+ids()+lt_run,23),"LIVE refused");
     live_wait_open();
     require(lt_follow(2500,100)==2500,"COM:LT 2500");
+    {
+        run_ms(100);const uint64_t e=edges0();const long at=num(status(),"pos");
+        for(int t=0;t<3000;t+=20){run_ms(20);require(phase()==Model::STREAM && num(status(),"pos")==at && edges0()==e,"build 41: a LIVE run moved or ended in silence: "+reason());}
+    }
+    require(lt_follow(1000,600)==1000,"build 41: COM:LT after 3 s of silence");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     stream_wait(Model::OFF,3000,false);
-    stream_home_kept("HOST_SILENT");
+    stream_home_kept("CONSOLE_STOP");
     // 3. The time of the run: max_s 1.
     arm();
     require(request("COM:STREAM LIVE "+ids()+" 0 13888 500000 3800 3800 0 50 1",23),"LIVE refused");
@@ -1910,8 +1935,31 @@ void stream_live6() {
     require(request("COM:STREAM LIVE "+ids()+" 1 10500 500000 3800 3800 0 50 60 63",23),"LIVE6 refused");
     live6_wait_open();
     for(uint32_t n=1;n<=60;++n){char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 0 %ld 0 0",ids().c_str(),(unsigned long)n,long(n)*400);command(text);run_ms(10);}
+    {
+        // Build 41 (was: host silence is the ordered end HOST_SILENT, all six walk home): no lease. The pose stage holds
+        // (eng 5): after it has come to rest, 3 s with no frame and no COM:KEEP change no booked count.
+        run_ms(600);
+        int32_t at[6];for(int a=0;a<6;++a)at[a]=m0f.linked6[a];
+        for(int t=0;t<3000;t+=20){run_ms(20);require(phase()==Model::STREAM,"build 41: silence ended a LIVE6 run: "+reason());
+            for(int a=0;a<6;++a)require(m0f.linked6[a]==at[a],"build 41: lane "+std::to_string(a)+" moved in silence");}
+        require(num(pose_status(),"eng")==r14::PoseStage::HOLD && num(pose_status(),"gaps")>=1,"build 41: the pose stage is not holding");
+        // The frames come back at another pose: the rejoin is the cross-fade of in_ms (no step); every 10 ms of the way
+        // inside the ease speed bound 2 * distance / in_ms (+25 % and 3 counts for the LIVE generator's lag), and it ends there.
+        const uint32_t r0=uint32_t(num(pose_status(),"rejoins"));
+        long far=0;int32_t prev[6];for(int a=0;a<6;++a)prev[a]=m0f.linked6[a];
+        int32_t worst=0;std::vector<int32_t> trace;
+        for(uint32_t n=61;n<=61+250;++n){char text[200];std::snprintf(text,sizeof(text),"COM:RAW %s 10 %lu 0 0 0 %ld 0 0",ids().c_str(),(unsigned long)n,-8000L);command(text);run_ms(10);
+            require(phase()==Model::STREAM,"build 41: the rejoin ended the run: "+reason());
+            for(int a=0;a<6;++a){worst=std::max(worst,int32_t(std::labs(m0f.linked6[a]-prev[a])));far=std::max(far,std::labs(long(m0f.linked6[a])-at[a]));prev[a]=m0f.linked6[a];}}
+        require(num(pose_status(),"rejoins")==long(r0)+1 && num(pose_status(),"eng")==r14::PoseStage::RUN,"build 41: no rejoin to RUN after the silence");
+        require(far>300,"build 41: the new pose is too close to show a ramp");
+        const int32_t bound=int32_t(std::ceil(2.0*far/(kEaseMs*1e-3)*0.010*1.25))+3;
+        std::printf("stream_live6: rejoin after 3 s of silence, %ld counts, largest 10 ms change %d (bound %d)\n",far,worst,bound);
+        require(worst<=bound,"build 41: the rejoin stepped: "+std::to_string(worst)+" counts in 10 ms, bound "+std::to_string(bound));
+    }
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
     stream_wait(Model::OFF,8000,false);
-    live6_home_kept(mark,"HOST_SILENT",0x0f);
+    live6_home_kept(mark,"CONSOLE_STOP",0x0f);
     // 2b. Build 29: the pose window of the run (win) is the pose stage's clamp. The COM:RAW frames of
     //    part 1 with win 30 (under the COM:TUNE window): the run ends CUE_CLIP with no lane booked
     //    past 30, and all six walk home with every counted lane exact.
@@ -3209,22 +3257,23 @@ void stream_m0_drive() {
     q=stream_query();
     require(num(q["result"],"booked")==2000 && num(q["result"],"pin")==2000 && num(q["result"],"done")==0 && num(q["result"],"halted")==1 && num(q["result"],"pulses")==2000,"the stop in the hold");
     stream_home_kept("CONSOLE_STOP");
-    // The host falls silent in the hold at the far end.
+    // Build 41 (was: the host falls silent in the hold at the far end, the ordered end HOST_SILENT): no lease. The
+    // host falls silent in the hold at the far end and the pattern plays to its end by itself.
     arm();
     stream_start("500000 2000 2 0 0 13888 0 1000");
     for(int i=0;i<10;++i){keep();run_ms(10);}
     top=stream_wait(Model::OFF,8000,false);
     q=stream_query();
-    require(num(q["result"],"booked")==2000 && num(q["result"],"halted")==1,"host silence in the hold");
-    stream_home_kept("HOST_SILENT");
-    // The host falls silent in a slow leg back (2000 pulses/s: one pulse a block).
+    require(num(q["result"],"done")==1 && num(q["result"],"halted")==0 && num(q["result"],"pulses")==8000,"build 41: host silence in the hold");
+    stream_home_kept("PATTERN_DONE");
+    // Build 41 (was: silent in a slow leg back, HOST_SILENT): the slow legs (2000 pulses/s) play to the end.
     arm();
     stream_start("500000 13888 2 0 0 13888 2000");
     for(int i=0;i<20;++i){keep();run_ms(10);}
-    top=stream_wait(Model::OFF,20000,false);
+    top=stream_wait(Model::OFF,40000,false);
     q=stream_query();
-    require(num(q["result"],"booked")>12000 && num(q["result"],"booked")<13800 && num(q["result"],"halted")==1,"host silence in a slow leg back");
-    stream_home_kept("HOST_SILENT");
+    require(num(q["result"],"done")==1 && num(q["result"],"halted")==0,"build 41: host silence in a slow leg back");
+    stream_home_kept("PATTERN_DONE");
     // An underrun of the engine in the hold: silence with exact books, home by engine 0.
     arm();
     m0f.fault_at=100;m0f.fault_kind=1;
@@ -3262,14 +3311,14 @@ void stream_m0_stops() {
     require(num(q["result"],"booked")>2000 && num(q["result"],"done")==0 && num(q["result"],"halted")==1,"the stop did not land inside a leg");
     require(m0f.halts==1 && m0f.stops==0,"engine calls of the ordered stop");
     stream_home_kept("CONSOLE_STOP");
-    // The host falls silent.
+    // Build 41 (was: the host falls silent, the ordered end HOST_SILENT inside a leg): no lease; the pattern plays out.
     arm();
     stream_start(run);
     for(int i=0;i<6;++i){keep();run_ms(10);}
-    top=stream_wait(Model::OFF,8000,false);
+    top=stream_wait(Model::OFF,40000,false);
     q=stream_query();
-    require(num(q["result"],"booked")>2000 && num(q["result"],"halted")==1,"host silence did not end the stream inside a leg");
-    stream_home_kept("HOST_SILENT");
+    require(num(q["result"],"done")==1 && num(q["result"],"halted")==0,"build 41: host silence ended the stream");
+    stream_home_kept("PATTERN_DONE");
     // An underrun of the engine: silence with exact books.
     arm();
     m0f.fault_at=60;m0f.fault_kind=1;
@@ -3490,12 +3539,16 @@ void burst_fault() {
         else if(kind==1){burst_skew_at=1;burst_skew=1;}    // one too many on the first
         else if(kind==2)burst_fail_at=2;                   // the source reports a failed send
         const size_t mark=lines.size();
-        // The silent-host case needs a run longer than the lease.
+        // The silent-host case needs a run longer than the old lease.
         require(request("COM:BURST "+ids()+(kind==3?" 100 100 20 10":" 100 3 20 10"),18),"burst refused");
         if(kind==3) {
-            // Host silent: the lease runs out, the run faults.
-            burst_wait(Model::FAULT,2000,false);
-            require(reason()=="HOST_HEARTBEAT_LOST","burst run without a heartbeat: "+reason());
+            // Build 41 (was: host silent, the lease runs out, the run faults HOST_HEARTBEAT_LOST): no lease. A run of
+            // 100 repeats (2 s, 8 times the old lease) with no COM:KEEP at all completes and disarms, counts home.
+            burst_wait(Model::OFF,4000,false);
+            require(reason()=="BURST_DONE_DISARMED" && num(burst_status(),"done")==100 && num(status(),"ref")==1,"build 41: burst run with no KEEP: "+reason());
+            // At home by the board's books (the pin counter of the plant still holds the unbooked pulses of kinds 0-2).
+            {const Fields h=status();require(num(h,"pos")==0 && num(h,"target")==0 && num(h,"pad")==0 && engine.getPosition(0)==0 && !board.pulse && plant::all_step_low(),"build 41: burst run with no KEEP did not end at home");}
+            watch.burst=false;arm();continue;
         } else if(kind==4) {
             run_ms(3);command("COM:STOP");run_ms(20);
             require(phase()==Model::FAULT && reason()=="STOP_OR_EXTERNAL_FAULT","COM:STOP in a burst run: "+reason());
@@ -3628,9 +3681,11 @@ void burst_long() {
         for(int i=0;i<300;++i,++ms){if(ms%50==0)keep();run_ms(1);}
         require(phase()==Model::BURST && num(burst_status(),"stage")==Model::B_HOLD && edges0()-e==2001,"not in the hold");
         if(kind==0) {
-            const uint64_t t=now_us();
-            burst_wait(Model::FAULT,400,false);
-            require(reason()=="HOST_HEARTBEAT_LOST" && now_us()-t<=Model::kHeartbeatUs+10000,"hold without a heartbeat: "+reason());
+            // Build 41 (was: a long hold that loses its host faults HOST_HEARTBEAT_LOST within the lease): no lease. The
+            // hold of 2 s runs out with no COM:KEEP, the way back is walked and the run ends disarmed at home.
+            burst_wait(Model::OFF,3000,false);
+            require(reason()=="BURST_DONE_DISARMED" && num(burst_status(),"done")==1 && num(status(),"ref")==1,"build 41: hold with no KEEP: "+reason());
+            at_home(true);watch.burst=false;continue;
         } else if(kind==1) {
             command("COM:STOP");run_ms(20);
             require(phase()==Model::FAULT && reason()=="STOP_OR_EXTERNAL_FAULT","COM:STOP in a hold: "+reason());
@@ -4611,13 +4666,19 @@ void start41_run(bool clean) {
         at_home(true);
         note="linear 5 counts/ms from the first packet, no ease (count tracking)";
     } else {
-        int t=0;
-        for(;t<400 && phase()==Model::TRACKING;t+=5)run_ms(5);
-        require(t>=190 && t<=270,"host loss taken after "+std::to_string(t)+" ms");
-        faulted("HOST_HEARTBEAT_LOST");
-        at_counts(kRow300,"counts at the fault");
-        note="host silent: FAULT "+std::to_string(t+15)+" ms after the last target, reference dropped (count tracking has no park)";
-        recover_by_reference();
+        // Build 41 (was: host silent, FAULT HOST_HEARTBEAT_LOST within 190..270 ms, reference dropped): no lease. 3 s with
+        // no target and no COM:KEEP: TRACKING, the counts rest at the last target (not one edge), the reference kept; the
+        // next target is followed, and the way out is the walk back and COM:DISARM.
+        uint64_t e[6];for(int i=0;i<6;++i)e[i]=plant::axes[i].rising_edges;
+        for(int t=0;t<3000;t+=20){run_ms(20);require(phase()==Model::TRACKING,"build 41: host silence ended count tracking: "+reason());}
+        for(int i=0;i<6;++i)require(plant::axes[i].rising_edges==e[i],"build 41: an edge in silence, axis "+std::to_string(i));
+        at_counts(kRow300,"counts after 3 s of silence");
+        require(num(status(),"ref")==1,"build 41: the reference was dropped in silence");
+        for(int k=1;k<=3;++k)track_to(300-100*k,"way back after the silence");
+        track_to(0,"hold at the reference");at_counts(kZero,"back at the reference");
+        require(request("COM:DISARM "+ids(),6),"disarm rejected: "+reason());
+        expect(Model::OFF,"DISARMED_REFERENCE_KEPT",1,0,1);at_home(true);
+        note="build 41: host silent 3 s, count tracking rests at its last target, reference kept, then followed again";
     }
 }
 void start41_host_lost(){start41_run(false);}

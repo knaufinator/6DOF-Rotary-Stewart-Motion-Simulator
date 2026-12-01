@@ -86,7 +86,10 @@ constexpr const char* kR14CommissionMark="b";
 // Build 40 (owner 2026-11-30): build 39 (335add2) with no host lease in SEEK / SEEK6 (R14CommissionModel.h kSeekLeaseUs):
 // homing does not depend on a PC heartbeat. The tag is homing=40 and names the seek lease after it (seek_keep_ms=0: none);
 // every field of build 39 stays where it was, so an app of build 39 reads the line as before.
-constexpr const char* kR14HomingTag=" homing=40 seek_keep_ms=0";
+// Build 41 (owner 2026-11-30): build 40 (f922b5e) with no host lease anywhere (R14CommissionModel.h kHostLeaseUs) and a
+// lost game stream that holds in place and ramps in again (R14PoseStage.h HOLD). The tag is homing=41, seek_keep_ms=0 as
+// build 40 and keep_ms=0 (no lease in any phase) after it; every other field of build 40 stays where it was.
+constexpr const char* kR14HomingTag=" homing=41 seek_keep_ms=0 keep_ms=0";
 void r14_commission_init(const R14CommissionOps*);
 void r14_commission_tick();
 // Build 25: true while a LIVE run takes frames (S_RUN) and requests wait in the queue: the poll task then

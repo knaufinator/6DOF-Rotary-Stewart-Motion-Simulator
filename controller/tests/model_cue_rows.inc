@@ -164,7 +164,8 @@ static void mc_stop04(Row& c){
  int32_t held[6];ik(P20,held);
  c.req(r.host_on(j),"the jump frame was refused by the model");
  r.run(5);
- c.req(r.stage.jumps==1 && r.stage.eng==PoseStage::RAMP_OUT && r.stage.frozen,"a far frame was not taken as a jump");
+ // Build 41 (was: the jump eases out, RAMP_OUT): the jump holds (HOLD) where the counts were.
+ c.req(r.stage.jumps==1 && r.stage.eng==PoseStage::HOLD && r.stage.frozen,"a far frame was not taken as a jump");
  bool nearp=true;for(int i=0;i<6;++i)if(std::abs(r.pos[i]-held[i])>std::abs(held[i])/50+3)nearp=false;
  c.req(nearp,"NO SNAP: the jump frame moved the counts");
  r.run(r.tune.out_ms/2+r.tune.in_ms+500);
@@ -271,7 +272,7 @@ static void mc_eq(Row& c){
  const auto drive=[&](Rig& r){
   bool ok=running(r,P20);
   ok=ok && r.host_on(Q12);r.run(5);r.run(r.tune.in_ms+r.tune.out_ms);
-  r.host_gone();ok=ok && r.until(M::PARKING,400);r.run(r.tune.out_ms/2);
+  r.host_gone();r.run(400);ok=ok && r.holding();r.run(r.tune.out_ms/2);   // build 41: a hold (was a host-lost park)
   r.keepalive=true;ok=ok && r.host_on(Q3);r.run(r.tune.out_ms/2+r.tune.in_ms+300);
   return ok;};
  Rig a;const bool oka=drive(a);

@@ -333,12 +333,15 @@ void model() {
     require(!m.stream_live_start(7,m.arm_id,p,now,away),"LIVE away from home");
     require(m.stream_live_start(7,m.arm_id,p,now,in) && m.phase==Model::STREAM && m.stream_live && m.stream_p.limit==13888,"LIVE start");
     require(!m.stream_feed(7,m.arm_id,1,now),"COM:RAW into a src 0 run");
-    require(m.stream_feed(7,m.arm_id,0,now+100000) && m.live_feeds==1,"COM:LT renews the lease");
+    require(m.stream_feed(7,m.arm_id,0,now+100000) && m.live_feeds==1,"COM:LT taken");
     require(!m.stream_feed(7,m.arm_id+1,0,now),"COM:LT with another arm");
-    // The lease: 250 ms without a feed or KEEP is the ordered end HOST_SILENT.
-    require(m.tick(now+100000+200000,in)==Model::NONE,"inside the lease");
-    require(m.tick(now+100000+260000,in)==Model::STREAM_HALT && m.stream_stage==Model::S_END && std::string(m.stream_end)=="HOST_SILENT","HOST_SILENT");
-    require(!m.stream_feed(7,m.arm_id,0,now+400000),"a feed after the end");
+    // Build 41 (was: 250 ms without a feed or KEEP is the ordered end HOST_SILENT): no lease. Silence to the end of
+    // the run's own time is nothing; a feed after it is still taken; its own time ends it (TIME_BUDGET).
+    for(uint64_t t=300000;t<uint64_t(p.max_s)*1000000u;t+=250000)
+        require(m.tick(now+t,in)==Model::NONE && m.stream_stage==Model::S_RUN,"build 41: silence ended a LIVE run");
+    require(m.stream_feed(7,m.arm_id,0,now+uint64_t(p.max_s)*1000000u-1000) && m.live_feeds==2,"a feed after a long silence");
+    require(m.tick(now+uint64_t(p.max_s)*1000000u+1,in)==Model::STREAM_HALT && m.stream_stage==Model::S_END && std::string(m.stream_end)=="TIME_BUDGET","build 41: its own time");
+    require(!m.stream_feed(7,m.arm_id,0,now+uint64_t(p.max_s)*1000000u+2000),"a feed after the end");
     // The time of the run.
     Model k;require(k.reference(7,now,in0,1) && k.arm(7,now,in0),"ref 2");k.phase=Model::ARMED;
     r14m0::LiveParams q=p;q.max_s=2;

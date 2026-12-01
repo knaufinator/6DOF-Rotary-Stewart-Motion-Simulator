@@ -400,15 +400,17 @@ static void model() {
         require(a==Model::STOP && m.phase==Model::OFF && m.referenced,"done, reference kept");
         require(!std::strcmp(m.reason,"STREAM_DONE_DISARMED_REFERENCE_KEPT"),"reason");
     }
-    // Host silent: ordered end, the walk home by engine 0 without the host, reference kept.
+    // Build 41 (was: host silent is the ordered end HOST_SILENT): no lease, 300 ms of silence is nothing; the
+    // ordered end is COM:STREAM STOP, then the walk home by engine 0 without the host, reference kept.
     {
         Model m=armed(now);require(m.stream(77,m.arm_id,p,now,run),"stream");
         Model::Inputs in=run;in.position=in.target=900;in.pad_count=700;
-        require(m.tick(now+=100000,in)==Model::NONE,"inside the heartbeat");
-        require(m.tick(now+=200000,in)==Model::STREAM_HALT,"host silent: halt");
+        require(m.tick(now+=100000,in)==Model::NONE,"100 ms");
+        require(m.tick(now+=200000,in)==Model::NONE && m.stream_stage==Model::S_RUN,"build 41: silence halted a stream");
+        bool taken=false;require(m.stream_stop(77,m.arm_id,now,taken)==Model::STREAM_HALT && taken,"COM:STREAM STOP: halt");
         require(m.phase==Model::STREAM && m.stream_stage==Model::S_END,"S_END");
         require(m.stream_result(1234,1234,true,"x",now)==Model::RESUME,"result: engine 0 resumes");
-        require(!std::strcmp(m.stream_end,"HOST_SILENT"),"how it ended");
+        require(!std::strcmp(m.stream_end,"CONSOLE_STOP"),"how it ended");
         in.position=in.target=in.pad_count=1234;
         int steps=0;int32_t issued=1234;
         for(int i=0;i<200;++i) {

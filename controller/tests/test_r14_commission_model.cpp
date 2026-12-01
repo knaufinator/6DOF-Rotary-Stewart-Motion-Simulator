@@ -54,7 +54,8 @@ int main(){try{
   if(fault==2 || fault==6){f.move(10);f.arm();}
   if(fault==0)f.in.healthy=false;if(fault==1)f.in.torque=false;if(fault==2)f.in.pulse=false;
   if(fault==3)f.in.other_axes_zero=false;if(fault==4)f.in.pad_count=2;if(fault==5)f.in.target=1;
-  if(fault==6)f.now+=250001;
+  // Build 41: host silence is no fault (no lease); armed away from the reference it stays ARMED.
+  if(fault==6){f.now+=60000000;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::ARMED && f.m.referenced,"build 41: silence faulted ARMED");continue;}
   require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::FAULT && !f.m.referenced,"fault did not stop/invalidate");
   require(!f.m.arm(123,f.now,f.in),"fault rearm without manual reference");}
  {Fixture f;f.ref();require(f.m.arm(123,0,f.in),"torque timeout setup");f.now=200001;f.m.keep(123,1,f.now);
@@ -66,7 +67,8 @@ int main(){try{
   f.in.position=f.in.target=f.in.pad_count=f.m.issued;
   require(f.m.tick(f.now,f.in)==M::NONE,"catch-up burst admitted");
   require(!f.m.keep(999,1,f.now+250000),"wrong heartbeat token");
-  require(f.m.tick(f.now+250001,f.in)==M::STOP,"bad heartbeat renewed lease");}
+  // Build 41: no lease: the move goes on with no COM:KEEP (one step a tick, never a catch-up).
+  require(f.m.tick(f.now+250001,f.in)==M::STEP && f.m.phase==M::MOVING,"build 41: silence stopped a move");}
  for(int n=1;n<=350;n+=7){Fixture f;f.ref();f.arm();f.move(n);f.arm();f.move(-n);require(f.in.position==0,"repeated count roundtrip");}
  // ---- host-streamed target tracking
  {Fixture f;f.ref();f.arm();const uint32_t id=f.m.arm_id;
@@ -96,7 +98,9 @@ int main(){try{
   f.in.position=f.in.target=f.in.pad_count=f.in.span=100;
   if(fault==0)f.in.healthy=false;if(fault==1)f.in.torque=false;if(fault==2)f.in.pulse=false;
   if(fault==3)f.in.other_axes_zero=false;if(fault==4)f.in.pad_error=M::kTrackPadTolerance+1;
-  if(fault==5)f.in.span=M::kTrackWindow+1;if(fault==6)f.now+=250001;
+  if(fault==5)f.in.span=M::kTrackWindow+1;
+  // Build 41 (was: host silence faults count tracking): no lease; 60 s of silence rests at the target.
+  if(fault==6){f.now+=60000000;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::TRACKING && f.m.referenced,"build 41: silence ended count tracking");continue;}
   if(fault==7){f.in.pad_error=M::kTrackPadTolerance;require(f.m.tick(f.now,f.in)==M::NONE,"pad tolerance edge");continue;}
   require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::FAULT && !f.m.referenced,"tracking fault did not stop/invalidate");
   require(!f.m.track(123,f.m.arm_id,100,10,f.now,f.in),"tracking continued after fault");}
@@ -140,17 +144,16 @@ int main(){try{
  // ---- graceful engagement: PARKING, HELD and re-arm at held counts
  static_assert(M::OFF==0 && M::TORQUE_WAIT==1 && M::SUPERVISOR_WAIT==2 && M::PULSE_WAIT==3 && M::ARMED==4 &&
                M::MOVING==5 && M::FAULT==6 && M::TRACKING==7 && M::PARKING==8 && M::HELD==9,"phase numbers moved");
- // Host lost in a pose run: no fault, the stage eases home, a returning host rejoins.
+ // Build 41 (was: host lost in a pose run parks, HOST_LOST_PARKING): silence is no park and no fault. The run stays
+ // TRACKING for a minute with no pose and no COM:KEEP (the pose stage holds, R14PoseStage.h HOLD), a returning host
+ // goes on, and the way out is the commanded park, which needs no host to finish.
  {Fixture f;f.pose_run(4000);const uint32_t id=f.m.arm_id;
-  f.now+=250000;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::TRACKING,"lease ended early");
-  f.now+=1;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING && f.m.referenced && f.m.active(),"pose host loss did not park");
-  require(f.m.park_kind==1 && f.m.park_deadline==f.now+6500000 && !std::strcmp(f.m.reason,"HOST_LOST_PARKING"),"host-lost park bookkeeping");
-  f.now+=1000000;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park needed a heartbeat");
-  require(!f.m.pose(123,id+1,20,f.now,f.in) && !f.m.pose(124,id,20,f.now,f.in) && f.m.phase==M::PARKING,"stale pose rejoined a park");
-  require(!f.m.track(123,id,0,20,f.now,f.in) && !f.m.move(123,id,1,f.now,f.in) && !f.m.disarm(123,id,f.in),"count command admitted in a park");
-  require(f.m.pose(123,id,20,f.now,f.in) && f.m.phase==M::TRACKING && f.m.park_kind==0,"host return did not rejoin");
-  f.now+=250000;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::TRACKING,"rejoin did not renew the lease");
-  f.now+=1;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"second host loss did not park");
+  for(int k=0;k<120;++k){f.now+=500000;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::TRACKING && f.m.referenced && f.m.park_kind==0,"build 41: pose silence left TRACKING");}
+  require(!std::strcmp(f.m.reason,"TRACKING_POSE_IK") && f.m.track_goal==4000,"build 41: pose silence changed the run");
+  require(!f.m.pose(123,id+1,20,f.now,f.in) && !f.m.pose(124,id,20,f.now,f.in),"stale pose admitted");
+  require(!f.m.track(123,id,0,20,f.now,f.in) && !f.m.move(123,id,1,f.now,f.in),"count command admitted in a pose run");
+  require(f.m.pose(123,id,20,f.now,f.in) && f.m.phase==M::TRACKING,"host return after silence");
+  require(f.m.park(123,id,f.now,f.in) && f.m.phase==M::PARKING && f.m.park_kind==2,"park after silence");
   // Stage parked while the counts are still out: not done.
   f.in.parked=true;f.now+=5000;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park ended away from the reference");
   f.at(0);require(f.m.tick(f.now,f.in)==M::NONE,"park ended without settling");
@@ -158,7 +161,7 @@ int main(){try{
   f.in.target=0;require(f.m.tick(f.now,f.in)==M::NONE,"settle restart");
   f.now+=49999;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park ended before 50 ms at rest");
   f.now+=1;require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::OFF && f.m.referenced && !f.m.away,"park did not end OFF with the reference");
-  require(!std::strcmp(f.m.reason,"HOST_LOST_PARKED_REFERENCE_KEPT") && f.m.track_goal==0,"host-lost park end state");
+  require(!std::strcmp(f.m.reason,"PARKED_REFERENCE_KEPT") && f.m.track_goal==0,"park end state");
   f.in.pulse=false;f.in.parked=false;f.arm();require(f.m.arm_id!=id,"arm after a park needed a new reference");
   require(f.m.pose(123,f.m.arm_id,20,f.now,f.in),"pose run after a park");}
  // COM:PARK: later poses renew the lease only; it needs no host to finish.
@@ -176,9 +179,11 @@ int main(){try{
   f.in.parked=true;f.m.tick(f.now,f.in);f.now+=50000;
   require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::OFF && f.m.referenced,"armed park end state");
   require(!f.m.park(123,f.m.arm_id,f.now,f.in),"park admitted while OFF");}
+ // Build 41 (was: COM:PARK takes over a host-lost park): there is no host-lost park any more; after a silence the
+ // commanded park is taken and a pose does not rejoin it.
  {Fixture f;f.pose_run(4000);const uint32_t id=f.m.arm_id;
-  f.now+=250001;f.m.tick(f.now,f.in);require(f.m.phase==M::PARKING && f.m.park_kind==1,"upgrade setup");
-  require(f.m.park(123,id,f.now,f.in) && f.m.park_kind==2,"park did not take over a host-lost park");
+  f.now+=250001;f.m.tick(f.now,f.in);require(f.m.phase==M::TRACKING && f.m.park_kind==0,"build 41: silence parked");
+  require(f.m.park(123,id,f.now,f.in) && f.m.park_kind==2,"park after a silence");
   require(f.m.pose(123,id,20,f.now,f.in) && f.m.phase==M::PARKING,"pose rejoined after COM:PARK");}
  {Fixture f;f.ref();f.arm();require(f.m.track(123,f.m.arm_id,100,10,f.now,f.in),"count track setup");
   require(!f.m.park(123,f.m.arm_id,f.now,f.in),"park admitted in count tracking");}
@@ -187,7 +192,8 @@ int main(){try{
   require(f.m.move(123,f.m.arm_id,5,f.now,f.in) && !f.m.park(123,f.m.arm_id,f.now,f.in),"park admitted during a move");}
  // Every hard cause still stops a park at once.
  for(int cause=0;cause<13;++cause){Fixture f;f.pose_run(4000);
-  f.now+=250001;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park cause setup");
+  // Build 41: the park is the commanded one (silence parks no more).
+  require(f.m.park(123,f.m.arm_id,f.now,f.in) && f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park cause setup");
   bool held=false;const char* why=nullptr;
   if(cause==0)f.in.healthy=false;
   if(cause==1)f.in.torque=false;
@@ -206,7 +212,7 @@ int main(){try{
   if(held)require(f.m.phase==M::HELD && f.m.referenced && f.m.away && !f.m.active() && !std::strcmp(f.m.reason,why),"park stop was not held");
   else require(f.m.phase==M::FAULT && !f.m.referenced && !f.m.away,"park fault kept the reference");
   if(why && !held)require(!std::strcmp(f.m.reason,why),"park fault reason");}
- {Fixture f;f.pose_run(4000);f.now+=250001;f.m.tick(f.now,f.in);
+ {Fixture f;f.pose_run(4000);require(f.m.park(123,f.m.arm_id,f.now,f.in),"park setup");f.m.tick(f.now,f.in);
   f.now+=6500000;require(f.m.tick(f.now,f.in)==M::NONE,"park deadline early");
   f.in.power_ok=false;f.now+=1;
   require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::FAULT && !std::strcmp(f.m.reason,"PARK_TIMEOUT"),"park timeout held without power");}
@@ -233,14 +239,18 @@ int main(){try{
    if(mode==3)require(f.m.move(123,f.m.arm_id,50,f.now,f.in),"move setup");
    if(mode==4){require(f.m.track(123,f.m.arm_id,100,10,f.now,f.in),"count track setup");f.at(100);}}
   M::Action a=M::NONE;
-  if(cause==0){f.now+=250001;a=f.m.tick(f.now,f.in);}
+  // Build 41: cause 0 (host silence) is no stop any more; it is tested in the build 41 part below. The E-stop
+  // and COM:STOP still fault at once.
+  if(cause==0)continue;
   if(cause==1){f.estop();if(mode<3)f.in.pulse=false;a=f.m.tick(f.now,f.in);}
   if(cause==2)a=f.m.abort(f.in);
   require(a==M::STOP && f.m.phase==M::FAULT && !f.m.referenced,"old-rule phase did not fault");}
- // Host lost while armed at the reference: clean disarm. COM:STOP while idle changes nothing.
- {Fixture f;f.ref();f.arm();f.now+=250001;
-  require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::OFF && f.m.referenced &&
-          !std::strcmp(f.m.reason,"HOST_LOST_DISARMED_REFERENCE_KEPT"),"armed host loss at the reference");
+ // Build 41 (was: host lost while armed at the reference is a clean disarm, HOST_LOST_DISARMED_REFERENCE_KEPT):
+ // silence leaves it ARMED; the disarm is by command. COM:STOP while idle changes nothing.
+ {Fixture f;f.ref();f.arm();f.now+=60000001;
+  require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::ARMED && f.m.referenced &&
+          !std::strcmp(f.m.reason,"ARMED_AXIS0_ONLY"),"build 41: armed silence at the reference");
+  require(f.m.disarm(123,f.m.arm_id,f.in) && f.m.phase==M::OFF && f.m.referenced,"disarm after a silence");
   require(f.m.abort(f.in)==M::NONE && f.m.phase==M::OFF && f.m.referenced,"idle stop dropped the reference");
   f.in.pulse=false;f.arm();
   f.in.pulse=false;require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::HELD && f.m.referenced,"armed pulse loss at the reference");
@@ -272,9 +282,10 @@ int main(){try{
   require(f.m.tick(f.now,f.in)==M::NONE,"armed-away tick faulted at the held counts");
   require(f.m.disarm(123,f.m.arm_id,f.in) && f.m.phase==M::HELD && f.m.referenced && f.m.away,"armed-away disarm did not return to held");
   f.in.pulse=false;f.rearm();
-  // Host lost armed away: held again, not a clean disarm.
-  f.now+=250001;require(f.m.tick(f.now,f.in)==M::STOP && f.m.phase==M::HELD && f.m.referenced &&
-          !std::strcmp(f.m.reason,"HOST_LOST_HELD"),"armed-away host loss");
+  // Build 41 (was: host lost armed away is held again, HOST_LOST_HELD): silence leaves it ARMED away; the disarm
+  // by command returns to HELD.
+  f.now+=60000001;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::ARMED && f.m.away && f.m.referenced,"build 41: armed-away silence");
+  require(f.m.disarm(123,f.m.arm_id,f.in) && f.m.phase==M::HELD,"armed-away disarm after a silence");
   f.in.pulse=false;f.rearm();
   // Exact counts: a pose is admitted away from the reference and can be disarmed at home.
   f.in.exact=false;require(!f.m.pose(123,f.m.arm_id,20,f.now,f.in),"pose admitted from inexact held counts");f.in.exact=true;
@@ -444,7 +455,8 @@ int main(){try{
     for(int i=0;i<2000 && a==M::NONE;++i)a=f.step();why="BURST_TIMEOUT";}
    else if(k==1 || k==2 || k==3 || k==7 || k==8){require(f.step()==M::STEP,"lead step");f.follow();
     if(k==1)f.in.torque=false;if(k==2)f.in.pulse=false;if(k==3)f.in.target=5;if(k==8)f.in.healthy=false;
-    if(k==7){f.now+=M::kHeartbeatUs+1;a=f.m.tick(f.now,f.in);}else a=f.step();
+    // Build 41: k 7 (host silent) is no fault: the run goes on (a whole run with no KEEP is in the build 41 part).
+    if(k==7){f.now+=M::kHeartbeatUs+1;a=f.m.tick(f.now,f.in);require(a!=M::STOP && f.m.phase==M::BURST,"build 41: silence stopped a burst");continue;}else a=f.step();
     why=k==3?"COUNT_OR_TARGET_MISMATCH":k==7?"HOST_HEARTBEAT_LOST":k==8?"INPUT_OR_OTHER_AXIS_FAULT":"HARDWARE_PERMISSION_LOST";}
    else if(k==4){require(f.step()==M::STEP,"lead step");f.follow();require(f.step()==M::NONE && f.m.burst_stage==M::B_SETTLE,"settle");
     f.in.pad_count=2;a=f.step();why="BURST_REST_MISMATCH";}
@@ -502,7 +514,8 @@ int main(){try{
    require(f.to_fire() && f.m.burst_result(2000,true,f.now)==M::NONE,"booking");f.follow();
    for(int i=0;i<2000;++i)require(f.step()==M::NONE && f.m.burst_stage==M::B_HOLD,"hold");   // one second into it
    M::Action a=M::NONE;
-   if(k==0){f.now+=M::kHeartbeatUs+1;a=f.m.tick(f.now,f.in);}
+   // Build 41: k 0 (host silent) is no stop: the hold goes on.
+   if(k==0){f.now+=M::kHeartbeatUs+1;a=f.m.tick(f.now,f.in);require(a==M::NONE && f.m.phase==M::BURST && f.m.burst_stage==M::B_HOLD,"build 41: silence stopped a burst hold");continue;}
    else if(k==5)a=f.m.abort(f.in);
    else {if(k==1)f.in.torque=false;if(k==2)f.in.pulse=false;if(k==3)f.in.pad_count=2000;if(k==4)f.in.healthy=false;a=f.step();}
    const char* why=k==0?"HOST_HEARTBEAT_LOST":k==1 || k==2?"HARDWARE_PERMISSION_LOST":k==3?"BURST_BOOK_MISMATCH":k==4?"INPUT_OR_OTHER_AXIS_FAULT":"STOP_OR_EXTERNAL_FAULT";
@@ -522,12 +535,12 @@ int main(){try{
   }
   if(k==1){
    // The same while parking.
-   f.pose_run(4000);f.now+=250001;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park setup");
+   f.pose_run(4000);require(f.m.park(123,f.m.arm_id,f.now,f.in) && f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park setup");   // build 41: a commanded park (silence parks no more)
    f.in.pad_err[axis]=M::kTrackPadTolerance+1;rule="TRACK_PAD_MISMATCH";was=M::PARKING;
   }
   if(k==2){
    // The end of a park: exact, judged when the rest at home has lasted the settle time.
-   f.pose_run(4000);f.now+=250001;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park setup");
+   f.pose_run(4000);require(f.m.park(123,f.m.arm_id,f.now,f.in) && f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park setup");   // build 41: a commanded park (silence parks no more)
    f.at(0);f.in.parked=true;f.in.pad_diff[axis]=-1;
    require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park residual judged before the settle time");
    f.now+=M::kParkSettleUs-1;require(f.m.tick(f.now,f.in)==M::NONE && f.m.phase==M::PARKING,"park residual judged early");
@@ -612,5 +625,68 @@ int main(){try{
  // Axis 0 comes first: its reason is the one it always was, and no axis of 1-5 is named.
  {Fixture f;f.in.pad_axes=0x3e;f.pose_run(4000);f.in.pad_error=M::kTrackPadTolerance+1;f.in.pad_err[3]=M::kTrackPadTolerance+1;
   require(f.m.tick(f.now,f.in)==M::STOP && !std::strcmp(f.m.reason,"TRACK_PAD_MISMATCH") && f.m.pad_axis==-1,"axis 0 pad fault changed");}
+ // ---- Build 41 (owner 2026-11-30): no host lease in any phase. Every run below sends NO COM:KEEP at all (m.keep is
+ // never called after the reference): silence in each phase is no fault and no motion beyond what the phase itself
+ // finishes, and every immediate stop is still immediate.
+ {static_assert(M::kHostLeaseUs==0 && M::kSeekLeaseUs==0,"build 41: no lease");
+  struct Q {M m;M::Inputs in;uint64_t now=0;int keeps=0;
+   Q(){in.healthy=in.io_ok=in.power_ok=true;}
+   // The arm sequence with ticks 1 s apart and no COM:KEEP: each step waits on its own readback.
+   void arm(){require(m.arm(123,now,in),"b41 arm");
+    in.torque=true;now+=1000000;require(m.tick(now,in)==M::INHIBIT_RELEASE && m.phase==M::SUPERVISOR_WAIT,"b41 torque wait with no KEEP");
+    now+=1000000;require(m.tick(now,in)==M::ARM_EDGE && m.phase==M::PULSE_WAIT,"b41 supervisor wait with no KEEP");
+    in.pulse=true;now+=1000000;require(m.tick(now,in)==M::RESUME && m.phase==M::ARMED,"b41 pulse wait with no KEEP");}
+   void at(int32_t n){in.position=in.target=in.pad_count=in.span=n;m.pose_goal(n);}
+   // Silence of `us` in ticks of 10 ms: nothing but NONE, the phase unchanged.
+   void quiet(uint64_t us,M::Phase ph,const char* why){for(uint64_t t=0;t<us;t+=10000){now+=10000;require(m.tick(now,in)==M::NONE && m.phase==ph,why);}}
+  };
+  // 1. Arming and ARMED: two minutes armed with no KEEP; the reference and torque stay.
+  {Q q;require(q.m.reference(123,q.now,q.in),"b41 ref");q.arm();q.quiet(120000000,M::ARMED,"b41 ARMED silence");
+   require(q.m.referenced && q.m.issued==0,"b41 ARMED kept the reference");
+   // Immediate stops with zero KEEPs: E-stop at the reference is held at once; COM:STOP at once.
+   q.in.healthy=false;q.in.estop=true;q.in.pulse=false;require(q.m.tick(q.now,q.in)==M::STOP && q.m.phase==M::HELD,"b41 E-stop after silence");}
+  {Q q;require(q.m.reference(123,q.now,q.in),"b41 ref");q.arm();q.quiet(5000000,M::ARMED,"b41 ARMED silence");
+   require(q.m.abort(q.in)==M::STOP && q.m.phase==M::HELD,"b41 COM:STOP after silence");}
+  for(int cause=0;cause<4;++cause){Q q;require(q.m.reference(123,q.now,q.in),"b41 ref");q.arm();q.quiet(3000000,M::ARMED,"b41 ARMED silence");
+   if(cause==0)q.in.alarm=true,q.in.healthy=false;if(cause==1)q.in.power_ok=false,q.in.healthy=false;
+   if(cause==2)q.in.io_ok=false,q.in.healthy=false;if(cause==3)q.in.torque=false;
+   require(q.m.tick(q.now,q.in)==M::STOP && q.m.phase==M::FAULT && !q.m.referenced,"b41 alarm / field / IO / torque after silence");}
+  // 2. MOVING: a finite move with no KEEP completes and disarms (one step a tick, 10 ms apart).
+  {Q q;require(q.m.reference(123,q.now,q.in),"b41 ref");q.arm();require(q.m.move(123,q.m.arm_id,40,q.now,q.in),"b41 move");
+   int steps=0;for(int i=0;i<1000 && q.m.active();++i){q.now+=10000;const M::Action a=q.m.tick(q.now,q.in);
+    if(a==M::STEP){++steps;q.in.position=q.in.target=q.in.pad_count=q.m.issued;} else require(a==M::NONE || a==M::STOP,"b41 move action");}
+   require(steps==40 && q.m.phase==M::OFF && q.m.referenced && !std::strcmp(q.m.reason,"MOVE_DONE_DISARMED"),"b41 move did not complete with no KEEP");}
+  {Q q;require(q.m.reference(123,q.now,q.in),"b41 ref");q.arm();require(q.m.move(123,q.m.arm_id,40,q.now,q.in),"b41 move");
+   q.now+=10000;require(q.m.tick(q.now,q.in)==M::STEP,"b41 first step");q.in.healthy=false;q.in.estop=true;
+   require(q.m.tick(q.now,q.in)==M::STOP && q.m.phase==M::FAULT,"b41 E-stop in a move");}
+  // 3. Count TRACKING: rests at the last accepted target and holds there for a minute; the next target is taken
+  //    (inside the per-target rate cap, which bounds the speed of any step: kTrackRateMax).
+  {Q q;require(q.m.reference(123,q.now,q.in),"b41 ref");q.arm();require(q.m.track(123,q.m.arm_id,150,10,q.now,q.in),"b41 track");
+   q.in.position=q.in.target=q.in.pad_count=q.in.span=150;q.quiet(60000000,M::TRACKING,"b41 count tracking silence");
+   require(q.m.track_goal==150 && q.m.referenced,"b41 count tracking hold");
+   require(!q.m.track(123,q.m.arm_id,150+M::kTrackRateMax/100+1,10,q.now,q.in),"b41 a far target after silence was taken");
+   require(q.m.track(123,q.m.arm_id,150+M::kTrackRateMax/100,10,q.now,q.in),"b41 track after silence");
+   require(q.m.abort(q.in)==M::STOP && q.m.phase==M::FAULT,"b41 COM:STOP in count tracking");}
+  // 4. Pose TRACKING: a minute with no pose and no KEEP; no park (HOST_LOST_PARKING is gone); E-stop held at once.
+  {Q q;require(q.m.reference(123,q.now,q.in,63),"b41 ref6");q.arm();require(q.m.pose(123,q.m.arm_id,20,q.now,q.in),"b41 pose");q.at(3000);
+   q.quiet(60000000,M::TRACKING,"b41 pose silence");require(q.m.park_kind==0 && q.m.pose_mode,"b41 pose silence parked");
+   q.in.healthy=false;q.in.estop=true;q.in.pulse=false;require(q.m.tick(q.now,q.in)==M::STOP && q.m.phase==M::HELD,"b41 E-stop in a pose run");}
+  // 5. PARKING (commanded): completes with no KEEP; nothing renews anything.
+  {Q q;require(q.m.reference(123,q.now,q.in,63),"b41 ref6");q.arm();require(q.m.pose(123,q.m.arm_id,20,q.now,q.in),"b41 pose");q.at(3000);
+   require(q.m.park(123,q.m.arm_id,q.now,q.in),"b41 park");q.quiet(2000000,M::PARKING,"b41 park on its way");
+   q.at(0);q.in.parked=true;q.now+=10000;require(q.m.tick(q.now,q.in)==M::NONE,"b41 park settle");
+   q.now+=60000;require(q.m.tick(q.now,q.in)==M::STOP && q.m.phase==M::OFF && q.m.referenced && !std::strcmp(q.m.reason,"PARKED_REFERENCE_KEPT"),"b41 park did not complete");}
+  // 6. BURST: a whole run of 3 repeats with no KEEP completes.
+  {Q q;require(q.m.reference(123,q.now,q.in,1),"b41 ref1");q.arm();require(q.m.burst(123,q.m.arm_id,100,3,20,10,false,q.now,q.in),"b41 burst");
+   int fires=0;M::Action a=M::NONE;
+   for(int i=0;i<400000 && q.m.phase==M::BURST;++i){q.now+=500;a=q.m.tick(q.now,q.in);
+    if(a==M::FIRE){++fires;require(q.m.burst_result(100*q.m.burst_dir,true,q.now)==M::NONE,"b41 burst booking");}
+    if(a==M::STEP || a==M::FIRE){if(q.m.issued!=q.in.position)q.in.dir0=q.m.issued>q.in.position?1:-1;q.in.position=q.in.target=q.in.pad_count=q.in.span=q.m.issued;}
+    else require(a==M::NONE || a==M::STOP,"b41 burst action");}
+   require(fires==3 && q.m.phase==M::OFF && q.m.referenced && !std::strcmp(q.m.reason,"BURST_DONE_DISARMED"),"b41 burst did not complete with no KEEP");}
+  // 7. COM:KEEP is still taken in every active phase and changes nothing.
+  {Q q;require(q.m.reference(123,q.now,q.in),"b41 ref");require(q.m.arm(123,q.now,q.in),"b41 arm");
+   require(q.m.keep(123,q.m.arm_id,q.now) && !q.m.keep(124,q.m.arm_id,q.now),"b41 KEEP taken");}
+ }
  std::printf("PASS axis-0 commissioning model: %d checks; finite counts, direction, caps, stale commands, health faults, timeouts, streamed-target tracking, IK pose mode, parking, held stops, re-arm and the 500 kHz burst booking\n",checks);return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

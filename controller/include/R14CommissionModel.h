@@ -63,6 +63,21 @@ public:
     // other active phase (arming, ARMED, MOVING, TRACKING, PARKING, BURST, STREAM) keeps kHeartbeatUs exactly: the arm
     // that leads into a seek is the same arm as a game's (nothing tells them apart before COM:SEEK / COM:SEEK6).
     static constexpr uint64_t kSeekLeaseUs=0;
+    // Build 41 (owner 2026-11-30: "No heartbeat at all even during game, if no telem data then no movement, simple as
+    // that"; "the ESP is just left to its own accord and can respond to e-stops in a normal way"): no host lease in ANY
+    // phase (kHostLeaseUs 0; COM:BUILD? keep_ms=0). kHeartbeatUs above is the build-40 lease, kept as a name only (the
+    // host tests use it as "longer than the old lease"); nothing in the model reads it. Silence now:
+    //   arming (TORQUE_WAIT, SUPERVISOR_WAIT, PULSE_WAIT): goes on to ARMED by its own readbacks and timeouts;
+    //   ARMED: stays armed, torque on, reference kept, no time limit (no HOST_LOST_DISARMED / HOST_LOST_HELD);
+    //   MOVING: the finite move completes (MOVE_TIMEOUT stays its bound); BURST: the run completes (its per-repeat
+    //   deadlines stay); PARKING: completes (park_deadline stays);
+    //   TRACKING (counts): rests at the last accepted target (the caller's segment ends there) and holds;
+    //   TRACKING (pose): no host-lost park (no HOST_LOST_PARKING); the pose stage holds (R14PoseStage.h HOLD);
+    //   STREAM (pattern, LIVE, LIVE6): never HOST_SILENT; it ends by COM:STREAM STOP, its own time (TIME_BUDGET:
+    //   the pattern's budget or max_s of a LIVE run, a bound on the run), a divergence / cue clip end, or a fault;
+    //   SEEK / SEEK6: as build 40.
+    // COM:KEEP is still taken (an older app sends it) and changes nothing. Every hard stop is as before.
+    static constexpr uint64_t kHostLeaseUs=0;
     // A park must rest at the reference this long; its deadline is out + in/2 + this extra.
     static constexpr uint64_t kParkSettleUs=50000, kParkExtraUs=2000000;
     // 500 kHz burst diagnostic (stage 1d of the 500 kpps plan), axis 0 only. One repeat: one
@@ -434,7 +449,7 @@ public:
     }
     Action stream_tick(uint64_t now,const Inputs& in) {
         if(stream_axes!=1) return stream_tick6(now,in);
-        const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
+        // Build 41: no host lease (kHostLeaseUs 0): silence never ends the run (no HOST_SILENT).
         if(stream_dry) {
             if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
         } else {
@@ -447,8 +462,8 @@ public:
         if(const int a=pad_off(in,0,false)) return pad_fault(a,PAD_UNMASKED);
         if(in.position>stream_p.limit || in.position < -stream_p.limit) return fault("STREAM_LIMIT_EXCEEDED");
         if(stream_stage==S_RUN) {
-            if(lost || now>stream_deadline) {
-                stream_stage=S_END;stream_t=now;stream_end=lost?"HOST_SILENT":"TIME_BUDGET";return STREAM_HALT;
+            if(now>stream_deadline) {   // build 41: the run's own time only (the host's silence is no end)
+                stream_stage=S_END;stream_t=now;stream_end="TIME_BUDGET";return STREAM_HALT;
             }
             return NONE;
         }
@@ -491,7 +506,7 @@ public:
     Action stream_tick6(uint64_t now,const Inputs& in) {
         static const char* const kRes[6]={"STREAM_HOME_PAD_RESIDUAL","STREAM_HOME_PAD_RESIDUAL_AXIS1","STREAM_HOME_PAD_RESIDUAL_AXIS2",
             "STREAM_HOME_PAD_RESIDUAL_AXIS3","STREAM_HOME_PAD_RESIDUAL_AXIS4","STREAM_HOME_PAD_RESIDUAL_AXIS5"};
-        const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
+        // Build 41: no host lease (kHostLeaseUs 0): silence never ends the run (no HOST_SILENT).
         if(stream_dry) {
             if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
         } else {
@@ -504,8 +519,8 @@ public:
         if(const int a=pad_off(in,0,false,uint8_t(~stream_axes))) return pad_fault(a,PAD_UNMASKED);
         if(in.span>stream_p.limit) return fault("STREAM_LIMIT_EXCEEDED");
         if(stream_stage==S_RUN) {
-            if(lost || now>stream_deadline) {
-                stream_stage=S_END;stream_t=now;stream_end=lost?"HOST_SILENT":"TIME_BUDGET";return STREAM_HALT;
+            if(now>stream_deadline) {   // build 41: the run's own time only (the host's silence is no end)
+                stream_stage=S_END;stream_t=now;stream_end="TIME_BUDGET";return STREAM_HALT;
             }
             return NONE;
         }
@@ -795,9 +810,8 @@ public:
         if(phase==SEEK6) return seek6_tick(now,in);
         if(!in.healthy) return in.estop?hold("ESTOP_HELD",in,"INPUT_OR_OTHER_AXIS_FAULT"):fault("INPUT_OR_OTHER_AXIS_FAULT");
         if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
-        const bool lost=now<last_keep || now-last_keep>kHeartbeatUs;
-        const bool graceful=phase==PARKING || phase==ARMED || (phase==TRACKING && pose_mode);
-        if(lost && !graceful) return fault("HOST_HEARTBEAT_LOST");
+        // Build 41: no host lease in any phase (kHostLeaseUs 0). Build 40 faulted HOST_HEARTBEAT_LOST here in arming,
+        // MOVING, count TRACKING and BURST; parked a pose run (HOST_LOST_PARKING) and disarmed or held ARMED.
         if(phase==TRACKING || phase==PARKING) {
             if(!in.torque) return fault("HARDWARE_PERMISSION_LOST");
             if(!in.pulse) return hold("PULSE_LOST_HELD",in,"HARDWARE_PERMISSION_LOST");
@@ -807,11 +821,7 @@ public:
             if(const int a=pad_off(in,kTrackPadTolerance,true)) return pad_fault(a,PAD_TRACK);
             if(const int a=pad_off(in,0,false,uint8_t(~mask))) return pad_fault(a,PAD_UNMASKED);
             if(phase==TRACKING) {
-                if(lost) {
-                    // The stage eases home with every check above still live.
-                    phase=PARKING;park_kind=1;park_deadline=now+park_budget();parked_since=0;
-                    reason="HOST_LOST_PARKING";
-                }
+                // Build 41: no host-lost park. A count run rests at its last target; a pose run's stage holds (HOLD).
                 // Count tracking ends by a disarm at the reference, not by a park: at rest
                 // there for the settle time the counted axes are judged exactly, as a park's end.
                 if(!pose_mode && track_goal==0 && in.span==0 && in.position==0 && in.target==0) {
@@ -908,12 +918,7 @@ public:
         } else {
             if(!in.torque) return fault("HARDWARE_PERMISSION_LOST");
             if(!in.pulse) return hold("PULSE_LOST_HELD",in,"HARDWARE_PERMISSION_LOST");
-            if(phase==ARMED && lost) {
-                // Nothing is moving. At the reference this is a clean disarm.
-                if(away) return hold("HOST_LOST_HELD",in,"HOST_HEARTBEAT_LOST");
-                if(issued!=0) return fault("HOST_HEARTBEAT_LOST");
-                phase=OFF;reason="HOST_LOST_DISARMED_REFERENCE_KEPT";return STOP;
-            }
+            // Build 41: ARMED stays armed whatever the host does (no HOST_LOST_DISARMED / HOST_LOST_HELD).
             if(phase==MOVING) {
                 if(now>deadline) return fault("MOVE_TIMEOUT");
                 if(in.position!=issued && in.position!=issued-direction) return fault("POSITION_MISMATCH");

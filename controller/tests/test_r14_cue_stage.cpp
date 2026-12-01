@@ -286,7 +286,9 @@ static void cue_into_stage(){
   run(700);require(s.eng==PoseStage::RUN && c.primes==1,"pre-roll did not reach RUN on one prime");
   hold=false;in_run=true;run(3000);
   require(s.eng==PoseStage::RUN && s.jumps==0 && s.gaps==0,"the stream was not followed");
-  send=false;run(150);require(s.eng==PoseStage::RAMP_OUT && s.gaps==1,"a 150 ms silence is one gap");
+  // Build 41 (was: RAMP_OUT): the gap holds (HOLD), the counts stand.
+  send=false;run(150);require(s.eng==PoseStage::HOLD && s.gaps==1,"a 150 ms silence is one gap (build 41: held)");
+  {int32_t at[6];std::memcpy(at,s.want,sizeof(at));run(1000);require(!std::memcmp(at,s.want,sizeof(at)) && s.eng==PoseStage::HOLD,"build 41: the counts moved in a hold");}
   send=true;run(2000);require(c.primes==2 && s.rejoins==1 && s.eng==PoseStage::RUN,"return: one more prime and one rejoin");
   // A frame the stage must refuse as a jump: far away in one step, in sequence for the cue.
   {float far_frame[6];for(int i=0;i<6;++i)far_frame[i]=lap[frame*6+i];
@@ -454,7 +456,8 @@ static void pose_stage_refuses_not_finite(){
  for(int i=0;i<6;++i)b.in.from[i]=b.s.u[i];
  b.in.in[2]=NAN;b.in.t0=b.now;b.in.dur=10000;++b.in.seq;
  b.slot(false,0,nullptr);
- require(b.s.jumps==1 && b.s.eng==PoseStage::RAMP_OUT,"a pose that is not finite was not refused as a jump");
+ // Build 41 (was: RAMP_OUT): a refused jump holds.
+ require(b.s.jumps==1 && b.s.eng==PoseStage::HOLD,"a pose that is not finite was not refused as a jump");
  for(int i=0;i<6;++i)require(r14::pose_finite(b.s.u[i]) && r14::pose_finite(float(b.s.want[i])),"a value that is not finite entered the pose chain");
  require(b.s.u[2]==was[2],"the value that is not finite changed the stage's pose on its axis");}
 

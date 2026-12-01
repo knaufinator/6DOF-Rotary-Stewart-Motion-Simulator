@@ -15,6 +15,15 @@
 //              what the stage holds on to: the held counts B, the frozen pose s, parked().
 // One line per case: SCENARIO <row id> <name> PASS|FAIL max_step=<counts/ms> ...
 // Arguments: row ids or names to run only those. R14_ENGAGE_TRACE=1 prints the first offender.
+//
+// Build 41 (owner 2026-11-30): a lost stream HOLDS (PoseStage HOLD: frozen, g and b braked to rest, the counts
+// standing, no time limit) instead of easing home (RAMP_OUT); the return is the same brake / re-base / ramp in
+// from the held counts. Every Sim takes PoseStage::gap_hold from g_gap_hold (true: the firmware's rule). The
+// shared pieces (silence_to, to_third) wait for the lost state of the rule in force (HOLD, or RAMP_OUT under the
+// old rule). Rows rewritten for the hold say "Build 41" in a comment and in their ref= text. Rows whose subject
+// is ease-out mechanics a gap can no longer reach (a return inside a gap's ramp out, a stage parked by a gap) run
+// under the build-40 rule (g_gap_hold false) through legacy<>: their line carries note=legacy_build40_gap_rule;
+// they stay as the regression of the RAMP_OUT / BRAKE arithmetic, which a park and the hold's brake still use.
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
 #include "AxisScaling.h"
@@ -116,6 +125,10 @@ private:
 };
 }
 struct Rec { std::array<int32_t,6> last{},want{}; uint8_t eng=0; bool frozen=false; float g=0,b=0; };
+// Build 41: the gap rule of every Sim made (PoseStage::gap_hold); legacy<> sets it false around a build-40 row.
+static bool g_gap_hold=true;
+static bool g_legacy_part=false;   // a part of a row ran under the build-40 rule (its line says so)
+struct LegacyGap {bool was;LegacyGap():was(g_gap_hold){g_gap_hold=false;g_legacy_part=true;} ~LegacyGap(){g_gap_hold=was;}};
 // A host that sends a pose every interval while its function says so, and the stage ticked at
 // 500 us as the firmware does: evaluate every div ticks, step every driven axis every tick.
 struct Sim {
@@ -127,7 +140,10 @@ struct Sim {
  int64_t extra=0;                          // time the next tick comes late by (see stall)
  was::PoseStage* ref=nullptr;long ref_int=0,ref_flt=0,ref_eng=0;
  explicit Sim(const PoseTune& t,const int32_t* pos=nullptr,uint8_t m=0x3f):mask(m){
-  const int32_t zero[6]={};s.start(t,pos?pos:zero,m);}
+  const int32_t zero[6]={};s.start(t,pos?pos:zero,m);s.gap_hold=g_gap_hold;}
+ // Build 41: the state a lost stream goes to under the rule in force.
+ int lost_eng() const {return s.gap_hold?PoseStage::HOLD:PoseStage::RAMP_OUT;}
+ bool lost() const {return s.eng==lost_eng() && s.frozen;}
  double dt() const {return double(PoseTune::kTickUs*s.tune.div)*1e-6;}
  size_t per50() const {return size_t(50000/(PoseTune::kTickUs*s.tune.div));}
  int32_t cap() const {return int32_t(int64_t(s.tune.rate)*PoseTune::kTickUs*s.tune.div/1000000);}  // rate cap per period
@@ -250,7 +266,7 @@ static long first_out(const Sim& m,const int32_t* base=nullptr){
  for(int i=0;i<6;++i){const int32_t e=base?base[i]:0;
   d=std::max<long>(d,std::abs(m.log[0].last[i]-e));d=std::max<long>(d,std::abs(m.log[0].want[i]-e));}
  return d;}
-static const char* eng_name(int e){static const char* n[]={"PARKED","RAMP_IN","RUN","RAMP_OUT","BRAKE"};return e>=0 && e<5?n[e]:"?";}
+static const char* eng_name(int e){static const char* n[]={"PARKED","RAMP_IN","RUN","RAMP_OUT","BRAKE","HOLD"};return e>=0 && e<6?n[e]:"?";}
 static bool trace(){static const bool on=std::getenv("R14_ENGAGE_TRACE")!=nullptr;return on;}
 
 struct Case {
@@ -318,6 +334,11 @@ struct Case {
  void parked(const Sim& m){
   req(m.s.parked(m.mask) && m.s.eng==PoseStage::PARKED && m.zero(),"END: not parked with all six counts at 0");
   req(m.s.g.x==0 && m.s.b.x==0 && m.s.g.v==0 && m.s.b.v==0,"END: parked gains or their speeds are not zero");}
+ // Build 41: the end of a lost stream under the rule in force: held at rest (HOLD, frozen, both eases braked to
+ // rest), or parked under the build-40 rule.
+ void settled(const Sim& m){
+  if(!m.s.gap_hold){parked(m);return;}
+  req(m.s.eng==PoseStage::HOLD && m.s.frozen && m.s.g.v==0 && m.s.b.v==0 && !m.s.parked(m.mask),"END: not held at rest after the loss (HOLD, frozen, ease braked)");}
  void running(const Sim& m,const float* p){
   req(m.on(p),"END: not in RUN on IK(pose) exactly");
   req(m.s.g.r==0 && m.s.g.x==1.0f && m.s.b.x==0,"END: RUN gains are not g = 1, b = 0");}
@@ -350,18 +371,19 @@ static void clamp_ik(const float* p,int32_t window,int32_t* c){
 static void to_run(Case& c,Sim& m,const float* p,int extra_ms=500){
  m.run(m.s.tune.in_ms+extra_ms,Hold{p});
  c.req(m.on(p) && m.s.g.r==0 && m.s.b.x==0,"setup: the stream did not reach RUN on its pose");}
-// Silence until the given percentage of the ramp out (the last packet was one interval ago).
+// Silence until the given percentage of the ramp out (the last packet was one interval ago). Build 41: under the
+// hold rule the same time is spent in the hold (the counts stand once it has braked).
 static void silence_to(Case& c,Sim& m,int pct){
- for(int guard=0;guard<2000 && m.s.eng!=PoseStage::RAMP_OUT;++guard)m.periods(1,none);
+ for(int guard=0;guard<2000 && m.s.eng!=m.lost_eng();++guard)m.periods(1,none);
  m.quiet(m.s.tune.out_ms*pct/100);
- c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"setup: silence did not start a frozen ramp out");}
+ c.req(m.lost(),m.s.gap_hold?"setup: silence did not start a frozen hold":"setup: silence did not start a frozen ramp out");}
 struct Rj {size_t ret=0,third=0,rebase=0,run=0;int brake_periods=0;long rebase_step=0,brake_dd=0;bool from_parked=false,done=false;};
 // The return of a stream into a ramp out, up to the evaluation that has seen the third packet:
 // until then the stage must stay in the ramp out (or parked), frozen on the old pose, and with a
 // silent twin given, on exactly the twin's counts. `already` packets of the run were sent before.
 template<class F> static Rj to_third(Case& c,Sim& m,F pose,int32_t dd_allow,Sim* twin=nullptr,int already=0){
  Rj r;float fs[6];std::memcpy(fs,m.s.s,sizeof(fs));
- c.req((m.s.eng==PoseStage::RAMP_OUT && m.s.frozen) || m.s.eng==PoseStage::PARKED,"return: the stage is not in a frozen ramp out or parked");
+ c.req(m.lost() || m.s.eng==PoseStage::PARKED,"return: the stage is not in a frozen ramp out / hold or parked");
  const uint32_t sent0=m.sent-uint32_t(already);
  if(!already)m.phase=m.now;
  r.ret=m.log.size();
@@ -371,7 +393,7 @@ template<class F> static Rj to_third(Case& c,Sim& m,F pose,int32_t dd_allow,Sim*
   m.periods(1,pose);if(twin)twin->periods(1,none);
   const size_t k=m.log.size()-1;
   if(m.seen-sent0>=3)break;
-  if(!((m.s.eng==PoseStage::RAMP_OUT && m.s.frozen) || m.s.eng==PoseStage::PARKED) || !m.pose_is(fs))pre=false;
+  if(!(m.lost() || m.s.eng==PoseStage::PARKED) || !m.pose_is(fs))pre=false;
   if(twin && (m.log[k].last!=twin->log.back().last || m.log[k].want!=twin->log.back().want))same=false;
   if(k>=2)for(int i=0;i<6;++i)if(std::abs(m.log[k].last[i]-2*m.log[k-1].last[i]+m.log[k-2].last[i])>dd_allow)cont=false;}
  r.third=m.log.size()-1;r.from_parked=eng_before==PoseStage::PARKED;
@@ -586,22 +608,25 @@ static void start_09(Case& c){
   const int64_t last_rx=int64_t(10*(v.packets-1))*1000;
   while(m.s.eng==PoseStage::RAMP_IN && m.now<last_rx+int64_t(t.gap_ms+50)*1000)m.periods(1,none);
   const double per=m.dt()*1e3,at_ms=(m.now-last_rx)*1e-3;
-  c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen && m.s.gaps==1,"silence after the packet did not start a frozen ramp out");
-  c.req(at_ms>t.gap_ms && at_ms<=t.gap_ms+2*per,"the ramp out did not begin one period after gap_ms");
+  c.req(m.lost() && m.s.gaps==1,"silence after the packet did not start a frozen hold (build 41) / ramp out");
+  c.req(at_ms>t.gap_ms && at_ms<=t.gap_ms+2*per,"the hold did not begin one period after gap_ms");
   const float g_gap=m.s.g.x,g_theory=2.0f*float((at_ms+per+10.0*(v.packets-1))/t.in_ms)*float((at_ms+per+10.0*(v.packets-1))/t.in_ms);
   c.req(g_gap>0 && g_gap<1.3f*g_theory+1e-4f,"the gain after gap_ms is not the small one the ease gives");
+  // Build 41 (was: eases home and parks): the hold brakes the small gain to rest and the counts stand there.
   m.quiet(t.gap_ms+t.out_ms);
-  c.parked(m);
+  c.settled(m);
   c.req(m.pose_is(p),"REFERENCE: the frozen pose was not kept");
   c.req(!(m.visited&((1<<PoseStage::RUN)|(1<<PoseStage::BRAKE))),"a single packet reached RUN or BRAKE");
   const Shape sh=shape(p);
   c.req(m.over<=int32_t(sh.S*4.0*g_theory)+2,"the excursion of a single packet is larger than the ease allows");
   c.counters(m,1,0,0);
   c.path(m,0,m.log.size(),ease_bound(m,0,sh,std::min(t.in_ms,t.out_ms)));
-  m.quiet(1000);c.parked(m);c.counters(m,1,0,0);
+  const Rec stand=m.log.back();
+  m.quiet(1000);c.settled(m);c.counters(m,1,0,0);
+  c.req(m.log.back().last==stand.last && m.log.back().want==stand.want,"build 41: the held counts moved");
   c.req(m.s.saturated==0 && m.s.clamped==0,"saturated or clamped");
   c.ended(m);}
- c.ref="frozen_pose_kept,parked_at_zero";}
+ c.ref="build41:frozen_pose_kept,held_at_rest";}
 
 // A parked stage that has run before (first == false): two packets do nothing, the third ramps
 // in from zero.
@@ -926,14 +951,17 @@ static void stop_10(Case& c){
   c.req(m.on(p),"setup: RUN");
   m.quiet(91);c.req(m.s.eng==PoseStage::RUN && !m.s.frozen,"left RUN before gap_ms");
   const size_t at=m.log.size();
-  m.quiet(1);c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen && m.s.gaps==1,"RAMP_OUT did not begin one period after gap_ms");
+  m.quiet(1);c.req(m.lost() && m.s.gaps==1,"the hold (build 41) did not begin one period after gap_ms");
   c.first(Case::delta(m,at),rest_allow(m,peak(p),t.out_ms),"NO SNAP: the gap moved the counts in its first period");
-  while(!m.s.parked(m.mask) && m.now<int64_t(3990+t.gap_ms+t.out_ms+50)*1000)m.periods(1,none);
-  c.req(m.zero() && m.now<=int64_t(3990+t.gap_ms+t.out_ms+3)*1000,"END: not home and parked within gap_ms + out_ms (and the period the gap is seen late)");
-  c.parked(m);
+  // Build 41 (was: home and parked within gap_ms + out_ms): from RUN nothing is moving, so the hold stands at
+  // IK(pose) from its first period on, for as long as the silence lasts.
+  m.quiet(t.gap_ms+t.out_ms+50);
+  c.settled(m);
+  {int32_t e[6];ik(p,e);bool stood=true;for(size_t k=at;k<m.log.size();++k)for(int i=0;i<6;++i)if(m.log[k].last[i]!=e[i] || m.log[k].want[i]!=e[i])stood=false;
+   c.req(stood,"build 41: the counts left IK(pose) in the hold");}
   c.req(m.pose_is(p),"REFERENCE: the frozen pose was not held");
   c.path(m,at-200,m.log.size(),ease_bound(m,0,shape(p),t.out_ms));
-  m.quiet(1000);c.parked(m);c.counters(m,1,0,0);c.ended(m);}
+  m.quiet(1000);c.settled(m);c.counters(m,1,0,0);c.ended(m);}
  // In RAMP_IN (g about a half) from home and from held counts; shortened as well.
  for(int k=0;k<4;++k){
   PoseTune t=k==3?fast():PoseTune{};t.window=PoseTune::kWindowMax;c.tune(t);
@@ -947,20 +975,22 @@ static void stop_10(Case& c){
   while(m.s.eng==PoseStage::RAMP_IN && m.now<last_rx+int64_t(t.gap_ms+50)*1000)m.periods(1,none);
   const double per=m.dt()*1e3,at_ms=(m.now-last_rx)*1e-3;
   const size_t at=m.log.size()-1;
-  c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen && m.s.gaps==1,"a gap in RAMP_IN did not start a frozen ramp out");
-  c.req(at_ms>t.gap_ms && at_ms<=t.gap_ms+2*per,"the ramp out did not begin one period after gap_ms");
+  c.req(m.lost() && m.s.gaps==1,"a gap in RAMP_IN did not start a frozen hold (build 41)");
+  c.req(at_ms>t.gap_ms && at_ms<=t.gap_ms+2*per,"the hold did not begin one period after gap_ms");
   const Bound b=ease_bound(m,held_max(B),shape(p),std::min(t.in_ms,t.out_ms));
   c.first(Case::delta(m,at),Case::delta(m,at-1)+b.dd,"NO SNAP: the gap changed the speed of the counts in its first period");
-  // From inside the ramp in the gain first spends its speed (in_ms / 2 at most), then eases home.
-  while(!m.s.parked(m.mask) && m.now<last_rx+int64_t(t.gap_ms+t.in_ms/2+t.out_ms)*1000+int64_t(4*per*1000))m.periods(1,none);
-  c.req(m.zero(),"END: not home within gap_ms + in_ms / 2 + out_ms");
-  c.parked(m);c.counters(m,1,0,0);
+  // Build 41 (was: the gain spends its speed, then eases home): the gain and the held weight spend their speed
+  // (out_ms / 2 at most at the out_ms deceleration) and the counts stand there.
+  while(!(m.s.g.v==0 && m.s.b.v==0) && m.now<last_rx+int64_t(t.gap_ms+t.out_ms/2)*1000+int64_t(4*per*1000))m.periods(1,none);
+  c.req(m.s.g.v==0 && m.s.b.v==0,"END: the hold did not brake to rest within gap_ms + out_ms / 2");
+  c.settled(m);c.counters(m,1,0,0);
   c.req(m.pose_is(p),"REFERENCE: the frozen pose was not held");
-  c.req(!(m.visited&((1<<PoseStage::RUN)|(1<<PoseStage::BRAKE))),"a gap in RAMP_IN reached RUN or BRAKE");
+  c.req(!(m.visited&((1<<PoseStage::RUN)|(1<<PoseStage::BRAKE)|(1<<PoseStage::RAMP_OUT))),"a gap in RAMP_IN reached RUN, BRAKE or a ramp out");
   c.path(m,0,m.log.size(),b);
   c.req(m.s.saturated==0 && m.s.clamped==0 && m.over<=t.window,"saturated, clamped or left the window");
-  m.quiet(1000);c.parked(m);c.counters(m,1,0,0);}
- c.ref="frozen_pose_kept,parked_at_zero";}
+  const Rec stand=m.log.back();m.quiet(1000);c.settled(m);c.counters(m,1,0,0);
+  c.req(m.log.back().last==stand.last,"build 41: the held counts moved");}
+ c.ref="build41:frozen_pose_kept,held_at_rest";}
 
 // Largest count change one accepted packet can ask for at pose p: every pose axis at its jump limit.
 static int32_t jump_counts(const float* p,const PoseTune& t){
@@ -1028,11 +1058,11 @@ static void stop_12(Case& c){
    c.running(m,p2);c.counters(m,0,0,0);
    Bound b;b.step=m.cap();b.dd=-1;b.bend=-1;b.capped=true;c.path(m,at,m.log.size(),b,"edge");
   } else {
-   c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen && m.s.gaps==1 && m.s.jumps==0,"a late packet did not start a frozen ramp out");
+   c.req(m.lost() && m.s.gaps==1 && m.s.jumps==0,"a late packet did not start a frozen hold (build 41)");
    c.req(m.pose_is(p),"REFERENCE: the late packet was applied");
    c.first(Case::delta(m,m.log.size()-1),rest_allow(m,peak(p),t.out_ms),"NO SNAP: the late packet moved the counts");
    m.quiet(t.out_ms+20);
-   c.parked(m);c.counters(m,1,0,0);
+   c.settled(m);c.counters(m,1,0,0);
    c.path(m,at,m.log.size(),ease_bound(m,0,shape(p),t.out_ms),"late");}
   if(k==2)c.ended(m);}
  c.ref="pose_followed_in_RUN,late_packet_not_applied";c.note="stall_catch_up_bound_is_the_rate_cap(documented_limit)";}
@@ -1054,7 +1084,7 @@ static void jump_in(Case& c,PoseTune t,int where,const float* p,const float* j){
   if(where==2){
    // First returning packet is late (run 1); the second jumps away from it. Already frozen: not counted.
    m.phase=m.now;m.periods(int(10e-3/m.dt()),Hold{q});jumps=0;
-   c.req(m.s.eng==PoseStage::RAMP_OUT && m.sent>0,"setup: first returning packet");
+   c.req(m.s.eng==m.lost_eng() && m.sent>0,"setup: first returning packet");
   } else {
    to_third(c,m,Hold{q},b.dd);
    m.periods(std::max(2,int(t.out_ms*0.05e-3/m.dt())),Hold{q});
@@ -1069,13 +1099,13 @@ static void jump_in(Case& c,PoseTune t,int where,const float* p,const float* j){
  const Sim tw=m;
  m.periods(std::max(1,int(1e-3/m.dt())),Hold{j});
  while(m.seen<=sent0)m.periods(1,Hold{j});
- c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"a jump packet did not leave the stage in a frozen ramp out");
+ c.req(where==3?(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen):m.lost(),"a jump packet did not leave the stage frozen in a hold (build 41) / ramp out");
  c.req(m.pose_is(held),"REFERENCE: the jump packet was applied to the pose");
  c.counters(m,gaps,jumps,0);
  // The counts do not move with the packet: the same as a twin that never got it, for the
  // states that were ramping out anyway, and no speed step for the others.
  {Sim silent=tw;while(silent.log.size()<m.log.size())silent.periods(1,none);
-  if(where==2){c.req(silent.log.back().last==m.log.back().last,"NO SNAP: the jump packet moved the counts off the silent ramp out");c.first(silent.log.back().last==m.log.back().last?0:1,0,"NO SNAP: jump packet in a frozen ramp out");}
+  if(where==2 || (where==0 && m.s.gap_hold)){c.req(silent.log.back().last==m.log.back().last,"NO SNAP: the jump packet moved the counts off the silent ramp out");c.first(silent.log.back().last==m.log.back().last?0:1,0,"NO SNAP: jump packet in a frozen ramp out");}
   else c.first(Case::delta(m,at_jump),Case::delta(m,at_jump-1)+b.dd,"NO SNAP: the jump packet changed the speed of the counts");}
  if(where==3){
   // Park stays set: no rejoin, home, and it stays there with the stream on the far pose.
@@ -1096,9 +1126,12 @@ static void jump_in(Case& c,PoseTune t,int where,const float* p,const float* j){
 static void stop_18(Case& c){
  const float p[6]={0,0,10,0,0,0},jl[6]={0,0,16,0,0,0},ja[6]={0,0,10,0.06f,0,0};
  for(int where=0;where<5;++where){
+  // Build 41: where 4 needs a brake with speed left, which a gap reaches only under the build-40 rule (from a hold
+  // at rest the brake re-bases at once): that part runs under it (note part_legacy_build40_gap_rule).
+  if(where==4){LegacyGap lg;jump_in(c,PoseTune{},where,p,jl);jump_in(c,PoseTune{},where,p,ja);continue;}
   jump_in(c,PoseTune{},where,p,jl);
   jump_in(c,PoseTune{},where,p,ja);}
- jump_in(c,fast(),0,p,jl);jump_in(c,fast(),4,p,ja);
+ jump_in(c,fast(),0,p,jl);{LegacyGap lg;jump_in(c,fast(),4,p,ja);}
  // A far pose as the very first packet after a start is not a jump: it is ramped in.
  {PoseTune t;c.tune(t);Sim m(t);const float far[6]={0,0,12,0.04f,-0.03f,0};
   c.req(peak(far)<t.window,"setup: the far pose is outside the window");
@@ -1126,7 +1159,8 @@ static void bad_value(Case& c,int where,bool interp){
   const Bound b=wider(ease_bound(m,0,shape(p),t.out_ms),ease_bound(m,double(peak(p)),shape(good),t.in_ms));
   size_t at=0;uint32_t gaps=0,jumps=0,rejoins=0;
   if(where==0){to_run(c,m,p);at=m.log.size()-10;}
-  if(where==2){to_run(c,m,p);at=m.log.size()-10;m.quiet(t.gap_ms+t.out_ms+20);c.parked(m);gaps=1;}
+  // Build 41: after the gap the stage holds at rest (was: parked); the bad packet meets the hold.
+  if(where==2){to_run(c,m,p);at=m.log.size()-10;m.quiet(t.gap_ms+t.out_ms+20);c.settled(m);gaps=1;}
   if(where==3){to_run(c,m,p);at=m.log.size()-10;silence_to(c,m,40);gaps=1;}
   // The bad packet, then the stream is good again.
   m.phase=m.now;
@@ -1140,13 +1174,13 @@ static void bad_value(Case& c,int where,bool interp){
   c.req(still,"NO SNAP: a non-finite packet moved the counts (they differ from a twin that never got it)");
   c.first(still?0:Case::delta(m,at_bad),0,"NO SNAP: first count change caused by a non-finite packet is not zero");
   if(where==0){
-   c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen && m.s.jumps==1 && m.s.gaps==0,"a non-finite packet in RUN was not refused as a jump");
+   c.req(m.lost() && m.s.jumps==1 && m.s.gaps==0,"a non-finite packet in RUN was not refused as a jump");
    c.req(m.pose_is(p),"REFERENCE: a non-finite packet was applied to the pose");
    jumps=1;}
   // Good packets: the first is still refused where the previous one is the comparison (in RUN);
   // three good ones in a row bring the stage back by brake and cross-fade, or by a ramp in.
   for(int n=0;n<int((t.out_ms/2+t.in_ms+200)*1e-3/m.dt());++n)m.periods(1,Hold{good});
-  rejoins=(where==0 || where==3)?1:0;
+  rejoins=(where==0 || where==3 || (where==2 && m.s.gap_hold))?1:0;   // build 41: from a hold it is a rejoin
   c.req(m.finite,"a non-finite value reached the pose chain (s or l)");
   c.req(m.over<=peak(p)+peak(good)+2,"the counts left the range of the poses involved");
   c.running(m,good);
@@ -1182,44 +1216,46 @@ static void stop_22(Case& c){
     m.periods(1,flap);tw.periods(1,none);
     if(m.log.back().last!=tw.log.back().last)same=false;}
    c.req(m.sent>tw.sent+6,"setup: the stream did not flap");
-   c.req(same,"NO SNAP: a flapping stream moved the counts off the silent ramp out");
+   c.req(same,"NO SNAP: a flapping stream moved the counts off the silent hold");
    c.first(same?0:1,0,"NO SNAP: first count change caused by a flap is not zero");
-   c.parked(m);c.counters(m,1,0,0);
-   c.req(m.visited==((1<<PoseStage::RAMP_OUT)|(1<<PoseStage::PARKED)),"a flapping stream visited other states than RAMP_OUT and PARKED");
-   // Parked, the same rule: flapping on does nothing, a third packet in a row ramps in from zero.
-   m.run(1000,flap);c.parked(m);
+   c.settled(m);c.counters(m,1,0,0);
+   c.req(m.visited==(1<<PoseStage::HOLD),"a flapping stream visited other states than HOLD (build 41)");
+   // Build 41 (was: parked, a third packet in a row ramps in from zero): held, flapping on does nothing, a third
+   // packet in a row re-bases on the held counts and cross-fades (a rejoin).
+   m.run(1000,flap);c.settled(m);
    const size_t at_in=m.log.size();
    while((m.now-m.phase)%m.interval)m.run_us(PoseTune::kTickUs,none);
    m.phase=m.now;m.quiet(t.gap_ms+20);m.phase=m.now;
    m.run(t.in_ms+100,Hold{p});
-   c.running(m,p);c.counters(m,1,0,0);
-   c.path(m,at-10,m.log.size(),ease_bound(m,0,shape(p),std::min(t.in_ms,t.out_ms)));
+   c.running(m,p);c.counters(m,1,0,1);
+   c.path(m,at-10,m.log.size(),ease_bound(m,double(peak(p)),shape(p),std::min(t.in_ms,t.out_ms)));
    c.req(Case::delta(m,at_in)==0,"the counts moved while the parked stage was flapped at");
    c.ended(m);}
   // Bursts of three: each reaches BRAKE and loses the stream again.
   {PoseTune t=k?fast():PoseTune{};c.tune(t);Sim m(t);const float* p=kP20;
    to_run(c,m,p);const size_t at=m.log.size();
    silence_to(c,m,20);
-   const Bound b=ease_bound(m,0,shape(p),t.out_ms);
+   const Bound b=ease_bound(m,double(peak(p)),shape(p),std::min(t.in_ms,t.out_ms));
    uint32_t gaps=1;
    for(int burst=0;burst<3 && !k;++burst){
+    // Build 41: from a hold at rest the brake re-bases at once (a rejoin), and the loss comes in the ramp in.
     to_third(c,m,Hold{p},b.dd);
     c.req(m.s.eng==PoseStage::BRAKE,"a burst of three did not reach BRAKE");
-    while(m.s.eng==PoseStage::BRAKE && m.now-m.in.t0<int64_t(t.gap_ms+50)*1000)m.periods(1,none);
+    while((m.s.eng==PoseStage::BRAKE || m.s.eng==PoseStage::RAMP_IN) && m.now-m.in.t0<int64_t(t.gap_ms+50)*1000)m.periods(1,none);
     ++gaps;
-    c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"losing the stream in BRAKE did not return to a frozen ramp out");
-    c.counters(m,gaps,0,0);
+    c.req(m.lost(),"losing the stream after a burst of three did not return to a frozen hold");
+    c.counters(m,gaps,0,gaps-1);
     m.quiet(t.out_ms/20);}
    if(k){
     to_third(c,m,Hold{p},b.dd);
-    while(m.s.eng==PoseStage::BRAKE && m.now-m.in.t0<int64_t(t.gap_ms+50)*1000)m.periods(1,none);
-    ++gaps;c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"losing the stream in BRAKE did not return to a frozen ramp out");}
+    while((m.s.eng==PoseStage::BRAKE || m.s.eng==PoseStage::RAMP_IN) && m.now-m.in.t0<int64_t(t.gap_ms+50)*1000)m.periods(1,none);
+    ++gaps;c.req(m.lost(),"losing the stream after a burst of three did not return to a frozen hold");}
    m.quiet(t.out_ms+t.gap_ms);
-   c.parked(m);c.counters(m,gaps,0,0);
+   c.settled(m);c.counters(m,gaps,0,gaps-1);
    c.req(m.pose_is(p),"REFERENCE: the frozen pose was replaced");
    c.path(m,at-10,m.log.size(),b);
    c.req(m.s.saturated==0 && m.s.clamped==0,"saturated or clamped");}}
- c.ref="frozen_pose_kept,parked_at_zero";}
+ c.ref="build41:frozen_pose_kept,held_at_rest,three_in_a_row_rejoins";}
 
 // ---------------------------------------------------------------- return and rejoin
 static const float kQ2[6]={0,0,-10,0.01f,0,0};
@@ -1395,12 +1431,12 @@ static void return_09(Case& c){
   const int64_t last_rx=m.in.t0;
   while(m.s.eng==PoseStage::RAMP_IN && m.now<last_rx+int64_t(t.gap_ms+50)*1000)m.periods(1,none);
   const size_t at_loss=m.log.size()-1;
-  c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"a loss in the cross-fade did not start a frozen ramp out");
+  c.req(m.lost(),"a loss in the cross-fade did not start a frozen hold (build 41)");
   c.counters(m,2,0,1);
   c.first(Case::delta(m,at_loss),Case::delta(m,at_loss-1)+b.dd,"NO SNAP: the loss in the cross-fade changed the speed of the counts");
   float frozen_pose[6];std::memcpy(frozen_pose,m.s.s,sizeof(frozen_pose));
   m.quiet(t.out_ms*30/100);
-  c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.g.x>0 && m.pose_is(frozen_pose),"setup: second ramp out");
+  c.req(m.lost() && m.s.g.x>0 && m.pose_is(frozen_pose),"setup: second hold (build 41)");
   Sim tw=m;
   Rj r2=rejoin(c,m,Hold{q3},q3,b.dd,&tw);
   c.req(!r2.from_parked,"setup: the second return was a start from PARKED");
@@ -1488,7 +1524,7 @@ static void return_12(Case& c){
   const Bound b=ret_bound(m,p,q);
   const size_t at_jump=m.log.size();
   m.periods(1,Hold{q});
-  c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen && m.pose_is(p),"a change over the jump limit after a stall was not refused");
+  c.req(m.lost() && m.pose_is(p),"a change over the jump limit after a stall was not refused");
   c.counters(m,0,1,0);
   c.first(Case::delta(m,at_jump),rest_allow(m,peak(p),t.out_ms),"NO SNAP: the refused packet moved the counts");
   Rj r=to_third(c,m,Hold{q},b.dd,nullptr,1);
@@ -1521,16 +1557,16 @@ static void return_13(Case& c){
    m.periods(1,pat);tw.periods(1,none);
    if(m.log.back().last!=tw.log.back().last || m.log.back().want!=tw.log.back().want)same=false;}
   c.req(m.sent>=tw.sent+4,"setup: no packets were sent");
-  c.req(same,"NO SNAP: packets short of a run of three moved the counts off the silent ramp out");
+  c.req(same,"NO SNAP: packets short of a run of three moved the counts off the silent hold");
   c.first(same?0:1,0,"NO SNAP: first count change after a flapping return is not zero");
-  c.parked(m);c.counters(m,1,0,0);
+  c.settled(m);c.counters(m,1,0,0);
   c.req(m.pose_is(p),"REFERENCE: the frozen pose was replaced");
-  c.req(m.visited==((1<<PoseStage::RAMP_OUT)|(1<<PoseStage::PARKED)),"states other than RAMP_OUT and PARKED were visited");
+  c.req(m.visited==(1<<PoseStage::HOLD),"states other than HOLD were visited (build 41)");
   m.run(1000,pat);
-  c.parked(m);c.counters(m,1,0,0);
+  c.settled(m);c.counters(m,1,0,0);
   c.path(m,at,m.log.size(),ease_bound(m,0,shape(p),t.out_ms));
   c.ended(m);}
- c.ref="frozen_pose_kept,equal_to_silent_ramp_out";}
+ c.ref="build41:frozen_pose_kept,equal_to_silent_hold";}
 
 // return-and-rejoin-14: ten loss / return cycles in a row.
 static void return_14(Case& c){
@@ -1616,7 +1652,7 @@ static void return_16(Case& c){
    to_run(c,m,p);const size_t at=m.log.size()-10;
    silence_to(c,m,20);
    m.in.park=true;m.periods(std::max(1,int(50e-3/m.dt())),none);
-   c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"park in a gap ramp out changed the state");
+   c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"park in a gap hold (build 41) did not start a frozen ramp out");
    m.visited=0;m.phase=m.now;
    Sim tw=m;bool same=true;
    for(int n=0;n<int((t.out_ms+200)*1e-3/m.dt());++n){
@@ -1729,7 +1765,7 @@ static void x_brake_unfrozen(Case& c){
   const size_t at_ev=m.log.size();const uint32_t sent0=m.sent;
   if(ev==0){
    m.periods(1,Hold{j});while(m.seen<=sent0)m.periods(1,Hold{j});
-   c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"a jump packet in an unfrozen brake did not start a frozen ramp out");
+   c.req(m.lost(),"a jump packet in an unfrozen brake did not start a frozen hold (build 41)");
    c.req(m.pose_is(p),"REFERENCE: the jump packet in the brake was applied to the pose");
    c.counters(m,0,1,0);
    c.first(Case::delta(m,at_ev),Case::delta(m,at_ev-1)+b.dd,"NO SNAP: the jump packet in the brake changed the speed of the counts");
@@ -1738,10 +1774,10 @@ static void x_brake_unfrozen(Case& c){
    c.running(m,j);c.counters(m,0,1,1);
   } else {
    for(int guard=0;guard<int((t.gap_ms+20)*1e-3/m.dt()) && m.s.eng==PoseStage::BRAKE;++guard)m.periods(1,none);
-   c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"silence in an unfrozen brake did not start a frozen ramp out");
+   c.req(m.lost(),"silence in an unfrozen brake did not start a frozen hold (build 41)");
    c.counters(m,1,0,0);
    m.quiet(t.out_ms+50);
-   c.parked(m);c.counters(m,1,0,0);
+   c.settled(m);c.counters(m,1,0,0);
    c.req(m.pose_is(p),"REFERENCE: the frozen pose was not kept to the end");}
   c.path(m,at,m.log.size(),b);
   c.req(m.s.saturated==0 && m.s.clamped==0,"saturated or clamped");
@@ -1766,9 +1802,9 @@ static void x_frozen_chain(Case& c){
   uint32_t gaps=0,jumps=0;
   if(ev==0)gaps=1;
   else {const uint32_t sent0=m.sent;m.periods(1,Hold{ev==1?far:bad});while(m.seen<=sent0)m.periods(1,none);jumps=1;
-   c.req(m.s.frozen && m.s.eng==PoseStage::RAMP_OUT,"the refused packet did not freeze the pose in its own period");}
+   c.req(m.lost(),"the refused packet did not freeze the pose in its own period");}
   for(int guard=0;guard<int((t.gap_ms+50)*1e-3/m.dt()) && !m.s.frozen;++guard)m.periods(1,none);
-  c.req(m.s.frozen && m.s.eng==PoseStage::RAMP_OUT,"no frozen ramp out");
+  c.req(m.lost(),"no frozen hold (build 41)");
   float fs[6],ff[6];std::memcpy(fs,m.s.s,sizeof(fs));std::memcpy(ff,m.s.f,sizeof(ff));
   c.req(std::isfinite(fs[2]) && fs[2]<12.0f,"setup: the pose froze on the stream value, not behind it");
   bool held=true,filt=true;
@@ -1779,12 +1815,12 @@ static void x_frozen_chain(Case& c){
   c.req(held,"REFERENCE: the slew kept moving the frozen pose");
   c.req(filt,"REFERENCE: the low-pass kept running on a frozen pose");
   c.req(m.finite && std::isfinite(m.s.u[2]),"a value that is not finite reached the pose chain");
-  c.parked(m);c.counters(m,gaps,jumps,0);
+  c.settled(m);c.counters(m,gaps,jumps,0);
   const float p15[6]={0,0,15,0,0,0};
   c.path(m,at,m.log.size(),with_stream(ease_bound(m,0,shape(p15),std::min(t.in_ms,t.out_ms)),m,st,t.out_ms,true));
   c.req(m.s.saturated==0 && m.s.clamped==0,"saturated or clamped");
   c.ended(m);}
- c.ref="frozen_pose_and_filter_bit_exact";}
+ c.ref="frozen_pose_and_filter_bit_exact,build41:held_at_rest";}
 
 // stop-and-loss-x03: with the count-rate cap saturated the issued counts trail the eased target.
 // The stage is not parked, and does not say so, before every issued count is 0.
@@ -1796,6 +1832,9 @@ static void x_parked_waits(Case& c){
   c.req(m.on(p) && m.s.saturated>0,"setup: RUN on the pose was not reached under the cap");
   const size_t at=m.log.size()-10;
   int trailing=0;bool early=false;
+  // Build 41 (was: the silence eased home): a gap no longer leads home; the ramp out is the park, with the
+  // stream silent. The park is seen before the silence is (no gap counted).
+  m.in.park=true;
   for(int n=0;n<20000 && m.s.eng!=PoseStage::PARKED;++n){
    m.periods(1,none);
    bool issued0=true,want0=true;
@@ -1804,7 +1843,7 @@ static void x_parked_waits(Case& c){
    if(!issued0 && (m.s.eng==PoseStage::PARKED || m.s.parked(m.mask)))early=true;}
   c.req(trailing*m.dt()>0.1,"setup: the issued counts never trailed a landed ramp out");
   c.req(!early,"REFERENCE: the stage called itself parked while issued counts were not 0");
-  c.parked(m);c.counters(m,1,0,0);
+  c.parked(m);c.counters(m,0,0,0);
   m.quiet(300);c.parked(m);
   c.path(m,at,m.log.size(),cap_bound(m));
   c.ended(m);}
@@ -1957,7 +1996,7 @@ static void x_long_ramps(Case& c){
    c.path(m,r.rebase,m.log.size(),ease_bound(m,double(held_max(m.s.B)),shape(kQ2),t.in_ms),"cross_fade");
    const double per=m.dt()*1e3;
    c.req(double(r.run-r.rebase)*per>=t.in_ms-4*per,"the cross-fade was shorter than in_ms");});
-  from_parked(c,t,kP20,kQ2);}
+  {LegacyGap lg;from_parked(c,t,kP20,kQ2);}}   // build 41: a stage parked by a gap needs the build-40 rule
  c.ref="frozen_pose_kept_to_rebase,B=issued_counts";}
 
 // stop-and-loss-x04: the stage ticked late or irregularly (the timer callback held up for more
@@ -1971,6 +2010,8 @@ static void x_late_ticks(Case& c){
   if(state==1){m.run(t.in_ms/2,Hold{p});c.req(m.s.eng==PoseStage::RAMP_IN,"setup: not in the ramp in");}
   else {to_run(c,m,p);at=m.log.size()-10;}
   if(state==3){m.in.park=true;m.run(t.out_ms*3/10,Hold{p});c.req(m.s.eng==PoseStage::RAMP_OUT && !m.s.frozen,"setup: no commanded ramp out");}
+  // Build 41: state 4 (a brake with speed left) is reached from a gap only under the build-40 rule.
+  if(state==4 && m.s.gap_hold)continue;
   if(state==5 || state==4)silence_to(c,m,30);
   if(state==4){
    to_third(c,m,Hold{p},1000000);
@@ -1989,7 +2030,7 @@ static void x_late_ticks(Case& c){
   c.req(same,"NO SNAP: after a hold-up shorter than gap_ms the counts are not those of the twin that was not held up");
   c.first(Case::delta(m,from),Case::delta(tw,from),"NO SNAP: the first period after the hold-up moved more than the twin's");
   c.req(m.s.gaps==tw.s.gaps && m.s.jumps==tw.s.jumps && m.s.rejoins==tw.s.rejoins,"END: the hold-up changed gaps / jumps / rejoins");
-  if(state==3 || state==5)c.parked(m); else c.running(m,p);
+  if(state==3)c.parked(m); else if(state==5)c.settled(m); else c.running(m,p);
   c.path(m,at,m.log.size(),ret_bound(m,p,p));
   c.req(m.s.saturated==0 && m.s.clamped==0,"saturated or clamped");
   c.ended(m);}
@@ -1998,6 +2039,7 @@ static void x_late_ticks(Case& c){
  for(int k=0;k<2;++k)for(int state:{1,2,4}){
   PoseTune t=k?fast():PoseTune{};if(k)t.div=2;c.tune(t);Sim m(t);const float* p=kP20;
   size_t at=0;uint32_t gaps=1;
+  if(state==4 && m.s.gap_hold)continue;   // build 41: see above
   if(state==1){m.run(t.in_ms/2,Hold{p});c.req(m.s.eng==PoseStage::RAMP_IN,"setup: not in the ramp in");}
   else {to_run(c,m,p);at=m.log.size()-10;}
   if(state==4){
@@ -2008,11 +2050,11 @@ static void x_late_ticks(Case& c){
   const size_t from=m.log.size();
   m.stall(int64_t(t.gap_ms+50)*1000+500,Hold{p});
   m.periods(1,Hold{p});
-  c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"a hold-up longer than gap_ms did not start a frozen ramp out");
+  c.req(m.lost(),"a hold-up longer than gap_ms did not start a frozen hold (build 41)");
   c.counters(m,gaps,0,0);
   c.first(Case::delta(m,from),Case::delta(m,from-1)+b.dd,"NO SNAP: the first period after a long hold-up changed the speed of the counts");
   Rj r;r.ret=from;
-  for(int guard=0;guard<200 && m.s.eng==PoseStage::RAMP_OUT;++guard)m.periods(1,Hold{p});
+  for(int guard=0;guard<200 && m.s.eng==m.lost_eng();++guard)m.periods(1,Hold{p});
   c.req(m.s.eng==PoseStage::BRAKE && m.s.frozen,"the stream that went on did not start a frozen brake");
   finish(c,m,r,Hold{p},p);
   c.running(m,p);c.counters(m,gaps,0,1);
@@ -2030,8 +2072,10 @@ static void x_late_ticks(Case& c){
   const int lim=int(3*(t.in_ms+t.out_ms)*1e-3/m.dt());
   for(int n=0;n<lim && !m.on(p);++n)go(true,p);
   c.req(m.on(p),"random hold-ups: RUN on the first pose was not reached");
-  for(int n=0;n<lim && !(m.s.eng==PoseStage::RAMP_OUT && m.s.g.x<0.6f);++n)go(false,p);
-  c.req(m.s.eng==PoseStage::RAMP_OUT && m.s.frozen,"random hold-ups: silence did not start a frozen ramp out");
+  // Build 41: silence holds (was: ramps out to g < 0.6); the hold is given 300 ms.
+  if(m.s.gap_hold){for(int n=0;n<lim && !m.lost();++n)go(false,p);for(int n=0;n<int(0.3/m.dt());++n)go(false,p);}
+  else for(int n=0;n<lim && !(m.s.eng==PoseStage::RAMP_OUT && m.s.g.x<0.6f);++n)go(false,p);
+  c.req(m.lost(),"random hold-ups: silence did not start a frozen hold (build 41) / ramp out");
   const size_t ret=m.log.size();
   for(int n=0;n<lim && !m.on(q);++n)go(true,q);
   c.running(m,q);c.counters(m,1,0,1);
@@ -2044,6 +2088,8 @@ static void x_late_ticks(Case& c){
   c.req(m.s.saturated==0 && m.s.clamped==0,"saturated or clamped");
   c.ended(m);}
  c.ref="equal_to_twin_not_held_up";}
+// Build 41: the parts of stop-and-loss-x04 in a brake with speed left (state 4), which only the build-40 rule reaches from a gap.
+static void x_late_ticks_brake(Case& c){x_late_ticks(c);}
 
 // return-and-rejoin-x04: the return swept in half-millisecond steps across one host interval, so
 // the three packets meet the stage period and the ramp at every phase.
@@ -2070,6 +2116,12 @@ static void x_phase_sweep(Case& c){
 // ---------------------------------------------------------------- table
 #include "stage_cue_rows.inc"
 
+// Build 41: a row run under the build-40 gap rule (a lost stream eases home). Its line says so.
+template<void(*F)(Case&)> static void legacy(Case& c){
+ g_gap_hold=false;
+ try{F(c);}catch(...){g_gap_hold=true;throw;}
+ g_gap_hold=true;
+ c.note=c.note.empty()?"note=legacy_build40_gap_rule":c.note+" note=legacy_build40_gap_rule";}
 struct Entry {const char* id;const char* name;void(*fn)(Case&);};
 static const Entry kCases[]={
  {"start-01","home_pose_stream_after_arm",start_01},
@@ -2077,14 +2129,14 @@ static const Entry kCases[]={
  {"start-06","far_first_pose_shortest_ramp_rate_cap",start_06},
  {"start-07","first_packet_far_and_moving",start_07},
  {"start-09","single_packet_then_silence",start_09},
- {"start-10","start_from_parked_after_gap_three_packets",start_10},
+ {"start-10","start_from_parked_after_gap_three_packets",legacy<start_10>},
  {"start-15","restart_same_stage_object_no_leak",start_15},
  {"start-17","held_counts_crossfade_moving_stream",start_17},
  {"start-21","held_counts_park_no_pose",start_21},
  {"start-35","tune_has_no_ramp_bypass",start_35},
  {"stop-and-loss-01","park_in_run_stream_alive",stop_01},
  {"stop-and-loss-04","park_in_ramp_in",stop_04},
- {"stop-and-loss-06","park_in_gap_ramp_out_and_in_brake",stop_06},
+ {"stop-and-loss-06","park_in_gap_ramp_out_and_in_brake",legacy<stop_06>},
  {"stop-and-loss-10","gap_in_run_ramp_in_crossfade",stop_10},
  {"stop-and-loss-12","sub_gap_stall_and_gap_edge",stop_12},
  {"stop-and-loss-18","jump_packet_every_state",stop_18},
@@ -2096,12 +2148,12 @@ static const Entry kCases[]={
  {"stop-and-loss-22","flapping_stream_bursts",stop_22},
  {"return-and-rejoin-01","return_at_10_50_90_pct_different_pose",return_01},
  {"return-and-rejoin-02","return_at_1_pct",return_02},
- {"return-and-rejoin-03","return_at_99_pct",return_03},
+ {"return-and-rejoin-03","return_at_99_pct",legacy<return_03>},
  {"return-and-rejoin-04","first_count_change_vs_silent_twin",return_04},
- {"return-and-rejoin-05","return_after_parked",return_05},
- {"return-and-rejoin-06","third_packet_at_the_landing_period",return_06},
- {"return-and-rejoin-07","brake_then_silent_again",return_07},
- {"return-and-rejoin-08","jump_during_brake",return_08},
+ {"return-and-rejoin-05","return_after_parked",legacy<return_05>},
+ {"return-and-rejoin-06","third_packet_at_the_landing_period",legacy<return_06>},
+ {"return-and-rejoin-07","brake_then_silent_again",legacy<return_07>},
+ {"return-and-rejoin-08","jump_during_brake",legacy<return_08>},
  {"return-and-rejoin-09","loss_during_rejoin_ramp_in",return_09},
  {"return-and-rejoin-10","return_same_pose_monotone",return_10},
  {"return-and-rejoin-11","return_opposite_end_of_window",return_11},
@@ -2110,14 +2162,15 @@ static const Entry kCases[]={
  {"return-and-rejoin-14","ten_loss_return_cycles",return_14},
  {"return-and-rejoin-15","rejoin_with_filter_chain",return_15},
  {"return-and-rejoin-16","poses_while_park_set",return_16},
- {"return-and-rejoin-17","park_cleared_mid_ramp_out",return_17},
+ {"return-and-rejoin-17","park_cleared_mid_ramp_out",legacy<return_17>},
  {"start-x01","run_only_once_held_weight_is_zero",x_run_needs_b0},
  {"start-x02","ease_speed_limit_with_carried_speed",x_ease_speed},
  {"stop-and-loss-x01","jump_or_silence_in_unfrozen_brake",x_brake_unfrozen},
  {"stop-and-loss-x02","frozen_pose_with_slew_and_low_pass",x_frozen_chain},
  {"stop-and-loss-x03","not_parked_until_issued_counts_are_zero",x_parked_waits},
  {"stop-and-loss-x04","late_and_irregular_stage_ticks",x_late_ticks},
- {"return-and-rejoin-x01","rejoin_from_issued_counts_under_rate_cap",x_rejoin_trailing},
+ {"stop-and-loss-x04","late_and_irregular_stage_ticks_brake_with_speed",legacy<x_late_ticks_brake>},
+ {"return-and-rejoin-x01","rejoin_from_issued_counts_under_rate_cap",legacy<x_rejoin_trailing>},
  {"return-and-rejoin-x02","rejoin_with_slew_restarts_on_live_pose",x_rejoin_slew},
  {"return-and-rejoin-x03","return_with_longest_and_asymmetric_ramps",x_long_ramps},
  {"return-and-rejoin-x04","return_swept_across_tick_phase",x_phase_sweep},
@@ -2137,11 +2190,12 @@ int main(int argc,char** argv){
   bool wanted=argc<2;
   for(int a=1;a<argc;++a)if(std::strcmp(argv[a],e.id)==0 || std::strcmp(argv[a],e.name)==0)wanted=true;
   if(!wanted)continue;
-  Case c;c.id=e.id;c.name=e.name;
+  Case c;c.id=e.id;c.name=e.name;g_legacy_part=false;
   try{e.fn(c);}
   catch(const std::exception& x){c.req(false,x.what());}
   catch(...){c.req(false,"exception");}
   if(c.checks==0)c.req(false,"no checks ran");
+  if(g_legacy_part){c.note=c.note.empty()?"note=part_legacy_build40_gap_rule":c.note+" note=part_legacy_build40_gap_rule";g_legacy_part=false;}
   c.print();std::fflush(stdout);
   ++ran;if(c.fails)++failed;}
  std::printf("ENGAGE STAGE SCENARIOS: %d cases, %d passed, %d failed (heave window pose %.2f mm, %d counts)\n",ran,ran-failed,failed,double(kHeaveUp[2]),int(peak(kHeaveUp)));

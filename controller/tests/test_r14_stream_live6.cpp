@@ -682,10 +682,13 @@ void model() {
         require(k.tick(now+1000,h0)==Model::STOP && std::string(k.reason)=="INPUT_OR_OTHER_AXIS_FAULT","axis 0 not driven moved");
     }
     {
-        // HOST_SILENT and the span limit.
+        // Build 41 (was: 250 ms with no feed or KEEP is the ordered end HOST_SILENT): no lease. A six-axis LIVE run
+        // with no feed and no KEEP runs on (the pose stage holds) until its own time; then the span limit.
         Model m=armed6(now);require(m.stream_live_start(7,m.arm_id,raw6,now,in),"start");
-        require(m.tick(now+200000,in)==Model::NONE,"inside the lease");
-        require(m.tick(now+260000,in)==Model::STREAM_HALT && std::string(m.stream_end)=="HOST_SILENT","HOST_SILENT");
+        require(m.tick(now+200000,in)==Model::NONE,"inside 200 ms");
+        for(uint64_t t=260000;t<uint64_t(raw6.max_s)*1000000u;t+=250000)
+            require(m.tick(now+t,in)==Model::NONE && m.stream_stage==Model::S_RUN,"build 41: silence ended a LIVE6 run");
+        require(m.tick(now+uint64_t(raw6.max_s)*1000000u+1,in)==Model::STREAM_HALT && std::string(m.stream_end)=="TIME_BUDGET","build 41: only its own time ends it");
         Model k=armed6(now);require(k.stream_live_start(7,k.arm_id,raw6,now,in),"start");
         Model::Inputs h=in;h.span=10501;
         require(k.tick(now+1000,h)==Model::STOP && std::string(k.reason)=="STREAM_LIMIT_EXCEEDED","span past the limit");

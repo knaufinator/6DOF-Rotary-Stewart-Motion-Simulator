@@ -18,6 +18,14 @@
 //     have saturated on it;
 //   - nothing moves between a stop and the next engagement.
 // One line per case: SCENARIO <row id> <name> PASS|FAIL max_step=<counts/ms> ...
+//
+// Build 41 (owner 2026-11-30): no host lease in any phase and a lost stream HOLDS (PoseStage HOLD).
+// The rows that asserted a host-lost park (HOST_LOST_PARKING / HOST_LOST_PARKED_REFERENCE_KEPT), a
+// host-lost disarm or hold (HOST_LOST_DISARMED_REFERENCE_KEPT / HOST_LOST_HELD) or a heartbeat fault
+// (HOST_HEARTBEAT_LOST) now assert the build-41 behaviour: the phase goes on with no COM:KEEP, a pose
+// run holds its counts with no time limit, the host's return is the cross-fade from the held counts
+// (inside the same traj() bounds), and the way out is the commanded park or disarm. The row ids and
+// case names are kept (other layers list them); each rewritten row says so in a "Build 41" comment.
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
@@ -185,6 +193,8 @@ struct Rig {
  void publish(bool first,bool rejoin,const float* p,uint32_t interval){
   if(first){ptune=tune;pmask=m.mask;pose_reset=true;std::memcpy(base,pos,sizeof(base));mark(REST);}
   else if(rejoin)mark(stage.eng==PoseStage::PARKED?REST:MOVING);
+  // Build 41: a pose that reaches a held stage is a return; at rest once the hold has braked the ease.
+  else if(pose_on && stage.eng==PoseStage::HOLD)mark(stage.g.v==0 && stage.b.v==0?REST:MOVING);
   for(int i=0;i<6;++i){pin.from[i]=first?0.0f:stage.u[i];pin.in[i]=p[i];}
   pin.t0=int64_t(now);pin.dur=int64_t(interval)*1000;if(!++seq)++seq;
   pin.seq=seq;pin.park=m.phase==M::PARKING;pose_on=true;last_pose_at=t();}
@@ -299,6 +309,9 @@ struct Rig {
   for(size_t k=from?from:1;k<log.size();++k)if(log[k]!=log[k-1])return false;
   return log.empty() || at(log.back().data());}
  uint64_t budget() const {return uint64_t(m.out_ms)*1000+uint64_t(m.in_ms)*500+M::kParkExtraUs;}
+ // Build 41: a pose run whose host fell silent: still TRACKING, the stage in HOLD, no stop, no park.
+ bool holding() const {return m.phase==M::TRACKING && m.pose_mode && m.park_kind==0 && stage.eng==PoseStage::HOLD && stops==0 &&
+  is(m.reason,"TRACKING_POSE_IK") && m.referenced;}
 };
 // Referenced on all six, armed, first pose p, eased in: in RUN on IK(p).
 static bool running(Rig& r,const float* p){
@@ -410,15 +423,16 @@ static const unsigned kStopped=(1u<<M::FAULT)|(1u<<M::HELD);
 
 // ---------------------------------------------------------------- start
 static void start_11(Row& c){
+ // Build 41 (was: host silent past 250 ms while armed is a clean disarm, HOST_LOST_DISARMED_REFERENCE_KEPT):
+ // no lease. Armed at the reference with no pose and no COM:KEEP for 60 s: still ARMED, the reference kept,
+ // nothing moved, no stop; the end is the disarm by command, and the next arm needs no reference.
  {Rig r;c.req(r.to_armed(),"setup: armed at the reference");const uint32_t id=r.m.arm_id;
   r.keepalive=false;c.req(r.keep(TOKEN,id),"last heartbeat");
-  r.run(250);c.req(r.m.phase==M::ARMED && r.stops==0,"armed lease ended at or before 250 ms");
-  const M::Action a=r.poke(1);
-  c.req(a==M::STOP && r.m.phase==M::OFF,"host silent past 250 ms while armed did not disarm");
-  c.req(r.m.referenced && !r.m.away,"reference not kept");
-  c.req(is(r.m.reason,"HOST_LOST_DISARMED_REFERENCE_KEPT"),"reason");
-  c.req(!(r.seen&kStopped) && !r.last_hard && r.stops==1,"it was a fault, a hold or a hard stop");
+  r.run(60000);c.req(r.m.phase==M::ARMED && r.stops==0 && r.last==M::NONE,"build 41: host silent 60 s while armed ended the arm");
+  c.req(r.m.referenced && !r.m.away && is(r.m.reason,"ARMED_AXIS_MASK"),"reference or reason changed in the silence");
+  c.req(!(r.seen&kStopped) && !(r.seen&(1u<<M::OFF)),"it was a fault, a hold or a stop");
   c.req(r.zero() && r.flat(0) && r.inputs().exact,"something moved or the counts are in doubt");
+  c.req(r.disarm(TOKEN,id) && r.m.phase==M::OFF && r.m.referenced && !r.last_hard && is(r.m.reason,"DISARMED_REFERENCE_KEPT"),"disarm by command after the silence");
   r.run(300);c.req(r.m.phase==M::OFF && r.m.referenced,"idle afterwards");
   r.keepalive=true;c.req(r.arm_ok() && r.m.arm_id!=id,"arm after the disarm needed a new reference");
   c.traj(r,0);}
@@ -441,11 +455,14 @@ static void start_13(Row& c){
   r.run(1);c.req(r.zero(),"new run moved in its first period");
   r.run(r.tune.in_ms+50);c.req(r.on(Q12),"new run is not on IK(pose) at in_ms");
   c.traj(r,std::max(peak(P20),peak(Q12)));}
- // Host-lost park.
- {Rig r(short_tune());c.req(running(r,P5),"setup");r.host_gone();
-  c.req(r.until(M::OFF,1200) && is(r.m.reason,"HOST_LOST_PARKED_REFERENCE_KEPT") && r.m.referenced,"host-lost park end");
-  r.keepalive=true;c.req(r.arm_ok() && r.host_on(Q3) && r.m.phase==M::TRACKING,"arm and pose after a host-lost park");
-  r.run(r.tune.in_ms+50);c.req(r.on(Q3),"run after a host-lost park");c.traj(r,std::max(peak(P5),peak(Q3)));}
+ // Build 41 (was: the host-lost park ends HOST_LOST_PARKED_REFERENCE_KEPT): the host gone holds the run with no
+ // time limit; the commanded park ends it, and the next run needs no reference.
+ {Rig r(short_tune());c.req(running(r,P5),"setup");int32_t at[6];std::memcpy(at,r.pos,sizeof(at));r.host_gone();
+  r.run(200);const size_t from=r.log.size();r.run(3000);
+  c.req(r.holding() && r.at(at) && r.flat(from),"build 41: host gone did not hold the run in place");
+  c.req(r.park(TOKEN,r.m.arm_id) && r.until(M::OFF,1200) && is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.m.referenced && r.zero(),"park after the hold");
+  r.keepalive=true;c.req(r.arm_ok() && r.host_on(Q3) && r.m.phase==M::TRACKING,"arm and pose after the park");
+  r.run(r.tune.in_ms+50);c.req(r.on(Q3),"run after the park");c.traj(r,std::max(peak(P5),peak(Q3)));}
  // Return from inexact held counts: the reference is gone, arm waits for a new one.
  {Rig r(short_tune());c.req(held_inexact(r,P5),"setup");c.req(r.rearm_ok(),"rearm");
   c.req(r.park(TOKEN,r.m.arm_id) && r.until(M::OFF,800),"park from inexact counts");
@@ -591,10 +608,14 @@ static void start_31(Row& c){
   c.req(!r.move(TOKEN+1,old,5) && !r.move(TOKEN,old+1,5),"move wrong token or arm_id");
   c.req(r.move(TOKEN,old,5) && r.until(M::OFF,200) && r.arm_ok(),"move, arm again");const Snap s(r.m);
   c.req(!r.move(TOKEN,old,1) && s==Snap(r.m),"move with the previous arm_id");c.traj(r,0,1);}
- // Stale pose in a host-lost park; pose with the arm_id from before a re-arm.
- {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();c.req(r.until(M::PARKING,400),"park");
-  r.run(500);const Snap s(r.m);
-  c.req(!r.pose(TOKEN,id+1,P20) && !r.pose(TOKEN+1,id,P20) && s==Snap(r.m),"stale pose rejoined a host-lost park");
+ // Build 41 (was: a stale pose in a host-lost park): stale poses in the hold of a silent host and in a commanded
+ // park; then a pose with the arm_id from before a re-arm.
+ {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();r.run(300);
+  c.req(r.holding(),"build 41: the silent host did not hold");const size_t hf=r.log.size();const Snap h0(r.m);
+  c.req(!r.pose(TOKEN,id+1,P20) && !r.pose(TOKEN+1,id,P20) && h0==Snap(r.m),"stale pose taken in a hold");
+  r.run(300);c.req(r.holding() && r.stage.rejoins==0 && r.flat(hf),"stale pose moved a hold or rejoined");
+  c.req(r.park(TOKEN,id),"park");r.run(500);const Snap s(r.m);
+  c.req(!r.pose(TOKEN,id+1,P20) && !r.pose(TOKEN+1,id,P20) && s==Snap(r.m),"stale pose changed a park");
   c.req(!r.park(TOKEN+1,id) && !r.park(TOKEN,id+1) && s==Snap(r.m),"stale park took over");
   r.exact_stops=true;                               // counts taken as exact for the admission below
   r.press();r.run(1);r.release();r.run(1);c.req(r.m.phase==M::HELD,"held");const Snap h(r.m);
@@ -676,9 +697,12 @@ static void start_38(Row& c){
  {Rig r;c.req(r.to_armed(63) && !r.move(TOKEN,r.m.arm_id,10) && r.m.phase==M::ARMED,"count move admitted with a six-axis mask");c.traj(r,0,1);}
  {Rig r(short_tune());c.req(held_exact(r,P5) && r.rearm_ok(),"setup");
   c.req(!r.m.move(TOKEN,r.m.arm_id,1,r.now,r.good()),"count move admitted at held counts");c.traj(r,peak(P5));}
- // Any stop in a move is a fault: no HELD, no ramp.
- for(int cause=0;cause<3;++cause){Rig r;c.req(r.to_armed(1) && r.move(TOKEN,r.m.arm_id,50),"setup");r.run(100);
-  if(cause==0){r.keepalive=false;c.req(r.until(M::FAULT,260),"host loss in a move");}
+ // Build 41 (was: host loss in a move is a fault, HOST_HEARTBEAT_LOST): a move with no COM:KEEP completes.
+ {Rig r;c.req(r.to_armed(1) && r.move(TOKEN,r.m.arm_id,50),"setup");r.keepalive=false;
+  c.req(r.until(M::OFF,2000) && is(r.m.reason,"MOVE_DONE_DISARMED") && r.m.referenced && r.pos[0]==50 && r.steps==50,"build 41: a move with no KEEP did not complete");
+  c.req(!(r.seen&kStopped) && r.inputs().exact,"hold or fault in a silent move");c.traj(r,0,1);}
+ // Any other stop in a move is a fault: no HELD, no ramp.
+ for(int cause=1;cause<3;++cause){Rig r;c.req(r.to_armed(1) && r.move(TOKEN,r.m.arm_id,50),"setup");r.run(100);r.keepalive=false;
   if(cause==1){r.press();r.run(1);}
   if(cause==2)r.stop_cmd();
   static const char* why[3]={"HOST_HEARTBEAT_LOST","INPUT_OR_OTHER_AXIS_FAULT","STOP_OR_EXTERNAL_FAULT"};
@@ -708,10 +732,17 @@ static void start_39(Row& c){
   c.req(ok && r.zero() && !(r.seen&kStopped),"return walk");
   c.req(r.disarm(TOKEN,id) && r.m.phase==M::OFF && r.m.referenced,"disarm at the reference");
   c.traj(r,0,20);}
+ // Build 41 (was: heartbeat loss in count tracking is a fault at 251 ms): no lease. With no target and no KEEP the
+ // run rests at its last target and stays TRACKING; the next target in the rate cap is taken.
+ {Rig r;c.req(r.to_armed(1) && r.track(TOKEN,r.m.arm_id,100,10),"setup");r.keepalive=false;r.run(20);
+  const size_t from=r.log.size();r.run(5000);
+  c.req(r.m.phase==M::TRACKING && !r.m.pose_mode && r.pos[0]==100 && r.flat(from) && r.stops==0 && r.m.referenced,"build 41: silence ended or moved count tracking");
+  c.req(r.track(TOKEN,r.m.arm_id,300,10),"target after the silence");r.run(20);c.req(r.pos[0]==300,"target after the silence not reached");
+  c.req(r.track(TOKEN,r.m.arm_id,100,10) && (r.run(20),r.track(TOKEN,r.m.arm_id,0,10)),"back");r.run(20);
+  c.req(r.zero() && r.disarm(TOKEN,r.m.arm_id) && r.m.phase==M::OFF && r.m.referenced,"disarm at the reference");c.traj(r,0,20);}
  // Every stop in count tracking is a fault.
- for(int cause=0;cause<4;++cause){Rig r;c.req(r.to_armed(1) && r.track(TOKEN,r.m.arm_id,100,10),"setup");r.keepalive=false;
-  const uint64_t t0=r.now;r.run(20);
-  if(cause==0)c.req(r.until(M::FAULT,240) && r.now-t0==251000,"heartbeat loss in count tracking");
+ for(int cause=1;cause<4;++cause){Rig r;c.req(r.to_armed(1) && r.track(TOKEN,r.m.arm_id,100,10),"setup");r.keepalive=false;
+  r.run(20);
   if(cause==1){r.press();r.run(1);}
   if(cause==2)r.stop_cmd();
   if(cause==3){r.pulse=false;r.run(1);}
@@ -737,12 +768,14 @@ static void stop_03(Row& c){
   c.req(r.off_at==r.m.parked_since-1+M::kParkSettleUs,"did not rest 50 ms");
   c.req(r.m.referenced && !r.m.away && is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.zero() && !(r.seen&kStopped),"end state");
   c.traj(r,peak(P20));}
- // Host-lost park taken over.
+ // Build 41 (was: a host-lost park taken over by COM:PARK): the silent host holds; COM:PARK from the hold is a
+ // commanded park with its own deadline, and a returning stream does not re-engage it.
  {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();
-  c.req(r.until(M::PARKING,400) && r.m.park_kind==1,"host-lost park");const uint64_t d1=r.m.park_deadline;
-  r.run(500);c.req(r.park(TOKEN,id) && r.m.park_kind==2 && is(r.m.reason,"PARKING_ON_COMMAND"),"park did not take over");
-  c.req(r.m.park_deadline==d1,"takeover renewed the park deadline");
-  c.req(r.host_on(P20) && r.m.phase==M::PARKING && r.m.park_kind==2,"pose rejoined after the takeover");
+  r.run(400);c.req(r.holding(),"build 41: the silent host did not hold");
+  r.run(500);const uint64_t tp=r.now;
+  c.req(r.park(TOKEN,id) && r.m.park_kind==2 && is(r.m.reason,"PARKING_ON_COMMAND"),"park from the hold");
+  c.req(r.m.park_deadline==tp+r.budget(),"park deadline from the hold");
+  c.req(r.host_on(P20) && r.m.phase==M::PARKING && r.m.park_kind==2,"pose rejoined a commanded park");
   r.run(300);c.req(r.rejected==0 && r.m.phase==M::PARKING && r.stage.eng==PoseStage::RAMP_OUT,"stream re-engaged a taken-over park");
   c.req(r.until(M::OFF,r.tune.out_ms) && is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.m.referenced && r.zero(),"end state");
   c.req(r.stage.rejoins==0 && !(r.seen&kStopped),"rejoin, hold or fault on the way");c.traj(r,peak(P20));}}
@@ -768,15 +801,23 @@ static void stop_07(Row& c){
   c.req(!r.m.park(TOKEN,r.m.arm_id,r.now,r.good()) && f==Snap(r.m),"park admitted in FAULT");c.traj(r,0);}}
 
 static void stop_13(Row& c){
- Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;
+ // Build 41 (was: host silent 250 ms parks HOST_LOST_PARKING and ends HOST_LOST_PARKED_REFERENCE_KEPT): no lease.
+ // The stage holds one period after gap_ms; at 250001 us and for a minute after it the run is still TRACKING, the
+ // counts where they were, no park, no stop. The host's return cross-fades from the held counts; the end is the
+ // commanded park (its settle as before), and the next arm needs no reference.
+ Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;int32_t at[6];std::memcpy(at,r.pos,sizeof(at));
  r.host_gone();const uint64_t t0=r.last_pose_at;
- c.req(r.run_until([&]{return r.now==t0+250000;},260) && r.m.phase==M::TRACKING,"lease ended at or before 250000 us");
- c.req(r.stage.eng==PoseStage::RAMP_OUT && r.stage.gaps==1,"stage did not start home at gap_ms");
+ c.req(r.run_until([&]{return r.now==t0+250000;},260) && r.m.phase==M::TRACKING,"phase at 250000 us");
+ c.req(r.stage.eng==PoseStage::HOLD && r.stage.gaps==1 && r.stage.frozen,"build 41: stage did not hold at gap_ms");
  const M::Action a=r.poke(1);
- c.req(a==M::NONE && r.m.phase==M::PARKING && r.m.park_kind==1 && is(r.m.reason,"HOST_LOST_PARKING"),"no park at 250001 us");
- c.req(r.m.park_deadline==t0+250001+6500000 && r.m.parked_since==0,"park deadline");
- c.req(r.m.active() && r.m.referenced && r.stops==0,"park is not an active, referenced state");
- c.req(r.run_until([&]{return r.m.parked_since!=0;},r.tune.out_ms+100) && r.m.phase==M::PARKING,"park needed a heartbeat or never came to rest");
+ c.req(a==M::NONE && r.holding(),"build 41: something other than the hold at 250001 us");
+ const size_t from=r.log.size();r.run(60000);
+ c.req(r.holding() && r.at(at) && r.flat(from) && r.m.active() && r.m.referenced,"build 41: the hold did not stand for a minute");
+ c.req(r.host_on(Q12) && r.m.phase==M::TRACKING,"host return after a minute");
+ r.run(r.tune.in_ms+100);c.req(r.on(Q12) && r.stage.rejoins==1 && r.stage.gaps==1,"return not cross-faded onto IK(pose)");
+ r.host_gone();r.run(300);c.req(r.holding(),"second silence did not hold");
+ c.req(r.park(TOKEN,id) && r.m.phase==M::PARKING && r.m.park_kind==2 && r.m.parked_since==0,"park");
+ c.req(r.run_until([&]{return r.m.parked_since!=0;},r.tune.out_ms+100) && r.m.phase==M::PARKING,"park never came to rest");
  c.req(r.zero() && r.inputs().parked,"rest declared away from the reference");
  // The settle restarts on a non-zero target.
  r.run(20);r.ovr=[](M::Inputs& in){in.target=1;};
@@ -784,13 +825,13 @@ static void stop_13(Row& c){
  r.ovr=nullptr;r.run(1);const uint64_t since=r.m.parked_since;c.req(since==r.now+1,"settle restart");
  r.run(49);c.req(r.m.phase==M::PARKING,"ended before 50 ms at rest");
  c.req(r.run(1)==M::STOP && r.m.phase==M::OFF && r.now==since-1+M::kParkSettleUs,"did not end at 50 ms at rest");
- c.req(r.m.referenced && !r.m.away && is(r.m.reason,"HOST_LOST_PARKED_REFERENCE_KEPT") && !r.last_hard && !(r.seen&kStopped),"end state");
+ c.req(r.m.referenced && !r.m.away && is(r.m.reason,"PARKED_REFERENCE_KEPT") && !r.last_hard && !(r.seen&kStopped),"end state");
  r.keepalive=true;c.req(r.arm_ok() && r.m.arm_id!=id,"arm after the park needed a reference");
  c.req(r.host_on(P20),"pose");r.run(r.tune.in_ms+50);c.req(r.on(P20),"next run");
- c.traj(r,peak(P20));}
+ c.traj(r,peak(P20)+peak(Q12));}
 
 static void stop_16(Row& c){
- // kind: 1 host lost, 2 COM:PARK. in/out as tuned.
+ // kind: 1 (build 41: was host lost) COM:PARK after the silent host held the run, 2 COM:PARK. in/out as tuned.
  struct Case {int kind,in_ms,out_ms;uint64_t budget;} cases[]={
   {1,3000,3000,6500000},{2,3000,3000,6500000},{1,1000,2000,4500000},{2,1000,2000,4500000},{2,20000,20000,32000000}};
  for(const Case& k:cases){PoseTune t;t.in_ms=k.in_ms;t.out_ms=k.out_ms;Rig r;
@@ -800,9 +841,9 @@ static void stop_16(Row& c){
    c.req(r.to_armed(),"setup");c.req(r.park(TOKEN,r.m.arm_id) && r.m.park_deadline==r.now+k.budget,"deadline at the longest ramp times");
    c.traj(r,0);continue;}
   c.req(running(r,P5),"setup");r.stuck=true;uint64_t tp=0;
-  if(k.kind==1){r.host_gone();c.req(r.until(M::PARKING,400),"park");tp=r.now;}
+  if(k.kind==1){r.host_gone();r.run(400);c.req(r.holding(),"build 41: hold before the park");tp=r.now;c.req(r.park(TOKEN,r.m.arm_id),"park");}
   else {tp=r.now;c.req(r.park(TOKEN,r.m.arm_id),"park");r.host_gone();}
-  c.req(r.m.park_kind==k.kind && r.m.park_deadline==tp+k.budget,"deadline is not out + in/2 + 2 s");
+  c.req(r.m.park_kind==2 && r.m.park_deadline==tp+k.budget,"deadline is not out + in/2 + 2 s");
   const uint64_t d=r.m.park_deadline;
   c.req(r.run_until([&]{return r.now==d;},int(k.budget/1000)+10) && r.m.phase==M::PARKING && r.last==M::NONE,"stopped at or before the deadline");
   c.req(r.inputs().parked && !r.zero(),"setup: stage home, arms not");
@@ -814,7 +855,7 @@ static void stop_16(Row& c){
   c.req(r.park(TOKEN,r.m.arm_id) && r.m.park_deadline==r.now+32000000,"deadline not capped");c.traj(r,0);}
  // Power lost in the tick of the timeout: fault, reference dropped.
  for(int consistent=0;consistent<2;++consistent){Rig r(short_tune());c.req(running(r,P5),"setup");r.stuck=true;r.host_gone();
-  c.req(r.until(M::PARKING,400),"park");const uint64_t d=r.m.park_deadline;
+  c.req(r.park(TOKEN,r.m.arm_id),"park");const uint64_t d=r.m.park_deadline;   // build 41: commanded (was host-lost)
   c.req(r.run_until([&]{return r.now==d;},4000),"deadline");
   if(consistent)r.power=false; else r.ovr=[](M::Inputs& in){in.power_ok=false;};
   const M::Action a=r.poke(1);
@@ -823,33 +864,51 @@ static void stop_16(Row& c){
   c.req(is(r.m.reason,consistent?"INPUT_OR_OTHER_AXIS_FAULT":"PARK_TIMEOUT"),"timeout fault reason");c.traj(r,peak(P5));}}
 
 static void stop_24(Row& c){
+ // Build 41 (was: host lost armed at the reference disarms HOST_LOST_DISARMED_REFERENCE_KEPT, and armed after a
+ // count move faults HOST_HEARTBEAT_LOST): no lease. Both stay ARMED with the host silent; the disarm by command ends
+ // them with the reference kept, and the immediate stops still stop at once.
  {Rig r;c.req(r.to_armed(),"setup");r.keepalive=false;c.req(r.keep(TOKEN,r.m.arm_id),"keep");
-  r.run(250);c.req(r.m.phase==M::ARMED,"lease");
-  c.req(r.poke(1)==M::STOP && r.m.phase==M::OFF && r.m.referenced && !r.m.away && !r.last_hard &&
-        is(r.m.reason,"HOST_LOST_DISARMED_REFERENCE_KEPT"),"host loss armed at the reference");
-  c.req(r.zero() && r.flat(0) && !(r.seen&kStopped),"moved, held or faulted");c.traj(r,0);}
+  r.run(5000);c.req(r.m.phase==M::ARMED && r.stops==0 && r.m.referenced && !r.m.away,"build 41: armed at the reference ended in silence");
+  c.req(r.zero() && r.flat(0) && !(r.seen&kStopped),"moved, held or faulted");
+  c.req(r.disarm(TOKEN,r.m.arm_id) && r.m.phase==M::OFF && r.m.referenced && is(r.m.reason,"DISARMED_REFERENCE_KEPT"),"disarm after the silence");c.traj(r,0);}
  {Rig r;c.req(r.to_armed(1) && r.move(TOKEN,r.m.arm_id,10) && r.until(M::OFF,300) && r.arm_ok(),"setup");
-  r.keepalive=false;c.req(r.keep(TOKEN,r.m.arm_id),"keep");r.run(250);c.req(r.m.phase==M::ARMED,"lease");
-  c.req(r.poke(1)==M::STOP && r.m.phase==M::FAULT && !r.m.referenced && is(r.m.reason,"HOST_HEARTBEAT_LOST"),
-        "host loss armed after a count move");
+  r.keepalive=false;c.req(r.keep(TOKEN,r.m.arm_id),"keep");const int s0=r.stops;r.run(5000);
+  c.req(r.m.phase==M::ARMED,"build 41: armed after a count move left ARMED in silence");
+  c.req(r.stops==s0 && r.m.referenced && r.pos[0]==10,"build 41: armed after a count move stopped in silence");
+  c.req(r.flat(r.log.size()-4000),"build 41: armed after a count move moved in silence");
+  c.req(r.stop_cmd()==M::STOP && r.m.phase==M::FAULT && !r.m.referenced && is(r.m.reason,"STOP_OR_EXTERNAL_FAULT"),"COM:STOP after the silence is still a fault at once");
   c.req(r.pos[0]==10 && !r.arm(TOKEN),"counts or arm after the fault");c.traj(r,0,1);}}
 
 static void stop_26(Row& c){
- static const char* why[3]={"HOST_HEARTBEAT_LOST","INPUT_OR_OTHER_AXIS_FAULT","STOP_OR_EXTERNAL_FAULT"};
- for(int mode=0;mode<5;++mode)for(int cause=0;cause<3;++cause){Rig r;r.keepalive=false;
+ // Build 41 (was: cause 0, host loss, faults HOST_HEARTBEAT_LOST in every arming step, a move and count tracking):
+ // no lease. Cause 0 now: the arming steps go on to ARMED with no COM:KEEP (readbacks live), the move completes, count
+ // tracking rests at its target; none of them stops. Causes 1 (E-stop) and 2 (COM:STOP) are faults at once as before.
+ for(int mode=0;mode<5;++mode){Rig r;r.keepalive=false;
+  c.req(r.reference(TOKEN,1),"reference");
+  if(mode<3){c.req(r.arm(TOKEN),"arm");
+   const M::Phase want=M::Phase(M::TORQUE_WAIT+mode);
+   c.req(r.m.phase==want || r.run_until([&]{return r.m.phase==want;},400),"setup phase");
+   c.req(r.until(M::ARMED,400) && r.stops==0,"build 41: an arming step with no KEEP did not arm");
+   r.run(3000);c.req(r.m.phase==M::ARMED && r.stops==0 && r.m.referenced && r.zero() && r.flat(0),"build 41: ARMED did not stand with no KEEP");
+   c.traj(r,0);continue;}
+  if(mode==3){c.req(r.arm(TOKEN) && r.until(M::ARMED,400) && r.move(TOKEN,r.m.arm_id,50),"move");
+   c.req(r.until(M::OFF,2000) && is(r.m.reason,"MOVE_DONE_DISARMED") && r.pos[0]==50 && r.m.referenced,"build 41: the move with no KEEP did not complete");
+   c.traj(r,0,1);continue;}
+  c.req(r.arm(TOKEN) && r.until(M::ARMED,400) && r.track(TOKEN,r.m.arm_id,100,10),"track");r.run(20);
+  const size_t from=r.log.size();r.run(3000);
+  c.req(r.m.phase==M::TRACKING && r.pos[0]==100 && r.flat(from) && r.stops==0,"build 41: count tracking with no KEEP did not rest at its target");
+  c.traj(r,0,20);}
+ static const char* why[3]={"","INPUT_OR_OTHER_AXIS_FAULT","STOP_OR_EXTERNAL_FAULT"};
+ for(int mode=0;mode<5;++mode)for(int cause=1;cause<3;++cause){Rig r;r.keepalive=false;
   c.req(r.reference(TOKEN,1),"reference");
   if(mode==0){r.torque_dead=true;c.req(r.arm(TOKEN),"arm");r.run(1);}
   if(mode==1){c.req(r.arm(TOKEN),"arm");r.run(1);}
   if(mode==2){r.pulse_dead=true;c.req(r.arm(TOKEN),"arm");r.run(60);c.req(r.keep(TOKEN,r.m.arm_id),"keep");
    c.req(r.until(M::PULSE_WAIT,300),"pulse wait");}
-  if(mode==3){r.keepalive=true;c.req(r.arm_ok() && r.move(TOKEN,r.m.arm_id,50),"move");r.run(100);r.keepalive=false;}
-  if(mode==4){r.keepalive=true;c.req(r.arm_ok() && r.track(TOKEN,r.m.arm_id,100,10),"track");r.keepalive=false;r.run(20);}
+  if(mode==3){c.req(r.arm_ok() && r.move(TOKEN,r.m.arm_id,50),"move");r.run(100);r.keepalive=false;}
+  if(mode==4){c.req(r.arm_ok() && r.track(TOKEN,r.m.arm_id,100,10),"track");r.keepalive=false;r.run(20);}
   const M::Phase want=mode<3?M::Phase(M::TORQUE_WAIT+mode):mode==3?M::MOVING:M::TRACKING;
   c.req(r.m.phase==want,"setup phase");
-  if(cause==0){
-   // TORQUE_WAIT times out on the torque readback at 200 ms: the model alone is asked there.
-   if(mode==0)c.req(r.poke(250001)==M::STOP,"host loss in TORQUE_WAIT");
-   else c.req(r.until(M::FAULT,300),"host loss");}
   if(cause==1){r.press();c.req(r.run(1)==M::STOP,"E-stop");}
   if(cause==2)c.req(r.stop_cmd()==M::STOP,"COM:STOP");
   c.req(r.m.phase==M::FAULT && !r.m.referenced && !r.m.away,"not a fault, or the reference was kept");
@@ -890,15 +949,16 @@ static void stop_30(Row& c){
   r.host_gone();r.stopped(true);c.traj(r,peak(P5));}}
 
 static void stop_33(Row& c){
- // park: 0 host lost (kind 1), 1 COM:PARK in a pose run (kind 2), 2 COM:PARK armed at held counts (kind 2).
+ // park: 0 (build 41: was host lost, kind 1) COM:PARK after the silent host held the run, 1 COM:PARK in a pose run,
+ // 2 COM:PARK armed at held counts (all kind 2).
  for(int park=0;park<3;++park)for(int cause=0;cause<16;++cause){
   const bool def=park==0 && (cause==9 || cause==13);
   Rig r(def?PoseTune{}:short_tune());const float* p=def?P20:P5;
   if(park==2){c.req(held_exact(r,p) && r.rearm_ok(),"setup");c.req(r.park(TOKEN,r.m.arm_id),"park");r.host_gone();}
   else {c.req(running(r,p),"setup");
-   if(park==0){r.host_gone();c.req(r.until(M::PARKING,400),"park");}
+   if(park==0){r.host_gone();r.run(300);c.req(r.holding(),"build 41: hold before the park");c.req(r.park(TOKEN,r.m.arm_id),"park");}
    else {c.req(r.park(TOKEN,r.m.arm_id),"park");r.host_gone();}}
-  c.req(r.m.phase==M::PARKING && r.m.park_kind==(park?2:1),"park kind");
+  c.req(r.m.phase==M::PARKING && r.m.park_kind==2,"park kind");
   if(cause==11)r.stall();
   r.run(r.tune.out_ms/3);c.req(r.m.phase==M::PARKING && !r.zero(),"setup: in the middle of the ramp out");
   bool held=false;const char* why="INPUT_OR_OTHER_AXIS_FAULT";M::Action a=M::NONE;bool by_tick=true;
@@ -1004,16 +1064,20 @@ static void stop_42(Row& c){
   c.traj(r,peak(P5));}}
 
 static void stop_46(Row& c){
- // how the run ended: 0 COM:PARK, 1 host-lost park, 2 disarm, 3 host lost while armed.
+ // how the run ended: 0 COM:PARK, 1 (build 41: was host-lost park) COM:PARK after the silent host held the run,
+ // 2 disarm, 3 (build 41: was host lost while armed) COM:DISARM after 2 s armed with the host silent.
  // cause: 0 power, 1 alarm, 2 board I/O, 3 torque dropped, 4 E-stop alone, 5 all four at once.
  static const char* why[6]={"REFERENCE_LOST_POWER","REFERENCE_LOST_ALARM","REFERENCE_LOST_IO","REFERENCE_LOST_TORQUE_DROPPED",nullptr,"REFERENCE_LOST_POWER"};
  for(int end=0;end<4;++end)for(int cause=0;cause<6;++cause){
   const bool def=end==0 && cause==3;Rig r(def?PoseTune{}:short_tune());const float* p=def?P20:P5;
   if(end<2){c.req(running(r,p),"setup");
    if(end==0)c.req(r.park(TOKEN,r.m.arm_id),"park");
-   r.host_gone();c.req(r.until(M::OFF,r.tune.out_ms+600),"park end");}
+   r.host_gone();
+   if(end==1){r.run(400);c.req(r.holding(),"build 41: hold before the park");c.req(r.park(TOKEN,r.m.arm_id),"park from the hold");}
+   c.req(r.until(M::OFF,r.tune.out_ms+600),"park end");}
   if(end==2){c.req(r.to_armed() && r.disarm(TOKEN,r.m.arm_id),"disarm");}
-  if(end==3){c.req(r.to_armed(),"setup");r.keepalive=false;c.req(r.until(M::OFF,300),"host-lost disarm");}
+  if(end==3){c.req(r.to_armed(),"setup");r.keepalive=false;r.run(2000);c.req(r.m.phase==M::ARMED && r.stops==0,"build 41: armed ended in silence");
+   c.req(r.disarm(TOKEN,r.m.arm_id),"disarm after the silence");}
   r.keepalive=false;r.run(10);
   c.req(r.m.phase==M::OFF && r.m.referenced && r.m.torque_seen && r.zero(),"setup: idle with the reference and torque seen");
   const int stops=r.stops;const char* reason=r.m.reason;const size_t from=r.log.size();
@@ -1033,30 +1097,27 @@ static void stop_46(Row& c){
 
 // ---------------------------------------------------------------- return and rejoin
 static void rejoin_18(Row& c){
- // The host returns at 10, 50 and 90 % of the ramp out with a pose that is not the frozen one.
+ // Build 41 (was: the host returns at 10, 50 and 90 % of a host-lost park's ramp out): there is no host-lost park.
+ // The host returns after 150 ms, 1 s and 5 s of silence (held, the counts standing) with a pose that is not the
+ // held one: no snap, the run is never stopped, the stage cross-fades from the held counts onto IK(pose). A later
+ // loss holds again (no park, no deadline); the commanded park ends the run.
  for(int k=0;k<4;++k){const bool def=k<3;Rig r(def?PoseTune{}:short_tune());
-  const float* p=def?P20:P5;const float* q=def?Q12:Q3;const int pct=k==0?10:k==1?50:k==2?90:50;
-  c.req(running(r,p),"setup");const uint32_t id=r.m.arm_id;r.host_gone();const uint64_t t0=r.last_pose_at;
-  c.req(r.until(M::PARKING,400) && r.now==t0+251000 && r.m.park_kind==1,"host-lost park");
-  const uint64_t d1=r.m.park_deadline;c.req(d1==r.now+r.budget(),"first deadline");
-  r.run(r.tune.gap_ms+r.tune.out_ms*pct/100-251);
-  c.req(r.stage.eng==PoseStage::RAMP_OUT && !r.zero() && r.m.phase==M::PARKING,"setup: inside the ramp out");
-  int32_t at[6];std::memcpy(at,r.pos,sizeof(at));
+  const float* p=def?P20:P5;const float* q=def?Q12:Q3;const int quiet=k==0?150:k==1?1000:k==2?5000:1000;
+  c.req(running(r,p),"setup");const uint32_t id=r.m.arm_id;r.host_gone();
+  r.run(quiet);c.req(r.holding(),"build 41: not holding in the silence");
+  int32_t at[6];std::memcpy(at,r.pos,sizeof(at));c.req(r.on(p) || r.stage.eng==PoseStage::HOLD,"setup: held");
   const int32_t sb=int32_t(std::ceil(2.0*(peak(p)+peak(q))/std::min(r.tune.in_ms,r.tune.out_ms)*1.5))+2;
-  c.req(r.host_on(q) && r.m.phase==M::TRACKING && r.m.park_kind==0 && is(r.m.reason,"TRACKING_POSE_IK"),"host return did not rejoin");
-  c.req(r.m.arm_id==id && r.m.referenced && r.m.pose_mode && r.stops==0,"rejoin changed the arm, the reference or stopped");
-  // The first period carries on from where the ramp out was; no arm goes to the new pose at once.
+  c.req(r.host_on(q) && r.m.phase==M::TRACKING && r.m.park_kind==0 && is(r.m.reason,"TRACKING_POSE_IK"),"host return was not taken");
+  c.req(r.m.arm_id==id && r.m.referenced && r.m.pose_mode && r.stops==0,"the return changed the arm, the reference or stopped");
   r.run(1);
   bool near=true;for(int i=0;i<6;++i)if(std::abs(r.pos[i]-at[i])>sb)near=false;
-  c.req(near,"NO SNAP: first period after the return left the ramp");
-  r.keepalive=false;r.run(r.tune.out_ms/2+r.tune.in_ms+100);
+  c.req(near,"NO SNAP: first period after the return left the held counts");
+  r.keepalive=false;r.run(r.tune.in_ms+200);
   c.req(r.on(q) && r.stage.rejoins==1 && r.stage.gaps==1 && r.stage.jumps==0,"not cross-faded onto IK(pose)");
   c.req(r.m.phase==M::TRACKING && r.rejected==0 && !(r.seen&kStopped),"run after the rejoin");
-  // A later loss parks again with a fresh deadline.
-  r.host_gone();const uint64_t t1=r.last_pose_at;
-  c.req(r.until(M::PARKING,400) && r.now==t1+251000 && r.m.park_kind==1 && r.m.parked_since==0,"second loss did not park");
-  c.req(r.m.park_deadline==r.now+r.budget() && r.m.park_deadline>d1 && r.m.arm_id==id && r.m.pose_mode,"second deadline");
-  c.req(r.until(M::OFF,r.tune.out_ms+100) && is(r.m.reason,"HOST_LOST_PARKED_REFERENCE_KEPT") && r.m.referenced && r.zero(),"second park end");
+  r.host_gone();r.run(r.tune.out_ms+3000);
+  c.req(r.holding() && r.on(q)==false && r.stage.gaps==2 && r.m.arm_id==id && r.m.parked_since==0,"build 41: second loss did not hold");
+  c.req(r.park(TOKEN,id) && r.until(M::OFF,r.tune.out_ms+100) && is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.m.referenced && r.zero(),"park end");
   c.traj(r,peak(p)+peak(q));}}
 
 // A park that a rejected or lease-only message must not disturb: same end, same counts, same
@@ -1065,8 +1126,11 @@ struct Undisturbed {
  Rig ctl,r;uint32_t id=0;
  bool setup(){
   if(!running(ctl,P20) || !running(r,P20))return false;
-  id=r.m.arm_id;ctl.host_gone();r.host_gone();
-  return ctl.until(M::PARKING,400) && r.until(M::PARKING,400) && ctl.now==r.now && r.m.park_kind==1;}
+  // Build 41: the park is the commanded one (there is no host-lost park), the host silent after it.
+  id=r.m.arm_id;
+  if(!ctl.park(TOKEN,ctl.m.arm_id) || !r.park(TOKEN,id))return false;
+  ctl.host_gone();r.host_gone();
+  return ctl.m.phase==M::PARKING && r.m.phase==M::PARKING && ctl.now==r.now && r.m.park_kind==2;}
  bool same() const {return r.log==ctl.log && r.off_at==ctl.off_at && r.m.phase==ctl.m.phase && r.m.reason==ctl.m.reason &&
   r.m.referenced==ctl.m.referenced && r.m.park_deadline==ctl.m.park_deadline;}
 };
@@ -1081,21 +1145,34 @@ static void rejected_in_park(Row& c,int kind){
    if(kind==2)c.req(!r.pose(TOKEN,u.id,Q12,4) && !r.pose(TOKEN,u.id,Q12,101),"pose with an interval out of range admitted in a park");
    if(kind==3)c.req(r.keep(TOKEN,u.id),"keep refused in a park");
    if(i==500){Snap n(r.m);n.track_goal=s.track_goal;c.req(s==n,"park bookkeeping changed");}
-   c.req(r.m.phase==M::PARKING && r.m.park_kind==1 && r.m.park_deadline==s.deadline && r.m.referenced,"park state changed");}}
- c.req(r.m.phase==M::OFF && r.m.referenced && !r.m.away && is(r.m.reason,"HOST_LOST_PARKED_REFERENCE_KEPT") && r.zero(),"park did not complete");
+   c.req(r.m.phase==M::PARKING && r.m.park_kind==2 && r.m.park_deadline==s.deadline && r.m.referenced,"park state changed");}}
+ c.req(r.m.phase==M::OFF && r.m.referenced && !r.m.away && is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.zero(),"park did not complete");
  c.req(u.same() && r.stage.rejoins==0,"the park did not run as if nothing had arrived");
  c.req(!(r.seen&kStopped) && r.stops==1,"hold or fault");
  c.traj(r,peak(P20));}
+// Build 41: the same messages in the hold of a silent host: the hold stands exactly as the hold nothing was sent to.
+static void rejected_in_hold(Row& c,int kind){
+ Rig ctl,r;c.req(running(ctl,P20) && running(r,P20),"setup");const uint32_t id=r.m.arm_id;ctl.host_gone();r.host_gone();
+ for(int i=0;i<3000;++i){
+  ctl.step();r.step();
+  if(i%10==0 && i>150){
+   if(kind==0)c.req(!r.pose(TOKEN,id+1,Q12) && !r.pose(TOKEN,id-1,Q12),"pose with a wrong arm_id admitted in a hold");
+   if(kind==1)c.req(!r.pose(TOKEN+1,id,Q12),"pose with a wrong token admitted in a hold");
+   if(kind==2)c.req(!r.pose(TOKEN,id,Q12,4) && !r.pose(TOKEN,id,Q12,101),"pose with an interval out of range admitted in a hold");
+   if(kind==3)c.req(r.keep(TOKEN,id),"keep refused in a hold");}}
+ c.req(r.holding() && ctl.holding() && r.log==ctl.log && r.stage.rejoins==0 && r.stage.gaps==1,"the hold did not stand as if nothing had arrived");
+ c.req(r.park(TOKEN,id) && r.until(M::OFF,r.tune.out_ms+200) && is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.zero(),"park after the hold");
+ c.traj(r,peak(P20));}
 static void rejoin_19(Row& c){
- rejected_in_park(c,0);
+ rejected_in_park(c,0);rejected_in_hold(c,0);
  // The same in a park that cannot finish: the timeout comes at the same instant.
  Rig r(short_tune());c.req(running(r,P5),"setup");const uint32_t id=r.m.arm_id;r.stuck=true;r.host_gone();
- c.req(r.until(M::PARKING,400),"park");const uint64_t d=r.m.park_deadline;
+ c.req(r.park(TOKEN,id),"park");const uint64_t d=r.m.park_deadline;   // build 41: commanded (was host-lost)
  c.req(r.run_until([&]{if(r.now%10000==0)r.pose(TOKEN,id+1,Q3);return r.now==d;},4000) && r.m.phase==M::PARKING && r.m.park_deadline==d,"deadline moved");
  c.req(r.poke(1)==M::STOP && r.m.phase==M::HELD && is(r.m.reason,"PARK_TIMEOUT") && r.m.referenced,"park timeout after wrong-id poses");
  c.traj(r,peak(P5));}
-static void rejoin_20(Row& c){rejected_in_park(c,1);rejected_in_park(c,2);}
-static void rejoin_21(Row& c){rejected_in_park(c,3);}
+static void rejoin_20(Row& c){rejected_in_park(c,1);rejected_in_park(c,2);rejected_in_hold(c,1);rejected_in_hold(c,2);}
+static void rejoin_21(Row& c){rejected_in_park(c,3);rejected_in_hold(c,3);}
 
 static void rejoin_22(Row& c){
  {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;c.req(r.park(TOKEN,id),"park");const Snap s(r.m);
@@ -1106,26 +1183,28 @@ static void rejoin_22(Row& c){
   c.req(is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.m.referenced && r.zero() && r.stage.rejoins==0 && !(r.seen&kStopped),"end state");
   const long n=r.accepted;r.run(100);c.req(r.accepted==n && r.rejected==10 && r.m.phase==M::OFF && r.flat(r.halts.back()),"poses after the park");
   c.traj(r,peak(P20));}
- {Rig r(short_tune());c.req(running(r,P5),"setup");const uint32_t id=r.m.arm_id;r.host_gone();c.req(r.until(M::PARKING,400),"host-lost park");
-  r.run(100);c.req(r.park(TOKEN,id) && r.m.park_kind==2,"takeover");
+ // Build 41 (was: COM:PARK takes over a host-lost park): COM:PARK from the hold of a silent host.
+ {Rig r(short_tune());c.req(running(r,P5),"setup");const uint32_t id=r.m.arm_id;r.host_gone();r.run(300);c.req(r.holding(),"build 41: hold");
+  r.run(100);c.req(r.park(TOKEN,id) && r.m.park_kind==2,"park from the hold");
   c.req(r.host_on(Q3) && r.m.phase==M::PARKING && r.m.park_kind==2,"pose rejoined a taken-over park");
   c.req(r.until(M::OFF,600) && r.rejected==0 && r.stage.rejoins==0,"end with the stream alive");
   c.req(is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.m.referenced && r.zero(),"end state");c.traj(r,peak(P5)+peak(Q3));}}
 
 static void rejoin_23(Row& c){
- // Inside the settle window.
- {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();
+ // Build 41 (was: a host return inside the settle window of a host-lost park rejoins): the park is the commanded
+ // one, which a returning stream never re-engages: a pose inside the settle window is taken and changes nothing,
+ // the park ends at 50 ms at rest as if nothing had arrived.
+ {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;c.req(r.park(TOKEN,id),"park");r.host_gone();
   c.req(r.run_until([&]{return r.m.parked_since!=0;},r.tune.out_ms+400) && r.m.phase==M::PARKING,"at rest");
+  const uint64_t t0=r.m.parked_since-1;
   r.run(25);c.req(r.m.phase==M::PARKING && r.zero() && r.stage.eng==PoseStage::PARKED && r.stops==0,"inside the settle window");
-  c.req(r.host_on(Q12) && r.m.phase==M::TRACKING && r.m.park_kind==0 && r.stops==0 && r.m.arm_id==id && r.m.referenced,"return in the settle window");
+  c.req(r.host_on(Q12) && r.m.phase==M::PARKING && r.m.park_kind==2 && r.stops==0 && r.m.arm_id==id && r.m.referenced,"return in the settle window");
   r.run(1);c.req(r.zero(),"first period after the return moved");
-  r.run(60);c.req(r.m.phase==M::TRACKING && r.stops==0,"the old settle ended the run after the return");
-  r.run(r.tune.in_ms+50);c.req(r.on(Q12),"not eased in onto IK(pose)");
-  r.host_gone();c.req(r.until(M::PARKING,400) && r.m.parked_since==0 && r.m.park_deadline==r.now+r.budget(),"later loss: new park");
-  c.req(r.until(M::OFF,r.tune.out_ms+100) && r.m.referenced && r.zero() && !(r.seen&kStopped),"end");
-  c.traj(r,peak(P20)+peak(Q12));}
+  c.req(r.until(M::OFF,60) && r.now==t0+M::kParkSettleUs && r.zero() && r.stage.rejoins==0 && !(r.seen&kStopped),"the settle did not end the park after the return");
+  c.req(is(r.m.reason,"PARKED_REFERENCE_KEPT") && r.m.referenced,"end");
+  c.traj(r,peak(P20));}
  // One tick after it.
- {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();
+ {Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;c.req(r.park(TOKEN,id),"park");r.host_gone();
   c.req(r.run_until([&]{return r.m.parked_since!=0;},r.tune.out_ms+400),"at rest");const uint64_t t0=r.m.parked_since-1;
   r.run(49);c.req(r.now==t0+49000 && r.m.phase==M::PARKING,"49 ms");
   c.req(r.poke(999)==M::NONE && r.m.phase==M::PARKING,"ended before 50 ms");
@@ -1137,8 +1216,10 @@ static void rejoin_23(Row& c){
   c.traj(r,peak(P20));}}
 
 static void rejoin_24(Row& c){
- Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();
- c.req(r.until(M::OFF,r.tune.out_ms+600) && r.m.referenced && is(r.m.reason,"HOST_LOST_PARKED_REFERENCE_KEPT"),"park end");
+ // Build 41 (was: after a host-lost park): after the commanded park that ended a held run.
+ Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();r.run(300);c.req(r.holding(),"build 41: hold");
+ c.req(r.park(TOKEN,id),"park");
+ c.req(r.until(M::OFF,r.tune.out_ms+600) && r.m.referenced && is(r.m.reason,"PARKED_REFERENCE_KEPT"),"park end");
  const Snap s(r.m);const size_t from=r.log.size();
  c.req(!r.pose(TOKEN,id,Q12) && !r.keep(TOKEN,id) && !r.park(TOKEN,id) && s==Snap(r.m),"old-id command admitted while OFF");
  r.run(50);c.req(r.flat(from) && !r.pose_on,"old-id pose moved something");
@@ -1151,33 +1232,36 @@ static void rejoin_24(Row& c){
  c.traj(r,std::max(peak(P20),peak(Q12)));}
 
 static void rejoin_25(Row& c){
- Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;uint64_t prev=0;const float* q=P20;
+ // Build 41 (was: ten host losses each parking with a fresh deadline, each return rejoining the park): ten losses each
+ // HOLD (no park, no deadline, the counts standing once the hold has braked), each return cross-fading from the held
+ // counts; some returns are cut short in the ease in. The commanded park ends it.
+ Rig r;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;const float* q=P20;
  for(int k=0;k<10;++k){
-  r.host_gone();const uint64_t t0=r.last_pose_at;
-  c.req(r.until(M::PARKING,400) && r.now==t0+251000,"loss did not park");
-  c.req(r.m.park_kind==1 && r.m.park_deadline==r.now+6500000 && r.m.park_deadline>prev && r.m.parked_since==0,"deadline of this cycle");
-  c.req(r.m.arm_id==id && r.m.referenced && r.m.pose_mode && r.stops==0,"arm, reference or a stop");
-  prev=r.m.park_deadline;
-  // After a return that was cut short the arms are near home: the park is caught early.
-  r.run(k%3==2?100:100+150*k);c.req(r.m.phase==M::PARKING && !r.zero(),"still parking");
+  r.host_gone();
+  r.run(k%3==2?150:150+150*k);
+  c.req(r.holding(),"build 41: loss did not hold");
+  c.req(r.m.arm_id==id && r.m.referenced && r.m.pose_mode && r.stops==0 && r.m.park_kind==0,"arm, reference, a park or a stop");
   q=k%2?P20:Q12;
-  c.req(r.host_on(q) && r.m.phase==M::TRACKING && r.m.park_kind==0,"return did not rejoin");
-  // Some returns are cut short in the brake or the ease in; the others settle on the pose.
+  c.req(r.host_on(q) && r.m.phase==M::TRACKING && r.m.park_kind==0,"return was not taken");
   if(k%3==1)r.run(700);
-  else {r.run(r.tune.out_ms/2+r.tune.in_ms+100);c.req(r.on(q),"not on IK(pose) after the rejoin");}
+  else {r.run(r.tune.out_ms+r.tune.in_ms+100);c.req(r.on(q),"not on IK(pose) after the rejoin");}
   c.req(r.m.phase==M::TRACKING && r.m.arm_id==id && r.m.referenced,"run after the rejoin");}
- c.req(!(r.seen&kStopped) && r.stops==0 && r.rejected==0 && r.stage.jumps==0,"hold, fault, stop or refused pose in ten cycles");
- r.host_gone();c.req(r.until(M::OFF,r.tune.out_ms+600) && r.m.referenced && r.zero() && is(r.m.reason,"HOST_LOST_PARKED_REFERENCE_KEPT"),"last park");
+ c.req(r.stage.gaps==10 && r.stage.rejoins==10,"build 41: ten holds and ten rejoins");
+ c.req(!(r.seen&kStopped) && r.stops==0 && r.rejected==0 && r.stage.jumps==0 && !(r.seen&(1u<<M::PARKING)),"hold, fault, stop, park or refused pose in ten cycles");
+ r.host_gone();r.run(500);c.req(r.holding(),"last hold");
+ c.req(r.park(TOKEN,id) && r.until(M::OFF,r.tune.out_ms+600) && r.m.referenced && r.zero() && is(r.m.reason,"PARKED_REFERENCE_KEPT"),"last park");
  c.traj(r,peak(P20)+peak(Q12));}
 
 static void rejoin_26(Row& c){
  // The arms do not follow, so the park is still open at its deadline.
- {Rig r(short_tune());c.req(running(r,P5),"setup");r.stuck=true;r.host_gone();c.req(r.until(M::PARKING,400),"park");
-  const uint64_t d=r.m.park_deadline;c.req(r.run_until([&]{return r.now+1000>=d;},4000) && r.m.phase==M::PARKING,"1 ms before");
-  r.skew=d-1-r.now;c.req(r.host_on(P5) && r.m.phase==M::TRACKING && r.m.park_kind==0,"return 1 us before the deadline");r.skew=0;
-  r.run(2000);c.req(r.m.phase==M::TRACKING && r.stops==0 && !(r.seen&kStopped) && r.rejected==0,"park timeout after a rejoin");
+ // Build 41 (was: a return 1 us before a host-lost park's deadline rejoins): a hold has no deadline. Held for twice
+ // the park budget, the return is still a rejoin and nothing times out.
+ {Rig r(short_tune());c.req(running(r,P5),"setup");r.host_gone();
+  const uint64_t d=r.now+2*r.budget();c.req(r.run_until([&]{return r.now+1000>=d;},20000) && r.holding(),"build 41: the hold did not last two park budgets");
+  r.skew=999;c.req(r.host_on(P5) && r.m.phase==M::TRACKING && r.m.park_kind==0,"return after two park budgets");r.skew=0;
+  r.run(2000);c.req(r.m.phase==M::TRACKING && r.stops==0 && !(r.seen&kStopped) && r.rejected==0 && r.on(P5) && r.stage.rejoins==1,"rejoin after a long hold");
   c.traj(r,peak(P5));}
- {Rig r(short_tune());c.req(running(r,P5),"setup");const uint32_t id=r.m.arm_id;r.stuck=true;r.host_gone();c.req(r.until(M::PARKING,400),"park");
+ {Rig r(short_tune());c.req(running(r,P5),"setup");const uint32_t id=r.m.arm_id;r.stuck=true;r.host_gone();c.req(r.park(TOKEN,id),"park");   // build 41: commanded
   const uint64_t d=r.m.park_deadline;c.req(r.run_until([&]{return r.now==d;},4000) && r.m.phase==M::PARKING && r.last==M::NONE,"at the deadline");
   c.req(r.poke(1)==M::STOP && r.m.phase==M::HELD && r.m.referenced && r.m.away && is(r.m.reason,"PARK_TIMEOUT"),"1 us after the deadline");
   int32_t at[6];std::memcpy(at,r.pos,sizeof(at));const size_t from=r.log.size();r.stuck=false;
@@ -1192,10 +1276,11 @@ static void rejoin_26(Row& c){
 static void rejoin_27(Row& c){
  // The whole way, counts exact: park, E-stop, pose refused, release, pose still refused,
  // re-arm, pose accepted, cross-fade.
- {Rig r;r.exact_stops=true;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;r.host_gone();
-  c.req(r.until(M::PARKING,400),"park");r.run(1000);c.req(!r.zero() && r.stage.eng==PoseStage::RAMP_OUT,"inside the ramp out");
+ // Build 41: the park is the commanded one (was host-lost).
+ {Rig r;r.exact_stops=true;c.req(running(r,P20),"setup");const uint32_t id=r.m.arm_id;c.req(r.park(TOKEN,id),"park");r.host_gone();
+  r.run(1000);c.req(!r.zero() && r.stage.eng==PoseStage::RAMP_OUT,"inside the ramp out");
   r.press();
-  c.req(!r.pose(TOKEN,id,Q12) && r.m.phase==M::PARKING && r.m.park_kind==1,"pose admitted with the E-stop in");
+  c.req(!r.pose(TOKEN,id,Q12) && r.m.phase==M::PARKING && r.m.park_kind==2,"pose admitted with the E-stop in");
   c.req(r.run(1)==M::STOP && r.m.phase==M::HELD && r.m.referenced && r.m.away && is(r.m.reason,"ESTOP_HELD") && r.last_hard,"E-stop in a park");
   int32_t at[6];std::memcpy(at,r.pos,sizeof(at));const size_t from=r.log.size();
   r.host_on(Q12);r.run(300);
@@ -1211,7 +1296,7 @@ static void rejoin_27(Row& c){
   r.run(r.tune.in_ms+50);c.req(r.on(Q12),"not cross-faded onto IK(pose)");
   c.traj(r,peak(P20)+peak(Q12));}
  // The same stop with the counts in doubt: no pose, park only, and home is unverified.
- {Rig r(short_tune());c.req(running(r,P5),"setup");r.host_gone();c.req(r.until(M::PARKING,400),"park");
+ {Rig r(short_tune());c.req(running(r,P5),"setup");c.req(r.park(TOKEN,r.m.arm_id),"park");r.host_gone();   // build 41: commanded
   r.run(150);r.press();r.run(1);r.release();r.run(1);
   c.req(r.m.phase==M::HELD && !r.inputs().exact,"setup: held with counts in doubt");
   r.keepalive=true;c.req(r.rearm_ok() && r.m.inexact,"rearm");const size_t from=r.log.size();
@@ -1220,7 +1305,7 @@ static void rejoin_27(Row& c){
   c.traj(r,peak(P5));}
  // E-stop with an alarm; pulse permission alone; torque.
  for(int k=0;k<3;++k){Rig r(short_tune());c.req(running(r,P5),"setup");const uint32_t id=r.m.arm_id;r.host_gone();
-  c.req(r.until(M::PARKING,400),"park");r.run(150);
+  c.req(r.park(TOKEN,id),"park");r.run(150);   // build 41: commanded (was host-lost)
   if(k==0){r.press();r.alarm=true;}
   if(k==1)r.pulse=false;
   if(k==2)r.torque=false;
@@ -1284,11 +1369,22 @@ static void x_arm_fail(Row& c){
   recover(c,r,Q3);
   c.traj(r,std::max(peak(P5),peak(Q3)));}}
 
-// A stop, the E-stop or host loss in each step of a REARM away from home: a fault, the
-// reference gone, nothing moved; COM:REF then ARM and a pose is the way on.
+// A stop or the E-stop in each step of a REARM away from home: a fault, the reference gone, nothing moved; COM:REF
+// then ARM and a pose is the way on. Build 41 (was: cause 2, host loss, a fault HOST_HEARTBEAT_LOST): with no
+// COM:KEEP each step goes on to ARMED at the held counts, which stands, and a pose cross-fades from there.
 static void x_rearm_steps(Row& c){
- static const char* why[3]={"INPUT_OR_OTHER_AXIS_FAULT","STOP_OR_EXTERNAL_FAULT","HOST_HEARTBEAT_LOST"};
- for(int step=0;step<3;++step)for(int cause=0;cause<3;++cause){
+ static const char* why[3]={"INPUT_OR_OTHER_AXIS_FAULT","STOP_OR_EXTERNAL_FAULT",""};
+ for(int step=0;step<3;++step){
+  Rig r(short_tune());c.req(held_exact(r,P5),"setup");
+  int32_t held[6];std::memcpy(held,r.pos,sizeof(held));const size_t from=r.log.size();const int stops=r.stops;
+  r.keepalive=false;c.req(r.rearm(TOKEN),"rearm");
+  c.req((r.m.phase==M::Phase(M::TORQUE_WAIT+step) || r.run_until([&]{return r.m.phase==M::Phase(M::TORQUE_WAIT+step);},400)) && r.m.away,"setup phase");
+  c.req(r.until(M::ARMED,400) && r.m.away && is(r.m.reason,"ARMED_AT_HELD_COUNTS"),"build 41: a rearm step with no KEEP did not arm");
+  r.run(3000);c.req(r.m.phase==M::ARMED && r.stops==stops && r.at(held) && r.flat(from) && r.m.referenced,"build 41: armed at held counts did not stand with no KEEP");
+  c.req(r.host_on(Q3) && r.m.phase==M::TRACKING,"pose after the silent rearm");r.run(1);c.req(r.at(held),"first period moved");
+  r.run(r.tune.in_ms+50);c.req(r.on(Q3),"not on IK(pose) after the cross-fade");
+  c.traj(r,peak(P5)+peak(Q3));}
+ for(int step=0;step<3;++step)for(int cause=0;cause<2;++cause){
   Rig r(short_tune());c.req(held_exact(r,P5),"setup");
   int32_t held[6];std::memcpy(held,r.pos,sizeof(held));
   const size_t from=r.log.size();const int stops=r.stops;
@@ -1302,10 +1398,6 @@ static void x_rearm_steps(Row& c){
   c.req(r.m.phase==M::Phase(M::TORQUE_WAIT+step) && r.m.away,"setup phase");
   if(cause==0){r.press();c.req(r.run(1)==M::STOP,"E-stop");}
   if(cause==1)c.req(r.stop_cmd()==M::STOP,"COM:STOP");
-  if(cause==2){
-   // TORQUE_WAIT ends on its own readback timeout at 200 ms: the model alone is asked there.
-   if(step==0)c.req(r.poke(250001)==M::STOP,"host loss in TORQUE_WAIT");
-   else c.req(r.until(M::FAULT,300),"host loss");}
   fault_kept_nothing(c,r,why[cause],held,from,stops+1);
   recover(c,r,Q3);
   c.traj(r,std::max(peak(P5),peak(Q3)));}}
@@ -1317,7 +1409,7 @@ static void x_armed_away(Row& c){
   {"torque lost","HARDWARE_PERMISSION_LOST",false},{"supply lost","INPUT_OR_OTHER_AXIS_FAULT",false},
   {"drive alarm","INPUT_OR_OTHER_AXIS_FAULT",false},{"stale board I/O","INPUT_OR_OTHER_AXIS_FAULT",false},
   {"pulse permission lost","PULSE_LOST_HELD",true},{"E-stop","ESTOP_HELD",true},{"COM:STOP","STOP_OR_EXTERNAL_HELD",true},
-  {"host lost","HOST_LOST_HELD",true},{"an arm moved","COUNT_OR_TARGET_MISMATCH",false},
+  {"host lost (build 41: no stop)","",true},{"an arm moved","COUNT_OR_TARGET_MISMATCH",false},
   {"not healthy, no part named","INPUT_OR_OTHER_AXIS_FAULT",false},{"E-stop with an alarm","INPUT_OR_OTHER_AXIS_FAULT",false}};
  for(int f=0;f<11;++f){
   Rig r(short_tune());c.req(held_exact(r,P5),"setup");
@@ -1334,8 +1426,14 @@ static void x_armed_away(Row& c){
   case 4:r.pulse=false;a=r.run(1);break;
   case 5:r.press();a=r.run(1);break;
   case 6:a=r.stop_cmd();break;
-  case 7:r.host_gone();r.run(199);c.req(r.m.phase==M::ARMED,"host loss came early");
-         c.req(r.until(M::HELD,60),"host loss armed at held counts");a=r.last;break;
+  case 7:{
+   // Build 41 (was: host loss armed at held counts is held, HOST_LOST_HELD): the arm stands with no host, the
+   // counts do not move, and a pose cross-fades from the held counts.
+   r.host_gone();r.run(5000);
+   c.req(r.m.phase==M::ARMED && r.m.away && r.stops==stops && r.at(held) && r.flat(from) && r.m.referenced,"build 41: armed at held counts ended in silence");
+   c.req(r.host_on(Q3) && r.m.phase==M::TRACKING,"pose after the silence");r.run(1);c.req(r.at(held),"first period moved");
+   r.run(r.tune.in_ms+50);c.req(r.on(Q3),"not on IK(pose) after the cross-fade");
+   c.traj(r,peak(P5)+peak(Q3));continue;}
   case 8:r.nudge(2,5);held[2]+=5;a=r.run(1);++from;break;
   case 9:r.ovr=[](M::Inputs& in){in.healthy=false;};a=r.run(1);break;
   case 10:r.press();r.alarm=true;a=r.run(1);break;}
@@ -1360,7 +1458,8 @@ static void x_armed_away(Row& c){
 // COM:REF and COM:ARM in every phase that cannot take them; COM:DISARM in every phase.
 static void x_ref_arm_disarm(Row& c){
  // 0 TORQUE_WAIT 1 SUPERVISOR_WAIT 2 PULSE_WAIT 3 ARMED 4 MOVING 5 count TRACKING
- // 6 pose ramp in 7 pose run 8 host-lost PARKING 9 commanded PARKING 10 ARMED at held counts
+ // 6 pose ramp in 7 pose run 8 (build 41: was host-lost PARKING) pose run held by a silent host 9 commanded PARKING
+ // 10 ARMED at held counts
  for(int ph=0;ph<11;++ph){
   Rig r(short_tune());bool ok=true;
   switch(ph){
@@ -1372,7 +1471,7 @@ static void x_ref_arm_disarm(Row& c){
   case 5:ok=r.to_armed() && r.track(TOKEN,r.m.arm_id,100,20);r.run(10);break;
   case 6:ok=r.to_armed() && r.host_on(P5);r.run(r.tune.in_ms/2);break;
   case 7:ok=running(r,P5);break;
-  case 8:ok=running(r,P5);r.host_gone();ok=ok && r.until(M::PARKING,400);r.run(100);r.keepalive=true;break;
+  case 8:ok=running(r,P5);r.host_gone();r.run(400);ok=ok && r.holding();r.keepalive=true;break;
   case 9:ok=running(r,P5) && r.park(TOKEN,r.m.arm_id);r.streaming=false;r.run(100);break;
   case 10:ok=held_exact(r,P5) && r.rearm_ok();break;}
   c.req(ok && r.m.active(),"setup phase");
@@ -1418,12 +1517,14 @@ static void x_ref_arm_disarm(Row& c){
    else{c.req(r.until(M::FAULT,400),"timeout");c.req(r.reference(TOKEN) && r.arm_ok(),"new sequence");}
    c.traj(r,0);continue;}
   if(ph==4){c.req(r.until(M::OFF,1200) && r.pos[0]==50 && is(r.m.reason,"MOVE_DONE_DISARMED"),"move after the refused commands");c.traj(r,0,1);continue;}
-  if(ph==6 || ph==7){r.run(r.tune.in_ms+50);c.req(r.on(P5) && r.m.phase==M::TRACKING,"pose run after the refused commands");
+  if(ph==8){r.run(500);c.req(r.holding() && r.flat(from),"build 41: the hold after the refused commands");
+   c.req(r.host_on(Q3),"return");r.run(r.tune.in_ms+100);c.req(r.on(Q3) && r.stage.rejoins==1,"rejoin after the refused commands");}
+  if(ph==6 || ph==7 || ph==8){if(ph!=8){r.run(r.tune.in_ms+50);c.req(r.on(P5) && r.m.phase==M::TRACKING,"pose run after the refused commands");}
    c.req(r.park(TOKEN,id) && (r.streaming=false,r.until(M::OFF,r.tune.out_ms+200)) && r.zero() && r.m.referenced,"park at the end");}
-  if(ph==8 || ph==9){c.req(r.until(M::OFF,r.tune.out_ms+200) && r.zero() && r.m.referenced,"park after the refused commands");
-   c.req(is(r.m.reason,ph==8?"HOST_LOST_PARKED_REFERENCE_KEPT":"PARKED_REFERENCE_KEPT"),"park reason");}
+  if(ph==9){c.req(r.until(M::OFF,r.tune.out_ms+200) && r.zero() && r.m.referenced,"park after the refused commands");
+   c.req(is(r.m.reason,"PARKED_REFERENCE_KEPT"),"park reason");}
   c.req(r.stops==stops+1 && !(r.seen&kStopped),"fault or hold on the way");
-  c.traj(r,peak(P5));}
+  c.traj(r,ph==8?peak(P5)+peak(Q3):peak(P5));}
  // HELD, FAULT and OFF: no disarm; COM:ARM only from OFF.
  {Rig r(short_tune());c.req(held_exact(r,P5),"setup");const Snap s(r.m);
   c.req(!r.disarm(TOKEN,r.m.arm_id) && !r.arm(TOKEN) && s==Snap(r.m),"disarm or arm admitted in HELD");

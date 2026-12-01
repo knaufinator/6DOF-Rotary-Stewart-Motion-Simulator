@@ -83,7 +83,16 @@ class PoseStage {
 public:
     using Ik=int(*)(const float*,int32_t*); // pose -> counts about home; returns servo-limit mask
     // Engagement: counts = round(b * B) + IK(g * pose). RUN is g = 1, b = 0: the stage as it was.
-    enum Eng : uint8_t { PARKED=0, RAMP_IN=1, RUN=2, RAMP_OUT=3, BRAKE=4 };
+    // Build 41 (owner 2026-11-30, "if no telem data then no movement" / "stays until more data, but ramps in on
+    // more so no sudden jerk"): HOLD=5. A lost stream (silence past gap_ms, a refused jump, a late packet) no
+    // longer eases home (RAMP_OUT): the pose freezes where it is, g and b brake to rest (Ease::brake, the
+    // deceleration bound 4/T^2 of out_ms) and the counts stay there, with no time limit. Three good packets in a
+    // row then rejoin as BRAKE did: rebase on the held counts (B = last) and RAMP_IN (the cross-fade of in_ms:
+    // blend speed <= 2/T, acceleration <= 4/T^2). Only a park (in.park) still eases home.
+    enum Eng : uint8_t { PARKED=0, RAMP_IN=1, RUN=2, RAMP_OUT=3, BRAKE=4, HOLD=5 };
+    // Build 41: true (the firmware never changes it): a lost stream holds (HOLD). false: build 40, a lost stream
+    // eases home (RAMP_OUT); kept only so the host tests of the ease-out mechanics (still used by a park) run as written.
+    bool gap_hold=true;
     PoseTune tune;
     float u[6]={},f[6]={},s[6]={};  // pose after input hold/interpolation, low-pass, slew
     float v[6]={},l[6]={};          // smoothed rate of the engaged pose and the led pose given to the IK
@@ -170,7 +179,7 @@ public:
         case RUN:
             // A lost stream freezes the pose (a jump packet is not applied); a park with the
             // stream alive keeps following, scaled down by g.
-            if(lost){frozen=true;if(jump)++jumps; else ++gaps;eng=RAMP_OUT;}
+            if(lost){frozen=true;if(jump)++jumps; else ++gaps;eng=gap_hold && !in.park?HOLD:RAMP_OUT;}
             else if(in.park)eng=RAMP_OUT;
             else if(eng==RAMP_IN && g.r==0 && b.x==0)eng=RUN;
             break;
@@ -180,13 +189,19 @@ public:
             else if(home(mask))eng=PARKED;
             break;
         case BRAKE:
-            if(lost || in.park){if(jump)++jumps; else if(lost)++gaps;frozen=true;eng=RAMP_OUT;}
+            if(lost || in.park){if(jump)++jumps; else if(lost)++gaps;frozen=true;eng=gap_hold && !in.park?HOLD:RAMP_OUT;}
             else if(g.v==0 && b.v==0){rebase(mask);++rejoins;eng=RAMP_IN;}
+            break;
+        case HOLD:
+            // Build 41: frozen where the stream was lost, g and b braked to rest; only a park or a new run leaves.
+            if(in.park)eng=RAMP_OUT;
+            else if(lost){if(jump && !frozen)++jumps;frozen=true;}
+            else if(fresh)eng=BRAKE;
             break;
         }
         if(eng==RAMP_IN){g.run(1.0f,Tin,dt);b.run(0.0f,Tin,dt);}
         else if(eng==RAMP_OUT){g.run(0.0f,Tout,dt);b.run(0.0f,Tout,dt);}
-        else if(eng==BRAKE){g.brake(Tout,dt);b.brake(Tout,dt);}
+        else if(eng==BRAKE || eng==HOLD){g.brake(Tout,dt);b.brake(Tout,dt);}
         if(!frozen)processInputFilter(&filter,u,f);
         const float a=tune.lead_tau>0?dt/(tune.lead_tau+dt):1.0f;
         // Fully engaged, the arithmetic below is the stage as it was before engagement existed.

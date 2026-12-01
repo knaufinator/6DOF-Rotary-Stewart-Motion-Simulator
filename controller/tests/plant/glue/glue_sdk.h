@@ -51,9 +51,7 @@ void glue_critical_enter();
 #define portEXIT_CRITICAL(lock) ((void)(lock),(void)--glue_critical_depth)
 
 using esp_timer_handle_t=void*;
-enum {ESP_TIMER_TASK=0,ESP_TIMER_ISR=1};   // build 44: the cue timer dispatches from its interrupt (the plant runs both alike)
-struct esp_timer_create_args_t {void (*callback)(void*)=nullptr;void* arg=nullptr;int dispatch_method=ESP_TIMER_TASK;const char* name=nullptr;bool skip_unhandled_events=false;};
-inline void esp_timer_isr_dispatch_need_yield(){}
+struct esp_timer_create_args_t {void (*callback)(void*)=nullptr;void* arg=nullptr;const char* name=nullptr;bool skip_unhandled_events=false;};
 int esp_timer_create(const esp_timer_create_args_t*,esp_timer_handle_t*);
 int esp_timer_start_periodic(esp_timer_handle_t,uint64_t period_us);
 int esp_timer_stop(esp_timer_handle_t);   // build 44: the two timers of a TICK run

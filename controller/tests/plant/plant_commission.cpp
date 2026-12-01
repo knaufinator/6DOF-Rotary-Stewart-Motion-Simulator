@@ -8013,7 +8013,7 @@ void fixtick_mode() {
     arm();
     require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 on the bound TICK profile refused: "+reason());
     live6_wait_open();
-    require(timers_on() && extra_n==1,"the TICK run's timer runs");
+    require(timers_on() && extra_n==2,"the TICK run's two timers run");
     uint32_t n=0;long moved=0;
     for(int i=0;i<300;++i){long v[6];sig(i*0.003,v);command(rawt(kToken,arm_id,3000,++n,v,1));run_us(3000);for(int a=0;a<6;++a)moved=std::max(moved,std::labs(long(m0f.linked6[a])));}
     require(moved>50,"the TICK run did not move a lane");

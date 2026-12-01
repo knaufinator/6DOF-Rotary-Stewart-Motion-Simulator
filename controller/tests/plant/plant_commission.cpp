@@ -3920,7 +3920,7 @@ struct Case { const char* row;const char* name;void (*fn)(); };
 struct RowName { const char* id;const char* name; };
 std::string case_name;
 constexpr int kRun=r14::PoseStage::RUN,kRampIn=r14::PoseStage::RAMP_IN,kRampOut=r14::PoseStage::RAMP_OUT,
-              kBrake=r14::PoseStage::BRAKE,kParked=r14::PoseStage::PARKED;
+              kBrake=r14::PoseStage::BRAKE,kParked=r14::PoseStage::PARKED,kHold=r14::PoseStage::HOLD;
 std::string tok(){return std::to_string(kToken);}
 // A constant pose from its first packet until the stage follows at full gain, with the start
 // checks: nothing in the first periods, every period inside the ease bound of the span (the
@@ -3950,14 +3950,39 @@ int park_home(int32_t span,const std::string& what) {
     if(span>0)no_snap(m,ease_bound(span,cfg.out),what); else no_motion(m,what);
     return t;
 }
-// Host silence from a pose until the host-lost park has ended.
+// Build 41: no host lease. Silence from a pose: the stage holds (eng HOLD) one period after gap_ms; the run stays
+// TRACKING (TRACKING_POSE_IK, reference kept), never PARKING. Returns the ms from the call to the hold.
+int to_hold(const std::string& what,int timeout_ms=400) {
+    for(int t=0;t<timeout_ms;t+=5) {
+        const Fields f=status();
+        require(num(f,"state")==Model::TRACKING && f.at("reason")=="TRACKING_POSE_IK" && num(f,"ref")==1,
+            what+": the run left TRACKING in silence: "+f.at("state")+" "+f.at("reason"));
+        if(num(f,"eng")==kHold)return t;
+        run_ms(5);
+    }
+    throw std::runtime_error(what+": the stage did not hold in silence, eng="+status().at("eng"));
+}
+// The hold stands: once the ease has braked to rest (within out_ms), hold_ms more of silence move no pin and leave
+// the run TRACKING in HOLD.
+void hold_stands(int hold_ms,const std::string& what) {
+    run_ms(cfg.out);
+    const size_t m=mark();
+    for(int t=0;t<hold_ms;t+=20){run_ms(20);expect(Model::TRACKING,"TRACKING_POSE_IK",1);}
+    require(num(status(),"eng")==kHold,what+": not holding after "+std::to_string(hold_ms)+" ms");
+    no_motion(m,what+": the hold moved");
+}
+// Build 41 (was: host silence from a pose until the host-lost park has ended, HOST_LOST_PARKING then
+// HOST_LOST_PARKED_REFERENCE_KEPT): the silence holds (to_hold, hold_stands for 1 s), then the way out is the
+// commanded park with the host still silent (no COM:KEEP); it ends PARKED_REFERENCE_KEPT (checked by the caller).
 void lose_host(int32_t span,const std::string& what,bool gap_first=true) {
     const size_t m=mark();
-    const int t=silent_until(Model::PARKING,400);
-    require(t>=240 && t<=275,what+": host loss taken after "+std::to_string(t)+" ms");
-    expect(Model::PARKING,"HOST_LOST_PARKING");
-    if(gap_first)require(num(status(),"eng")==kRampOut,what+": not easing out at the host loss");
-    silent_until(Model::OFF,cfg.out+cfg.in/2+2500);
+    const int t=to_hold(what);
+    require(t>=cfg.gap-20 && t<=cfg.gap+60,what+": hold taken after "+std::to_string(t)+" ms");
+    (void)gap_first;
+    hold_stands(1000,what);
+    park_cmd();
+    require(reason()=="PARKING_ON_COMMAND" && phase()==Model::PARKING,what+": park state");
+    park_wait(30000,false);
     if(span>0)no_snap(m,ease_bound(span,cfg.out),what);
 }
 
@@ -4059,30 +4084,29 @@ void start12_two_packets() {
     for(int t=0;t<240 && phase()==Model::TRACKING;t+=5) {
         run_ms(5);
         const Fields f=status();
-        if(num(f,"state")==Model::TRACKING && num(f,"gaps")==1){require(num(f,"eng")==kRampOut,"gap without ease out");gap=true;}
+        // Build 41 (was: the gap eases out, then HOST_LOST_PARKING to HOST_LOST_PARKED_REFERENCE_KEPT): the gap holds.
+        if(num(f,"state")==Model::TRACKING && num(f,"gaps")==1){require(num(f,"eng")==kHold,"gap without a hold");gap=true;}
         far=std::max(far,peak(booked()));
     }
     require(gap,"stream gap not taken while still tracking");
-    const int at=silent_until(Model::PARKING,300);(void)at;
-    expect(Model::PARKING,"HOST_LOST_PARKING");
-    silent_until(Model::OFF,3500);
+    hold_stands(1000,"aborted start");
     for(size_t i=m;i<traj.size();++i)far=std::max(far,peak(traj[i].c));
-    // 140 ms of a 500 ms ease in: 2 (t/T)^2 of the way, and the ease out turns it back.
+    // 140 ms of a 500 ms ease in: 2 (t/T)^2 of the way, and the brake of the hold stops it soon after.
     require(far>0 && far<peak(c)/3,"excursion "+std::to_string(far)+" of "+std::to_string(peak(c)));
     no_snap(m,ease_bound(peak(c),cfg.in),"aborted start",true);
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    park_cmd();park_wait(30000,false);
+    end_parked("PARKED_REFERENCE_KEPT");
     counters(1,0,0,"aborted start");
     note="excursion="+std::to_string(far)+" of "+std::to_string(peak(c));
 }
 void start12_no_packet() {
     begin();
+    // Build 41 (was: HOST_LOST_DISARMED_REFERENCE_KEPT after 250 ms): armed with no pose and no COM:KEEP it stays armed.
     const size_t m=mark();const uint64_t e0=edges();
-    silent_until(Model::OFF,400);
-    expect(Model::OFF,"HOST_LOST_DISARMED_REFERENCE_KEPT",1,0,1);
+    for(int t=0;t<2000;t+=20){run_ms(20);require(phase()==Model::ARMED && num(status(),"ref")==1,"armed, no pose: left ARMED: "+reason());}
     require(edges()==e0,"STEP edge with no pose sent");no_motion(m,"armed, no pose");
-    at_home(true);
+    require(board.pulse && board.torque,"armed, no pose: permissions dropped");
     require(num(pose_status(),"on")==0,"pose stage on with no pose sent");
-    arm();   // no new reference needed
     park_home(0,"park at the reference");end_parked("PARKED_REFERENCE_KEPT");
 }
 
@@ -4094,7 +4118,7 @@ void start14_run(bool host_lost) {
     // Leave counters behind: a stream gap and its rejoin.
     run_ms(160);keep();stream(kSkew.data(),8);wait_run(1500,kSkew.data(),false);
     counters(1,0,1,"first run");
-    if(host_lost){lose_host(peak(c),"host-lost park",true);end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");}
+    if(host_lost){lose_host(peak(c),"host silent: hold, then the park",true);end_parked("PARKED_REFERENCE_KEPT");}   // build 41
     else {park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");}
     const uint32_t before=arm_id;
     arm();
@@ -4829,7 +4853,8 @@ void gap_rejoin_run(Setup s,bool sine) {
     const size_t m=mark(),q=seq_mark();const uint32_t id=arm_id;const int clocks=torque_clocks;
     run_ms(140);   // 160 ms after the last packet
     Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
-    require(num(f,"eng")==kRampOut && num(f,"gaps")==1,"no ramp out at the gap: eng="+f.at("eng")+" gaps="+f.at("gaps"));
+    // Build 41 (was: RAMP_OUT at the gap): the gap holds.
+    require(num(f,"eng")==kHold && num(f,"gaps")==1,"no hold at the gap: eng="+f.at("eng")+" gaps="+f.at("gaps"));
     if(sine) {
         wave_t+=0.14;
         for(int t=0;;t+=20){require(t<cfg.in+cfg.out+1500,"no rejoin");f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);if(num(f,"eng")==kRun)break;wave(1);}
@@ -4838,7 +4863,7 @@ void gap_rejoin_run(Setup s,bool sine) {
         until_run(kSkew,cfg.in+cfg.out+1500,"rejoin");stream(kSkew.data(),3);
     }
     states_since(m,Model::TRACKING,Model::TRACKING,"gap and rejoin");
-    require(eng_seq.substr(q)=="23412","engagement states "+eng_seq.substr(q)+", expected 23412 (RUN, RAMP_OUT, BRAKE, RAMP_IN, RUN)");
+    require(eng_seq.substr(q)=="25412" || eng_seq.substr(q)=="2512","engagement states "+eng_seq.substr(q)+", expected 25412 (RUN, HOLD, BRAKE, RAMP_IN, RUN; build 41)");
     counters(1,0,1,"gap and rejoin");
     require(arm_id==id && uint32_t(num(status(),"arm_id"))==id && torque_clocks==clocks,"the rejoin needed a new arm");
     no_snap(m,bound,"gap and rejoin",false,int(v)+3);
@@ -4858,13 +4883,14 @@ void sal14_run(const Setup& s) {
     const Row c=ik_of(kSkew);
     engage(kSkew,peak(c),"run");
     const size_t m=mark();stop_pin47=-1;
+    // Build 41 (was: the host-lost park, HOST_LOST_PARKED_REFERENCE_KEPT): the silence holds, the commanded park ends it.
     lose_host(peak(c),"host lost");
-    toward_home(m,traj.size(),"host-lost park");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    toward_home(m,traj.size(),"hold, then the park");
+    end_parked("PARKED_REFERENCE_KEPT");
     require(stop_pin47==0,"the gate closed before the engine stopped");
     counters(1,0,0,"host lost");
     const Fields h=fields(last_line("COM:HELD"));
-    require(num(h,"ref")==1 && h.at("reason")=="HOST_LOST_PARKED_REFERENCE_KEPT","COM:HELD of the park end");
+    require(num(h,"ref")==1 && h.at("reason")=="PARKED_REFERENCE_KEPT","COM:HELD of the park end");
     arm();   // no new reference needed
     engage(kUp,peak(ik_of(kUp)),"second run");
     park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
@@ -4874,13 +4900,15 @@ void sal14_default(){sal14_run(kDefaults);}
 void sal14_sine() {
     wave_run(Setup{},kUp);
     const int32_t span=peak(ik_of(kUp))+wave_span();
+    // Build 41 (was: the host-lost park from the top speed of the sine): the pose freezes, the hold stands, the
+    // commanded park (no host) ends it; every period inside the ease bound plus the sine's own speed.
     const size_t m=mark();
-    const int t=silent_until(Model::PARKING,400);
-    require(t>=230 && t<=275,"host loss taken after "+std::to_string(t)+" ms");
-    expect(Model::PARKING,"HOST_LOST_PARKING",1);
-    silent_until(Model::OFF,cfg.out+3000);
+    const int t=to_hold("host lost at the top speed of the sine");
+    require(t>=cfg.gap-20 && t<=cfg.gap+60,"hold taken after "+std::to_string(t)+" ms");
+    hold_stands(1000,"host lost at the top speed of the sine");
+    park_cmd();park_wait(30000,false);
     no_snap(m,ease_bound(span,cfg.out,wave_speed()),"host lost at the top speed of the sine",false,int(wave_speed())+3);
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    end_parked("PARKED_REFERENCE_KEPT");
     note="lost at "+std::to_string(int(wave_speed()))+" counts/ms";
 }
 
@@ -4923,7 +4951,8 @@ void sal19_jump() {
     Pose j=kUp;j[2]+=3.0f;
     require(send_pose(j.data()),"the model refused the packet (the lease is the model's, the jump the stage's)");
     Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
-    require(num(f,"eng")==kRampOut && num(f,"jumps")==1,"jump not taken: eng="+f.at("eng")+" jumps="+f.at("jumps"));
+    // Build 41 (was: RAMP_OUT): a refused jump holds.
+    require(num(f,"eng")==kHold && num(f,"jumps")==1,"jump not taken: eng="+f.at("eng")+" jumps="+f.at("jumps"));
     toward_home(m,traj.size(),"after the jump packet");
     for(int k=0;k<6;++k)require(std::abs(engine.getPosition(k))<=std::abs(c[k]),"moved toward the jump pose");
     until_run(kUp,cfg.in+cfg.out+1500,"rejoin after the jump");stream(kUp.data(),3);
@@ -4942,20 +4971,23 @@ void sal21_bad() {
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
     const size_t m=mark();
-    int gap_at=-1,park_at=-1,t=20;
-    for(;t<cfg.out+3000 && phase()!=Model::OFF;t+=20) {
+    // Build 41 (was: the gap eases out at 100..140 ms and the host-lost park follows at 240..290 ms): the gap holds and
+    // nothing else happens for as long as only malformed packets come (3 s); the commanded park ends it.
+    int gap_at=-1,t=20;
+    size_t held=0;
+    for(;t<cfg.out+3000;t+=20) {
         expect_err(t%40?"COM:POSE "+ids()+" 20 0 0 200001 0 0 0":"COM:POSE "+ids()+" 20 0 0 5000 0 0");
         run_ms(20);
         const Fields f=status();
-        require(num(f,"state")!=Model::FAULT,"fault on malformed packets: "+f.at("reason"));
-        if(gap_at<0 && num(f,"eng")==kRampOut)gap_at=t+20;
-        if(park_at<0 && num(f,"state")==Model::PARKING)park_at=t+20;
+        require(num(f,"state")==Model::TRACKING && f.at("reason")=="TRACKING_POSE_IK","malformed packets ended the run: "+f.at("state")+" "+f.at("reason"));
+        if(gap_at<0 && num(f,"eng")==kHold){gap_at=t+20;held=traj.size();}
     }
     require(gap_at>=100 && gap_at<=140,"gap taken "+std::to_string(gap_at)+" ms after the last good packet");
-    require(park_at>=240 && park_at<=290,"host loss taken "+std::to_string(park_at)+" ms after the last good packet");
+    require(held>0 && held+5<traj.size(),"no hold recorded");no_motion(held,"hold under malformed packets");
+    park_cmd();park_wait(30000,false);
     no_snap(m,ease_bound(peak(c),cfg.out),"park under malformed packets");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
-    note="gap_ms="+std::to_string(gap_at)+" park_ms="+std::to_string(park_at);
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="gap_ms="+std::to_string(gap_at)+" held "+std::to_string(t-gap_at)+" ms, then the commanded park";
 }
 
 // stop-and-loss-23: a host that flaps for longer than one park budget.
@@ -4963,38 +4995,39 @@ void sal23_flaps() {
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
-    const size_t m=mark();const uint64_t t0=now_us();int ended=0;
+    // Build 41 (was: each long silence a host-lost park, parks completed on the way): every silence holds, every burst
+    // of packets rejoins from the held counts; the run never leaves TRACKING in the same arm. The commanded park ends it.
+    const size_t m=mark();const uint64_t t0=now_us();const uint32_t id=arm_id;
     for(int k=0;k<12;++k) {
         run_ms(250);
+        require(num(status(),"eng")==kHold,"flapping host: no hold after 250 ms of silence: eng="+status().at("eng"));
         for(int i=0;i<(k%2?12:1);++i) {
-            if(phase()==Model::OFF) {
-                expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);at_home(true);
-                ++ended;arm();
-            }
             const Fields f=status();
-            require(num(f,"state")!=Model::FAULT && num(f,"state")!=Model::HELD,"flapping host: "+f.at("reason"));
+            require(num(f,"state")==Model::TRACKING && f.at("reason")=="TRACKING_POSE_IK","flapping host: "+f.at("state")+" "+f.at("reason"));
             require(send_pose(kUp.data()),"pose rejected: "+reason());
         }
     }
+    require(arm_id==id,"a flap needed a new arm");
     const int total=int((now_us()-t0)/1000);
     require(total>cfg.out+cfg.in/2+2000,"shorter than one park budget");
-    if(phase()!=Model::OFF)silent_until(Model::OFF,cfg.out+cfg.in+3000);
+    const Fields f=status();
+    require(num(f,"gaps")==6 && num(f,"rejoins")==6,"flapping host counters: gaps="+f.at("gaps")+" rejoins="+f.at("rejoins"));
+    park_cmd();park_wait(30000,false);
     no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"flapping host");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
-    note="flapped for "+std::to_string(total)+" ms, parks completed on the way: "+std::to_string(ended);
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="flapped for "+std::to_string(total)+" ms in one arm, gaps="+f.at("gaps")+" rejoins="+f.at("rejoins");
 }
 
 // stop-and-loss-25: the host is lost while armed, before any pose of this arm.
 void sal25_home() {
     begin(kDefaults);
-    const size_t m=mark();const uint64_t e=edges();
-    const int t=silent_until(Model::OFF,400);
-    require(t>=230 && t<=275,"host loss taken after "+std::to_string(t)+" ms");
-    expect(Model::OFF,"HOST_LOST_DISARMED_REFERENCE_KEPT",1,0,1);
-    require(edges()==e,"edge at a host loss at rest");no_motion(m,"host lost while armed");
-    at_home(true);
-    arm();
-    engage(kUp,peak(ik_of(kUp)),"start after the loss");
+    // Build 41 (was: HOST_LOST_DISARMED_REFERENCE_KEPT after 230..275 ms): armed with the host silent stays armed (3 s
+    // here), nothing moves, and the next pose starts in the same arm.
+    const size_t m=mark();const uint64_t e=edges();const uint32_t id=arm_id;
+    for(int t=0;t<3000;t+=20){run_ms(20);require(phase()==Model::ARMED && num(status(),"ref")==1,"armed and silent: left ARMED: "+reason());}
+    require(edges()==e,"edge with the host silent at rest");no_motion(m,"host silent while armed");
+    require(board.pulse && board.torque && arm_id==id,"armed and silent: permissions or arm changed");
+    engage(kUp,peak(ik_of(kUp)),"start after the silence");
     park_home(peak(ik_of(kUp)),"park");end_parked("PARKED_REFERENCE_KEPT");
 }
 void sal25_away() {
@@ -5003,14 +5036,12 @@ void sal25_away() {
     engage(kSkew,peak(c),"run");
     stop_at(kSkew);
     rearm_at_held();
+    // Build 41 (was: HOST_LOST_HELD after 230..275 ms): armed at the held counts with the host silent stays armed
+    // (3 s), nothing moves; the park from there needs no rearm.
     keep();run_ms(5);
     const size_t m=mark();
-    int t=5;
-    for(;t<400 && phase()==Model::ARMED;t+=5)run_ms(5);
-    require(t>=230 && t<=275,"host loss taken after "+std::to_string(t)+" ms");
-    held_at("HOST_LOST_HELD",1);
-    no_motion(m,"host lost while armed away from home");at_counts(c,"held counts");
-    rearm_at_held();
+    for(int t=0;t<3000;t+=20){run_ms(20);expect(Model::ARMED,"ARMED_AT_HELD_COUNTS",1,1);}
+    no_motion(m,"host silent while armed away from home");at_counts(c,"held counts");
     park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
 }
 
@@ -5114,10 +5145,11 @@ void sal32_ramp_out() {
     engage(kUp,peak(ik_of(kUp)),"run");
     run_ms(140);
     const Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
-    require(num(f,"eng")==kRampOut,"not ramping out");
+    // Build 41 (was: COM:STOP in the ramp out of a gap): a gap holds; COM:STOP in the hold is held at once, exact.
+    require(num(f,"eng")==kHold,"not holding in a gap");
     command("COM:STOP");run_ms(20);
-    held_at("STOP_OR_EXTERNAL_HELD",-1);
-    const size_t m=mark();run_ms(100);no_motion(m,"held in the ramp out");
+    held_at("STOP_OR_EXTERNAL_HELD",1);
+    const size_t m=mark();run_ms(100);no_motion(m,"held in the gap hold");
     note="stopped at g="+f.at("g")+" exact="+status().at("exact");
     after_stop_new_run("stop in the ramp out");
 }
@@ -5152,13 +5184,16 @@ void sal34_estop_lost() {
     begin();
     const Row c=ik_of(kSkew);
     engage(kSkew,peak(c),"run");
-    silent_until(Model::PARKING,400);run_ms(100);
-    expect(Model::PARKING,"HOST_LOST_PARKING",1);
+    // Build 41 (was: the E-stop in a host-lost park): silence holds; the park is the commanded one, from the hold with
+    // the host still silent, and the E-stop part way home is held with the counts in doubt as before.
+    to_hold("silence before the park");run_ms(100);
+    park_cmd();run_ms(100);
+    expect(Model::PARKING,"PARKING_ON_COMMAND",1);
     estop_in();run_ms(20);
     held_at("ESTOP_HELD",0);
     require(peak(booked())>20 && peak(booked())<peak(c),"not held part way home");
     estop_out();run_ms(20);
-    home_unverified("E-stop in a host-lost park");
+    home_unverified("E-stop in a park after a silence");
 }
 void sal34_settle() {
     begin();
@@ -5256,9 +5291,10 @@ void sal38_low_ramp_out() {
     begin();
     engage(kUp,peak(ik_of(kUp)),"run");
     run_ms(140);
-    require(num(status(),"eng")==kRampOut,"not ramping out");
+    // Build 41 (was: in the ramp out of a gap): in the gap hold.
+    require(num(status(),"eng")==kHold,"not holding in a gap");
     stop_pin47=-1;board.mv=4749;
-    input_fault("5 V rail at 4749 mV in the ramp out");
+    input_fault("5 V rail at 4749 mV in the gap hold");
 }
 void sal38_stale() {
     begin();
@@ -5282,9 +5318,11 @@ void sal39_field() {
 void sal39_alarm() {
     begin();
     engage(kSkew,peak(ik_of(kSkew)),"run");
-    silent_until(Model::PARKING,400);run_ms(100);
+    // Build 41 (was: in a host-lost park): in the commanded park after a silence (silence parks no more).
+    to_hold("silence before the park");park_cmd();run_ms(100);
+    require(phase()==Model::PARKING,"not parking");
     stop_pin47=-1;board.alarm=1;
-    input_fault("driver alarm in a host-lost park");
+    input_fault("driver alarm in a park after a silence");
 }
 
 // stop-and-loss-41: what a held stop cannot survive.
@@ -5468,15 +5506,15 @@ void sal45_healthy() {
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
-    silent_until(Model::PARKING,400);
-    silent_until(Model::OFF,cfg.out+3000);
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    // Build 41 (was: the host-lost park as the ordered stop): the hold, then the commanded park with the host silent.
+    lose_host(peak(c),"silence, then the park");
+    end_parked("PARKED_REFERENCE_KEPT");
     run_ms(20);   // more than the two ticks an ordered stop stays in doubt
     estop_in();run_ms(40);
     const Fields a=axes();
     require(num(a,"ref")==1 && num(a,"exact")==1,"an E-stop long after an ordered stop touched the counts");
     for(long v:list(a,"unc"))require(v==0,"uncertainty raised long after the ordered stop");
-    expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
     estop_out();board.pulse=false;run_ms(20);
     arm();
     engage(kUp,peak(c),"next run");
@@ -5855,10 +5893,12 @@ void return_run(Setup s,const Pose& from,const Pose& back,int silence_ms,bool si
     const size_t m=mark(),q=seq_mark();const uint32_t id=arm_id;const int clocks=torque_clocks;
     const size_t before=lines.size();
     run_ms(silence_ms-20);
-    const bool parking=silence_ms>=260;
-    Fields f=parking?expect(Model::PARKING,"HOST_LOST_PARKING",1):expect(Model::TRACKING,"TRACKING_POSE_IK",1);
-    // At the very end of the ramp out the arms may be home already: the model is in its settle time.
-    require(num(f,"eng")==kRampOut || (parking && num(f,"eng")==kParked && peak(booked())==0),"not easing out when the host came back: eng="+f.at("eng"));
+    // Build 41 (was: before the lease a gap easing out, after it a host-lost park under way): every silence holds; the
+    // run is TRACKING and the stage in HOLD, at the counts of the pose, when the host comes back.
+    const bool parking=false;
+    Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    require(num(f,"eng")==kHold,"not holding when the host came back: eng="+f.at("eng"));
+    no_motion(m,"the silence before the return");
     const Row at=booked();const int g_at=int(num(f,"g"));
     const size_t m2=mark();
     double v=0;int32_t swing=0;
@@ -5884,12 +5924,12 @@ void return_run(Setup s,const Pose& from,const Pose& back,int silence_ms,bool si
     no_snap(m,bound,"host back during the ease home",false,int(v)+3);
     after_return(m2,bound);
     const std::string seq=eng_seq.substr(q);
-    require(seq=="23412" || seq=="23012","engagement states "+seq+", expected 23412 (brake and rejoin) or 23012 (home first)");
+    require(seq=="25412" || seq=="2512","engagement states "+seq+", expected 25412 (hold, brake and rejoin; build 41)");
     const Fields e=status();
-    require(num(e,"gaps")==1 && num(e,"jumps")==0 && num(e,"rejoins")==(seq=="23412"?1:0),"counters: gaps="+e.at("gaps")+" jumps="+e.at("jumps")+" rejoins="+e.at("rejoins"));
+    require(num(e,"gaps")==1 && num(e,"jumps")==0 && num(e,"rejoins")==1,"counters: gaps="+e.at("gaps")+" jumps="+e.at("jumps")+" rejoins="+e.at("rejoins"));
     at_counts(d,"back on the IK of the pose, all six");counts_agree(true);
     park_home(peak(d),"park");end_parked("PARKED_REFERENCE_KEPT");
-    note=std::string(parking?"park":"gap")+" silence_ms="+std::to_string(silence_ms)+" back at g="+std::to_string(g_at)+" counts="+std::to_string(peak(at))+
+    note=std::string(parking?"park":"hold")+" silence_ms="+std::to_string(silence_ms)+" back at g="+std::to_string(g_at)+" counts="+std::to_string(peak(at))+
         " eng="+seq+" in_ms="+std::to_string(cfg.in)+" out_ms="+std::to_string(cfg.out);
 }
 void sal15_same(){return_run(Setup{},kSkew,kSkew,350);}
@@ -5914,23 +5954,25 @@ void rr30_wrong() {
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
-    const size_t m=mark();const uint64_t t0=now_us();
-    silent_until(Model::PARKING,400);run_ms(60);
+    // Build 41 (was: wrong packets during a host-lost park change nothing and the park ends in its time): wrong packets
+    // during the hold are rejected and change nothing for 1 s (no motion, no rejoin); then the commanded park ends it.
+    const size_t m=mark();
+    to_hold("wrong ids");run_ms(cfg.out);
+    const size_t h=mark();
     int n=0;
-    while(phase()==Model::PARKING) {
-        require(now_us()-t0<uint64_t(cfg.out+1000)*1000,"the park did not end");
+    for(int t=0;t<1000;t+=20) {
         require(rejected(n%2?pose_as(kToken+1,arm_id,kTilt):pose_as(kToken,arm_id+1,kTilt),8),"a pose with wrong ids was not rejected");
         ++n;run_ms(10);
         const Fields f=status();
-        require((num(f,"state")==Model::PARKING && f.at("reason")=="HOST_LOST_PARKING") || num(f,"state")==Model::OFF,"wrong ids changed the park: "+f.at("state")+" "+f.at("reason"));
+        require(num(f,"state")==Model::TRACKING && f.at("reason")=="TRACKING_POSE_IK" && num(f,"eng")==kHold,"wrong ids changed the hold: "+f.at("state")+" "+f.at("reason")+" eng="+f.at("eng"));
     }
-    const int total=int((now_us()-t0)/1000);
-    require(total<=cfg.gap+cfg.out+200,"wrong packets stretched the park: "+std::to_string(total)+" ms");
-    toward_home(m,traj.size(),"park under wrong packets");
-    no_snap(m,ease_bound(peak(c),cfg.out),"park under wrong packets");
+    no_motion(h,"hold under wrong packets");
     counters(1,0,0,"wrong packets");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
-    note=std::to_string(n)+" packets rejected, parked "+std::to_string(total)+" ms after the last good packet";
+    park_cmd();park_wait(30000,false);
+    toward_home(m,traj.size(),"hold and park under wrong packets");
+    no_snap(m,ease_bound(peak(c),cfg.out),"park under wrong packets");
+    end_parked("PARKED_REFERENCE_KEPT");
+    note=std::to_string(n)+" packets rejected in the hold, then the commanded park";
 }
 
 // return-and-rejoin-33: poses during a commanded park never re-engage.
@@ -5973,21 +6015,23 @@ void rr33_takeover() {
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
-    const size_t m=mark();const uint64_t t0=now_us();
-    silent_until(Model::PARKING,400);run_ms(100);
-    expect(Model::PARKING,"HOST_LOST_PARKING",1);
+    // Build 41 (was: COM:PARK during a host-lost park takes it over): there is no host-lost park; COM:PARK during the
+    // hold of a silence is taken and parks from the held counts in out_ms with the host still silent.
+    const size_t m=mark();
+    to_hold("silence");run_ms(100);
+    expect(Model::TRACKING,"TRACKING_POSE_IK",1);
+    const uint64_t t0=now_us();
     const bool taken=request("COM:PARK "+ids(),9);
     const std::string during=reason();
-    require(phase()==Model::PARKING,"COM:PARK during a host-lost park left the park: "+during);
-    park_wait();
+    require(taken && phase()==Model::PARKING && during=="PARKING_ON_COMMAND","COM:PARK during a hold: "+during);
+    park_wait(30000,false);
     const int total=int((now_us()-t0)/1000);
-    require(total<=cfg.gap+cfg.out+200,"COM:PARK restarted the ease: "+std::to_string(total)+" ms");
-    toward_home(m,traj.size(),"park taken over");
-    no_snap(m,ease_bound(peak(c),cfg.out),"park taken over");
+    require(total<=cfg.out+200,"the park from the hold took "+std::to_string(total)+" ms");
+    toward_home(m,traj.size(),"park from the hold");
+    no_snap(m,ease_bound(peak(c),cfg.out),"park from the hold");
     const std::string why=reason();
-    require(why=="PARKED_REFERENCE_KEPT" || why=="HOST_LOST_PARKED_REFERENCE_KEPT","end of the park: "+why);
-    end_parked(why.c_str());
-    note=std::string("COM:PARK during a host-lost park ")+(taken?"accepted":"rejected")+", reason "+during+" -> "+why+", "+std::to_string(total)+" ms";
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="COM:PARK during a hold accepted, reason "+during+" -> "+why+", "+std::to_string(total)+" ms";
 }
 
 // return-and-rejoin-34: the host is back after the host-lost park has ended.
@@ -5995,12 +6039,13 @@ void rr34_old_id() {
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
-    lose_host(peak(c),"host lost");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    // Build 41 (was: after the host-lost park): after the hold and the commanded park with the host silent.
+    lose_host(peak(c),"host silent");
+    end_parked("PARKED_REFERENCE_KEPT");
     const uint32_t old=arm_id;const uint64_t e=edges();const int clocks=torque_clocks;
     for(int i=0;i<5;++i)require(rejected(pose_as(kToken,old,kUp),8),"a pose of the ended arm was accepted");
     require(edges()==e && torque_clocks==clocks,"a late pose did something");
-    expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
     arm();   // no new reference
     require(arm_id!=old,"the new arm kept the id");
     require(rejected(pose_as(kToken,old,kUp),8),"a pose with the old arm id was accepted in the new arm");
@@ -6016,7 +6061,7 @@ void rr35_cycles() {
     engage(kUp,peak(c),"run");
     const size_t m=mark();const uint32_t id=arm_id;const int clocks=torque_clocks;
     for(int k=0;k<10;++k) {
-        silent_until(Model::PARKING,400);
+        to_hold("loss "+std::to_string(k+1));   // build 41 (was: until the host-lost park)
         run_ms(20+35*k);
         const std::string what="return "+std::to_string(k+1);
         require(send_pose(kUp.data()),what+": first packet refused: "+reason());
@@ -6025,12 +6070,12 @@ void rr35_cycles() {
         at_counts(c,"back on the IK after "+what);
     }
     const Fields f=status();
-    require(num(f,"gaps")==10 && num(f,"jumps")==0 && num(f,"rejoins")>=8 && num(f,"rejoins")<=10,"counters: gaps="+f.at("gaps")+" rejoins="+f.at("rejoins"));
+    require(num(f,"gaps")==10 && num(f,"jumps")==0 && num(f,"rejoins")==10,"counters: gaps="+f.at("gaps")+" rejoins="+f.at("rejoins"));
     require(arm_id==id && torque_clocks==clocks,"a return needed a new arm");
     no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"ten losses and returns");
     counts_agree(true);
     park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
-    note="gaps="+f.at("gaps")+" rejoins="+f.at("rejoins")+" (a return after the arms are home eases in without a brake)";
+    note="gaps="+f.at("gaps")+" rejoins="+f.at("rejoins")+" (build 41: every return rejoins from the held counts)";
 }
 
 // return-and-rejoin-36: E-stop during a host-lost park.
@@ -6038,22 +6083,25 @@ void rr36_inexact() {
     begin();
     const Row c=ik_of(kSkew);
     engage(kSkew,peak(c),"run");
-    silent_until(Model::PARKING,400);run_ms(120);
+    // Build 41 (was: the E-stop in a host-lost park): the E-stop in the commanded park that follows a silence (the hold
+    // itself is at rest: an E-stop there is exact, return-and-rejoin-36/settle and stop-and-loss-27 cover that).
+    to_hold("silence");run_ms(100);
+    park_cmd();run_ms(120);
     estop_in();run_ms(20);
     const Doubt d=held_at("ESTOP_HELD",0);
     require(rejected(pose_text(kSkew.data()),8),"a returning pose was accepted with the E-stop in");
-    const size_t m=mark();run_ms(100);no_motion(m,"held in the host-lost park");
+    const size_t m=mark();run_ms(100);no_motion(m,"held in the park");
     estop_out();run_ms(20);
     require(rejected(pose_text(kSkew.data()),8),"a returning pose was accepted at a held stop");
-    home_unverified("E-stop in a host-lost park");
+    home_unverified("E-stop in a park after a silence");
     note="unc="+std::to_string(d.unc)+" lost="+std::to_string(d.lost);
 }
 void rr36_settle() {
     begin();
     const Row c=ik_of(kSkew);
     engage(kSkew,peak(c),"run");
-    silent_until(Model::PARKING,400);
-    to_settle("host-lost park");
+    to_hold("silence");park_cmd();   // build 41 (was: the host-lost park): the commanded park after a silence
+    to_settle("park after a silence");
     estop_in();run_ms(20);
     const Fields f=status();
     held_at("ESTOP_HELD",1,-1);at_counts(kZero,"held at the reference");
@@ -6070,31 +6118,39 @@ void rr37_settle() {
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
-    silent_until(Model::PARKING,400);
-    to_settle("host-lost park");
+    // Build 41 (was: the host back in the settle time of a host-lost park rejoins in the same arm): there is no host-lost
+    // park; the host back in the settle time of the commanded park after a silence changes nothing: the park ends
+    // PARKED_REFERENCE_KEPT, and the next run is a new arm.
+    to_hold("silence");park_cmd();
+    to_settle("park after a silence");
     at_counts(kZero,"parked");
-    const uint32_t id=arm_id;const int clocks=torque_clocks;
-    engage(kUp,peak(c),"return in the settle time");
-    require(arm_id==id && torque_clocks==clocks,"the return needed a new arm");
+    const uint64_t e=edges();const size_t m=mark();
+    for(int i=0;i<5 && phase()==Model::PARKING;++i){command(pose_text(kUp.data()));run_ms(20);}
+    park_wait(3000,false);
+    require(edges()==e,"a pose in the settle time stepped");no_motion(m,"poses in the settle time");
     const Fields f=status();
-    require(num(f,"gaps")==1 && num(f,"jumps")==0,"counters: gaps="+f.at("gaps")+" jumps="+f.at("jumps"));
+    require(num(f,"rejoins")==0,"a pose in the settle time of a commanded park rejoined");
+    end_parked("PARKED_REFERENCE_KEPT");
+    arm();
+    engage(kUp,peak(c),"run in a new arm");
     at_counts(c,"back on the IK");
     park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
-    note="return in the settle time: same arm, eased in from 0, rejoins="+f.at("rejoins")+" eng="+eng_seq;
+    note="poses in the settle time of a commanded park: no rejoin, parked; gaps="+f.at("gaps")+" eng="+eng_seq;
 }
 void rr37_after_off() {
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
-    silent_until(Model::PARKING,400);
+    // Build 41 (was: after the host-lost park ended): after the commanded park that followed a silence.
+    to_hold("silence");park_cmd();
     int t=0;
     for(;t<cfg.out+3000 && phase()==Model::PARKING;++t)run_ms(1);
-    expect(Model::OFF,"HOST_LOST_PARKED_REFERENCE_KEPT",1,0,1);
+    expect(Model::OFF,"PARKED_REFERENCE_KEPT",1,0,1);
     const uint64_t e=edges();const size_t m=mark();
     require(rejected(pose_text(kUp.data()),8),"a pose just after the park ended was accepted");
     for(int i=0;i<5;++i){command(pose_text(kUp.data()));run_ms(20);}
     require(edges()==e,"a late pose stepped");no_motion(m,"after the park");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    end_parked("PARKED_REFERENCE_KEPT");
     arm();
     engage(kUp,peak(c),"new arm");
     park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
@@ -6106,20 +6162,26 @@ void rr38_three() {
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
     const size_t m=mark(),q=seq_mark();
-    silent_until(Model::PARKING,400);run_ms(100);
+    // Build 41 (was: the brake, then the second host loss, eng 23430, parked HOST_LOST_PARKED_REFERENCE_KEPT): from a
+    // hold at rest three packets brake and re-base at once (RAMP_IN), the silence after them holds again; the counts
+    // never leave the pose; the commanded park ends it.
+    to_hold("first silence");run_ms(100);
     stream(kUp.data(),3);
     Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
-    require(num(f,"eng")==kBrake,"three packets did not start the brake: eng="+f.at("eng"));
-    const int t=silent_until(Model::PARKING,400);
-    require(t>=220 && t<=275,"second host loss taken after "+std::to_string(t)+" ms");
-    silent_until(Model::OFF,cfg.out+3000);
+    require(num(f,"eng")==kBrake || num(f,"eng")==kRampIn,"three packets did not start the rejoin: eng="+f.at("eng"));
+    const int t=to_hold("second silence");
+    require(t>=cfg.gap-40 && t<=cfg.gap+60,"second hold taken after "+std::to_string(t)+" ms");
+    hold_stands(1000,"three packets and silence");
     f=status();
-    require(eng_seq.substr(q)=="23430","engagement states "+eng_seq.substr(q)+", expected 23430");
-    require(num(f,"gaps")==2 && num(f,"rejoins")==0 && num(f,"jumps")==0,"counters: gaps="+f.at("gaps")+" rejoins="+f.at("rejoins"));
-    toward_home(m,traj.size(),"three packets and silence");
+    require(eng_seq.substr(q)=="254151" || eng_seq.substr(q)=="25415" || eng_seq.substr(q)=="2515","engagement states "+eng_seq.substr(q)+", expected 25415 (build 41)");
+    require(num(f,"gaps")==2 && num(f,"rejoins")==1 && num(f,"jumps")==0,"counters: gaps="+f.at("gaps")+" rejoins="+f.at("rejoins"));
+    for(size_t i=m;i<traj.size();++i)require(apart(traj[i].c,c)<=std::max(3,peak(c)/12),"three packets and silence: the arms left the pose");
+    const size_t pm=mark();
+    park_cmd();park_wait(30000,false);
+    toward_home(pm,traj.size(),"three packets and silence, then the park");
     no_snap(m,ease_bound(peak(c),std::min(cfg.in,cfg.out)),"three packets and silence");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
-    note="eng="+eng_seq.substr(q)+" gaps=2 rejoins=0";
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="eng="+eng_seq.substr(q)+" gaps=2 rejoins=1";
 }
 
 // return-and-rejoin-39: a host slower than the stream gap but inside the lease.
@@ -6128,27 +6190,26 @@ void rr39_slow() {
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
     const size_t m=mark(),q=seq_mark();
-    int home_at=-1;
+    // Build 41 (was: the arms ease home under a slow host and the run ends by the host-lost park / disarm): a slow
+    // host's packets are each late: the stage holds at the pose and never re-engages; nothing moves; the model stays
+    // TRACKING, also 1 s after the last packet; the commanded park ends it.
     for(int k=0;k<8;++k) {
         run_ms(220);
         const size_t before=lines.size();
         command(pose_text(kUp.data()));run_ms(20);
         require(!line_since(before,"COM:REJECT"),"a slow packet was refused");
         const Fields f=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
-        require(num(f,"eng")==kRampOut || num(f,"eng")==kParked,"a slow host re-engaged: eng="+f.at("eng"));
-        if(home_at<0 && peak(booked())==0)home_at=(k+1)*240;
+        require(num(f,"eng")==kHold,"a slow host re-engaged: eng="+f.at("eng"));
     }
-    require(home_at>0,"the arms did not ease home under a slow host");
     const Fields f=status();
     require(num(f,"rejoins")==0,"rejoined");
-    toward_home(m,traj.size(),"slow host");
-    no_snap(m,ease_bound(peak(c),cfg.out),"slow host");
-    at_counts(kZero,"at home under a slow host");
-    const int t=silent_until(Model::OFF,600);
-    const std::string why=reason();
-    end_parked(why.c_str());
-    require(why=="HOST_LOST_PARKED_REFERENCE_KEPT" || why=="HOST_LOST_DISARMED_REFERENCE_KEPT","end of a slow-host run: "+why);
-    note="model TRACKING while the stage is home (by code; owner decision): home by "+std::to_string(home_at)+" ms, gaps="+f.at("gaps")+" eng="+eng_seq.substr(q)+", then "+why+" "+std::to_string(t)+" ms after the last packet";
+    hold_stands(1000,"after a slow host");
+    no_motion(m,"slow host");
+    at_counts(c,"at the pose under a slow host");
+    park_cmd();park_wait(30000,false);
+    no_snap(m,ease_bound(peak(c),cfg.out),"slow host, then the park");
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="build 41: held at the pose under a slow host, gaps="+f.at("gaps")+" eng="+eng_seq.substr(q)+", then the commanded park";
 }
 
 // ── Added rows (x): glue paths that had no case of their own ─────────────────────────
@@ -6427,6 +6488,30 @@ void xfail_unexpected_rearm(){xfail_unexpected(true);}
 // reference, no edge, and only a new COM:REF leads on.
 void xstep_run(int step,int cause) {
     static const char* why[4]={"INPUT_OR_OTHER_AXIS_FAULT","STOP_OR_EXTERNAL_FAULT","STOP_OR_EXTERNAL_FAULT","HOST_HEARTBEAT_LOST"};
+    if(cause==3) {
+        // Build 41 (was: the host gone in a rearm step faults HOST_HEARTBEAT_LOST): no lease. The rearm with no COM:KEEP
+        // at all goes on to ARMED_AT_HELD_COUNTS, stands 2 s armed, nothing moves; the park from there ends it.
+        begin();
+        const Row c=ik_of(kUp);
+        engage(kUp,peak(c),"run");
+        stop_at(kUp);
+        const uint64_t e=edges();
+        run_us(next_tick-now_us()+1000);
+        command("COM:REARM "+tok());
+        wait_sup();
+        require(num(status(),"away")==1,"rearm lost the held counts");
+        int t=0;
+        for(;t<2000 && phase()!=Model::ARMED;t+=5){require(phase()!=Model::FAULT,"the rearm with no KEEP faulted: "+reason());run_ms(5);}
+        arm_id=uint32_t(num(status(),"arm_id"));
+        expect(Model::ARMED,"ARMED_AT_HELD_COUNTS",1,1);
+        const size_t m=mark();
+        for(int k=0;k<2000;k+=20){run_ms(20);expect(Model::ARMED,"ARMED_AT_HELD_COUNTS",1,1);}
+        require(edges()==e,"an edge in a rearm with no KEEP");no_motion(m,"armed at held counts with no KEEP");
+        at_counts(c,"counts after the rearm with no KEEP");
+        park_home(peak(c),"park");end_parked("PARKED_REFERENCE_KEPT");
+        note=std::string(step==2?"SUPERVISOR_WAIT":"PULSE_WAIT")+" of a rearm, host gone -> ARMED_AT_HELD_COUNTS after "+std::to_string(t)+" ms with no KEEP (build 41)";
+        return;
+    }
     begin();
     const Row c=ik_of(kUp);
     engage(kUp,peak(c),"run");
@@ -6559,8 +6644,8 @@ void xcmd_ref_arm() {
     refused_both("run");
     stream(kSkew.data(),2);at_counts(c,"at the pose after refused commands");
     run_ms(140);
-    require(num(status(),"eng")==kRampOut && phase()==Model::TRACKING,"not ramping out in a gap");
-    refused_both("ramp out in a gap");
+    require(num(status(),"eng")==kHold && phase()==Model::TRACKING,"not holding in a gap");   // build 41 (was: ramping out)
+    refused_both("hold in a gap");
     until_run(kSkew,cfg.in+cfg.out+1500,"rejoin");stream(kSkew.data(),3);
     park_cmd();run_ms(cfg.out/2);
     require(phase()==Model::PARKING,"not parking");
@@ -6671,8 +6756,8 @@ void xmask_run(int mask) {
     const Row c=ik_of(kSkew);Row want=c;
     for(int i=0;i<6;++i)if(!((mask>>i)&1))want[i]=0;
     engage(kSkew,peak(c),"masked start");at_counts(want,"masked counts");
-    lose_host(peak(want),"masked host loss");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
+    lose_host(peak(want),"masked host silence");   // build 41: the hold, then the commanded park
+    end_parked("PARKED_REFERENCE_KEPT");
     arm();
     engage(kSkew,peak(c),"second masked start");
     command("COM:STOP");run_ms(20);

@@ -261,7 +261,7 @@ void sc04_washout() {
     f[2]=64000;
     require(raw_send(f),"the model refused the frame (the jump is the stage's)");
     Fields s=expect(Model::TRACKING,"TRACKING_POSE_IK",1);
-    require(num(s,"eng")==kRampOut && num(s,"jumps")==1,"step frame not taken as a jump: eng="+s.at("eng")+" jumps="+s.at("jumps"));
+    require(num(s,"eng")==kHold && num(s,"jumps")==1,"step frame not taken as a jump: eng="+s.at("eng")+" jumps="+s.at("jumps"));   // build 41 (was: RAMP_OUT)
     int t=0;
     for(;;t+=20) {
         require(t<cfg.in+cfg.out+4000,"no rejoin after the step frame");
@@ -511,22 +511,24 @@ void sc10_bad() {
     const size_t m=mark();
     const long frames=num(cue_q(),"frames");
     const char* bad[]={" 20 9 0 0 100001 0 0 0"," 20 9 0 0 5000 0 0"," 20 0 0 0 5000 0 0 0"," 20 9 0 0 5000 0 0 0 0"," 20 x 0 0 5000 0 0 0"," 20 -1 0 0 5000 0 0 0"};
-    int gap_at=-1,park_at=-1,t=20;
-    for(;t<cfg.out+3000 && phase()!=Model::OFF;t+=20) {
+    // Build 41 (was: the gap eases out, then the host-lost park): the gap holds for as long as only malformed frames
+    // come; the commanded park ends it.
+    int gap_at=-1,t=20;size_t held=0;
+    for(;t<cfg.out+3000;t+=20) {
         expect_err("COM:RAW "+ids()+bad[(t/20)%6]);
         run_ms(20);
         const Fields f=status();
-        require(num(f,"state")!=Model::FAULT,"fault on malformed frames: "+f.at("reason"));
-        if(gap_at<0 && num(f,"eng")==kRampOut)gap_at=t+20;
-        if(park_at<0 && num(f,"state")==Model::PARKING)park_at=t+20;
+        require(num(f,"state")==Model::TRACKING && f.at("reason")=="TRACKING_POSE_IK","malformed frames ended the run: "+f.at("state")+" "+f.at("reason"));
+        if(gap_at<0 && num(f,"eng")==kHold){gap_at=t+20;held=traj.size();}
     }
     require(gap_at>=100 && gap_at<=140,"gap taken "+std::to_string(gap_at)+" ms after the last good frame");
-    require(park_at>=240 && park_at<=290,"host loss taken "+std::to_string(park_at)+" ms after the last good frame");
+    require(held>0 && held+5<traj.size(),"no hold recorded");no_motion(held,"hold under malformed frames");
+    park_cmd();park_wait(30000,false);
     no_snap(m,ease_bound(peak(c),cfg.out),"park under malformed frames");
     const Fields q=cue_q();
     require(num(q,"frames")==frames && num(q,"bad")==0 && num(q,"primes")==1,"a malformed frame reached the cue stage");
-    end_parked("HOST_LOST_PARKED_REFERENCE_KEPT");
-    note="gap_ms="+std::to_string(gap_at)+" park_ms="+std::to_string(park_at);
+    end_parked("PARKED_REFERENCE_KEPT");
+    note="gap_ms="+std::to_string(gap_at)+" held, then the commanded park";
 }
 
 // cue-eq-01: with the preset off a raw run gives the stage the targets of a pose run of the

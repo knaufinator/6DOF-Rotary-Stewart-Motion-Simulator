@@ -104,6 +104,12 @@ template<int N> struct Chain {
     uint32_t seq=0,entries=0,missed=0,discards=0,revokes=0,narrows=0;
     uint64_t blocks=0;
     int64_t planned[N],linked[N],retired[N];
+    // Build 47: the last kPast blocks retired, as played (earliest start, latest end of the slot, pulses): the E-stop cut
+    // classes the blocks of the last few ms by slot (R14EStopPause.h), and a block that played surely leaves the ring 100 us
+    // after its slot.
+    static constexpr int kPast=8;
+    struct Past {int64_t t0=0,t1=0;uint16_t pos[N]={},neg[N]={};};
+    Past past[kPast];int past_w=0,past_n=0;
     uint16_t idle_word[2];            // what the buffers of kIdleX and kIdleY hold
     uint16_t dir_linked=0;            // DIR after the last linked block: the pins at rest
     uint16_t dir_planned=0;           // DIR after the last block linked or staged: where the renderer stands
@@ -119,6 +125,7 @@ template<int N> struct Chain {
         staged=0;first=stage_tail=-1;
         seq=entries=missed=discards=revokes=narrows=0;blocks=0;
         for(int a=0;a<N;++a)planned[a]=linked[a]=retired[a]=0;
+        past_w=past_n=0;
         idle_word[0]=idle_word[1]=dir_linked=dir_planned=dir;
     }
     int64_t start(int64_t slot) const {return origin+slot*kBlockUs;}
@@ -139,6 +146,8 @@ template<int N> struct Chain {
             Block& b=block[i];
             if(!b.used || b.staged || start(b.hi+1)+settle>=now)continue;
             for(int a=0;a<N;++a)retired[a]+=net(b,a);
+            {Past& q=past[past_w];q.t0=start(b.lo);q.t1=start(b.hi+1);for(int a=0;a<N;++a){q.pos[a]=b.pos[a];q.neg[a]=b.neg[a];}
+             past_w=(past_w+1)%kPast;if(past_n<kPast)++past_n;}
             b.used=false;
             if(i==tail && live){live=false;++missed;}      // the chain ran out: the hardware idles
         }

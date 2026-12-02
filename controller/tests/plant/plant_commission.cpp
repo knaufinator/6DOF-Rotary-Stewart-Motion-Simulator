@@ -1456,7 +1456,13 @@ struct M0Fake {
     bool six=false;uint32_t axes=1,counted=1,inv=0;int fault_lane=0;
     r14m0::LiveGen6 lg6;int32_t linked6[6]={};int64_t pin6[6]={};uint64_t puts6=0,windows=0;
     R14Live6Result l6;
+    // Build 47: the engine's own E-stop rule. es_react_us: how long after the press (plant_es_press_us; the gate closes AT the
+    // press, the worst case of the threshold spread) the engine's service reads the pad asserted (<= kGateLeadUs + 250 is the
+    // design range). The blocks played are logged (start, end, pulses) for the cut, as the engine's chain and past ring hold them.
+    uint64_t es_react_us=250;r14pause::Cut es;bool es_pad=false;
+    struct LogB{int64_t t0=0,t1=0;uint16_t pos[6]={},neg[6]={};} blog[16];int blog_w=0,blog_n=0;
 } m0f;
+uint64_t plant_es_press_us=0;bool es_skip_pin_check=false;
 bool dir_before6[6]={};
 uint64_t other_edges(){uint64_t n=0;for(int i=1;i<6;++i)if(!m0f.six || !((m0f.axes>>i)&1u))n+=plant::axes[i].rising_edges;return n;}
 void m0_end(int fault,bool dead) {
@@ -1477,6 +1483,7 @@ void m0_end(int fault,bool dead) {
         l.updates=f.lg6.updates;l.div_peak=f.lg6.div_peak;l.div_end=f.lg6.div_end;l.div_hits=f.lg6.div_hits;
         l.css=f.lg6.p.css;l.css_blocks=f.lg6.css_blocks;l.css_scaled=f.lg6.css_scaled;l.css_hold=f.lg6.css_hold;l.css_forced=f.lg6.css_forced;l.css_min_pm=f.lg6.css_min_pm();   // build 31css
         l.fault_axis=fault==3?f.fault_lane:-1;
+        l.es=f.es;l.es_pad=f.es_pad;   // build 47
         f.r.linked=f.linked6[0];f.r.pin=l.pin[0];f.r.cycles=f.lg6.updates;f.r.updates=f.lg6.updates;
     }
     require(other_edges()==f.other_edges,"a pulse on axes 1-5 while the stream of motor 0 had the pads");
@@ -1488,6 +1495,7 @@ void m0_end(int fault,bool dead) {
 // renderer's (kDirInverted), which the plant decodes as the drives are wired.
 void m6_block() {
     auto& f=m0f;
+    M0Fake::LogB lb;lb.t0=int64_t(now_us());
     int64_t t[6]={},P[6]={};for(int a=0;a<6;++a)P[a]=t[a]=f.linked6[a];
     f.lg6.step(t,P,int64_t(now_us()));
     require(r14m0::m6_target_ok(t,f.axes,f.p.limit),"the LIVE6 generator left the limit or wrote a lane outside axes");
@@ -1500,7 +1508,10 @@ void m6_block() {
         if(plant::dir_level(a)!=want){plant::force_dir(a,want);plant::run_us(10);}
         plant::external_pulses(a,d>0?d:-d);
         f.linked6[a]=int32_t(t[a]);f.pulses+=uint64_t(d>0?d:-d);
+        if(d>0)lb.pos[a]=uint16_t(d); else lb.neg[a]=uint16_t(-d);
     }
+    lb.t1=int64_t(now_us());if(lb.t1<lb.t0+500)lb.t1=lb.t0+500;
+    f.blog[f.blog_w]=lb;f.blog_w=(f.blog_w+1)%16;if(f.blog_n<16)++f.blog_n;
     f.linked=f.linked6[0];++f.blocks;
 }
 void m0_block() {
@@ -1522,10 +1533,18 @@ void m0_block() {
 // The hard stop of the engine: the gate is closed already (the inhibit first), then the revoke.
 void m0_dead() {
     auto& f=m0f;
+    const int64_t at=int64_t(now_us());
+    const bool pad=board.estop;
     if(f.tail) {
         require(board.pin47==1,"the stream was revoked before the inhibit was asserted");
         plant::independent_inhibit(true);
         for(int k=0;k<f.tail && (f.live || !f.gen.done);++k){const uint64_t was=f.pulses;m0_block();f.cut+=f.pulses-was;}
+    }
+    // Build 47: the cut, as the engine computes it (Core::cut over the chain and its past ring).
+    if(f.six && !f.dry) {
+        f.es=r14pause::Cut{};f.es.have=true;f.es.t_stop=at;f.es.t_ok=pad?at-250:at;f.es.lead=pad?r14pause::kGateLeadUs:0;
+        for(int k=0;k<f.blog_n;++k){const auto& b=f.blog[k];r14pause::Played q;q.t0=b.t0;q.t1=b.t1;for(int a=0;a<6;++a){q.pos[a]=b.pos[a];q.neg[a]=b.neg[a];}f.es.add(q);}
+        f.es_pad=pad;
     }
     m0_end(6,true);
 }
@@ -1548,6 +1567,7 @@ void m0_advance() {
             if(found!=f.counted){f.r.open_step=3;f.r.detail=int(found);f.l6.open_step=3;f.l6.open_detail=int(found);f.state=4;return;}
             if((f.inv&f.axes)!=(want&f.axes)){f.r.open_step=5;f.l6.open_step=5;f.state=4;return;}
             for(int a=0;a<6;++a){f.linked6[a]=0;f.pin6[a]=plant::axes[a].pin_steps;dir_before6[a]=plant::dir_level(a);}
+            f.blog_n=f.blog_w=0;f.es=r14pause::Cut{};f.es_pad=false;   // build 47
             f.lg6.start(f.lp,int64_t(now));
         }
         else if(f.live)f.lg.start(f.lp,int64_t(now)); else f.gen=r14m0::Gen(f.p);
@@ -1557,6 +1577,9 @@ void m0_advance() {
         for(int due=int((now-f.next)/500)+1;due>0 && f.state==2;--due) {
             f.next+=500;
             if(!f.permit){m0_dead();break;}
+            // Build 47: the engine's own rule reads the E-stop pad es_react_us after the press (motors only; a dry run's rule is
+            // the dry rule, which wants the pad asserted).
+            if(f.six && !f.dry && board.estop && now>=plant_es_press_us+f.es_react_us){glue_gpio_set_level(GPIO_NUM_47,1);m0_dead();break;}
             if(f.halt){m0_end(0,false);break;}
             m0_block();
             if(int(f.blocks)==f.fault_at) {
@@ -8052,7 +8075,7 @@ int run_case(const Case& c,const std::string& label) {
     try {
         c.fn();
         for(const auto& line:lines)require(line.rfind("COM:ERR",0)!=0,"firmware error line: "+line);
-        for(int i=0;i<6;++i)require(engine.getPosition(i)==plant::axes[i].pin_steps,"booked count differs from the STEP pin count at the end, axis "+std::to_string(i));
+        if(!es_skip_pin_check)for(int i=0;i<6;++i)require(engine.getPosition(i)==plant::axes[i].pin_steps,"booked count differs from the STEP pin count at the end, axis "+std::to_string(i));
     } catch(const std::exception& e) {
         error=e.what();
     }
@@ -8766,7 +8789,8 @@ struct LaneStep {
 };
 // A bound AC LIVE6 run (src 1, max_s 0): per frame (COM:RAW, digest afda4597) or TICK 500 (COM:RAWT, digest b55d1416).
 void sil_open(bool tick) {
-    if(phase()!=Model::OFF)require(request("COM:DISARM "+ids(),6),"disarm");
+    if(phase()!=Model::OFF && phase()!=Model::FAULT)require(request("COM:DISARM "+ids(),6),"disarm");
+    if(phase()==Model::FAULT)require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference after a fault: "+reason());   // build 47
     prof_send(ac_canon());
     require(request(tick?"COM:CUEMODE TICK 500":"COM:CUEMODE FRAME",12),"COM:CUEMODE");
     prf::Canon c=ac_canon();if(tick){c.mode[0]=1;c.mode[1]=500;}
@@ -9190,6 +9214,286 @@ void play46_digest() {
     {const Fields q=tick_q();require(num(q,"mode")==2 && num(q,"tick_hz")==500,"COM:TICK? mode 2");}
     std::printf("play46_digest: COM:CUEMODE PLAY grammar, disarmed only, canon m=2,500 digest %08x (TICK 500 %08x does not match)\n",play_digest(2,500),play_digest(1,500));
 }
+
+// ---- Build 47: the E-stop pauses a game run; the board ramps back in after the reset (owner A67 / A68) ----
+// The E-stop as the board sees it: the gate closes AT the press (U12 -> U13 -> U11, the worst case of the threshold spread),
+// the engine's own rule reads the pad es_react_us later (m0f.es_react_us), the commission reads it at its next pass.
+void es_press(uint64_t react_us=250){m0f.es_react_us=react_us;plant_es_press_us=now_us();board.estop=true;board.pulse=false;gate();}
+void es_release(){board.estop=false;}
+// COM:ESTOP? answers with two lines (state, last).
+struct EsQ { Fields st,last; };
+EsQ es_q() {
+    const size_t m=lines.size();command("COM:ESTOP?");
+    require(lines.size()==m+2 && lines[m].rfind("ESTOP:state=",0)==0 && lines[m+1].rfind("ESTOP:LAST ",0)==0,"COM:ESTOP? lines");
+    EsQ q;q.st=fields(lines[m]);q.last=fields(lines[m+1]);lines.resize(m);return q;
+}
+std::string es_state(){return es_q().st.at("state");}
+int64_t es_phys0[6]={};
+void es_mark0(){for(int a=0;a<6;++a)es_phys0[a]=plant::axes[a].physical;}
+// The believed counts (the newest ESTOP:CUT pos=) against the plant's physical travel since the reference: within the bound.
+struct EsTruth { long err_max=0,acc_max=0; };
+EsTruth es_truth(const std::string& what) {
+    std::string cut;for(size_t i=lines.size();i-- >0;)if(lines[i].rfind("ESTOP:CUT ",0)==0){cut=lines[i];break;}
+    require(!cut.empty(),what+": no ESTOP:CUT line");
+    const std::vector<long> pos=list(fields(cut),"pos");const std::vector<long> acc=list(es_q().st,"acc");
+    EsTruth t;
+    for(int a=0;a<6;++a) {
+        const long truth=long(plant::axes[a].physical-es_phys0[a]);const long err=std::labs(truth-pos[a]);
+        t.err_max=std::max(t.err_max,err);t.acc_max=std::max(t.acc_max,acc[a]);
+        require(err<=acc[a],what+": axis "+std::to_string(a)+" believed "+std::to_string(pos[a])+" true "+std::to_string(truth)+" bound "+std::to_string(acc[a]));
+    }
+    return t;
+}
+// Waits until the paused run resumed (ESTOP:RESUMED), at most ms; returns the time it took.
+int es_wait_resumed(size_t mark,int ms) {
+    for(int t=0;t<ms;t+=10){if(said(mark,"ESTOP:RESUMED"))return t;run_ms(10);}
+    require(false,"no resume within "+std::to_string(ms)+" ms: "+es_state()+" "+reason());return -1;
+}
+void es_paused_ok(const std::string& what) {
+    require(phase()==Model::STREAM,what+": the run ended: "+reason());
+    const std::string st=es_state();
+    require(st=="HELD" || st=="DEBOUNCE" || st=="SETTLE" || st=="WAIT",what+": not paused: "+st);
+    require(bound_now(),what+": the binding ended");
+}
+// One pause: press (react), hold for hold_ms while frames keep coming (ignored), release, resume, frames: no jerk.
+struct EsRun { bool tick=false;uint32_t n=0;long steady=0; };
+void es_cycle(EsRun& r,const std::string& what,int hold_ms,uint64_t react=250,bool frames_in_pause=true) {
+    const size_t m=lines.size();const long f0=num(es_q().st,"frames_run");
+    es_press(react);run_ms(60);
+    es_paused_ok(what);
+    int32_t held[6];for(int a=0;a<6;++a)held[a]=m0f.linked6[a];
+    for(int t=0;t<hold_ms;t+=10){if(frames_in_pause && t<3000)sil_frame(r.tick,r.n); else run_ms(10);}
+    require(said(m,"ESTOP:CUT"),what+": the pause was not booked");
+    for(int a=0;a<6;++a)require(m0f.state!=2,what+": the engine runs in the pause");
+    if(frames_in_pause && hold_ms>=100)require(num(es_q().st,"frames_run")>f0,what+": frames in the pause not counted");
+    es_truth(what);
+    es_release();
+    const size_t k=lines.size();
+    // Released: the reset takes kDebounceUs + kSettleUs, then the re-arm (300 + up to 50 ms) and the open.
+    int t=0;while(!said(k,"ESTOP:RESUMED") && t<4000){run_ms(10);t+=10;}
+    require(said(k,"ESTOP:RESUMED"),what+": no resume: "+es_state()+" "+reason());
+    require(t>=1200,what+": resumed before the debounce and settle ("+std::to_string(t)+" ms)");
+    LaneStep ls;ls.reset();sil_feed(r.tick,r.n,3000,&ls);
+    require(phase()==Model::STREAM && es_state()=="NONE" && bound_now(),what+": after the resume: "+reason());
+    require(ls.maxd<=r.steady*3/2+60,what+": a jerk at the ramp-in after the resume: "+std::to_string(ls.maxd)+" (steady "+std::to_string(r.steady)+")");
+    std::printf("  %s: held %d ms, resumed %d ms after the reset, ramp-in max lane step %ld per 10 ms (steady %ld)\n",what.c_str(),hold_ms,t,ls.maxd,r.steady);
+}
+void es_open(EsRun& r) {
+    sil_open(r.tick);es_mark0();
+    LaneStep ls;sil_feed(r.tick,r.n,3000);ls.reset();sil_feed(r.tick,r.n,2000,&ls);r.steady=ls.maxd;
+    require(lanes_moved()>50,"the run does not move");
+}
+void es47_phases_run(bool tick) {
+    boot_home_after=-1;es_skip_pin_check=true;
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    EsRun r;r.tick=tick;es_open(r);
+    // following fast (the full signal), 0.2 s and 5 s
+    sil_feed(tick,r.n,700);es_cycle(r,"following fast 0.2 s",200);
+    sil_feed(tick,r.n,700);es_cycle(r,"following fast 5 s",5000);
+    // at rest in the HOLD (silence 300 ms)
+    sil_quiet(300);require(sil_q().at("phase")=="HOLD","not HOLD");es_cycle(r,"HOLD 5 s",5000,250,false);
+    // easing in: frames back after a silence (RAMP_IN), 200 ms into it
+    sil_quiet(300);sil_feed(tick,r.n,200);es_cycle(r,"easing in",200);
+    // walking home (silence 3.4 s), and the walk timer does not run in a pause
+    sil_quiet(3400);require(sil_q().at("phase")=="WALKING_HOME","not walking: "+sil_q().at("phase"));
+    {
+        const size_t m=lines.size();es_press(250);for(int t=0;t<5000;t+=10)run_ms(10);es_paused_ok("walking 5 s");es_truth("walking");
+        es_release();const int t=es_wait_resumed(m,4000);
+        // No frames after the resume: the stage holds where the walk was stopped for home_after_ms, then walks again.
+        int32_t at[6];for(int a=0;a<6;++a)at[a]=m0f.linked6[a];
+        sil_quiet(2500);
+        for(int a=0;a<6;++a)require(m0f.linked6[a]==at[a],"a lane moved within home_after_ms after the resume (the walk timer ran in the pause)");
+        sil_quiet(1500);require(sil_q().at("phase")=="WALKING_HOME" || sil_q().at("phase")=="WAITING_HOME","no walk after the resume's silence: "+sil_q().at("phase"));
+        std::printf("  walking home: paused 5 s, resumed %d ms after the reset, held 2.5 s, walked on after home_after_ms\n",t);
+    }
+    // waiting at home: pause 10 minutes (virtual), resume, frames ramp in
+    for(int t=0;t<15000 && sil_q().at("phase")!="WAITING_HOME";t+=10)run_ms(10);
+    require(sil_q().at("phase")=="WAITING_HOME","not WAITING_HOME");
+    {
+        const size_t m=lines.size();es_press(250);for(int k=0;k<10;++k){run_ms(60000);es_paused_ok("waiting 10 min");}
+        es_truth("waiting 10 min");es_release();const int t=es_wait_resumed(m,4000);
+        LaneStep ls;ls.reset();sil_feed(tick,r.n,4000,&ls);
+        require(lanes_moved()>50 && ls.maxd<=r.steady*3/2+60,"after 10 min at home: no ramp-in or a jerk");
+        std::printf("  waiting at home: paused 10 min, resumed %d ms after the reset, ramp-in max step %ld\n",t,ls.maxd);
+    }
+    // slow following (a tenth of the signal)
+    {
+        for(int i=0;i<300;++i){long v[6];sig(double(r.n)*0.01,v);for(int k=0;k<6;++k)v[k]/=30;
+            if(!tick){char x[220];std::snprintf(x,sizeof(x),"COM:RAW %s 10 %lu %ld %ld %ld %ld %ld %ld 1",ids().c_str(),(unsigned long)++r.n,v[0],v[1],v[2],v[3],v[4],v[5]);command(x);}
+            else command(rawt(kToken,arm_id,10000,++r.n,v,1));
+            run_ms(10);}
+        es_cycle(r,"following slow",200);
+    }
+    const EsQ q=es_q();
+    require(num(q.st,"pauses")>=7 && num(q.st,"resumes")>=7 && num(q.st,"rerefs")==0,"counters: pauses "+q.st.at("pauses")+" resumes "+q.st.at("resumes"));
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");stream_wait(Model::OFF,60000);
+    require(reason()=="STREAM_DONE_DISARMED_REFERENCE_KEPT","the run did not end as an ordered end after the pauses: "+reason());
+    std::printf("es47_phases_%s: every phase paused and resumed by itself: no fault, the run, its arm and binding kept, frames ignored (%s), acc_md %s\n",
+        tick?"tick":"frame",q.st.at("frames_run").c_str(),q.st.at("acc_md").c_str());
+}
+void es47_phases_frame(){es47_phases_run(false);}
+void es47_phases_tick(){es47_phases_run(true);}
+// Lost pulses at the gate: the press with the engine's rule late by react (0.25 .. 1.45 ms, the design range), N pauses in
+// fast motion; after each, the believed counts within the accumulated bound of the plant's truth.
+void es47_loss() {
+    boot_home_after=-1;es_skip_pin_check=true;r14_commission_profile_gate(true);live6_up(1);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(request("COM:ESTOP UNC 5000",48) && request("COM:ESTOP NPAUSE 0",48),"settings");
+    EsRun r;es_open(r);
+    long worst=0,accmax=0;const uint64_t reacts[4]={250,700,1100,1450};
+    for(int i=0;i<100;++i) {
+        sil_feed(false,r.n,300+10*(i%7));
+        const size_t m=lines.size();es_press(reacts[i%4]);run_ms(200);
+        require(said(m,"ESTOP:CUT"),"pause "+std::to_string(i)+" not booked");
+        const EsTruth t=es_truth("pause "+std::to_string(i));worst=std::max(worst,t.err_max);accmax=t.acc_max;
+        es_release();es_wait_resumed(m,4000);
+        if(i==0 || i==9 || i==99)std::printf("  after %d pauses: largest |believed - true| %ld counts, accumulated bound %ld counts (%s md)\n",i+1,t.err_max,t.acc_max,es_q().st.at("acc_md").c_str());
+    }
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");stream_wait(Model::OFF,60000);
+    std::printf("es47_loss: 100 pauses in motion, the gate 0.25..1.45 ms ahead of the engine's rule: every believed count within its bound (worst %ld, bound %ld)\n",worst,accmax);
+}
+// The re-reference: the bound above es_unc at the reset -> walk home, the seek of all six (42b guard), re-zero, ramp in.
+void es47_reref() {
+    boot_home_after=-1;es_skip_pin_check=true;
+    home_first42(1);
+    r14_commission_profile_gate(true);
+    require(request("COM:ESTOP NPAUSE 1",48),"NPAUSE 1");   // the count rule (the bound rule: decide(), commission_estop47_unit)
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    sil_feed(false,r.n,500);
+    size_t m=lines.size();es_press(1450);run_ms(300);es_truth("before the re-reference");
+    const long accmd=num(es_q().st,"acc_md");
+    es_release();
+    for(int t=0;t<120000 && !said(m,"ESTOP:RESUMED");t+=10){if(t>3000 && t%1000==0 && phase()!=Model::STREAM)break;run_ms(10);}
+    require(said(m,"ESTOP:REREF start ok=1") && said(m,"ESTOP:REREF done") && said(m,"ESTOP:RESUMED"),"no re-reference / resume: "+reason()+" "+es_state());
+    // At home after the re-reference: the truth restored (believed 0 at the plant's home within the edge resolution).
+    for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=16,"re-reference home of axis "+std::to_string(a)+": "+std::to_string(plant::axes[a].physical-hp42[a]));
+    {const EsQ q=es_q();require(num(q.st,"acc_md")==0 && num(q.st,"rerefs")==1 && num(q.st,"pauses_ref")==0,"books after the re-reference: "+q.st.at("acc_md"));}
+    LaneStep ls;ls.reset();sil_feed(false,r.n,3000,&ls);
+    require(phase()==Model::STREAM && bound_now() && lanes_moved()>50 && ls.maxd<=r.steady*3/2+60,"the ramp-in after the re-reference: "+reason()+" "+es_state()+" phase "+std::to_string(phase())+" moved "+std::to_string(lanes_moved())+" bound "+std::to_string(bound_now())+" step "+std::to_string(ls.maxd));
+    // E-stop pressed again in a re-reference: a fault (the reference dropped), no automatic homing.
+    sil_feed(false,r.n,500);m=lines.size();es_press(1450);run_ms(300);es_release();
+    for(int t=0;t<20000 && !said(m,"ESTOP:REREF start ok=1");t+=10)run_ms(10);
+    for(int t=0;t<20000 && !said(m,"SEEK");t+=10){run_ms(10);if(es_state()=="REREF_SEEK")break;}
+    run_ms(500);es_press(250);run_ms(200);
+    require(phase()==Model::FAULT && reason()=="ESTOP_DURING_REREFERENCE","E-stop in the re-reference: "+reason());
+    es_release();run_ms(3000);require(!said(m,"AUTOHOME:TRIGGER"),"an automatic homing after the re-reference's E-stop");
+    std::printf("es47_reref: es_npause 1 (bound %ld md): walk home, seek, re-zero (home within 16 counts), ramp in; E-stop in the re-reference: fault, no auto-home\n",accmd);
+}
+// Torque, drive power, field lost in the pause: a real loss of position (fault, needs home); drive power back: auto-home per build 46.
+void es47_loss_real() {
+    boot_home_after=-1;es_skip_pin_check=true;r14_commission_profile_gate(true);
+    live6_up(1);EsRun r;es_open(r);
+    sil_feed(false,r.n,300);es_press();run_ms(500);es_paused_ok("torque");board.torque=false;run_ms(50);
+    require(phase()==Model::FAULT && reason()=="ESTOP_PAUSE_TORQUE_LOST","torque lost in the pause: "+reason());
+    require(num(status(),"ref")==0,"the reference stands after a torque loss");
+    es_release();run_ms(3000);require(phase()==Model::FAULT,"the reset resumed a run that lost its position");
+    board.torque=true;run_ms(100);
+    es_open(r);
+    sil_feed(false,r.n,300);es_press();run_ms(500);board.alarm=0x3f;run_ms(50);
+    require(phase()==Model::FAULT && reason()=="ESTOP_PAUSE_DRIVE_ALARM","drive power off in the pause: "+reason());
+    board.alarm=0;es_release();run_ms(3000);
+    es_open(r);
+    sil_feed(false,r.n,300);es_press();run_ms(500);board.field=false;run_ms(50);
+    require(phase()==Model::FAULT && reason()=="ESTOP_PAUSE_FIELD_OR_POWER_LOST","field lost in the pause: "+reason());
+    board.field=true;es_release();
+    std::printf("es47_loss_real: torque / drive power / field lost in the pause: fault, reference dropped, no resume\n");
+}
+// The drive power killed with the E-stop held and back after the reset: auto-home per build 46 (on_power); the reset alone never.
+void es47_power() {
+    hall_reset();store.clear();zones42();ah_store(true,false,r14auto::RL_LOADED);loaded42(true);
+    size_t m=lines.size();boot46(0x00);run_ms(3000);
+    require(!said(m,"AUTOHOME:TRIGGER"),"an automatic homing at boot with at_boot off");
+    // E-stop press and reset alone: nothing.
+    es_press();run_ms(1000);es_release();run_ms(4000);require(!said(m,"AUTOHOME:TRIGGER"),"the E-stop reset started an automatic homing");
+    // E-stop with the motor power killed, reset, power back: the power-on trigger.
+    es_press();run_ms(200);board.alarm=0x3f;run_ms(1500);es_release();run_ms(300);board.alarm=0;
+    {const AhEnd e=ah_wait(m,60000);require(e.ended,"no automatic homing after the drive power came back");
+     std::printf("  drive power back after the reset: AUTOHOME %s\n",e.end.at("result").c_str());}
+    // An automatic homing the E-stop aborts: retried once after the reset (on_power on).
+    ah_power_cycle();m=lines.size();
+    for(int t=0;t<20000 && !said(m,"AUTOHOME:DECIDE");t+=10)run_ms(10);
+    run_ms(1500);es_press();run_ms(300);
+    require(said(m,"AUTOHOME:RETRY_ARMED"),"the aborted attempt armed no retry");
+    run_ms(2000);es_release();
+    const size_t k=lines.size();for(int t=0;t<5000 && !said(k,"AUTOHOME:TRIGGER");t+=10)run_ms(10);
+    require(said(k,"AUTOHOME:TRIGGER seq") && said(k,"AUTOHOME:TRIGGER"),"no retry after the reset");
+    {bool rt=false;for(size_t i=k;i<lines.size();++i)if(lines[i].find("trig=ESTOP_RETRY")!=std::string::npos)rt=true;require(rt,"the retry is not ESTOP_RETRY");}
+    const AhEnd e=ah_wait(k,90000);require(e.ended,"the retry did not end");
+    std::printf("es47_power: the E-stop reset alone starts nothing; drive power back = power-on (auto-home); an aborted auto-home retried once (%s)\n",e.end.at("result").c_str());
+}
+// The three settings, the wait mode's COM:ESTOP RESUME, COM:STREAM STOP in the pause, bounce, the E-stop in a resume.
+void es47_modes() {
+    boot_home_after=-1;es_skip_pin_check=true;r14_commission_profile_gate(true);live6_up(1);
+    // grammar and the store (between runs only)
+    for(const char* b:{"COM:ESTOP MODE x","COM:ESTOP UNC 49","COM:ESTOP UNC 5001","COM:ESTOP NPAUSE -1","COM:ESTOP NPAUSE 1001","COM:ESTOP SIM 2","COM:ESTOP","COM:ESTOP RESUME 1"})expect_err(b);
+    require(!request("COM:ESTOP MODE wait",48),"a setting taken while armed");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    {const EsQ q=es_q();require(q.st.at("mode")=="ramp" && num(q.st,"unc_md")==500 && num(q.st,"npause")==20 && q.st.at("stored")=="NONE","defaults");}
+    {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()>m && lines.back().find(" estop_pause=1")!=std::string::npos,"COM:BUILD? estop_pause=1");}
+    require(request("COM:ESTOP MODE wait",48) && store.at("es_mode")==1,"MODE wait stored");
+    // wait: paused after the reset until COM:ESTOP RESUME
+    EsRun r;es_open(r);sil_feed(false,r.n,500);
+    size_t m=lines.size();es_press();run_ms(500);es_release();run_ms(3000);
+    require(es_state()=="WAIT" && !said(m,"ESTOP:RESUMED"),"wait mode resumed by itself: "+es_state());
+    {const size_t k=lines.size();command("COM:ESTOP RESUME "+ids());run_ms(20);require(said(k,"ESTOP:set ok=1 op=3"),"RESUME refused");}
+    es_wait_resumed(m,3000);sil_feed(false,r.n,1000);
+    // COM:STREAM STOP in the pause: after the reset the gate is armed and engine 0 walks home: an ordered end
+    m=lines.size();es_press();run_ms(500);
+    require(request("COM:STREAM STOP "+ids(),22),"COM:STREAM STOP in the pause");
+    es_release();stream_wait(Model::OFF,60000);
+    require(reason()=="STREAM_DONE_DISARMED_REFERENCE_KEPT" && num(status(),"ref")==1,"COM:STREAM STOP in the pause: "+reason());
+    // ramp: bounce on the input (open/closed every 50 ms for 2 s): no resume until 200 ms steady + 1 s
+    require(request("COM:ESTOP MODE ramp",48),"MODE ramp");
+    sil_open(false);es_mark0();
+    sil_feed(false,r.n,1000);m=lines.size();es_press();run_ms(300);
+    for(int i=0;i<40;++i){board.estop=(i%2)==0;run_ms(50);}
+    es_release();const size_t k=lines.size();int t=0;while(!said(k,"ESTOP:RESUMED") && t<4000){run_ms(10);t+=10;}
+    require(said(k,"ESTOP:RESUMED") && t>=1200,"bounce: resumed "+std::to_string(t)+" ms after the last release");
+    require(!said(m,"ESTOP:RESUMED") || said(k,"ESTOP:RESUMED"),"resumed during the bounce");
+    // the E-stop again in the re-arm (300 ms supervisor wait) and in the ramp-in: back to the pause, then resume
+    sil_feed(false,r.n,1000);m=lines.size();es_press();run_ms(300);es_release();
+    for(int t2=0;t2<3000 && es_state()!="REARM";t2+=10)run_ms(10);
+    require(es_state()=="REARM","not in the re-arm");
+    es_press();run_ms(100);es_paused_ok("E-stop in the re-arm");es_release();es_wait_resumed(lines.size()>0?m:0,4000);
+    sil_feed(false,r.n,150);m=lines.size();es_press(1100);run_ms(200);es_paused_ok("E-stop in the ramp-in");es_truth("E-stop in the ramp-in");es_release();es_wait_resumed(m,4000);
+    sil_feed(false,r.n,1000);require(phase()==Model::STREAM && bound_now(),"after the repeated E-stops");
+    require(request("COM:STREAM STOP "+ids(),22),"stop");stream_wait(Model::OFF,60000);
+    // stop: build 46 (the run ends, the reference dropped)
+    require(request("COM:ESTOP MODE stop",48),"MODE stop");
+    sil_open(false);
+    sil_feed(false,r.n,1000);es_press();run_ms(200);
+    require(phase()==Model::FAULT && num(status(),"ref")==0,"mode stop: "+reason());
+    es_release();
+    std::printf("es47_modes: grammar, defaults, stored between runs; wait needs COM:ESTOP RESUME; COM:STREAM STOP in the pause walks home; bounce; E-stop in the re-arm and the ramp-in; stop = build 46 (%s)\n",reason().c_str());
+}
+// The spare's path: a dry LIVE6 run with the simulated input (COM:ESTOP SIM): pause, frames ignored, resume (a new session).
+void es47_sim() {
+    r14_commission_profile_gate(true);es_skip_pin_check=true;
+    live6_up(1);require(request("COM:DISARM "+ids(),6),"disarm");prof_send(ac_canon());
+    r14_commission_abort();board.field=false;run_ms(100);m0f.dry_ok=true;
+    for(int i=0;i<200 && (phase()!=Model::OFF || num(status(),"ref")!=0);++i)run_ms(5);
+    const uint32_t dry=11;
+    require(prof_bind(dry,1,prf::digest(1,ac_canon())) && num(prof_bind_line(),"match")==1,"dry bind");
+    command("COM:ESTOP SIM 0");
+    require(request("COM:STREAM LIVE DRY "+std::to_string(dry)+" 1 10500 500000 3800 3800 0 50 0 63 0",24),"dry stream: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));live6_wait_open();
+    auto frame=[&](uint32_t n){long v[6];sig(n*0.01,v);for(int i=0;i<6;++i)v[i]/=3;char x[220];std::snprintf(x,sizeof(x),"COM:RAW %lu %lu 10 %lu %ld %ld %ld %ld %ld %ld 1",(unsigned long)dry,(unsigned long)arm_id,(unsigned long)n,v[0],v[1],v[2],v[3],v[4],v[5]);command(x);run_ms(10);};
+    uint32_t n=0;for(int i=0;i<200;++i)frame(++n);
+    size_t m=lines.size();command("COM:ESTOP SIM 1");
+    for(int i=0;i<100;++i)frame(++n);
+    require(phase()==Model::STREAM && said(m,"ESTOP:PAUSE") && num(es_q().st,"frames_run")>=90,"dry pause: "+es_state());
+    command("COM:ESTOP SIM 0");
+    for(int t=0;t<4000 && !said(m,"ESTOP:RESUMED");t+=10)frame(++n);
+    require(said(m,"ESTOP:RESUMED"),"dry resume: "+es_state()+" "+reason());
+    for(int i=0;i<100;++i)frame(++n);
+    require(phase()==Model::STREAM && bound_now(),"dry run after the resume");
+    command("COM:ESTOP SIM -1");
+    require(request("COM:STREAM STOP "+std::to_string(dry)+" "+std::to_string(arm_id),22),"dry stop");
+    for(int i=0;i<2000 && phase()==Model::STREAM;++i)run_ms(1);
+    std::printf("es47_sim: the spare's dry path: the simulated input pauses (frames ignored), its release resumes a new session\n");
+}
 }  // namespace
 
 int main(int argc,char** argv) {
@@ -9203,10 +9507,14 @@ int main(int argc,char** argv) {
     {
         // Build 46: walk home on silence, auto-home, play-out (each scenario sets the gates it needs; both off here).
         r14_commission_profile_gate(false);r14_commission_home_gate(false);
+        show_lines=argc>2 && !std::strcmp(argv[2],"log");   // build 47: the log switch for these scenarios too
         static const std::pair<const char*,void(*)()> k46[]={{"silence46_frame",silence46_frame},{"silence46_tick",silence46_tick},{"silence46_cmd",silence46_cmd},
             {"ah46_cmd",ah46_cmd},{"ah46_blank",ah46_blank},{"ah46_unset",ah46_unset},{"ah46_partial",ah46_partial},{"ah46_once",ah46_once},{"ah46_gear",ah46_gear},
             {"ah46_field",ah46_field},{"ah46_abort",ah46_abort},{"ah46_dry",ah46_dry},{"ah46_guard_live",ah46_guard_live},{"ah46_guard_reset",ah46_guard_reset},
-            {"ah46_guard_poweron",ah46_guard_poweron},{"ah46_owner_speeds",ah46_owner_speeds},{"play46_burst",play46_burst},{"play46_digest",play46_digest}};
+            {"ah46_guard_poweron",ah46_guard_poweron},{"ah46_owner_speeds",ah46_owner_speeds},{"play46_burst",play46_burst},{"play46_digest",play46_digest},
+            // build 47
+            {"es47_phases_frame",es47_phases_frame},{"es47_phases_tick",es47_phases_tick},{"es47_loss",es47_loss},{"es47_reref",es47_reref},
+            {"es47_loss_real",es47_loss_real},{"es47_power",es47_power},{"es47_modes",es47_modes},{"es47_sim",es47_sim}};
         void (*f46)()=nullptr;for(const auto& k:k46)if(name==k.first)f46=k.second;
         std::string mst,mtr,mld;
         if(name.rfind("ah46_m_",0)==0) {

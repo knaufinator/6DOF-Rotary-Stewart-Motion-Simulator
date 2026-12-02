@@ -2,6 +2,7 @@
 #include <cstdint>
 #include "R14StreamM0Model.h"
 #include "R14Homing.h"
+#include "R14EStopPause.h"
 namespace r14 {
 // Relative commissioning about an operator-declared reference. Never grants normal
 // motion or home. Two motion forms: one finite axis-0 count move per arm (MOVE), and
@@ -24,7 +25,14 @@ public:
     // axis of stream_axes to issued6[a] (STEP sets axis 0 to issued, as ever).
     enum Action { NONE, TORQUE, INHIBIT_RELEASE, ARM_EDGE, RESUME, STEP, STOP, FIRE, STREAM_HALT, STEP6,
                   SEEK_STEP,     // build 37: the caller sets the target of seek_axis to seek_target
-                  SEEK6_STEP };  // build 39: the caller sets the target of every axis a of seek6_mask to seek6_target[a]
+                  SEEK6_STEP,    // build 39: the caller sets the target of every axis a of seek6_mask to seek6_target[a]
+                  // Build 47 (the E-stop pause, R14EStopPause.h): ESTOP_PAUSE the run is paused (the caller: inhibit, stream
+                  // permission off, the pose stage off; the engine's result is booked as a pause, not an end); STREAM_REOPEN the
+                  // caller opens a new engine session of the run at the counts the axes hold (stream_reopened() when it runs);
+                  // REREF_PLAN the caller plans the re-reference seek (stream_reref_start / stream_reref_refused, same pass);
+                  // REREF_STEP the caller sets every axis' target to rr_target[a]; REREF_DONE the caller re-zeroes all six at
+                  // their edge + offset (as a SEEK6 rebase), then stream_reref_rebased().
+                  ESTOP_PAUSE, STREAM_REOPEN, REREF_PLAN, REREF_STEP, REREF_DONE };
     struct Inputs {
         bool healthy=false, torque=false, pulse=false;
         int32_t position=0, target=0, pad_count=0; // axis 0
@@ -300,7 +308,10 @@ public:
     // stays where it stands, and there is no way home by command (COM:STREAM HOME is gone).
     // The dry way (the spare board: no field supply, inhibit asserted, no reference) runs the
     // same stages with the dry rule in place of the drive permissions.
-    enum StreamStage { S_RUN, S_END, S_HOME, S_SETTLE };
+    // Build 47: S_PAUSE (the E-stop pause: held, released, settling, waiting), S_REARM (the gate armed again: supervisor
+    // wait, arm edge, permission readback), S_REOPEN (a new engine session at the counts held), S_REREF (the re-reference
+    // seek of all six, after the walk home of S_HOME / S_SETTLE). See the build 47 part below.
+    enum StreamStage { S_RUN, S_END, S_HOME, S_SETTLE, S_PAUSE, S_REARM, S_REOPEN, S_REREF };
     static constexpr int kStreamHomeStep=20;           // 20 000 pulses/s at the 1 ms tick
     // Build 30, the walk home at the gear in force: 20 a pass at gear 2 (build 29), 40 at gear 1 (the same
     // arm angle a pass). Build 31, the deadline of the walk at both gears: it is paced by the poll pass,
@@ -392,6 +403,8 @@ public:
     }
     // COM:STREAM STOP: the ordered end. why: the end reported (the firmware's own ends name theirs).
     Action stream_stop(uint32_t value,uint32_t id,uint64_t now,bool& taken,const char* why="CONSOLE_STOP") {
+        // Build 47: in the pause the end is booked; after the reset the gate is armed again and engine 0 walks home (N_END).
+        if(phase==STREAM && stream_stage==S_PAUSE && value==token && id==arm_id) {taken=true;es_end_cmd=true;stream_end=why;return NONE;}
         taken=phase==STREAM && stream_stage==S_RUN && value==token && id==arm_id;
         if(!taken) return NONE;
         stream_stage=S_END;stream_t=now;stream_end=why;return STREAM_HALT;
@@ -506,6 +519,12 @@ public:
     Action stream_tick6(uint64_t now,const Inputs& in) {
         static const char* const kRes[6]={"STREAM_HOME_PAD_RESIDUAL","STREAM_HOME_PAD_RESIDUAL_AXIS1","STREAM_HOME_PAD_RESIDUAL_AXIS2",
             "STREAM_HOME_PAD_RESIDUAL_AXIS3","STREAM_HOME_PAD_RESIDUAL_AXIS4","STREAM_HOME_PAD_RESIDUAL_AXIS5"};
+        // Build 47: the E-stop pause and the resume (pause_tick), the re-reference seek (reref_tick).
+        if(stream_stage>=S_PAUSE && stream_stage<=S_REOPEN) return pause_tick(now,in);
+        if(stream_stage==S_REREF) return reref_tick(now,in);
+        // Build 47 (owner A67): the E-stop in a game run PAUSES it (es_mode ramp / wait): no fault, the run, its arm, its binding
+        // and its reference stand. es_mode stop: build 46 (below: STREAM_ESTOP_REFERENCE_DROPPED).
+        if(stream_stage==S_RUN && in.estop && can_pause()) {stream_pause(now);return ESTOP_PAUSE;}
         // Build 41: no host lease (kHostLeaseUs 0): silence never ends the run (no HOST_SILENT).
         if(stream_dry) {
             if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
@@ -552,6 +571,9 @@ public:
         if(now-stream_t>=kParkSettleUs) {
             if(in.pad_count!=0) return fault(kRes[0]);
             if(const int a=pad_off(in,0,false,stream_axes)) {pad_axis=a;return fault(kRes[a]);}
+            // Build 47: the walk home of a re-reference ends here; the seek follows (REREF_PLAN).
+            if(es_after==r14pause::N_REREF) {es_after=0;stream_stage=S_REREF;rr_on=false;rr_reason="PLANNING";reason="ESTOP_REREFERENCE";return REREF_PLAN;}
+            es_after=0;
             ++stream_runs;
             if(stream_dry) {phase=OFF;reason="STREAM_DRY_DONE";return STOP;}
             if(!referenced || inexact) return fault("STREAM_END_WITHOUT_EXACT_REFERENCE");
@@ -749,6 +771,201 @@ public:
         }
         if(change) {for(int a=0;a<6;++a) seek6_target[a]=t[a];return SEEK6_STEP;}
         return NONE;
+    }
+
+    // ---- Build 47: the E-stop pause (owner A67, 2026-12-02: "Estop pauses, ramp up after reset"; R14EStopPause.h) ----
+    // A LIVE run of more than one axis (the game run) that sees the E-stop in S_RUN is PAUSED (S_PAUSE), unless es_mode is stop.
+    // The engine stops by its own rule (inhibit first; R14StreamEngine.cpp) and reports the cut; the caller books the counts it
+    // linked, less the pulses the closed gate held back (r14pause::Cut: est booked off, half the bound) and then calls
+    // stream_pause_booked(). Nothing may move while paused: torque, drive power (alarms), field, inputs, the counts and the
+    // pads are watched; any loss is a real loss of position: a fault (the reference dropped, homing needed; with the build 46
+    // settings a drive power-on homes by itself, the reset of the E-stop alone never does).
+    // The reset: the input released for kDebounceUs without a break, then kSettleUs (sub-states HELD, DEBOUNCE, SETTLE).
+    // Then, es_mode ramp (or a COM:ESTOP RESUME, or a COM:STREAM STOP taken in the pause): the gate is armed again (S_REARM:
+    // INHIBIT_RELEASE, kSupervisorUs, ARM_EDGE, the permission within kPulseWaitUs), then one of
+    //   N_RUN    S_REOPEN: a new engine session at the counts held (STREAM_REOPEN); the caller restarts the pose stage there,
+    //            held (HOLD, its silence clock from now), and the next good frames ramp in by the stage's own ease (in_ms);
+    //   N_REREF  the accumulated bound is above es_unc (or es_npause pauses since the reference): engine 0 walks home
+    //            (S_HOME, S_SETTLE), then the re-reference seek of all six (S_REREF, the 42b start guard, mode 1), the
+    //            re-zero at edge + offset, then S_REOPEN at home;
+    //   N_END    a COM:STREAM STOP was taken in the pause: engine 0 walks home and the run ends as an ordered end.
+    // A failed re-arm or open returns to the pause (WAIT, es_wait names it): a new press and reset, or COM:ESTOP RESUME, tries
+    // again. The E-stop in S_REARM / S_REOPEN: back to the pause (HELD). There is no time limit on a pause.
+    r14pause::Settings es_set;          // the caller's settings (NVS)
+    r14pause::Release es_rel;
+    int es_next=r14pause::N_RUN;        // decided at the reset
+    int es_after=0;                     // what the S_SETTLE of a walk home does: 0 end, N_REREF the seek
+    int es_arm=0;uint64_t es_t=0,es_at=0;
+    bool es_booked=false;               // the caller booked the engine's end of this pause
+    bool es_resume_cmd=false,es_end_cmd=false,es_waiting=false,es_hold_wait=false;
+    bool es_dry_ok=false;               // the caller's test hook (COM:ESTOP SIM): a dry run may pause
+    const char* es_wait="NONE";         // why a pause waits (WAIT_MODE, PULSE_GATE_TIMEOUT, OPEN_FAILED, ...)
+    uint32_t es_pauses=0,es_resumes=0,es_rerefs=0;   // of the run in hand
+    int32_t es_acc_md=0;uint32_t es_pauses_ref=0;    // the caller's books, read at the reset (r14pause::decide)
+    bool can_pause() const {
+        return phase==STREAM && stream_live && stream_axes!=1 && stream_stage==S_RUN && es_set.mode!=r14pause::M_STOP && (!stream_dry || es_dry_ok);
+    }
+    bool stream_paused() const {return phase==STREAM && stream_stage>=S_PAUSE && stream_stage<=S_REOPEN;}
+    void stream_pause(uint64_t now) {
+        stream_stage=S_PAUSE;es_rel.hold();es_t=es_at=now;es_arm=0;es_booked=false;es_resume_cmd=false;es_waiting=false;es_hold_wait=false;
+        es_wait="NONE";++es_pauses;reason="ESTOP_PAUSED";
+    }
+    void stream_pause_booked(){es_booked=true;}
+    // The display sub-state (COM:ESTOP? state).
+    int es_sub() const {return es_waiting && es_rel.sub==r14pause::P_SETTLE?r14pause::P_WAIT:es_rel.sub;}
+    // COM:ESTOP RESUME: taken in the pause with the input released (DEBOUNCE / SETTLE / WAIT); the resume follows the settle.
+    bool es_resume(bool estop) {
+        if(!(phase==STREAM && stream_stage==S_PAUSE) || estop || es_rel.sub==r14pause::P_HELD) return false;
+        es_resume_cmd=true;es_hold_wait=false;return true;
+    }
+    // The caller opened the new session (the engine runs): the run goes on.
+    bool stream_reopened(uint64_t now) {
+        if(!(phase==STREAM && stream_stage==S_REOPEN)) return false;
+        stream_stage=S_RUN;stream_t=now;++es_resumes;reason=stream_dry?"STREAM_LIVE6_DRY":"STREAM_LIVE6";
+        stream_deadline=kNoDeadline;   // a LIVE run has no time limit (build 45); a walk of the pause may have set one
+        return true;
+    }
+    // Back to the pause from the re-arm or the open (why: the resume failed; it then waits for a new reset or COM:ESTOP RESUME).
+    Action es_back(uint64_t now,const char* why) {
+        stream_stage=S_PAUSE;es_rel.hold();es_t=now;es_arm=0;es_resume_cmd=false;es_waiting=false;
+        if(why){es_hold_wait=true;es_wait=why;}
+        reason="ESTOP_PAUSED";return ESTOP_PAUSE;
+    }
+    Action pause_tick(uint64_t now,const Inputs& in) {
+        // Position truth: anything that lets an arm move unseen ends the pause as a real loss of position.
+        if(stream_dry) {
+            if(!in.dry) return fault("STREAM_DRY_RULE_LOST");
+        } else {
+            if(!in.io_ok) return fault("ESTOP_PAUSE_INPUT_FAULT");
+            if(in.alarm) return fault("ESTOP_PAUSE_DRIVE_ALARM");          // drive power off is all six alarm lines high
+            if(!in.power_ok) return fault("ESTOP_PAUSE_FIELD_OR_POWER_LOST");
+            if(!in.torque) return fault("ESTOP_PAUSE_TORQUE_LOST");
+        }
+        if(!in.other_axes_zero) return fault("INPUT_OR_OTHER_AXIS_FAULT");
+        if(stream_stage==S_PAUSE) {
+            if(!es_booked) {
+                // The engine reports within its end (30-40 ms of quiet); never longer than kStreamEndUs.
+                if(now-es_at>kStreamEndUs) return fault("STREAM_ENGINE_TIMEOUT");
+                es_rel.step(now,in.estop);
+                return NONE;
+            }
+            // Booked: the counts held stand exactly (engine 0 stopped), and so do the pads (less what the gate held back).
+            if(in.moved) return fault("ESTOP_PAUSE_COUNT_MOVED");
+            if((stream_axes&1) && in.pad_count!=in.position) return fault("ESTOP_PAUSE_PAD_MISMATCH");
+            if(const int a=pad_off(in,0,false,stream_axes)) return pad_fault(a,PAD_REST);
+            if(!stream_dry && in.pulse) return fault("ESTOP_PAUSE_UNEXPECTED_PULSE");
+            const int sub=es_rel.step(now,in.estop);
+            if(sub==r14pause::P_HELD){es_resume_cmd=false;es_hold_wait=false;es_waiting=false;}   // a new press: a new try
+            if(!es_rel.settled(now)) return NONE;
+            const bool go=es_end_cmd || es_resume_cmd || (es_set.mode==r14pause::M_RAMP && !es_hold_wait);
+            if(!go) {es_waiting=true;if(!es_hold_wait)es_wait="WAIT_MODE";return NONE;}
+            es_waiting=false;es_resume_cmd=false;es_hold_wait=false;es_wait="NONE";
+            es_next=es_end_cmd?r14pause::N_END:r14pause::decide(es_set,es_acc_md,es_pauses_ref);
+            stream_stage=S_REARM;es_arm=0;es_t=now;reason="ESTOP_RESUMING";
+            if(stream_dry){es_arm=1;es_t=now;return NONE;}   // the dry board has no gate to arm (its inhibit stays asserted)
+            return INHIBIT_RELEASE;
+        }
+        if(in.estop) return es_back(now,nullptr);
+        if(stream_stage==S_REARM) {
+            if(!stream_dry) {
+                if(es_arm==0) {
+                    if(in.pulse) return es_back(now,"UNEXPECTED_PULSE_PERMISSION");
+                    if(now-es_t>=r14pause::kSupervisorUs){es_arm=1;es_t=now;return ARM_EDGE;}
+                    return NONE;
+                }
+                if(!in.pulse) {if(now-es_t>r14pause::kPulseWaitUs) return es_back(now,"PULSE_GATE_TIMEOUT");return NONE;}
+            }
+            // The gate is open again.
+            if(es_next==r14pause::N_RUN) {stream_stage=S_REOPEN;es_t=now;reason="ESTOP_REOPENING";return STREAM_REOPEN;}
+            if(stream_dry) {stream_stage=S_REOPEN;es_t=now;es_next=r14pause::N_RUN;reason="ESTOP_REOPENING";return STREAM_REOPEN;}   // no walk on a dry board
+            // Engine 0 walks every driven axis home from the counts held (N_END: the run ends there; N_REREF: the seek).
+            int32_t far=0;
+            for(int a=0;a<6;++a) {
+                issued6[a]=((stream_axes>>a)&1)?in.pos6[a]:0;
+                const int32_t m=issued6[a]<0?-issued6[a]:issued6[a];if(m>far) far=m;
+            }
+            issued=issued6[0];es_after=es_next;
+            if(es_next==r14pause::N_REREF){++es_rerefs;stream_end="ESTOP_REREF";} else {es_end_cmd=false;}
+            stream_deadline=now+home_budget_us(far);stream_stage=S_HOME;reason=es_next==r14pause::N_REREF?"ESTOP_REREF_WALK_HOME":"ESTOP_END_WALK_HOME";
+            return RESUME;
+        }
+        // S_REOPEN: the caller moves it to S_RUN once the engine runs.
+        if(!stream_dry && !in.pulse) return es_back(now,"PULSE_LOST");
+        if(now-es_t>r14pause::kReopenUs) return es_back(now,"OPEN_TIMEOUT");
+        return NONE;
+    }
+    // The re-reference seek: one Seeker per driven axis (all six), the 42b start guard's plan (planned by the caller from the
+    // Hall bits, the hints and the calibration, mode 1, as an automatic homing's plain seek), all stepped in one pass. It
+    // ends at edge + offset of every axis, exact against its pads; the caller re-zeroes them there (REREF_DONE). Any failure
+    // (an edge not found, a bound, a start in the magnet that stays open, the E-stop, a lost permission): a fault, the
+    // reference dropped (homing needed; the E-stop here never starts an automatic homing: the owner may be in the seat).
+    r14home::Seeker rr[6];
+    int32_t rr_target[6]={};
+    uint8_t rr_done=0;bool rr_on=false;uint64_t rr_deadline=0;uint32_t rr_seq=0;int rr_fault_axis=-1;
+    const char* rr_reason="NONE";
+    bool stream_reref_start(const r14home::Params sp[6],uint64_t now) {
+        if(!(phase==STREAM && stream_stage==S_REREF) || rr_on) return false;
+        uint64_t t=0;
+        for(int a=0;a<6;++a) if((stream_axes>>a)&1) {
+            if(sp[a].axis!=a || sp[a].mode!=1 || sp[a].bound<=0 || sp[a].timeout_us==0) return false;
+            if(sp[a].timeout_us>t) t=sp[a].timeout_us;
+        }
+        for(int a=0;a<6;++a){rr[a]=r14home::Seeker{};rr_target[a]=0;if((stream_axes>>a)&1) rr[a].begin(sp[a],now);}
+        rr_done=0;rr_on=true;rr_deadline=now+t;rr_fault_axis=-1;++rr_seq;rr_reason="SEEKING";
+        return true;
+    }
+    Action stream_reref_refused(const char* why) {rr_reason=why;return fault("ESTOP_REREF_NOT_POSSIBLE");}
+    Action rr_fault(const char* why,int axis=-1) {rr_reason=why;rr_fault_axis=axis;rr_on=false;return fault(why);}
+    Action reref_tick(uint64_t now,const Inputs& in) {
+        if(!in.healthy) return rr_fault(in.estop?"ESTOP_DURING_REREFERENCE":!in.power_ok?"REREF_FIELD_OR_POWER_LOST":in.alarm?"REREF_DRIVE_ALARM":"REREF_INPUT_FAULT");
+        if(!in.torque || !in.pulse) return rr_fault("REREF_PERMISSION_LOST");
+        if(!rr_on) return NONE;   // planned by the caller in this pass
+        if(now>rr_deadline) return rr_fault("REREF_TIMEOUT");
+        if(!in.other_axes_zero) return rr_fault("INPUT_OR_OTHER_AXIS_FAULT");
+        const uint8_t m=stream_axes;
+        if((m&1) && in.pad_error>kTrackPadTolerance) return rr_fault("TRACK_PAD_MISMATCH",0);
+        if(const int o=pad_off(in,kTrackPadTolerance,true,uint8_t(m&0x3e))) {rr_reason="REREF_PAD";rr_fault_axis=o;rr_on=false;return pad_fault(o,PAD_TRACK);}
+        for(int a=0;a<6;++a) {
+            if(!((m>>a)&1)) continue;
+            const r14home::Seeker& k=rr[a];
+            if(in.tgt6[a]!=rr_target[a]) return rr_fault("COUNT_OR_TARGET_MISMATCH",a);
+            const int32_t pos=in.pos6[a];
+            const int64_t lag=int64_t(in.tgt6[a])-pos,lag_max=4*int64_t(k.max_tick_step())+kSeekLagMin;
+            if(lag>lag_max || lag< -lag_max) return rr_fault("SEEK_FOLLOW_LOST",a);
+            if(k.p.outside(pos,kSeekLagMin)) return rr_fault(k.p.outside_reason(pos),a);
+            if(((rr_done>>a)&1) && pos!=rr_target[a]) return rr_fault("SEEK_HOLD_MOVED",a);
+        }
+        int32_t t[6];bool change=false;
+        for(int a=0;a<6;++a) {
+            t[a]=rr_target[a];
+            if(!((m>>a)&1) || ((rr_done>>a)&1)) continue;
+            r14home::Seeker& k=rr[a];
+            const int32_t pos=in.pos6[a];
+            t[a]=k.step(now,pos,((in.hall_closed>>a)&1)!=0);
+            if(r14home::result_faults(k.result)) return rr_fault(r14home::fault_reason(k.result),a);
+            if(k.stage==r14home::DONE) {
+                if(k.result!=r14home::R_OK) return rr_fault("REREF_START_OPEN",a);   // an axis that did not find its edge is not re-referenced
+                if(pos!=t[a] || in.tgt6[a]!=t[a]) return rr_fault("SEEK_END_COUNT_MISMATCH",a);
+                rr_done|=uint8_t(1u<<a);
+            }
+            if(t[a]!=rr_target[a]) change=true;
+        }
+        if(rr_done==m) {
+            for(int a=0;a<6;++a) if((m>>a)&1) {
+                if(in.pos6[a]!=rr_target[a]) return rr_fault("SEEK_END_COUNT_MISMATCH",a);
+                if(a==0 && in.pad_count!=in.position) return rr_fault("SEEK_END_PAD_MISMATCH",0);
+                if(a!=0 && ((in.pad_axes>>a)&1) && in.pad_diff[a]!=0) return rr_fault("SEEK_END_PAD_MISMATCH",a);
+            }
+            rr_on=false;rr_reason="DONE";return REREF_DONE;
+        }
+        if(change) {for(int a=0;a<6;++a) rr_target[a]=t[a];return REREF_STEP;}
+        return NONE;
+    }
+    // The caller re-zeroed every axis at its edge + offset: the counts and targets are 0, the pads too. A new session at home.
+    bool stream_reref_rebased(uint64_t now) {
+        if(!(phase==STREAM && stream_stage==S_REREF) || rr_on || rr_reason==nullptr) return false;
+        for(int a=0;a<6;++a){issued6[a]=0;rr_target[a]=0;}
+        issued=0;stream_stage=S_REOPEN;es_t=now;es_next=r14pause::N_RUN;reason="ESTOP_REOPENING";return true;
     }
     bool active() const {return (phase>=TORQUE_WAIT && phase<=MOVING) || phase==TRACKING || phase==PARKING || phase==BURST || phase==STREAM || phase==SEEK || phase==SEEK6;}
     Action fault(const char* why) {
@@ -962,6 +1179,8 @@ private:
         stream_p=p;stream_lp=lp;stream_live=true;live_feeds=0;
         stream_dry=dry;stream_stage=S_RUN;stream_end="LIVE";stream_linked=stream_pin=0;
         stream_axes=uint8_t(lp.axes);stream_counted=1;stream_bad_axis=-1;for(int a=0;a<6;++a){issued6[a]=stream_linked6[a]=stream_pin6[a]=0;}
+        // Build 47: no pause of an earlier run carries over.
+        es_after=0;es_arm=0;es_booked=false;es_resume_cmd=es_end_cmd=es_waiting=es_hold_wait=false;es_wait="NONE";es_pauses=es_resumes=es_rerefs=0;es_rel.hold();rr_on=false;
         // Build 45 (owner A39): no run time limit. lp.max_s is not applied; the S_RUN deadline is never reached
         // (builds 25..43: now + max_s, then TIME_BUDGET and the walk home).
         phase=STREAM;last_keep=now;stream_deadline=kNoDeadline;

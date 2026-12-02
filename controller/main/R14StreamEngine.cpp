@@ -257,6 +257,9 @@ struct M0 {
     r14m0::Gen gen;
     bool live=false;                   // build 25: a LIVE run, lg in place of gen
     r14m0::LiveGen lg;
+    // Build 47: the last service that read the motor rule kept (its start, us), and the cut of the hard stop that ended a
+    // LIVE6 run on the motors (R14EStopPause.h; es_pad: the E-stop pad read asserted then).
+    int64_t rule_ok_at=0;r14pause::Cut es;bool es_pad=false;
     uint32_t refused=0;                // blocks refused: a pulse of another axis, or a target past the limit
     uint32_t sel_step=0,sel_dir=0;     // the two pads as found
     bool halted=false;
@@ -372,7 +375,17 @@ void dry_fault_locked() {
 // touched, and STEP0 stays the stream's until the close: the blocks that play at the stop
 // play out to the pin, so the pin counter and the booked count stay equal (the bracket).
 void m0_fault_locked(int why) {
-    hard_stop_locked(why);
+    // Build 47: the E-stop pad at the stop (the motor rule's own bit), read before the inhibit is written.
+    const bool pad=(GPIO.in&kEstopBit)!=0;
+    int64_t at=0;
+    hard_stop_locked(why,&at);
+    // The cut of a LIVE6 run on the motors: the gate may have closed from kGateLeadUs before the last service that read the
+    // pad released (an E-stop), or at this inhibit write (any other stop of the engine's own).
+    if(m0.on && m0.six && !m0.dry) {
+        const bool es=pad;
+        const int64_t ok=es?(m0.rule_ok_at?m0.rule_ok_at:at-250):at;
+        core.cut(ok,at,es?r14pause::kGateLeadUs:0,m0.es);m0.es_pad=pad;
+    }
     e.dead=true;
 }
 
@@ -488,6 +501,7 @@ void service_body() {
     }
     e.dma|=r14lcd::dma_events();e.lcd|=r14lcd::lcd_events();
     const bool dry=m0.on?(m0.dry?dry_pads() && m0_permit.load(std::memory_order_relaxed):m0_rule()):dry_pads();
+    if(dry && m0.on && !m0.dry)m0.rule_ok_at=t1;   // build 47: the pad read released after t1 (a lower bound for the E-stop)
     const int64_t t2=now_us();
     int64_t count[kAxes]={};
     for(int k=0;k<kCounters;++k)count[kCountSet[e.set][k]]=e.cnt[k].total;
@@ -1351,6 +1365,7 @@ int m0_open(bool dry,int& detail) {
     m0.dry=dry;m0.hw=hw;m0.last=raw(hw);m0.total=0;m0.limit=m0_params.limit;m0.refused=0;m0.halted=false;m0.gen=r14m0::Gen();
     m0.live=m0_live_way;m0.lg.done=true;m0.lg.quit=false;
     m0.six=false;m0.axes=1;m0.counted=1;m0.gen_max=m0.hold_max=0;m0.can_mode=0;m0.can_lane=-1;m0.can_done=false;
+    m0.rule_ok_at=0;m0.es=r14pause::Cut{};m0.es_pad=false;   // build 47
     m0.on=true;
     const int64_t t=now_us();
     r14lcd::go();
@@ -1430,6 +1445,7 @@ int live6_open(bool dry,int& detail) {
     m0.six=true;m0.axes=axes;m0.counted=counted;m0.lg6.done=true;m0.lg6.quit=false;m0.gen_max=m0.hold_max=0;
     for(int a=0;a<kAxes;++a){m0.hw6[a]=((counted>>a)&1u)?hw6[a]:-1;m0.last6[a]=m0.hw6[a]>=0?raw(m0.hw6[a]):0;m0.total6[a]=0;}
     m0.can_mode=can/10;m0.can_lane=can?can%10:-1;m0.can_done=false;m0.can_sign=0;m0.can_block=2000;m0.can_tries=0;
+    m0.rule_ok_at=0;m0.es=r14pause::Cut{};m0.es_pad=false;   // build 47
     m0.on=true;
     const int64_t t=now_us();
     r14lcd::go();
@@ -1464,6 +1480,7 @@ void live6_fill(R14Live6Result& r) {
     r.r_n=e.r_n;r.r_avg_us=e.r_n?us_of(uint32_t(e.r_sum/e.r_n)):0;r.hold_avg_us=m0.hold_n?us_of(uint32_t(m0.hold_sum/m0.hold_n)):0;
     r.svc_n=e.svc_n;r.svc_avg_us=e.svc_n?us_of(uint32_t(e.svc_sum/e.svc_n)):0;r.run_ms=m0.run_t0?uint32_t((now_us()-m0.run_t0)/1000):0;
     r.fault_axis=core.bad_axis;r.bad_count=core.bad_count;r.bad_lo=core.bad_lo;r.bad_hi=core.bad_hi;
+    r.es=m0.es;r.es_pad=m0.es_pad;   // build 47
     for(int a=0;a<kAxes;++a){r.linked[a]=int32_t(core.chain.linked[a]);r.pulses[a]=core.made[a];}
     for(int a=0;a<kAxes;++a)r.pin[a]=a?(m0.six && m0.hw6[a]>=0?int32_t(m0.total6[a]):0):int32_t(m0.total);
     if(m0.six) {

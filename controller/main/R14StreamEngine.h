@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include "R14StreamM0Model.h"
+#include "R14EStopPause.h"
 // text: what follows "COM:PRB ENG". Always answers with one line. held, busy: the hold and
 // the claim of the probe (one test at a time, of the probe or of the engine). probe_open:
 // the stream of the probe has the LCD block.
@@ -99,6 +100,9 @@ struct R14Live6Result {
     int can_lane=-1,can_mode=0,can_sign=0;bool can_done=false;uint32_t can_block=0,can_tries=0;
     // Build 31css (r14m0::LiveGen6): css of the run, blocks under the shared scale, scaled, held, forced, smallest scale permille.
     int css=0;uint32_t css_blocks=0,css_scaled=0,css_hold=0,css_forced=0;int32_t css_min_pm=1000;
+    // Build 47: the cut of the hard stop that ended the run (R14EStopPause.h; es.have false: the run did not end by a hard
+    // stop of the engine). es_pad: the E-stop input read asserted at that stop.
+    r14pause::Cut es;bool es_pad=false;
 };
 // 0: started. 1 refused (busy, bounds, axes 1, a canary or no divergence ceiling on the motors),
 // 2 no task, 3 the pin counter of axis 0 was not found. counted: the lanes the caller expects

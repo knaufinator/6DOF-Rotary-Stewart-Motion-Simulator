@@ -109,6 +109,11 @@ public:
     enum Silence : uint8_t { SIL_NONE=0, SIL_HOLD=1, SIL_WALKING_HOME=2, SIL_WAITING_HOME=3 };
     bool walking=false,waiting=false;
     uint32_t walks=0,walks_home=0,back_walk=0,back_home=0;
+    // Build 47 (the E-stop pause, R14EStopPause.h): a resumed session starts the stage HELD at the counts the axes hold
+    // (hold_here: HOLD, frozen, g = 0, b = 1) and its silence is counted from the resume (quiet_from), not from the last
+    // packet before the pause: nothing walks home while paused, and the walk after a resume waits home_after_ms of silence.
+    int64_t quiet_from=0;
+    void hold_here(int64_t now){eng=HOLD;frozen=true;quiet_from=now;}
     uint8_t silence() const {
         if(eng==HOLD)return SIL_HOLD;
         if(eng==RAMP_OUT && walking)return SIL_WALKING_HOME;
@@ -146,6 +151,7 @@ public:
         g.set(0);b.set(away?1.0f:0.0f);gp=0;
         eng=PARKED;frozen=false;gaps=jumps=rejoins=0;
         walking=waiting=false;walks=walks_home=back_walk=back_home=0;   // build 46
+        quiet_from=0;   // build 47
         seen_seq=0;prev_rx=0;run=0;first=true;std::memset(prev_in,0,sizeof(prev_in));
         const float fs=1e6f/float(PoseTune::kTickUs*tune.div);
         initInputFilter(&filter,fs);
@@ -223,7 +229,8 @@ public:
             else if(lost){if(jump && !frozen)++jumps;frozen=true;}
             else if(fresh)eng=BRAKE;
             // Build 46: silence (no packet at all) for home_after_ms: walk home (the park's ease), still in the run.
-            if(eng==HOLD && home_after_ms>0 && t>=int64_t(home_after_ms)*1000){eng=RAMP_OUT;walking=true;++walks;}
+            // Build 47: silence from the resume of an E-stop pause when that is later than the last packet.
+            if(eng==HOLD && home_after_ms>0 && (quiet_from>in.t0?now-quiet_from:t)>=int64_t(home_after_ms)*1000){eng=RAMP_OUT;walking=true;++walks;}
             break;
         }
         if(eng==RAMP_IN){g.run(1.0f,Tin,dt);b.run(0.0f,Tin,dt);}

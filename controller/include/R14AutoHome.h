@@ -143,8 +143,10 @@ struct PowerWatch {
 };
 
 // ---- the decision ----
-enum Trigger : int { T_NONE=0, T_BOOT=1, T_POWER=2 };
-inline const char* trigger_name(int t){return t==T_BOOT?"BOOT":t==T_POWER?"POWER":"NONE";}
+// Build 47: T_RETRY: an automatic homing that the E-stop aborted starts once more after the E-stop is reset (debounced and
+// settled, R14EStopPause.h), when the setting of the trigger that started it (orig) is still on. Never for any other homing.
+enum Trigger : int { T_NONE=0, T_BOOT=1, T_POWER=2, T_RETRY=3 };
+inline const char* trigger_name(int t){return t==T_BOOT?"BOOT":t==T_POWER?"POWER":t==T_RETRY?"ESTOP_RETRY":"NONE";}
 enum Action : int { A_NONE=0, A_PLAIN=1, A_BELOW=2, A_DROP=3 };
 inline const char* action_name(int a){return a==A_PLAIN?"PLAIN":a==A_BELOW?"BELOW":a==A_DROP?"DROP":"NONE";}
 constexpr int32_t kDropMs=3000;            // the app's kDropDefaultMs
@@ -152,6 +154,7 @@ constexpr uint64_t kFellDwellUs=3000000;   // the app's loaded-rig dwell default
 // Before anything is switched on (one attempt per trigger: a refusal here is the attempt's end).
 struct Pre {
     int trigger=T_NONE;
+    int orig=T_NONE;             // build 47: T_RETRY: the trigger of the attempt the E-stop aborted
     Settings s;
     const char* guard=nullptr;   // the boot guard's refusal (boot trigger only), or nullptr
     int gear=0,gear_cf=0;        // the stored gear in force and the persistent confirmation
@@ -164,7 +167,8 @@ struct Pre {
 inline const char* pre_refusal(const Pre& q) {
     if(q.trigger==T_BOOT && !q.s.at_boot)return "SETTING_OFF";
     if(q.trigger==T_POWER && !q.s.on_power)return "SETTING_OFF";
-    if(q.trigger!=T_BOOT && q.trigger!=T_POWER)return "NO_TRIGGER";
+    if(q.trigger==T_RETRY && !(q.orig==T_BOOT?q.s.at_boot:q.orig==T_POWER?q.s.on_power:false))return "SETTING_OFF";
+    if(q.trigger!=T_BOOT && q.trigger!=T_POWER && q.trigger!=T_RETRY)return "NO_TRIGGER";
     if(q.trigger==T_BOOT && q.guard)return q.guard;   // the reboot guard is the boot trigger's only
     if(q.s.rig_load==RL_UNSET)return "RIG_LOAD_UNSET";
     if(!q.s.have_params || !q.s.p.valid())return "PARAMS_UNSET";

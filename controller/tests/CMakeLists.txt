@@ -529,6 +529,19 @@ foreach(scenario silence46_frame silence46_tick silence46_cmd ah46_cmd ah46_blan
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
 endforeach()
+# Build 47: the E-stop pauses a game run and the board ramps back in after the reset (owner A67 / A68), the unchanged
+# main/R14Commission.cpp: every phase (fast, slow, HOLD, easing in, walking home, waiting) x 0.2 s / 5 s / 10 min, the lost
+# pulses at the gate against the bound (100 pauses), the re-reference, torque / drive power / field lost in the pause, the
+# auto-home rules, the three es_mode settings, bounce, the E-stop in a resume, the spare's dry path.
+foreach(scenario es47_phases_frame es47_phases_tick es47_loss es47_reref es47_loss_real es47_power es47_modes es47_sim)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
+endforeach()
+# Build 47 (pure logic): the cut and the books of R14EStopPause.h on the engine's own chain (R14StreamEngineModel.h).
+add_executable(r14-estop47-unit test_r14_estop47.cpp)
+target_include_directories(r14-estop47-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME commission_estop47_unit COMMAND r14-estop47-unit)
+set_tests_properties(commission_estop47_unit PROPERTIES TIMEOUT 600)
 foreach(st fallen magnet paused stale)
     foreach(trig boot power)
         foreach(load unloaded loaded)

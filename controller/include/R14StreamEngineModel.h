@@ -17,6 +17,7 @@
 #pragma once
 #include "R14StreamModel.h"
 #include "R14ProbeModel.h"      // eof_window, free_other, Rng, the words of the grammar
+#include "R14EStopPause.h"      // build 47: the cut of an E-stop hard stop
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -217,6 +218,25 @@ template<class Port> struct Core {
         feed=false;hand.cut();++stops;hold_targets();
         if(why)raise(why);
         return n;
+    }
+    // Build 47: the cut of a hard stop (r14pause::Cut): every block of the chain that plays or played (after the revoke the
+    // revoked ones hold no pulse) and the blocks retired in the last few ms, classed by their slots against the window
+    // [t_ok - lead, t_stop + kGateLagUs]. Call right after stop(), with the lock held.
+    void cut(int64_t t_ok,int64_t t_stop,int64_t lead,r14pause::Cut& c) const {
+        c=r14pause::Cut{};c.have=true;c.t_ok=t_ok;c.t_stop=t_stop;c.lead=lead;
+        for(int i=0;i<kRing;++i) {
+            const Chain::Block& b=chain.block[i];
+            if(!b.used || b.staged)continue;
+            r14pause::Played p;p.t0=chain.start(b.lo);p.t1=chain.start(b.hi+1);
+            for(int a=0;a<kAxes;++a){p.pos[a]=b.pos[a];p.neg[a]=b.neg[a];}
+            c.add(p);
+        }
+        for(int k=0;k<chain.past_n;++k) {
+            const Chain::Past& q=chain.past[k];
+            r14pause::Played p;p.t0=q.t0;p.t1=q.t1;
+            for(int a=0;a<kAxes;++a){p.pos[a]=q.pos[a];p.neg[a]=q.neg[a];}
+            c.add(p);
+        }
     }
     // Feeding again: only from quiet, with no fault standing. False: refused.
     bool resume(int64_t now) {

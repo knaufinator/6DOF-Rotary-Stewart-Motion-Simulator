@@ -7485,6 +7485,7 @@ int plant_console_prio=2;   // build 44b: the plant has no scheduler; the priori
 void r14_console_prio(int p){plant_console_prio=p;}
 int plant_pose_prio=3;
 void r14_task_prio(void*,int p){plant_pose_prio=p;}
+void r14_console_yield(){}
 // The stream engine on motor 0 as the commissioning side sees it (R14StreamEngine.h): the stand-in above.
 int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0f.state!=0 || !r14m0::bounds(p))return 1;

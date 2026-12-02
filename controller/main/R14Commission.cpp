@@ -424,6 +424,7 @@ uint32_t tick_poll_last_n=0; int64_t tick_poll_last_rx=0; bool tick_poll_have=fa
 struct TickIntake { bool ready=false; uint32_t token=0,arm=0,tag=0; int64_t gap_us=0; uint32_t fed=0; int64_t fed_rx=0; };
 TickIntake tick_in;
 std::atomic<int32_t> tick_queued{0};   // COM:RAW(T) frames in the request queue not yet taken by the poll task
+std::atomic<bool> tick_first_wait{false};   // the console waited for this run's first frame already (reset at the run's open)
 uint32_t tick_fed_applied=0;           // poll task: tick_in.fed already booked into the model
 inline bool tick_mode_now(){portENTER_CRITICAL(&track_lock);const bool t=cue_tune.mode==r14::CueTune::kModeTick;portEXIT_CRITICAL(&track_lock);return t;}
 void tick_stop();
@@ -1301,7 +1302,18 @@ bool raw_fast(const char* command) {
         if(take)return true;
     }
     r.live_q=true;tick_queued.fetch_add(1);
-    if(xQueueSend(requests,&r,0)!=pdTRUE){tick_queued.fetch_sub(1);serial_printf("COM:ERR request queue full\r\n");}
+    if(xQueueSend(requests,&r,0)!=pdTRUE){tick_queued.fetch_sub(1);serial_printf("COM:ERR request queue full\r\n");return true;}
+    // Build 44b: the first COM:RAWT of a TICK run waits (once per run, at most 20 ms) until the poll task has taken it and opened
+    // the direct intake, so no later frame of the run can overtake an earlier one still in the queue (MEASURED on the spare
+    // without this: one frame per run dropped as a duplicate, the second, at 333..1000/s). The USB ring (16 kB) holds what
+    // arrives meanwhile.
+    if(r.iv_us && tick_run_a.load() && !tick_first_wait.exchange(true)) {
+        for(int i=0;i<20;++i) {
+            portENTER_CRITICAL(&track_lock);const bool rd=tick_in.ready;portEXIT_CRITICAL(&track_lock);
+            if(rd || tick_queued.load()<=0)break;
+            r14_console_yield();
+        }
+    }
     return true;
 }
 }
@@ -1619,7 +1631,7 @@ void r14_commission_tick() {
                     const bool tick=r.lp.src==1 && ctn.mode==r14::CueTune::kModeTick;
                     if(tick) {
                         portENTER_CRITICAL(&track_lock);tick_ring.clear();tick_pub=TickPub{};tick_pub.run=live_run.load();tick_pub.tick_hz=ctn.tick_hz;tick_setup.run=0;portEXIT_CRITICAL(&track_lock);
-                        portENTER_CRITICAL(&track_lock);tick_poll_have=false;tick_poll_last_n=0;tick_poll_last_rx=0;tick_in=TickIntake{};portEXIT_CRITICAL(&track_lock);tick_fed_applied=0;tick_queued.store(0);   // 44b: under the lock (the console reads them)
+                        portENTER_CRITICAL(&track_lock);tick_poll_have=false;tick_poll_last_n=0;tick_poll_last_rx=0;tick_in=TickIntake{};portEXIT_CRITICAL(&track_lock);tick_fed_applied=0;tick_queued.store(0);tick_first_wait.store(false);   // 44b: under the lock (the console reads them)
                     }
                     portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;portEXIT_CRITICAL(&track_lock);
                     pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);

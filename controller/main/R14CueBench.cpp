@@ -168,6 +168,7 @@ configRUN_TIME_COUNTER_TYPE rts_base_of(TaskHandle_t h){for(int i=0;i<rts_n;++i)
 #endif
 }
 void r14_task_prio(void* h,int prio){if(h)vTaskPrioritySet(static_cast<TaskHandle_t>(h),UBaseType_t(prio));}
+void r14_console_yield(){vTaskDelay(1);}
 void r14_console_prio(int prio) {
     static TaskHandle_t h=nullptr;
     if(!h)h=xTaskGetHandle("InterfaceMonito");

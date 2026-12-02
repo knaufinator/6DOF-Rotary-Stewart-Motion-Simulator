@@ -36,3 +36,5 @@ void r14_rts_prio(int prio);
 void r14_console_prio(int prio);
 // Build 44b: a task's priority (the pose task in a TICK run: 5 above the cue task, 3 again at the end). h: a TaskHandle_t.
 void r14_task_prio(void* h,int prio);
+// Build 44b: the console gives up its core for one tick (board: vTaskDelay(1); the plant: nothing).
+void r14_console_yield();

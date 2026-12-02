@@ -279,8 +279,9 @@ inline Cal calibrate(const Books& b,const int32_t err[kAxes]) {
 inline int64_t ppd_milli(int gear){return gear==1?1388889:gear==2?694444:0;}
 
 // ---- What a resume does after the re-arm ----
-enum Next : int { N_RUN=0, N_REREF=1, N_END=2 };
-inline const char* next_name(int n){return n==N_RUN?"RUN":n==N_REREF?"REREF":n==N_END?"END":"?";}
+// Build 47c: N_FAST, the fast re-reference (R14FastRef.h) in place of N_REREF when the board allows it at the reset (es_fast_ok).
+enum Next : int { N_RUN=0, N_REREF=1, N_END=2, N_FAST=3 };
+inline const char* next_name(int n){return n==N_RUN?"RUN":n==N_REREF?"REREF":n==N_END?"END":n==N_FAST?"FAST":"?";}
 // The decision at the reset: re-reference first when the bound is above the setting or the count of pauses is reached.
 inline int decide(const Settings& s,int32_t acc_md,uint32_t pauses_ref) {
     if(s.mode==M_REHOME)return N_REREF;
@@ -299,10 +300,11 @@ inline const char* sub_name(int s){static const char* const n[]={"HELD","DEBOUNC
 // The release watch of the input (one step a pass). Returns the sub-state after this pass.
 struct Release {
     int sub=P_HELD; uint64_t t=0;
+    uint64_t released_at=0;   // build 47c: when the input last went from asserted to released (the time to following is counted from it)
     void hold(){sub=P_HELD;t=0;}
     int step(uint64_t now,bool estop) {
         if(estop){sub=P_HELD;t=0;return sub;}
-        if(sub==P_HELD){sub=P_DEBOUNCE;t=now;}
+        if(sub==P_HELD){sub=P_DEBOUNCE;t=now;released_at=now;}
         if(sub==P_DEBOUNCE && now-t>=kDebounceUs){sub=P_SETTLE;t=now;}
         return sub;
     }

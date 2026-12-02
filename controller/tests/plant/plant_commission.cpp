@@ -87,12 +87,22 @@ void gate(){plant::independent_inhibit(!board.pulse);}
 bool hall_on=false;
 int64_t hall_lo[6]={},hall_hi[6]={};
 int hall_stuck[6]={};
+// Build 47c: sensor hysteresis (0 = none, as before). From CLOSED a sensor opens inside [lo, hi - hys]; from OPEN it closes below
+// lo - hys or above hi + hys: the opening point moving up at the lower edge is lo as before; every other crossing is elsewhere.
+int64_t hall_hys=0;bool hall_open_st[6]={};
 uint8_t hall_mask_now() {
     if(!hall_on || !board.field)return 0;
     uint8_t m=0;
     for(int i=0;i<6;++i) {
         const int64_t x=plant::axes[i].physical;
-        const bool closed=hall_stuck[i]==1 || (hall_stuck[i]!=2 && (x<hall_lo[i] || x>hall_hi[i]));
+        bool inside=x>=hall_lo[i] && x<=hall_hi[i];
+        if(hall_hys>0) {
+            bool& o=hall_open_st[i];
+            if(!o){if(x>=hall_lo[i] && x<=hall_hi[i]-hall_hys)o=true;}
+            else if(x<hall_lo[i]-hall_hys || x>hall_hi[i]+hall_hys)o=false;
+            inside=o;
+        }
+        const bool closed=hall_stuck[i]==1 || (hall_stuck[i]!=2 && !inside);
         if(closed)m|=uint8_t(1u<<i);
     }
     return m;
@@ -134,6 +144,9 @@ int32_t boot_limit_md=r14limit::kBuild29Milli;
 int32_t boot_home_after=0;
 // Build 47b: the plant boots the build-47 scenarios before 47b with the pause in ramp / 500 md (as if stored); -1: the store alone.
 int32_t boot_es_mode=0,boot_es_unc=500;
+// Build 47c: the plant boots every scenario before 47c with the full build-47 re-reference (ef_way 0, as if stored), so they run as written;
+// a build-47c scenario sets -1 (the store alone: nothing stored = fast, the default).
+int32_t boot_ef_way=0;
 struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,target=0,pad=0; uint64_t us=0; bool await=false; } crit;
 // Review fixes of build 3. time_creep: every reading of the clock is later than the one
 // before (as on the board), so a time taken elsewhere in a tick is not the time of the sample.
@@ -210,7 +223,8 @@ const R14CommissionOps ops_table={
         if(it==store.end()){if(boot_limit_md>0 && !std::strcmp(key,"arm_lim_md")){*value=boot_limit_md;return true;}
                             if(boot_home_after>=0 && !std::strcmp(key,"home_aft")){*value=boot_home_after;return true;}
                             if(boot_es_mode>=0 && !std::strcmp(key,"es_mode")){*value=boot_es_mode;return true;}
-                            if(boot_es_unc>=0 && !std::strcmp(key,"es_unc")){*value=boot_es_unc;return true;}return false;}
+                            if(boot_es_unc>=0 && !std::strcmp(key,"es_unc")){*value=boot_es_unc;return true;}
+                            if(boot_ef_way>=0 && !std::strcmp(key,"ef_way")){*value=boot_ef_way;return true;}return false;}
         *value=it->second;return true;},
     [](const char* key,int32_t value){
         // As the firmware's store: no flash write with the engine running.
@@ -8229,7 +8243,7 @@ void profile_handshake() {
     {const size_t m=lines.size();command("COM:BUILD?");const std::string b=lines.back();
      require(lines.size()==m+1 && b.find(" profile=1")!=std::string::npos && b.find(" homing=42 seek_keep_ms=0 keep_ms=0 hint=1 drop=1")!=std::string::npos &&
              b.find(" run_cap=0 fixtick=1 silence=1 autohome=1 playout=1")!=std::string::npos &&
-             b.compare(b.size()-45,45," silence=1 autohome=1 playout=1 estop_pause=1")==0,"COM:BUILD? build 46 / 47 capabilities (45's run_cap=0, 44's fixtick=1, 46's, then 47's estop_pause=1 last): "+b);lines.pop_back();}
+             b.compare(b.size()-61,61," silence=1 autohome=1 playout=1 estop_pause=1 estop_fastref=1")==0,"COM:BUILD? build 46 / 47 / 47c capabilities (45's run_cap=0, 44's fixtick=1, 46's, 47's estop_pause=1, then 47c's estop_fastref=1 last): "+b);lines.pop_back();}
     {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="BOOT" && num(q.f,"gate")==1 && num(q.f,"binds")==0,"boot: no binding");}
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
@@ -9604,6 +9618,236 @@ void es47_sim() {
     for(int i=0;i<2000 && phase()==Model::STREAM;++i)run_ms(1);
     std::printf("es47_sim: the spare's dry path: the simulated input pauses (frames ignored), its release resumes a new session\n");
 }
+
+// ---- Build 47c: the fast re-reference after an E-stop pause (R14FastRef.h; docs/BUILD47C.md) ----
+// The plant runs at gear 2 (694 counts a degree), its poll pass is 5 ms (1 ms on the board), every arm's up is +1. Each arm's magnet zone
+// starts at kEdge42 (its LOWER edge, the reference) and is kW42 = 8 deg wide unless a scenario narrows / widens it (2, 5, 12 deg: the
+// lower edges stay, so the reference of the first homing stands); home = lower edge + kOff42 (M0 +5 deg: inside an 8 / 12 deg zone, at
+// the top of a 5 deg one, ABOVE a 2 deg one; M4 +3 deg; M2 -3.93 deg: below the zone). hall_hys: sensor hysteresis.
+Fields fast_q(){return query("COM:ESTOP FAST?","ESTOP:FAST");}
+std::string line_of(size_t from,const std::string& head){std::string s;for(size_t i=from;i<lines.size();++i)if(lines[i].rfind(head,0)==0)s=lines[i];return s;}
+struct FrOut { double resumed=0,following=0;long worst=0,maxstep=0,down=0;std::vector<long> err;std::string why;bool fast=false,fell=false; };
+// One pause in game motion, then the release; inj: counts the arm is moved during the pause (lost pulses the counts do not know: the
+// truth moves, the belief does not). Waits for the resume; checks the truth (believed = physical - home, the plant's home kept from the
+// first homing) within tol; the time from the release to resumed and to the arms following frames again; no jerk at the ramp-in.
+FrOut fr_cycle(EsRun& r,const std::string& what,const int64_t* inj=nullptr,long tol=16,int feed_ms=800) {
+    FrOut o;
+    sil_feed(false,r.n,feed_ms);
+    const size_t m=lines.size();es_press_d(700,120);run_ms(300);
+    es_truth(what+" (paused)");
+    if(inj)for(int a=0;a<6;++a)plant::axes[a].physical+=inj[a];
+    int64_t st[6],lo[6];starts(st);for(int a=0;a<6;++a)lo[a]=st[a];
+    es_release();const uint64_t t0=now_us();
+    for(int t=0;t<120000 && !said(m,"ESTOP:RESUMED");t+=10){run_ms(10);for(int a=0;a<6;++a)lo[a]=std::min<int64_t>(lo[a],plant::axes[a].physical);if(phase()!=Model::STREAM)break;}
+    require(said(m,"ESTOP:RESUMED"),what+": no resume: "+reason()+" "+es_state()+" "+line_of(m,"ESTOP:FASTREF"));
+    o.resumed=double(now_us()-t0)*1e-6;
+    o.fast=said(m,"ESTOP:FASTREF done");o.fell=said(m,"ESTOP:FASTREF fallback");
+    const std::string fs=line_of(m,"ESTOP:FASTREF start");
+    if(o.fell)o.why=fields(line_of(m,"ESTOP:FASTREF fallback")).at("why");
+    // The truth: every arm rests where its re-reference left it (no frames yet): believed (the re-zero's counts) = physical - home.
+    if(o.fast) {
+        const std::string cnt=line_of(m,"ESTOP:FASTREF err=");
+        const std::vector<long> c=list(fields(cnt),"count");o.err=list(fields(cnt),"err");
+        for(int a=0;a<6;++a){const long tr=long(plant::axes[a].physical-hp42[a]);const long d=std::labs(c[a]-tr);o.worst=std::max(o.worst,d);
+            require(d<=tol,what+": axis "+std::to_string(a)+" believed "+std::to_string(c[a])+" true "+std::to_string(tr));}
+        for(int a=0;a<6;++a)es_phys0[a]=plant::axes[a].physical-c[a];   // the belief from here (the next pause's truth check counts from it)
+        // the downward travel against the plan's bound
+        const std::vector<long> dw=list(fields(fs),"dn_worst");
+        for(int a=0;a<6;++a){const long d=long(st[a]-lo[a]);o.down=std::max(o.down,d);require(d<=dw[a]+16,what+": axis "+std::to_string(a)+" went down "+std::to_string(d)+" > plan "+std::to_string(dw[a]));}
+    } else {
+        require(said(m,"ESTOP:REREF done"),what+": neither re-reference done");
+        for(int a=0;a<6;++a){const long d=std::labs(long(plant::axes[a].physical-hp42[a]));o.worst=std::max(o.worst,d);require(d<=tol,what+": full path: axis "+std::to_string(a)+" "+std::to_string(d)+" from home");}
+        es_mark0();
+    }
+    LaneStep ls;ls.reset();int f=0;
+    while(f<6000){sil_frame(false,r.n);ls.sample();f+=10;if(lanes_moved()>50)break;}
+    o.following=double(now_us()-t0)*1e-6;
+    sil_feed(false,r.n,3000,&ls);o.maxstep=ls.maxd;
+    require(phase()==Model::STREAM && bound_now(),what+": after the resume: "+reason());
+    require(ls.maxd<=r.steady*3/2+60,what+": a jerk at the ramp-in: "+std::to_string(ls.maxd)+" (steady "+std::to_string(r.steady)+")");
+    std::string es;for(long e:o.err)es+=std::to_string(e)+",";
+    std::printf("  %s: %s%s release -> resumed %.2f s, -> following %.2f s; truth within %ld counts; found err %s down %.1f deg; ramp-in step %ld (steady %ld)\n",
+        what.c_str(),o.fast?"FAST":"FULL",o.fell?(" (fallback "+o.why+")").c_str():"",o.resumed,o.following,o.worst,es.c_str(),double(o.down)/kPpd2,o.maxstep,r.steady);
+    return o;
+}
+// Boot and home all six at the OWNER's speeds (6 deg/s, 0.5 deg/s, reps 1: the automatic-homing defaults), as home_first42 does at 10 / 2.
+void fr_boot() {
+    boot_home_after=-1;boot_es_mode=-1;boot_es_unc=-1;boot_ef_way=-1;es_skip_pin_check=true;
+    hall_reset();hall_hys=0;store.clear();pads_boot=1;bring_up();pads_boot=0;auto_below=false;zones42();
+    seek6_ready(63,kMx42,kOff42);
+    const Seek6End e=seek6_run(seek6_line(63,1,6000,500,110000,1,120," FAR BELOW"),400000);
+    require(e.end.at("result")=="OK" && e.end.at("rebased")=="0x3f","first homing (owner's speeds): "+reason());
+    for(int a=0;a<6;++a){hp42[a]=plant::axes[a].physical;require(std::llabs(hp42[a]-(deg2(kEdge42[a])+kOff42[a]))<=12,"home of axis "+std::to_string(a));}
+    run_ms(1500);
+    r14_commission_profile_gate(true);
+}
+void hys_on(double deg){hall_hys=deg2(deg);for(int a=0;a<6;++a){const int64_t x=plant::axes[a].physical;hall_open_st[a]=x>=hall_lo[a] && x<=hall_hi[a];}}
+// The default (rehome + fast): pauses in game motion with the 8 deg zones and 0.3 deg hysteresis; the time from the release to following.
+void es47c_fast() {
+    fr_boot();hys_on(0.3);
+    {const Fields f=fast_q();require(f.at("way")=="fast" && f.at("ef")=="20000,60000,20000,1500,1" && f.at("stored")=="NONE","defaults: "+f.at("way")+" "+f.at("ef"));}
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    double worst=0,sum=0,rw=0;long tw=0;
+    for(int i=0;i<6;++i){const FrOut o=fr_cycle(r,"pause "+std::to_string(i),nullptr,16,600+170*i);require(o.fast && !o.fell,"not the fast path");
+        worst=std::max(worst,o.following);rw=std::max(rw,o.resumed);sum+=o.following;tw=std::max(tw,o.worst);}
+    const Fields f=fast_q();
+    require(num(f,"fastrefs")==6 && num(f,"falls")==0 && f.at("result")=="OK" && num(f,"last_rel_ms")>0,"FAST? counters "+f.at("fastrefs"));
+    {const EsQ q=es_q();require(num(q.st,"rerefs")==0 && q.st.at("way")=="fast" && q.st.at("fr_phase")=="NONE" && num(q.st,"acc_md")==0,"COM:ESTOP? after the fast re-references");}
+    std::printf("es47c_fast: 6 pauses in game motion, each re-referenced by the fast path: release -> resumed worst %.2f s, -> following worst %.2f s, mean %.2f s; truth within %ld counts (gear 2); FAST? ms=%s rel_ms=%s\n",
+        rw,worst,sum/6,tw,f.at("ms").c_str(),f.at("rel_ms").c_str());
+}
+// Zone widths 2, 5, 12 deg with hysteresis: M0 / M4 rest above (2), at the top of (5) or inside (12) their zones; M2 below its own.
+void es47c_zones() {
+    fr_boot();
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    long tw=0;
+    for(double w:{2.0,5.0,12.0})for(double h:{0.2,0.6}) {
+        zones42(w);hys_on(h);
+        char nm[80];std::snprintf(nm,sizeof(nm),"zone %.0f deg, hysteresis %.1f deg",w,h);
+        const FrOut o=fr_cycle(r,nm,nullptr,16);
+        require(o.fast && !o.fell,"not the fast path");tw=std::max(tw,o.worst);
+    }
+    zones42();hall_hys=0;
+    std::printf("es47c_zones: zones 2 / 5 / 12 deg x hysteresis 0.2 / 0.6 deg (arms above, inside and below their zones): the lower edge from below every time, truth within %ld counts\n",tw);
+}
+// Lost pulses up to the bound: after 1 pause (rehome) and after 20 pauses (ramp, NPAUSE 20) the arms are moved by up to the accumulated
+// bound (+ a part of the 0.5 deg safety) while paused; the fast re-reference finds it (err = -injected) and restores the truth.
+void es47c_inject() {
+    fr_boot();
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    {
+        sil_feed(false,r.n,700);
+        int64_t inj[6];for(int a=0;a<6;++a)inj[a]=(a%2?1:-1)*120;
+        const FrOut o=fr_cycle(r,"1 pause, injected +-120 counts",inj,16);
+        require(o.fast,"not fast");for(int a=0;a<6;++a)require(std::labs(o.err[a]+inj[a])<=16,"found error of axis "+std::to_string(a)+": "+std::to_string(o.err[a])+" injected "+std::to_string(inj[a]));
+    }
+    require(request("COM:STREAM STOP "+ids(),22),"stop");stream_wait(Model::OFF,60000);
+    require(request("COM:ESTOP MODE ramp",48) && request("COM:ESTOP UNC 5000",48) && request("COM:ESTOP NPAUSE 20",48),"ramp / 5000 / 20");
+    sil_open(false);
+    for(int i=0;i<19;++i){sil_feed(false,r.n,400+10*i);const size_t m=lines.size();es_press_d(700,60+(i*37)%300);run_ms(250);es_truth("pause "+std::to_string(i));es_release();es_wait_resumed(m,4000);
+        require(!said(m,"ESTOP:FASTREF") && !said(m,"ESTOP:REREF"),"a re-reference before the 20th pause");}
+    const std::vector<long> acc=list(es_q().st,"acc");long am=0;for(long v:acc)am=std::max(am,v);
+    int64_t inj[6];for(int a=0;a<6;++a)inj[a]=(a%2?-1:1)*(acc[a]+200);
+    const FrOut o=fr_cycle(r,"20th pause, injected +-(bound + 200)",inj,16,500);
+    require(o.fast,"not fast at the 20th");
+    std::printf("es47c_inject: lost pulses up to the bound (+ part of the safety) after 1 and after 20 pauses (largest accumulated bound %ld counts): found and restored\n",am);
+}
+// Beyond the window: arms moved 3 deg while paused (the counts wrong by more than the bound): the fast attempt stops, the board falls
+// back to the full build-47 re-reference (walk home, 42b seek) and restores the truth; the down bound refuses at planning (ef_dn 5 deg).
+void es47c_fallback() {
+    fr_boot();
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    int64_t inj[6]={0,deg2(3),0,0,0,0};
+    FrOut o=fr_cycle(r,"axis 1 3 deg higher than its counts",inj,16);
+    require(!o.fast && o.fell && o.why.rfind("FAST_",0)==0,"no fallback: "+o.why);
+    require(request("COM:STREAM STOP "+ids(),22),"stop");stream_wait(Model::OFF,60000);
+    require(request("COM:ESTOP FASTCFG 20000 60000 5000 1500 1",48) && store.at("ef_dn")==5000,"FASTCFG dn 5 deg");
+    sil_open(false);
+    o=fr_cycle(r,"ef_dn 5 deg (M0 needs about 6)",nullptr,16);
+    require(!o.fast && o.fell && o.why=="FAST_DOWN_BOUND","no FAST_DOWN_BOUND: "+o.why);
+    const Fields f=fast_q();require(num(f,"falls")==1 && f.at("result")=="FAST_DOWN_BOUND","FAST? after the refusal: "+f.at("falls")+" "+f.at("result"));
+    // An arm 3 deg LOWER than its counts (M4, home 3 deg above its edge): the fast attempt stops; the full path walks home by the counts and
+    // its 42b guard then refuses an unconfirmed way down past 10 deg (ABOVE_NEEDS_CONFIRM): a fault with the reason named, nothing more moves.
+    require(request("COM:STREAM STOP "+ids(),22),"stop 2");stream_wait(Model::OFF,60000);
+    require(request("COM:ESTOP FASTCFG 20000 60000 20000 1500 1",48),"FASTCFG back");
+    sil_open(false);
+    {
+        sil_feed(false,r.n,800);const size_t m=lines.size();es_press_d(700,120);run_ms(300);
+        plant::axes[4].physical-=deg2(3);
+        es_release();for(int t=0;t<60000 && phase()==Model::STREAM && !said(m,"ESTOP:RESUMED");t+=10)run_ms(10);
+        // Either the full path's seek resolves it (the arm read OPEN at the believed home: down through the magnet, re-find) and the truth is
+        // restored, or its 42b guard refuses by name (CLOSED with a hint above the edge: ABOVE_NEEDS_CONFIRM): which one depends on where in
+        // the zone the arm came to rest. Never a reference elsewhere.
+        require(said(m,"ESTOP:FASTREF fallback"),"axis 4 3 deg low: no fallback");
+        if(said(m,"ESTOP:RESUMED")) {
+            require(said(m,"ESTOP:REREF done"),"resumed without the full re-reference");
+            for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=16,"axis 4 3 deg low: after the full path, axis "+std::to_string(a));
+        } else require(phase()==Model::FAULT && reason()=="ESTOP_REREF_NOT_POSSIBLE" && said(m,"ESTOP:REREF start ok=0 why="),"axis 4 3 deg low: "+reason()+" "+line_of(m,"ESTOP:REREF start"));
+        std::printf("  axis 4 3 deg lower than its counts: %s; then %s\n",line_of(m,"ESTOP:FASTREF fallback").c_str(),line_of(m,"ESTOP:REREF start").substr(0,60).c_str());
+    }
+    std::printf("es47c_fallback: an arm off by 3 deg -> the fast attempt stops; the full build-47 re-reference restores it, or its 42b guard refuses by name; ef_dn 5 deg -> FAST_DOWN_BOUND at planning, full path\n");
+}
+// The E-stop pressed again during the fast re-reference (in the move, then in the slow approach): paused at once (no fault, the run kept),
+// the bound of what the gate may have held back booked; after the next release the re-reference starts again and restores the truth.
+void es47c_press() {
+    fr_boot();
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    for(const char* at:{"MOVE","APPROACH"}) {
+        sil_feed(false,r.n,900);
+        es_press_d(700,120);run_ms(300);es_release();
+        for(int t=0;t<20000 && es_q().st.at("fr_phase")!=at;t+=5)run_us(5000);
+        require(es_q().st.at("fr_phase")==at,std::string("never in ")+at);
+        run_ms(at[0]=='M'?40:400);
+        const size_t k=lines.size();es_press_d(300,120);run_ms(200);
+        require(phase()==Model::STREAM && said(k,"ESTOP:FASTREF paused") && es_state()=="HELD","press in "+std::string(at)+": "+reason()+" "+es_state());
+        {   // the truth against the counts held at the press (ESTOP:FASTREF paused pos=) and the accumulated bound (with the press's own)
+            const Fields pf=fields(line_of(k,"ESTOP:FASTREF paused"));const std::vector<long> pos=list(pf,"pos"),acc=list(es_q().st,"acc");
+            for(int a=0;a<6;++a){const long tr=long(plant::axes[a].physical-es_phys0[a]);require(std::labs(tr-pos[a])<=acc[a],std::string("pressed in ")+at+": axis "+std::to_string(a)+
+                " believed "+std::to_string(pos[a])+" true "+std::to_string(tr)+" bound "+std::to_string(acc[a]));}
+        }
+        run_ms(2000);require(phase()==Model::STREAM && es_state()=="HELD","not held");
+        es_release();
+        for(int t=0;t<60000 && !said(k,"ESTOP:RESUMED");t+=10)run_ms(10);
+        require(said(k,"ESTOP:FASTREF done") && said(k,"ESTOP:RESUMED"),"no restart after the release: "+reason()+" "+es_state());
+        const std::vector<long> c=list(fields(line_of(k,"ESTOP:FASTREF err=")),"count");
+        for(int a=0;a<6;++a)require(std::labs(c[a]-long(plant::axes[a].physical-hp42[a]))<=16,"truth after the restart, axis "+std::to_string(a));
+        for(int a=0;a<6;++a)es_phys0[a]=plant::axes[a].physical-c[a];
+        const std::string pl=line_of(k,"ESTOP:FASTREF paused");
+        std::printf("  pressed in %s: paused (half=%s), restarted after the release, truth restored\n",at,fields(pl).at("half").c_str());
+        sil_feed(false,r.n,2000);
+    }
+    const Fields f=fast_q();require(num(f,"presses")==2,"presses "+f.at("presses"));
+    std::printf("es47c_press: the E-stop during the fast re-reference = a pause (no fault); the release restarts it\n");
+}
+// Torque / drive power lost: in the pause -> the build-47 fault (no fast path at all); during the fast re-reference -> a fault.
+void es47c_loss() {
+    fr_boot();
+    EsRun r;es_open(r);
+    sil_feed(false,r.n,600);size_t m=lines.size();es_press();run_ms(400);board.torque=false;run_ms(50);
+    require(phase()==Model::FAULT && reason()=="ESTOP_PAUSE_TORQUE_LOST","torque lost in the pause: "+reason());
+    board.torque=true;es_release();run_ms(3000);require(!said(m,"ESTOP:FASTREF") && phase()==Model::FAULT,"a fast re-reference after a torque loss");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference");   // (the plant's arms did not move: a new reference at the same place)
+    sil_open(false);
+    sil_feed(false,r.n,600);m=lines.size();es_press();run_ms(300);es_release();
+    for(int t=0;t<20000 && es_q().st.at("fr_phase")!="APPROACH";t+=5)run_us(5000);
+    board.torque=false;run_ms(50);
+    require(phase()==Model::FAULT && reason()=="FASTREF_PERMISSION_LOST","torque lost in the fast re-reference: "+reason());
+    board.torque=true;run_ms(100);
+    sil_open(false);
+    sil_feed(false,r.n,600);m=lines.size();es_press();run_ms(300);es_release();
+    for(int t=0;t<20000 && es_q().st.at("fr_phase")!="MOVE";t+=5)run_us(5000);
+    board.alarm=0x3f;run_ms(50);
+    require(phase()==Model::FAULT && reason()=="FASTREF_DRIVE_ALARM","drive power off in the fast re-reference: "+reason());
+    board.alarm=0;
+    std::printf("es47c_loss: torque lost in the pause -> fault, no fast path; torque / drive power lost during it -> fault (reference dropped)\n");
+}
+// Grammar, store, tag, the full way, COM:ESTOP? / FAST? lengths, reps 3.
+void es47c_cmd() {
+    fr_boot();
+    for(const char* b:{"COM:ESTOP FAST x","COM:ESTOP FAST","COM:ESTOP FASTCFG 1000 60000 20000 1500 1","COM:ESTOP FASTCFG 20000 60000 20000 1500","COM:ESTOP FASTCFG 20000 60000 70000 1500 1",
+                       "COM:ESTOP FASTCFG 20000 60000 20000 3001 1","COM:ESTOP FASTCFG 20000 60000 20000 1500 4"})expect_err(b);
+    {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()>m && lines.back().find(" estop_pause=1 estop_fastref=1")!=std::string::npos,"COM:BUILD? estop_fastref=1");}
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference");arm();
+    require(!request("COM:ESTOP FAST full",48),"a setting taken while armed");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(request("COM:ESTOP FAST full",48) && store.at("ef_way")==0,"FAST full stored");
+    {const Fields f=fast_q();require(f.at("way")=="full" && f.at("stored")=="OK","FAST? full");}
+    EsRun r;es_open(r);for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    const FrOut o=fr_cycle(r,"way full",nullptr,16);
+    require(!o.fast,"the full way took the fast path");
+    require(request("COM:STREAM STOP "+ids(),22),"stop");stream_wait(Model::OFF,60000);
+    require(request("COM:ESTOP FAST fast",48) && request("COM:ESTOP FASTCFG 15000 40000 25000 1000 3",48),"FAST fast, FASTCFG");
+    {const Fields f=fast_q();require(f.at("way")=="fast" && f.at("ef")=="15000,40000,25000,1000,3","FAST? after FASTCFG "+f.at("ef"));}
+    sil_open(false);
+    const FrOut o3=fr_cycle(r,"reps 3, 15 deg/s",nullptr,16);require(o3.fast,"reps 3 not fast");
+    {const size_t m=lines.size();command("COM:ESTOP?");require(lines.size()==m+2 && lines[m].size()<=448 && lines[m+1].size()<=448,"COM:ESTOP? line lengths "+std::to_string(lines[m].size()));lines.resize(m);}
+    std::printf("es47c_cmd: grammar, stored between runs, COM:BUILD? estop_fastref=1, the full way = build 47 (%.1f s), FASTCFG reps 3 (%.2f s to following)\n",o.following,o3.following);
+}
 }  // namespace
 
 int main(int argc,char** argv) {
@@ -9625,7 +9869,10 @@ int main(int argc,char** argv) {
             // build 47
             {"es47_phases_frame",es47_phases_frame},{"es47_phases_tick",es47_phases_tick},{"es47_loss",es47_loss},{"es47_reref",es47_reref},
             {"es47_loss_real",es47_loss_real},{"es47_power",es47_power},{"es47_modes",es47_modes},{"es47_sim",es47_sim},
-            {"es47_rehome",es47_rehome},{"es47_cal",es47_cal}};
+            {"es47_rehome",es47_rehome},{"es47_cal",es47_cal},
+            // build 47c
+            {"es47c_fast",es47c_fast},{"es47c_zones",es47c_zones},{"es47c_inject",es47c_inject},{"es47c_fallback",es47c_fallback},
+            {"es47c_press",es47c_press},{"es47c_loss",es47c_loss},{"es47c_cmd",es47c_cmd}};
         void (*f46)()=nullptr;for(const auto& k:k46)if(name==k.first)f46=k.second;
         std::string mst,mtr,mld;
         if(name.rfind("ah46_m_",0)==0) {

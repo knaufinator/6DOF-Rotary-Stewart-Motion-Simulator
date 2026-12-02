@@ -63,6 +63,15 @@
 #include <cstdlib>
 #include <cerrno>
 #include <climits>
+// Build 47c (owner 2026-12-02: the home is found from the LOWER edge of the Hall pass, only coming upward): host / debug builds assert that
+// every fine edge the seek accepts was first seen on an upward motion (APPROACH). The firmware build (ESP_PLATFORM / NDEBUG) compiles it
+// out: the stage logic below already guarantees it (APPROACH is entered only from BACK, at rest below the coarse edge, sensor closed).
+#if !defined(ESP_PLATFORM) && !defined(NDEBUG)
+#include <cassert>
+#define R14_HOME_ASSERT(c) assert(c)
+#else
+#define R14_HOME_ASSERT(c) ((void)0)
+#endif
 
 namespace r14home {
 constexpr int kAxes=6;
@@ -474,7 +483,7 @@ public:
         uint64_t dt=now>last?now-last:0;last=now;
         if(dt>kMaxDtUs)dt=kMaxDtUs;
         if(closed){if(!closed_run++)first_closed=pos;open_run=0;}
-        else {if(!open_run++)first_open=pos;closed_run=0;}
+        else {if(!open_run++){first_open=pos;first_open_up=v_mcs*p.dir>0;}closed_run=0;}
         const bool is_open=open_run>=kDebounce,is_closed=closed_run>=kDebounce;
         const int64_t up=p.dir,dn=-int64_t(p.dir);
         switch(stage) {
@@ -513,7 +522,7 @@ public:
             if(arrived){if(is_closed)go(APPROACH,int64_t(coarse)+up*p.backoff,p.approach);else fail(R_NO_RECLOSE);}
             break;
         case APPROACH:
-            if(is_open){edges[n++]=first_open;stop_here(STOPN);}
+            if(is_open){R14_HOME_ASSERT(first_open_up);edges[n++]=first_open;stop_here(STOPN);}   // build 47c: the lower edge, moving up
             else if(arrived)fail(R_EDGE_LOST);
             break;
         case STOPN:
@@ -557,6 +566,7 @@ private:
     uint64_t last=0,settle_t=0;
     int closed_run=0,open_run=0;
     int32_t first_closed=0,first_open=0;
+    bool first_open_up=false;   // build 47c: the first OPEN sample of the run in hand came while moving up
     // Build 42: inside [-dn_bound, up_bound] in up counts (both = bound before build 42: as then).
     int32_t clip(int64_t g) const {
         int64_t u=g*p.dir;

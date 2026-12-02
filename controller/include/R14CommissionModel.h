@@ -3,6 +3,7 @@
 #include "R14StreamM0Model.h"
 #include "R14Homing.h"
 #include "R14EStopPause.h"
+#include "R14FastRef.h"
 namespace r14 {
 // Relative commissioning about an operator-declared reference. Never grants normal
 // motion or home. Two motion forms: one finite axis-0 count move per arm (MOVE), and
@@ -32,7 +33,12 @@ public:
                   // REREF_PLAN the caller plans the re-reference seek (stream_reref_start / stream_reref_refused, same pass);
                   // REREF_STEP the caller sets every axis' target to rr_target[a]; REREF_DONE the caller re-zeroes all six at
                   // their edge + offset (as a SEEK6 rebase), then stream_reref_rebased().
-                  ESTOP_PAUSE, STREAM_REOPEN, REREF_PLAN, REREF_STEP, REREF_DONE };
+                  ESTOP_PAUSE, STREAM_REOPEN, REREF_PLAN, REREF_STEP, REREF_DONE,
+                  // Build 47c (the fast re-reference, R14FastRef.h): FAST_PLAN the caller plans the six arms (stream_fast_start, or
+                  // stream_fast_fallback: the build-47 path); FAST_STEP the caller sets every axis' target to ff_target[a]; FAST_DONE the
+                  // caller re-zeroes every axis at its lower edge (count = pos - edge - offset), then stream_fast_rebased(); FAST_PAUSE the
+                  // E-stop pressed during it: the caller closes the gate, stops engine 0, books the bound, then stream_pause_booked().
+                  FAST_PLAN, FAST_STEP, FAST_DONE, FAST_PAUSE };
     struct Inputs {
         bool healthy=false, torque=false, pulse=false;
         int32_t position=0, target=0, pad_count=0; // axis 0
@@ -311,7 +317,8 @@ public:
     // Build 47: S_PAUSE (the E-stop pause: held, released, settling, waiting), S_REARM (the gate armed again: supervisor
     // wait, arm edge, permission readback), S_REOPEN (a new engine session at the counts held), S_REREF (the re-reference
     // seek of all six, after the walk home of S_HOME / S_SETTLE). See the build 47 part below.
-    enum StreamStage { S_RUN, S_END, S_HOME, S_SETTLE, S_PAUSE, S_REARM, S_REOPEN, S_REREF };
+    // Build 47c: S_FAST (the fast re-reference after the re-arm, R14FastRef.h).
+    enum StreamStage { S_RUN, S_END, S_HOME, S_SETTLE, S_PAUSE, S_REARM, S_REOPEN, S_REREF, S_FAST };
     static constexpr int kStreamHomeStep=20;           // 20 000 pulses/s at the 1 ms tick
     // Build 30, the walk home at the gear in force: 20 a pass at gear 2 (build 29), 40 at gear 1 (the same
     // arm angle a pass). Build 31, the deadline of the walk at both gears: it is paced by the poll pass,
@@ -522,6 +529,7 @@ public:
         // Build 47: the E-stop pause and the resume (pause_tick), the re-reference seek (reref_tick).
         if(stream_stage>=S_PAUSE && stream_stage<=S_REOPEN) return pause_tick(now,in);
         if(stream_stage==S_REREF) return reref_tick(now,in);
+        if(stream_stage==S_FAST) return fast_tick(now,in);   // build 47c
         // Build 47 (owner A67): the E-stop in a game run PAUSES it (es_mode ramp / wait): no fault, the run, its arm, its binding
         // and its reference stand. es_mode stop: build 46 (below: STREAM_ESTOP_REFERENCE_DROPPED).
         if(stream_stage==S_RUN && in.estop && can_pause()) {stream_pause(now);return ESTOP_PAUSE;}
@@ -862,6 +870,9 @@ public:
             if(!go) {es_waiting=true;if(!es_hold_wait)es_wait="WAIT_MODE";return NONE;}
             es_waiting=false;es_resume_cmd=false;es_hold_wait=false;es_wait="NONE";
             es_next=es_end_cmd?r14pause::N_END:es_force_reref?r14pause::N_REREF:r14pause::decide(es_set,es_acc_md,es_pauses_ref);
+            // Build 47c: the fast re-reference in place of the full one when the board allows it (torque was held: it was, or the
+            // pause would have faulted; es_fast_ok: setting fast, the bound under ef_unc; never for a calibration run).
+            if(es_next==r14pause::N_REREF && !es_force_reref && es_fast_ok && !stream_dry) es_next=r14pause::N_FAST;
             es_force_reref=false;
             stream_stage=S_REARM;es_arm=0;es_t=now;reason="ESTOP_RESUMING";
             if(stream_dry){es_arm=1;es_t=now;return NONE;}   // the dry board has no gate to arm (its inhibit stays asserted)
@@ -880,21 +891,119 @@ public:
             // The gate is open again.
             if(es_next==r14pause::N_RUN) {stream_stage=S_REOPEN;es_t=now;reason="ESTOP_REOPENING";return STREAM_REOPEN;}
             if(stream_dry) {stream_stage=S_REOPEN;es_t=now;es_next=r14pause::N_RUN;reason="ESTOP_REOPENING";return STREAM_REOPEN;}   // no walk on a dry board
-            // Engine 0 walks every driven axis home from the counts held (N_END: the run ends there; N_REREF: the seek).
-            int32_t far=0;
-            for(int a=0;a<6;++a) {
-                issued6[a]=((stream_axes>>a)&1)?in.pos6[a]:0;
-                const int32_t m=issued6[a]<0?-issued6[a]:issued6[a];if(m>far) far=m;
-            }
-            issued=issued6[0];es_after=es_next;
-            if(es_next==r14pause::N_REREF){++es_rerefs;stream_end="ESTOP_REREF";} else {es_end_cmd=false;}
-            stream_deadline=now+home_budget_us(far);stream_stage=S_HOME;reason=es_next==r14pause::N_REREF?"ESTOP_REREF_WALK_HOME":"ESTOP_END_WALK_HOME";
-            return RESUME;
+            // Build 47c: the fast re-reference (FAST_PLAN: the caller plans; a refusal falls back to the walk below).
+            if(es_next==r14pause::N_FAST) {stream_stage=S_FAST;ff_on=false;ff_failing=false;ff_reason="PLANNING";ff_fault_axis=-1;ff_t0=now;reason="ESTOP_FASTREF";return FAST_PLAN;}
+            return es_walk(now,in);
         }
         // S_REOPEN: the caller moves it to S_RUN once the engine runs.
         if(!stream_dry && !in.pulse) return es_back(now,"PULSE_LOST");
         if(now-es_t>r14pause::kReopenUs) return es_back(now,"OPEN_TIMEOUT");
         return NONE;
+    }
+    // Engine 0 walks every driven axis home from the counts held (N_END: the run ends there; N_REREF: the seek). Returns RESUME
+    // (the caller starts engine 0).
+    Action es_walk(uint64_t now,const Inputs& in) {
+        int32_t far=0;
+        for(int a=0;a<6;++a) {
+            issued6[a]=((stream_axes>>a)&1)?in.pos6[a]:0;
+            const int32_t m=issued6[a]<0?-issued6[a]:issued6[a];if(m>far) far=m;
+        }
+        issued=issued6[0];es_after=es_next;
+        if(es_next==r14pause::N_REREF){++es_rerefs;stream_end="ESTOP_REREF";} else {es_end_cmd=false;}
+        stream_deadline=now+home_budget_us(far);stream_stage=S_HOME;reason=es_next==r14pause::N_REREF?"ESTOP_REREF_WALK_HOME":"ESTOP_END_WALK_HOME";
+        return RESUME;
+    }
+    // ---- Build 47c: the fast re-reference (R14FastRef.h; docs/BUILD47C.md) ----
+    // From S_REARM with es_next N_FAST: FAST_PLAN. The caller plans all six (r14fast::plan_axis from the counts held, the
+    // calibration, the accumulated bound, the settings) and calls stream_fast_start (engine 0 started), or stream_fast_fallback with
+    // the reason (the build-47 path: es_next N_REREF, the walk home, then the 42b-guarded seek). In S_FAST every arm runs its
+    // r14fast::Seeker in one pass (FAST_STEP); a failed arm stops every arm (deceleration) and, once all six rest, the board falls
+    // back to the build-47 path from where they stand (a fallback, not a fault). All six found their lower edge from below:
+    // FAST_DONE (the caller re-zeroes each at count = pos - edge - offset, exact against its pads; stream_fast_rebased: S_REOPEN at
+    // those counts; the pose stage ramps in from them). The E-stop pressed again: FAST_PAUSE (a pause like any other: the gate shuts
+    // by hardware, the caller stops engine 0 and books the bound of what the gate may have held back; after the next reset the
+    // re-reference starts again, fast if the bound still allows). Torque, drive power, field, inputs, permission lost: a fault (the
+    // reference dropped), as in the build-47 re-reference.
+    bool es_fast_ok=false;              // the caller, every pass: the fast path allowed (ef_way fast, the bound under ef_unc)
+    r14fast::Seeker ff[6];
+    int32_t ff_target[6]={};
+    uint8_t ff_done=0;bool ff_on=false,ff_failing=false;uint64_t ff_deadline=0,ff_t0=0,ff_t_done=0;uint32_t ff_seq=0;int ff_fault_axis=-1;
+    const char* ff_reason="NONE";
+    uint32_t es_fastrefs=0,es_fast_falls=0,es_fast_presses=0;
+    bool stream_fast_start(const r14fast::Plan pl[6],uint64_t now) {
+        if(!(phase==STREAM && stream_stage==S_FAST) || ff_on) return false;
+        for(int a=0;a<6;++a){ff[a]=r14fast::Seeker{};ff_target[a]=0;}
+        for(int a=0;a<6;++a) if((stream_axes>>a)&1) {
+            if(pl[a].axis!=a || pl[a].speed<=0) return false;
+            ff[a].begin(pl[a],now);ff_target[a]=pl[a].start;
+        }
+        ff_done=0;ff_on=true;ff_failing=false;ff_deadline=now+r14fast::kTimeoutUs;ff_fault_axis=-1;++ff_seq;++es_fastrefs;ff_reason="RUNNING";
+        return true;
+    }
+    // The fast path not taken (planning) or given up (an arm failed, all at rest): the build-47 re-reference from the counts held.
+    // engine_running: engine 0 already runs (a failed attempt): the walk needs no RESUME.
+    Action stream_fast_fallback(uint64_t now,const Inputs& in,const char* why,bool engine_running) {
+        ff_reason=why;ff_on=false;++es_fast_falls;es_next=r14pause::N_REREF;
+        const Action a=es_walk(now,in);
+        return engine_running?NONE:a;
+    }
+    Action ff_fault(const char* why,int axis=-1){ff_reason=why;ff_fault_axis=axis;ff_on=false;return fault(why);}
+    Action fast_tick(uint64_t now,const Inputs& in) {
+        // The E-stop again: stop at once (the gate already shut by hardware), stay paused; the re-reference restarts after the reset.
+        if(in.estop) {ff_on=false;ff_reason="ESTOP_PRESSED";++es_fast_presses;stream_pause(now);return FAST_PAUSE;}
+        if(!in.io_ok) return ff_fault("FASTREF_INPUT_FAULT");
+        if(in.alarm) return ff_fault("FASTREF_DRIVE_ALARM");
+        if(!in.power_ok) return ff_fault("FASTREF_FIELD_OR_POWER_LOST");
+        if(!in.healthy) return ff_fault("FASTREF_INPUT_FAULT");
+        if(!in.torque || !in.pulse) return ff_fault("FASTREF_PERMISSION_LOST");
+        if(!ff_on) return NONE;   // planned by the caller in this pass
+        if(now>ff_deadline) return ff_fault("FASTREF_TIMEOUT");
+        if(!in.other_axes_zero) return ff_fault("INPUT_OR_OTHER_AXIS_FAULT");
+        const uint8_t m=stream_axes;
+        if((m&1) && in.pad_error>kTrackPadTolerance) return ff_fault("TRACK_PAD_MISMATCH",0);
+        if(const int o=pad_off(in,kTrackPadTolerance,true,uint8_t(m&0x3e))) {ff_reason="FASTREF_PAD";ff_fault_axis=o;ff_on=false;return pad_fault(o,PAD_TRACK);}
+        for(int a=0;a<6;++a) {
+            if(!((m>>a)&1)) continue;
+            const r14fast::Seeker& k=ff[a];
+            if(in.tgt6[a]!=ff_target[a]) return ff_fault("COUNT_OR_TARGET_MISMATCH",a);
+            const int32_t pos=in.pos6[a];
+            const int64_t lag=int64_t(in.tgt6[a])-pos,lag_max=4*int64_t(k.max_tick_step())+kSeekLagMin;
+            if(lag>lag_max || lag< -lag_max) return ff_fault("FASTREF_FOLLOW_LOST",a);
+            if(k.p.outside(pos,kSeekLagMin)) return ff_fault("FASTREF_BOUND",a);
+            if(k.dn_total>int64_t(k.p.dn_worst)+kSeekLagMin) return ff_fault("FASTREF_DOWN_BOUND",a);
+            if(((ff_done>>a)&1) && pos!=ff_target[a]) return ff_fault("FASTREF_HOLD_MOVED",a);
+        }
+        int32_t t[6];bool change=false;
+        for(int a=0;a<6;++a) {
+            t[a]=ff_target[a];
+            if(!((m>>a)&1) || ((ff_done>>a)&1)) continue;
+            r14fast::Seeker& k=ff[a];
+            t[a]=k.step(now,in.pos6[a],((in.hall_closed>>a)&1)!=0);
+            if(r14fast::failed(k.result) && k.result!=r14fast::R_ABORTED && !ff_failing) {
+                // One arm failed: every arm stops (decelerates); the fallback follows once all six rest.
+                ff_failing=true;ff_reason=r14fast::fail_reason(k.result);ff_fault_axis=a;
+                for(int b=0;b<6;++b) if(((m>>b)&1) && b!=a) ff[b].abort();
+            }
+            if(k.done()) ff_done|=uint8_t(1u<<a);
+            if(t[a]!=ff_target[a]) change=true;
+        }
+        if(change) for(int a=0;a<6;++a) ff_target[a]=t[a];
+        if(ff_done==m) {
+            for(int a=0;a<6;++a) if(((m>>a)&1) && in.pos6[a]!=ff_target[a]) return change?FAST_STEP:NONE;   // the engine still catching up
+            if(ff_failing) return stream_fast_fallback(now,in,ff_reason,true);
+            for(int a=0;a<6;++a) if((m>>a)&1) {
+                if(a==0 && in.pad_count!=in.position) return ff_fault("FASTREF_END_PAD_MISMATCH",0);
+                if(a!=0 && ((in.pad_axes>>a)&1) && in.pad_diff[a]!=0) return ff_fault("FASTREF_END_PAD_MISMATCH",a);
+            }
+            ff_on=false;ff_reason="DONE";ff_t_done=now;return FAST_DONE;
+        }
+        return change?FAST_STEP:NONE;
+    }
+    // The caller re-zeroed every axis at its lower edge (counts[a] the new counts, exact against the pads): a new session there.
+    bool stream_fast_rebased(uint64_t now,const int32_t counts[6]) {
+        if(!(phase==STREAM && stream_stage==S_FAST) || ff_on) return false;
+        for(int a=0;a<6;++a){issued6[a]=((stream_axes>>a)&1)?counts[a]:0;ff_target[a]=issued6[a];}
+        issued=issued6[0];stream_stage=S_REOPEN;es_t=now;es_next=r14pause::N_RUN;reason="ESTOP_REOPENING";return true;
     }
     // The re-reference seek: one Seeker per driven axis (all six), the 42b start guard's plan (planned by the caller from the
     // Hall bits, the hints and the calibration, mode 1, as an automatic homing's plain seek), all stepped in one pass. It
@@ -1183,6 +1292,7 @@ private:
         stream_axes=uint8_t(lp.axes);stream_counted=1;stream_bad_axis=-1;for(int a=0;a<6;++a){issued6[a]=stream_linked6[a]=stream_pin6[a]=0;}
         // Build 47: no pause of an earlier run carries over.
         es_after=0;es_arm=0;es_booked=false;es_resume_cmd=es_end_cmd=es_waiting=es_hold_wait=false;es_wait="NONE";es_pauses=es_resumes=es_rerefs=0;es_rel.hold();rr_on=false;
+        ff_on=ff_failing=false;es_fastrefs=es_fast_falls=es_fast_presses=0;   // build 47c
         // Build 45 (owner A39): no run time limit. lp.max_s is not applied; the S_RUN deadline is never reached
         // (builds 25..43: now + max_s, then TIME_BUDGET and the walk home).
         phase=STREAM;last_keep=now;stream_deadline=kNoDeadline;

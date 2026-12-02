@@ -115,6 +115,17 @@ portMUX_TYPE es_lock=portMUX_INITIALIZER_UNLOCKED;   // es_sbase (poll task writ
 int32_t es_sb(int i){portENTER_CRITICAL(&es_lock);const int32_t v=es_sbase[i];portEXIT_CRITICAL(&es_lock);return v;}
 r14pause::Release ah_rel;bool ah_es_retry=false;int ah_es_orig=0;   // build 47: an automatic homing the E-stop aborted
 bool es_cal_pending=false;                   // build 47b: COM:ESTOP CAL asked: the next re-reference solves D
+// Build 47c: the fast re-reference (R14FastRef.h). ef_set: NVS ef_way / ef_spd / ef_acc / ef_dn / ef_unc / ef_reps. fr_*: what the last
+// fast re-reference found (per axis: the error the counts held, believed - true, against the bound and the margin), how long it took
+// (from the gate armed to the re-zero) and the time from the release to the run resumed. es_prev_pass: the time of the previous poll
+// pass (the bound of a press during the fast re-reference).
+r14fast::Settings ef_set;int ef_stored=r14fast::ST_NONE;
+int32_t fr_err[6]={},fr_acc[6]={},fr_margin[6]={},fr_spread[6]={};int32_t fr_ms=-1,fr_rel_ms=-1,es_rel_ms=-1;const char* fr_result="NONE";
+uint64_t es_prev_pass=0;
+// Build 47c: the approach speed of the seek that set the reference in force (COM:SEEK / COM:SEEK6 mode 1, the automatic homing, the
+// build-47 re-reference): the fast re-reference takes its edge at that same speed, so its edge is the same edge (the Hall bits are
+// polled: the edge a seek takes moves with its speed). 0: none since boot (the automatic-homing approach is used).
+int32_t ref_approach_mdps=0;
 std::atomic<bool> abort_requested{false}, ready{false};
 // COM:PRB ENTER granted (phase OFF, engine stopped): the stage-1 probes may run and every
 // other request is refused until COM:PRB EXIT. Off at boot; nothing else sets it.
@@ -1268,7 +1279,27 @@ struct EsPub {
     int32_t acc[6]={},est_sum[6]={},last_est[6]={},last_half[6]={},sbase[6]={},shift[6]={};int32_t acc_md=0;
     uint32_t amb_blocks=0,tail_blocks=0;int64_t last_t_ok=0,last_t_stop=0,last_lead=0;bool last_pad=false,last_have=false;uint64_t last_us=0;
     r14pause::Settings set;int stored=0;int sim=-1;const char* rr_reason="NONE";uint32_t rr_seq=0;int rr_fault_axis=-1;bool retry=false;
+    // Build 47c: the fast re-reference.
+    r14fast::Settings ef;int ef_stored=0;const char* fr_phase="NONE";const char* ff_reason="NONE";const char* fr_result="NONE";int ff_fault_axis=-1;
+    uint32_t fastrefs=0,falls=0,presses=0,ff_seq=0;int32_t fr_err[6]={},fr_acc[6]={},fr_margin[6]={};int32_t fr_ms=-1,fr_rel_ms=-1,rel_ms=-1;
 } es_pub;
+// Build 47c: the phase of the fast re-reference in hand (the arm furthest behind): PLAN, MOVE (to the approach start, through the zone
+// when it was met on the way down), CHECK (at the approach start: no magnet), APPROACH (slow, up across the lower edge), END, STOPPING
+// (an arm failed: every arm decelerates, then the build-47 path); NONE out of it.
+const char* fr_phase_now() {
+    if(!(model.phase==Model::STREAM && model.stream_stage==Model::S_FAST))return "NONE";
+    if(!model.ff_on)return "PLAN";
+    if(model.ff_failing)return "STOPPING";
+    int lo=99;
+    for(int a=0;a<6;++a) {
+        if(!((model.stream_axes>>a)&1))continue;
+        const int s=model.ff[a].stage;
+        const int r=s==r14fast::IDLE?0:(s==r14fast::DOWN || s==r14fast::UP_TO_P)?1:s==r14fast::CHECK?2:(s==r14fast::APPROACH || s==r14fast::STOPN || s==r14fast::BACK)?3:4;
+        if(r<lo)lo=r;
+    }
+    static const char* const n[5]={"PLAN","MOVE","CHECK","APPROACH","END"};
+    return lo<5?n[lo]:"END";
+}
 int32_t es_acc_md(){return es_books.max_md(r14pause::ppd_milli(r14gear::now()));}
 void es_publish() {
     EsPub q;q.phase=int(model.phase);q.stage=int(model.stream_stage);q.paused=model.stream_paused();q.booked=model.es_booked;
@@ -1280,6 +1311,9 @@ void es_publish() {
     q.amb_blocks=es_last.blocks_amb;q.tail_blocks=es_last.blocks_tail;q.last_t_ok=es_last.t_ok;q.last_t_stop=es_last.t_stop;q.last_lead=es_last.lead;
     q.last_pad=es_last_pad;q.last_have=es_last.have;q.last_us=es_last_us;
     q.set=es_set;q.stored=es_stored;q.sim=es_sim.load();q.rr_reason=model.rr_reason;q.rr_seq=model.rr_seq;q.rr_fault_axis=model.rr_fault_axis;q.retry=ah_es_retry;
+    q.ef=ef_set;q.ef_stored=ef_stored;q.fr_phase=fr_phase_now();q.ff_reason=model.ff_reason;q.fr_result=fr_result;q.ff_fault_axis=model.ff_fault_axis;   // build 47c
+    q.fastrefs=model.es_fastrefs;q.falls=model.es_fast_falls;q.presses=model.es_fast_presses;q.ff_seq=model.ff_seq;q.fr_ms=fr_ms;q.fr_rel_ms=fr_rel_ms;q.rel_ms=es_rel_ms;
+    for(int a=0;a<6;++a){q.fr_err[a]=fr_err[a];q.fr_acc[a]=fr_acc[a];q.fr_margin[a]=fr_margin[a];}
     portENTER_CRITICAL(&status_lock);es_pub=q;portEXIT_CRITICAL(&status_lock);
 }
 // The pause begins (ESTOP_PAUSE): the gate inhibited, the stream's permission off (its service makes the hard stop within
@@ -1372,6 +1406,7 @@ void es_reref_plan(uint64_t now,const Model::Inputs& in) {
     const char* why=r14home::make_params6(q,r14gear::now(),r14limit::now_counts(),home_cal,sp,&bad);
     if(!why)why=r14home::plan_start6(sp,uint8_t(q.mask),in.hall_closed,hints.ram,r14gear::now(),home_cal,&bad,&refused,need);
     if(!why && !model.stream_reref_start(sp,now))why="REREF_START_REFUSED";
+    if(!why)ref_approach_mdps=q.approach;   // build 47c
     char plan[8]={};for(int a=0;a<6;++a)plan[a]=((q.mask>>a)&1)?r14home::plan_code(sp[a].plan):'-';
     serial_printf("ESTOP:REREF start ok=%d why=%s axis=%d plan=%s hall=0x%02x acc_md=%ld pauses_ref=%lu\r\n",why?0:1,why?why:"NONE",bad,plan,
         (unsigned)in.hall_closed,(long)es_acc_md(),(unsigned long)es_books.pauses_ref);
@@ -1418,8 +1453,96 @@ void es_reref_rebase(uint64_t now) {
     serial_printf("ESTOP:REREF done homed=0x%02x\r\n",(unsigned)homed);
     if(!es_reopen(now)){model.es_back(now,"OPEN_FAILED");es_enter_pause();}
 }
+// ---- Build 47c: the fast re-reference (R14FastRef.h; the model: stream_fast_start / fast_tick / stream_fast_rebased) ----
+void apply(Model::Action action,bool hard=false);
+// FAST_PLAN: all six arms planned from the counts held, the calibration, the accumulated bound and the settings; engine 0 started.
+// Any refusal: the build-47 path (walk home, the 42b-guarded seek) with its own rules, the reason printed.
+void es_fast_plan(uint64_t now,const Model::Inputs& in) {
+    auto p=ops.load();
+    const uint8_t m=model.stream_axes;
+    const r14auto::Params hp=ah_set.have_params?ah_set.p:r14auto::Params{};
+    const int32_t appr=ref_approach_mdps>0?ref_approach_mdps:hp.approach;   // the edge at the speed the reference was taken with
+    r14fast::Plan pl[6];const char* why=nullptr;int bad=-1;bool running=false;
+    if(!p)why="FAST_NO_ENGINE";
+    else if((m&0x3f)!=0x3f)why="FAST_NOT_SIX";
+    for(int a=0;a<6 && !why;++a){why=r14fast::plan_axis(pl[a],a,in.pos6[a],home_cal,r14gear::now(),es_books.acc[a],ef_set,appr);if(why)bad=a;}
+    if(!why) {
+        hints.before_motion(p->setting_set);   // build 42: the axes leave a saved rest (the engine still stopped)
+        if(!p->resume())why="FAST_ENGINE";
+        else if(!model.stream_fast_start(pl,now)){why="FAST_START_REFUSED";running=true;}
+    }
+    wide_printf("ESTOP:FASTREF start ok=%d why=%s axis=%d acc=%ld,%ld,%ld,%ld,%ld,%ld margin=%ld,%ld,%ld,%ld,%ld,%ld start=%ld,%ld,%ld,%ld,%ld,%ld dn_worst=%ld,%ld,%ld,%ld,%ld,%ld"
+        " hall=0x%02x way=%s appr=%ld\r\n",why?0:1,why?why:"NONE",bad,(long)es_books.acc[0],(long)es_books.acc[1],(long)es_books.acc[2],(long)es_books.acc[3],(long)es_books.acc[4],(long)es_books.acc[5],
+        (long)pl[0].margin,(long)pl[1].margin,(long)pl[2].margin,(long)pl[3].margin,(long)pl[4].margin,(long)pl[5].margin,
+        (long)in.pos6[0],(long)in.pos6[1],(long)in.pos6[2],(long)in.pos6[3],(long)in.pos6[4],(long)in.pos6[5],
+        (long)pl[0].dn_worst,(long)pl[1].dn_worst,(long)pl[2].dn_worst,(long)pl[3].dn_worst,(long)pl[4].dn_worst,(long)pl[5].dn_worst,(unsigned)in.hall_closed,r14fast::way_name(ef_set.way),(long)appr);
+    if(why) {
+        fr_result=why;
+        serial_printf("ESTOP:FASTREF fallback why=%s axis=%d to=REREF\r\n",why,bad);
+        apply(model.stream_fast_fallback(now,in,why,running),false);
+    }
+}
+// FAST_DONE: every arm took its lower edge from below and rests at the end of its approach: its count becomes (pos - edge) - offset
+// (home = lower edge + offset), exact against its pads (the engine's raw count 0 and the book the new count, as at the end of a
+// stream session; the pads cleared and pad_shift = -count). Homed, the bound and the pauses cleared, a new session there.
+void es_fast_rebase(uint64_t now) {
+    auto p=ops.load();
+    bool ok=p && model.phase==Model::STREAM && model.stream_stage==Model::S_FAST;
+    if(ok)p->stop();
+    const uint8_t m=model.stream_axes;int32_t v[6]={};
+    if(ok) {
+        for(int a=0;a<6;++a) {
+            if(!((m>>a)&1)){fr_err[a]=fr_acc[a]=fr_margin[a]=fr_spread[a]=0;continue;}
+            v[a]=model.ff[a].rebased(p->position(a));fr_err[a]=model.ff[a].err();fr_acc[a]=es_books.acc[a];fr_margin[a]=model.ff[a].p.margin;fr_spread[a]=model.ff[a].spread;
+        }
+        fr_ms=int32_t((model.ff_t_done-model.ff_t0)/1000);
+        wide_printf("ESTOP:FASTREF err=%ld,%ld,%ld,%ld,%ld,%ld acc=%ld,%ld,%ld,%ld,%ld,%ld margin=%ld,%ld,%ld,%ld,%ld,%ld count=%ld,%ld,%ld,%ld,%ld,%ld ms=%ld pauses_ref=%lu\r\n",
+            (long)fr_err[0],(long)fr_err[1],(long)fr_err[2],(long)fr_err[3],(long)fr_err[4],(long)fr_err[5],(long)fr_acc[0],(long)fr_acc[1],(long)fr_acc[2],(long)fr_acc[3],(long)fr_acc[4],(long)fr_acc[5],
+            (long)fr_margin[0],(long)fr_margin[1],(long)fr_margin[2],(long)fr_margin[3],(long)fr_margin[4],(long)fr_margin[5],
+            (long)v[0],(long)v[1],(long)v[2],(long)v[3],(long)v[4],(long)v[5],(long)fr_ms,(unsigned long)es_books.pauses_ref);
+    }
+    for(int a=0;a<6 && ok;++a) {
+        if(!((m>>a)&1))continue;
+        p->reset_axis(a);if(a==0)p->reset_axis0();
+        if(a==0)book0.store(v[0]); else bookn[a].store(v[a]);
+        if(a==0)ok=pcnt_unit_clear_count(counter)==ESP_OK;
+        for(const auto& sl:pad_slot)if(sl.unit && sl.axis==a && pcnt_unit_clear_count(sl.unit)!=ESP_OK)ok=false;
+        pad_shift[a]=-v[a];
+        ok=ok && p->position(a)==v[a] && p->target(a)==v[a];
+        stop_pos[a]=v[a];unc[a]=0;doubt[a]=0;es_books.clear_axis(a);
+    }
+    if(ok && (m&0x3f)==0x3f){es_books.edges=0;es_books.pauses_ref=0;es_books.nrec=0;}
+    if(!ok){model.fault("FASTREF_REBASE_FAILED");stopped(true);es_last_end="FASTREF_FAILED";fr_result="REBASE_FAILED";return;}
+    homed|=m;
+    model.stream_fast_rebased(now,v);
+    es_last_end="FASTREF";fr_result="OK";
+    serial_printf("ESTOP:FASTREF done homed=0x%02x ms=%ld\r\n",(unsigned)homed,(long)fr_ms);
+    if(!es_reopen(now)){model.es_back(now,"OPEN_FAILED");es_enter_pause();}
+}
+// FAST_PAUSE: the E-stop pressed during the fast re-reference. The gate is shut by hardware; the board inhibits too, stops engine 0
+// and books, per arm, the pulses the gate may have held back: its speed x (the gate's lead + two poll passes + 1 ms). The counts
+// hold (the pause rules watch them); after the next reset the re-reference starts again from them, its margin grown by that bound.
+void es_fast_paused(uint64_t now) {
+    auto p=ops.load();
+    inhibit();r14_stream_m0_permit(false);
+    if(p)p->stop();
+    const uint64_t pass=es_prev_pass && now>es_prev_pass?now-es_prev_pass:5000;
+    const uint64_t window=uint64_t(r14pause::kGateLeadUs)+2*(pass<1000?1000:pass)+1000;
+    int32_t half[6]={};
+    for(int a=0;a<6;++a) {
+        if(!((model.stream_axes>>a)&1))continue;
+        half[a]=r14fast::press_bound(model.ff[a].speed_cps(),window);
+        const int64_t s=int64_t(es_books.acc[a])+half[a];es_books.acc[a]=s>INT32_MAX?INT32_MAX:int32_t(s);
+    }
+    ++es_books.pauses_ref;++es_books.events;
+    for(int i=0;i<6;++i){stop_pos[i]=p?p->position(i):0;es_last_est[i]=0;es_last_half[i]=half[i];}
+    es_last=r14pause::Cut{};es_last_pad=false;es_last_us=now;fr_result="ESTOP_PRESSED";
+    model.stream_pause_booked();
+    wide_printf("ESTOP:FASTREF paused half=%ld,%ld,%ld,%ld,%ld,%ld window_us=%lu pos=%ld,%ld,%ld,%ld,%ld,%ld acc_md=%ld\r\n",(long)half[0],(long)half[1],(long)half[2],
+        (long)half[3],(long)half[4],(long)half[5],(unsigned long)window,(long)stop_pos[0],(long)stop_pos[1],(long)stop_pos[2],(long)stop_pos[3],(long)stop_pos[4],(long)stop_pos[5],(long)es_acc_md());
+}
 // hard: how a STOP action is carried out (see stopped()).
-void apply(Model::Action action,bool hard=false) {
+void apply(Model::Action action,bool hard) {
     auto p=ops.load();if(!p)return;
     bool ok=true;
     switch(action) {
@@ -1458,13 +1581,19 @@ void apply(Model::Action action,bool hard=false) {
         for(int i=0;i<6;++i)if((model.stream_axes>>i)&1)ok=p->set_target(i,model.rr_target[i]) && ok;
         break;
     case Model::REREF_DONE:es_reref_rebase(uint64_t(esp_timer_get_time()));break;
+    // Build 47c: the fast re-reference.
+    case Model::FAST_STEP:
+        for(int i=0;i<6;++i)if((model.stream_axes>>i)&1)ok=p->set_target(i,model.ff_target[i]) && ok;
+        break;
+    case Model::FAST_DONE:es_fast_rebase(uint64_t(esp_timer_get_time()));break;
+    case Model::FAST_PAUSE:es_fast_paused(uint64_t(esp_timer_get_time()));break;
     default:break;
     }
     if(!ok){model.fault("HARDWARE_OPERATION_FAILED");stopped(true);}
     // An abort during an arming or move action faults: a permission may be half given. With no
     // such action in hand the poll tick takes the abort as it takes any other (aborted()).
     const bool acting=action==Model::TORQUE || action==Model::INHIBIT_RELEASE || action==Model::ARM_EDGE ||
-        action==Model::RESUME || action==Model::STEP || action==Model::STEP6 || action==Model::SEEK_STEP || action==Model::SEEK6_STEP || action==Model::REREF_STEP;
+        action==Model::RESUME || action==Model::STEP || action==Model::STEP6 || action==Model::SEEK_STEP || action==Model::SEEK6_STEP || action==Model::REREF_STEP || action==Model::FAST_STEP;
     if(acting && abort_requested.load() && model.phase!=Model::OFF && model.phase!=Model::HELD && model.phase!=Model::FAULT) {
         model.fault("STOP_DURING_ACTION");stopped(true);
     }
@@ -1869,6 +1998,7 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
      home_after_a.store(home_after_stored?v:r14::PoseStage::kHomeAfterDefaultMs);}
     ah_stored=r14auto::load(callbacks->setting_get,ah_set);
     es_stored=r14pause::load(callbacks->setting_get,es_set);   // build 47: the E-stop pause settings (none: ramp, 0.5 deg, 20)
+    ef_stored=r14fast::load(callbacks->setting_get,ef_set);    // build 47c: the fast re-reference settings (none: fast, the defaults)
     {int32_t v=0;ah_cf_stored=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyGearCf,&v);ah_gear_cf=ah_cf_stored?v:0;
      if(ah_gear_cf!=0 && ah_gear_cf==r14gear::now())r14gear::confirmed().store(ah_gear_cf);}
     {int32_t l=0,b=0;ah_live_nvs=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyLive,&l) && l==1;
@@ -1888,6 +2018,7 @@ bool r14_commission_busy() {
     // Build 37: a seek runs at the 1 ms pass (edge resolution, the follow bound).
     if(model.phase==Model::SEEK || model.phase==Model::SEEK6)return true;   // build 39: SEEK6 too
     if(model.phase==Model::STREAM && model.stream_stage==Model::S_REREF)return true;   // build 47: the re-reference seek, as a seek
+    if(model.phase==Model::STREAM && model.stream_stage==Model::S_FAST)return true;    // build 47c: the fast re-reference, as a seek
     return model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN && uxQueueMessagesWaiting(requests)>0;
 }
 void r14_commission_abort() {
@@ -2264,7 +2395,7 @@ void r14_commission_tick() {
             // the motors); one lane k on the bench ladder.
             accepted=model.stream_feed(r.token,r.id,0,now) && r14_stream_live6_put(r.pose);
             if(accepted)live_lt_puts.fetch_add(1); else live_lt_refused.fetch_add(1);
-        } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live && (model.stream_paused() || model.stream_stage==Model::S_REREF ||
+        } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live && (model.stream_paused() || model.stream_stage==Model::S_REREF || model.stream_stage==Model::S_FAST ||
                   ((model.stream_stage==Model::S_HOME || model.stream_stage==Model::S_SETTLE) && model.es_after!=0))) {
             // Build 47: a game frame while the run is paused (or resuming, or re-referencing): taken, ignored, counted (no reply).
             ++es_frames;++es_frames_run;accepted=true;
@@ -2278,6 +2409,15 @@ void r14_commission_tick() {
             } else if(r.op==3) {
                 if(r.token!=model.token || r.id!=model.arm_id)why="TOKEN";
                 else if(!model.es_resume(in.estop))why=model.stream_paused()?"NOT_RELEASED":"NOT_PAUSED";
+            } else if(r.op==5 || r.op==6) {
+                // Build 47c: COM:ESTOP FAST fast|full (op 5), COM:ESTOP FASTCFG <spd_mdps> <acc_mdps2> <dn_md> <unc_md> <reps> (op 6): NVS
+                // ef_*, between runs only (a flash write), the store first, then RAM.
+                r14fast::Settings f=ef_set;
+                if(r.op==5)f.way=int(r.n); else {f.spd=r.pose[0];f.acc=r.pose[1];f.dn=r.pose[2];f.unc=r.pose[3];f.reps=r.pose[4];}
+                if(!f.valid())why="RANGE";
+                if(!why && !((model.phase==Model::OFF || model.phase==Model::FAULT) && ah_rest(p)))why="STATE";
+                if(!why && !r14fast::save(p->setting_set,f))why="NVS_WRITE";
+                if(!why){ef_set=f;ef_stored=r14fast::ST_OK;}
             } else {
                 if(r.op==0)s.mode=int(r.n); else if(r.op==1)s.unc_md=r.count; else if(r.op==2)s.npause=r.count; else why="BAD_OP";
                 if(!why && !s.valid())why="RANGE";
@@ -2286,8 +2426,9 @@ void r14_commission_tick() {
                 if(!why){es_set=s;es_stored=r14pause::ST_OK;}
             }
             accepted=!why;
-            serial_printf("ESTOP:set ok=%d op=%d why=%s mode=%s unc_md=%ld npause=%ld stored=%d\r\n",accepted?1:0,r.op,why?why:"NONE",
-                r14pause::mode_name(es_set.mode),(long)es_set.unc_md,(long)es_set.npause,es_stored);
+            serial_printf("ESTOP:set ok=%d op=%d why=%s mode=%s unc_md=%ld npause=%ld stored=%d way=%s ef=%ld,%ld,%ld,%ld,%ld ef_stored=%d\r\n",accepted?1:0,r.op,why?why:"NONE",
+                r14pause::mode_name(es_set.mode),(long)es_set.unc_md,(long)es_set.npause,es_stored,r14fast::way_name(ef_set.way),(long)ef_set.spd,(long)ef_set.acc,
+                (long)ef_set.dn,(long)ef_set.unc,(long)ef_set.reps,ef_stored);
         } else if(r.kind==11 && model.phase==Model::STREAM && model.stream_live) {
             // COM:RAW into the LIVE run in hand (src 1): the cue stage (pose task, build 26) and the
             // pose stage as for a cued run; the stage's axis-0 count goes to the stream (pose_tick).
@@ -2570,7 +2711,7 @@ void r14_commission_tick() {
                 hints.before_motion(p->setting_set);   // build 42: the engine is stopped here
                 up=up && p->resume();
                 if(!up){model.fault("SEEK_SETUP_FAILED");stopped(true);}
-                else {accepted=true;pad_peak=PadPeak{};}
+                else {accepted=true;pad_peak=PadPeak{};if(q.mode==1)ref_approach_mdps=q.approach;}   // build 47c
             }
             if(why)serial_printf("SEEK:REFUSED reason=%s\r\n",why);
             if(guard)serial_printf("SEEK:GUARD axis=%d hall=0x%02x hint=%s need=%ld\r\n",(int)q.axis,(unsigned)in.hall_closed,r14home::hint_class_name(hints.ram[q.axis].cls),(long)sp.need_dn);
@@ -2617,7 +2758,7 @@ void r14_commission_tick() {
                 hints.before_motion(p->setting_set);   // build 42: the engine is stopped here
                 up=up && p->resume();
                 if(!up){model.fault("SEEK_SETUP_FAILED");stopped(true);}
-                else {accepted=true;pad_peak=PadPeak{};}
+                else {accepted=true;pad_peak=PadPeak{};if(q.mode==1)ref_approach_mdps=q.approach;}   // build 47c
             }
             if(why){serial_printf("SEEK6:REFUSED reason=%s axis=%d\r\n",why,bad);seek6_refused_why=why;++seek6_refused_n;}   // build 46: read by the automatic homing
             if(refused)serial_printf("SEEK6:GUARD refused=0x%02x hall=0x%02x need=%ld,%ld,%ld,%ld,%ld,%ld\r\n",(unsigned)refused,(unsigned)in.hall_closed,
@@ -2669,16 +2810,27 @@ void r14_commission_tick() {
     const int before=model.phase;const int64_t judged_at=sample_at;
     // Build 47: the board's books the pause decides on at the reset, its settings, the test hook.
     model.es_set=es_set;model.es_acc_md=es_acc_md();model.es_pauses_ref=es_books.pauses_ref;model.es_dry_ok=es_sim.load()>=0;
+    model.es_fast_ok=ef_set.way==r14fast::W_FAST && es_acc_md()<=ef_set.unc;   // build 47c
     const int es_ph=int(model.phase),es_st=int(model.stream_stage);
     const Model::Action action=model.tick(now,in);
     if(action==Model::FIRE)fire();
     else if(action==Model::REREF_PLAN)es_reref_plan(now,in);   // build 47
+    else if(action==Model::FAST_PLAN)es_fast_plan(now,in);     // build 47c
     else apply(action,!in.healthy || !in.pulse || model.phase==Model::FAULT);
+    // Build 47c: a fast attempt given up in motion (an arm failed; all six at rest): the build-47 path from here.
+    if(es_ph==Model::STREAM && es_st==Model::S_FAST && model.phase==Model::STREAM && model.stream_stage==Model::S_HOME) {
+        fr_result=model.ff_reason;
+        serial_printf("ESTOP:FASTREF fallback why=%s axis=%d to=REREF\r\n",model.ff_reason,model.ff_fault_axis);
+    }
     // Build 47: the session reopened at a resume runs: the run goes on (frames are taken again).
     if(model.phase==Model::STREAM && model.stream_stage==Model::S_REOPEN && r14_stream_m0_state()==2 && model.stream_reopened(now)) {
         es_last_end="RESUMED";
-        serial_printf("ESTOP:RESUMED pauses=%lu resumes=%lu acc_md=%ld\r\n",(unsigned long)model.es_pauses,(unsigned long)model.es_resumes,(long)es_acc_md());
+        // Build 47c: since_release_ms: from the release of the input (the start of its debounce) to the run going on.
+        es_rel_ms=model.es_rel.released_at && now>model.es_rel.released_at?int32_t((now-model.es_rel.released_at)/1000):-1;
+        if(!std::strcmp(fr_result,"OK") && model.ff_t_done>model.es_rel.released_at)fr_rel_ms=es_rel_ms;
+        serial_printf("ESTOP:RESUMED pauses=%lu resumes=%lu acc_md=%ld since_release_ms=%ld\r\n",(unsigned long)model.es_pauses,(unsigned long)model.es_resumes,(long)es_acc_md(),(long)es_rel_ms);
     }
+    es_prev_pass=now;   // build 47c: the bound of a press during the fast re-reference counts the pass length
     // Paused: the inhibit stays asserted (the arm edge of a resume comes only from S_REARM).
     if(model.phase==Model::STREAM && model.stream_stage==Model::S_PAUSE)inhibit();
     // A pause that ended in a fault (a real loss of position) or a run that ended from the pause.
@@ -2932,8 +3084,8 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s%s%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
-            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag,kR14FixTickTag,r14auto::kR14Build46Tag,r14pause::kR14Build47Tag);   // build 45: " run_cap=0" (no LIVE run time limit); build 44: " fixtick=1"; build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s%s%s%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
+            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag,kR14FixTickTag,r14auto::kR14Build46Tag,r14pause::kR14Build47Tag,r14fast::kTag);   // build 45: " run_cap=0" (no LIVE run time limit); build 44: " fixtick=1"; build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
@@ -2997,18 +3149,22 @@ bool r14_commission_command(const char* command,int source) {
             else if(q.stage==int(Model::S_REARM))st="REARM";
             else if(q.stage==int(Model::S_REOPEN))st="REOPEN";
             else if(q.stage==int(Model::S_REREF))st="REREF_SEEK";
+            else if(q.stage==int(Model::S_FAST))st="FASTREF";   // build 47c
             else if((q.stage==int(Model::S_HOME) || q.stage==int(Model::S_SETTLE)) && q.next!=r14pause::N_RUN && !std::strncmp(q.reason,"ESTOP_",6))
                 st=q.next==r14pause::N_REREF?"REREF_WALK":"END_WALK";
         }
         static const char* const kSt[3]={"NONE","OK","BAD"};
         wide_printf("ESTOP:state=%s raw=%d sim=%d mode=%s unc_md=%ld npause=%ld gate_us=%ld stored=%s paused=%d booked=%d wait=%s next=%s reason=%s pauses=%lu resumes=%lu rerefs=%lu"
-            " frames=%lu frames_run=%lu events=%lu pauses_ref=%lu acc_md=%ld acc=%ld,%ld,%ld,%ld,%ld,%ld est_sum=%ld,%ld,%ld,%ld,%ld,%ld last_end=%s retry=%d\r\n",
+            " frames=%lu frames_run=%lu events=%lu pauses_ref=%lu acc_md=%ld acc=%ld,%ld,%ld,%ld,%ld,%ld est_sum=%ld,%ld,%ld,%ld,%ld,%ld last_end=%s retry=%d"
+            // build 47c (appended; the rest in COM:ESTOP FAST?): the setting, the phase of the fast re-reference, its counters
+            " way=%s fr_phase=%s fastrefs=%lu falls=%lu\r\n",
             st,gpio_get_level(GPIO_NUM_21)!=0?1:0,q.sim,r14pause::mode_name(q.set.mode),(long)q.set.unc_md,(long)q.set.npause,
             (long)(q.set.gate==r14pause::kGateUnset?-99999:q.set.gate),kSt[q.stored>=0 && q.stored<3?q.stored:0],
             q.paused?1:0,q.booked?1:0,q.wait,r14pause::next_name(q.next),q.reason,(unsigned long)q.pauses,(unsigned long)q.resumes,(unsigned long)q.rerefs,
             (unsigned long)q.frames,(unsigned long)q.frames_run,(unsigned long)q.events,(unsigned long)q.pauses_ref,(long)q.acc_md,
             (long)q.acc[0],(long)q.acc[1],(long)q.acc[2],(long)q.acc[3],(long)q.acc[4],(long)q.acc[5],
-            (long)q.est_sum[0],(long)q.est_sum[1],(long)q.est_sum[2],(long)q.est_sum[3],(long)q.est_sum[4],(long)q.est_sum[5],q.last_end,q.retry?1:0);
+            (long)q.est_sum[0],(long)q.est_sum[1],(long)q.est_sum[2],(long)q.est_sum[3],(long)q.est_sum[4],(long)q.est_sum[5],q.last_end,q.retry?1:0,
+            r14fast::way_name(q.ef.way),q.fr_phase,(unsigned long)q.fastrefs,(unsigned long)q.falls);
         wide_printf("ESTOP:LAST have=%d pad=%d lead_us=%ld t_ok=%lld t_stop=%lld amb_blocks=%lu tail_blocks=%lu est=%ld,%ld,%ld,%ld,%ld,%ld half=%ld,%ld,%ld,%ld,%ld,%ld"
             " base=%ld,%ld,%ld,%ld,%ld,%ld shift=%ld,%ld,%ld,%ld,%ld,%ld rr=%s,%lu,%d at_us=%llu\r\n",q.last_have?1:0,q.last_pad?1:0,(long)q.last_lead,
             (long long)q.last_t_ok,(long long)q.last_t_stop,(unsigned long)q.amb_blocks,(unsigned long)q.tail_blocks,
@@ -3037,8 +3193,35 @@ bool r14_commission_command(const char* command,int source) {
         } else if(!std::strncmp(q,"RESUME ",7)) {
             q+=7;if(!unsigned_value(q,c.token) || !unsigned_value(q,c.id) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
             c.op=3;
+        } else if(!std::strncmp(q,"FAST ",5)) {
+            // Build 47c: fast (default) or full (the build-47 re-reference after every pause that needs one).
+            const int w=r14fast::way_of(q+5);
+            if(w<0){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            c.op=5;c.n=uint32_t(w);
+        } else if(!std::strncmp(q,"FASTCFG ",8)) {
+            q+=8;int32_t v[5]={};
+            static const int32_t lo[5]={r14fast::kSpdMinMdps,r14fast::kAccMinMdps2,r14fast::kDnMinMd,r14fast::kUncMinMd,r14fast::kRepsMin};
+            static const int32_t hi[5]={r14fast::kSpdMaxMdps,r14fast::kAccMaxMdps2,r14fast::kDnMaxMd,r14fast::kUncMaxMd,r14fast::kRepsMax};
+            for(int i=0;i<5;++i)if(!signed_value(q,v[i],lo[i],hi[i])){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            if(!ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+            c.op=6;for(int i=0;i<5;++i)c.pose[i]=v[i];
         } else if(!std::strcmp(q,"CAL")) {
             c.op=4;
+        } else if(!std::strcmp(q,"FAST?")) {
+            // Build 47c, read-only, any phase: the fast re-reference. way / ef (spd_mdps acc_mdps2 dn_md unc_md reps) / stored; phase (PLAN, MOVE,
+            // CHECK, APPROACH, END, STOPPING, NONE); reason of the one in hand or the last; result of the last (OK, a fallback reason,
+            // ESTOP_PRESSED); counters of the run; the last one found: err (believed - true at the lower edge, counts) against acc (the
+            // accumulated bound) and margin; ms (gate armed -> re-zero); rel_ms (release -> resumed, that pause); last_rel_ms (the newest resume).
+            portENTER_CRITICAL(&status_lock);const EsPub e=es_pub;portEXIT_CRITICAL(&status_lock);
+            static const char* const kSt[3]={"NONE","OK","BAD"};
+            wide_printf("ESTOP:FAST way=%s ef=%ld,%ld,%ld,%ld,%ld stored=%s phase=%s reason=%s axis=%d result=%s fastrefs=%lu falls=%lu presses=%lu seq=%lu"
+                " err=%ld,%ld,%ld,%ld,%ld,%ld acc=%ld,%ld,%ld,%ld,%ld,%ld margin=%ld,%ld,%ld,%ld,%ld,%ld ms=%ld rel_ms=%ld last_rel_ms=%ld\r\n",
+                r14fast::way_name(e.ef.way),(long)e.ef.spd,(long)e.ef.acc,(long)e.ef.dn,(long)e.ef.unc,(long)e.ef.reps,kSt[e.ef_stored>=0 && e.ef_stored<3?e.ef_stored:0],
+                e.fr_phase,e.ff_reason,e.ff_fault_axis,e.fr_result,(unsigned long)e.fastrefs,(unsigned long)e.falls,(unsigned long)e.presses,(unsigned long)e.ff_seq,
+                (long)e.fr_err[0],(long)e.fr_err[1],(long)e.fr_err[2],(long)e.fr_err[3],(long)e.fr_err[4],(long)e.fr_err[5],
+                (long)e.fr_acc[0],(long)e.fr_acc[1],(long)e.fr_acc[2],(long)e.fr_acc[3],(long)e.fr_acc[4],(long)e.fr_acc[5],
+                (long)e.fr_margin[0],(long)e.fr_margin[1],(long)e.fr_margin[2],(long)e.fr_margin[3],(long)e.fr_margin[4],(long)e.fr_margin[5],(long)e.fr_ms,(long)e.fr_rel_ms,(long)e.rel_ms);
+            return true;
         } else if(!std::strcmp(q,"EDGES?")) {
             // Build 47b, read-only: the GPIO21 edge interrupt's ring (installs it): the last 16 edges, time and level after the edge.
             int64_t t[16];uint8_t lv[16];uint32_t n=0;const bool on=r14_stream_es_edges(t,lv,n);

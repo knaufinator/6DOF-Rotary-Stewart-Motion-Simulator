@@ -533,6 +533,13 @@ endforeach()
 # main/R14Commission.cpp: every phase (fast, slow, HOLD, easing in, walking home, waiting) x 0.2 s / 5 s / 10 min, the lost
 # pulses at the gate against the bound (100 pauses), the re-reference, torque / drive power / field lost in the pause, the
 # auto-home rules, the three es_mode settings, bounce, the E-stop in a resume, the spare's dry path.
+# Build 47c: the fast re-reference after a pause (lower edge from below, re-zero at the edge, ramp-in from there): timing at the owner's
+# speeds, zone widths 2 / 5 / 12 deg with hysteresis, lost pulses up to the bound after 1 and 20 pauses, the fallback to the full path,
+# the Pause button pressed during it, torque / drive power lost, grammar and the full way.
+foreach(scenario es47c_fast es47c_zones es47c_inject es47c_fallback es47c_press es47c_loss es47c_cmd)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
+endforeach()
 foreach(scenario es47_phases_frame es47_phases_tick es47_loss es47_reref es47_loss_real es47_power es47_modes es47_sim es47_rehome es47_cal)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
@@ -542,6 +549,11 @@ add_executable(r14-estop47-unit test_r14_estop47.cpp)
 target_include_directories(r14-estop47-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME commission_estop47_unit COMMAND r14-estop47-unit)
 set_tests_properties(commission_estop47_unit PROPERTIES TIMEOUT 600)
+# Build 47c (pure logic): the fast re-reference after an E-stop pause (R14FastRef.h) on a modelled arm with a Schmitt Hall sensor.
+add_executable(r14-fastref47c-unit test_r14_fastref.cpp)
+target_include_directories(r14-fastref47c-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME commission_fastref47c_unit COMMAND r14-fastref47c-unit)
+set_tests_properties(commission_fastref47c_unit PROPERTIES TIMEOUT 600)
 foreach(st fallen magnet paused stale)
     foreach(trig boot power)
         foreach(load unloaded loaded)

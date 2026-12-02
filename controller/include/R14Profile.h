@@ -24,6 +24,10 @@
 //    e.g. "P1 g=1 p=2 c=450,100000,0,100 ag=1000,1000,1000,1000,1000,1000 al=-1,-1,-1,-1,-1,-1 t=0,0,0,0,0,0,0,0,0,0
 //          u=20000,10500,40000,707,1,8,0,0,0,0,3000,3000,100,50000,500000 w=800,800,1000,500,500,800,... wt=1,500,707,150,150"
 //    (one line; the board prints it in two, PROFILE:CANON up to u= and PROFILE:CANONW from w=, joined by one space).
+//    Build 44 (format 2): the cue mode (COM:CUEMODE, R14CueStage.h CueTune::mode / tick_hz) as   m=<mode>,<tick_hz>
+//      mode 0 (per frame, the build 41 / 43 cue): the text is format 1 EXACTLY ("P1 ...", no m=), so every per-frame profile
+//               keeps its build 43 digest and a build 43 board (which knows no mode) still matches it;
+//      mode 1 (fixed tick): "P2 ..." with " m=1,<tick_hz>" appended after wt= (a build 43 board can never match it).
 // 3. Digest: 32-bit FNV-1a over the bytes of the canonical text (no terminator): h = 2166136261; for each byte b:
 //    h ^= b; h *= 16777619 (mod 2^32). Printed as 8 lower-case hex digits. The game id is part of the text, so two games
 //    with the same cue values still have different digests.
@@ -48,7 +52,7 @@
 namespace r14 {
 namespace profile {
 
-constexpr int kFormat=1;
+constexpr int kFormat=2;   // build 44: format 2 = format 1 + the cue mode (m=, only when not per frame)
 constexpr uint32_t kGameMin=1,kGameMax=65535;
 enum { kTiltN=10, kTuneN=15, kWashN=30, kWashTiltN=5, kTextMax=1024 };
 
@@ -60,10 +64,12 @@ struct Canon {
     int32_t tune[kTuneN]={};     // the COM:TUNE? order
     int32_t wash[kWashN]={};     // COM:CUEWASH? in force: hp_mhz x6, lp_mhz x6, gain_milli x6, hp_q_milli x6, lp_q_milli x6
     int32_t wash_tilt[kWashTiltN]={};   // the preset tilt terms in force: on, fc_mhz, q_milli, surge_gain_milli, sway_gain_milli
+    int32_t mode[2]={};          // build 44: cue mode (0 per frame, 1 fixed tick), tick_hz (0 when mode is 0)
     bool operator==(const Canon& o) const {return std::memcmp(this,&o,sizeof(Canon))==0;}
 };
-// Every field as one flat list (index order = the canonical text order after g=): 1+4+6+6+10+15+30+5 = 77 values.
-enum { kFields=77 };
+// Every field as one flat list (index order = the canonical text order after g=): 1+4+6+6+10+15+30+5 = 77 values of format 1,
+// + 2 (build 44: mode, tick_hz) = 79.
+enum { kFields1=77, kFields=79 };
 inline int32_t* field_ptr(Canon& c,int i) {
     if(i==0)return &c.preset;
     if(i==1)return &c.gain_milli;
@@ -75,7 +81,8 @@ inline int32_t* field_ptr(Canon& c,int i) {
     if(i<27)return &c.tilt[i-17];
     if(i<42)return &c.tune[i-27];
     if(i<72)return &c.wash[i-42];
-    if(i<kFields)return &c.wash_tilt[i-72];
+    if(i<kFields1)return &c.wash_tilt[i-72];
+    if(i<kFields)return &c.mode[i-kFields1];
     return nullptr;
 }
 // The tilt list as the canon keeps it: off makes all ten 0 (the board's COM:TILT OFF holds TiltTune{} defaults that are
@@ -92,11 +99,13 @@ inline int text(uint32_t game,const Canon& c,char* out,size_t n) {
     auto num=[&](long v)->bool{char b[16];std::snprintf(b,sizeof(b),"%ld",v);return put(b);};
     auto list=[&](const int32_t* v,int k)->bool{for(int i=0;i<k;++i){if(i && !put(","))return false;if(!num(long(v[i])))return false;}return true;};
     out[0]=0;
-    bool ok=put("P1 g=") && num(long(game)) && put(" p=") && num(long(c.preset)) && put(" c=");
+    const bool m2=c.mode[0]!=0;   // build 44: format 2 only for a mode other than per frame
+    bool ok=put(m2?"P2 g=":"P1 g=") && num(long(game)) && put(" p=") && num(long(c.preset)) && put(" c=");
     const int32_t cue[4]={c.gain_milli,c.lim_mpct,c.in_lp_mhz,c.hz};
     ok=ok && list(cue,4) && put(" ag=") && list(c.ax_gain_milli,6) && put(" al=") && list(c.ax_lp_mhz,6) &&
        put(" t=") && list(c.tilt,kTiltN) && put(" u=") && list(c.tune,kTuneN) &&
        put(" w=") && list(c.wash,kWashN) && put(" wt=") && list(c.wash_tilt,kWashTiltN);
+    if(m2)ok=ok && put(" m=") && list(c.mode,2);
     return ok?int(at):-1;
 }
 inline uint32_t fnv1a32(const char* s,size_t n) {

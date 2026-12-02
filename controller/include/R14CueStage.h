@@ -107,6 +107,17 @@ struct CueTune {
     TiltTune tilt;         // build 26d: COM:TILT; off = the preset's own tilt
     CueAxes ax;            // build 35: COM:CUEAX per-axis input gain and low-pass; default = COM:CUE's
     CueWash wo;            // build 43: COM:CUEWASH washout override (corners, Q, channel gain, preset tilt); unset = the preset's
+    // Build 44 (owner A32, 2026-12-01), COM:CUEMODE FRAME | TICK <hz>: how a LIVE game run steps the cue.
+    //   mode 0 (FRAME, the boot default): one step per received frame at hz (builds 41 / 43, bit for bit).
+    //   mode 1 (TICK): a fixed tick of the board clock at tick_hz (250 or 500), coefficients computed for tick_hz, each tick
+    //   on the newest received sample (zero-order hold: nothing interpolated, no frame index, no kSkipMax); frames
+    //   (COM:RAWT) at any rate from 50 to 1000 per second. hz (COM:CUE) is not used by a TICK run.
+    int mode=0;
+    int tick_hz=500;
+    static constexpr int kModeFrame=0,kModeTick=1;
+    static bool tick_ok(int h){return h==250 || h==500;}
+    // The rate the coefficients of a run of this mode are computed for.
+    int run_hz() const {return mode==kModeTick?tick_hz:hz;}
     static constexpr float kKnee=0.8f;   // soft limit is exactly linear below kKnee * lim_pct
     static constexpr int kSkipMax=10;    // most frame indices stepped over by interpolation
     static constexpr float kGainMax=2.0f,kLinMax=200.0f,kAngMax=0.7f;  // kLin/kAng: COM:POSE bounds
@@ -122,7 +133,8 @@ struct CueTune {
                cue_finite(in_lp_hz) && (in_lp_hz==0.0f || (in_lp_hz>=kLpMin && in_lp_hz<=0.4f*float(hz))) &&
                tilt.valid() && (!tilt.on || tilt.lp_hz<=0.4f*float(hz)) &&
                ax.valid() &&  // build 35: per-axis corners are at most kLpMaxMhz = 0.4 * the lowest rate
-               wo.valid(hz);  // build 43: the washout override's bounds at this rate
+               wo.valid(hz) &&  // build 43: the washout override's bounds at this rate
+               (mode==kModeFrame || (mode==kModeTick && tick_ok(tick_hz)));   // build 44 (every bound above at hz holds at 250 / 500)
     }
 };
 
@@ -156,7 +168,8 @@ struct CueGlide {
     static constexpr int64_t kGainMilliPerS=250;    // 86 -> 656 milli: 2.3 s
     static constexpr int64_t kLimMpctPerS=25000;    // 25 % of the axis scale a second
     // 2^(1/hz) - 1 in ppm (1 octave/s), for the four rates CueTune takes.
-    static int64_t lp_ppm(int hz){return hz==50?13959:hz==100?6956:hz==125?5561:hz==200?3472:0;}
+    // Build 44: and the two tick rates (250: 2776, 500: 1387).
+    static int64_t lp_ppm(int hz){return hz==50?13959:hz==100?6956:hz==125?5561:hz==200?3472:hz==250?2776:hz==500?1387:0;}
 };
 
 class CueStage {

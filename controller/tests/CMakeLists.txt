@@ -497,3 +497,18 @@ foreach(scenario run45_long hold45_long combo45)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
 endforeach()
+# Build 44: the fixed-tick cue (R14FixTick.h): coefficients for the tick rate against the analog design (250 / 500 Hz),
+# input-rate independence (60 / 100 / 333 / 1000 frames/s), the catch-up sample rule, overruns, hold and ramp-in on gaps
+# including the PC event model of the cue1k study (late frames 20-50 ms, freezes 120-220 ms), no frame-count dependence.
+add_executable(r14-fixtick-unit test_r14_fixtick.cpp)
+target_include_directories(r14-fixtick-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(r14-fixtick-unit PRIVATE stewart_math)
+add_test(NAME commission_fixtick_unit COMMAND r14-fixtick-unit)
+set_tests_properties(commission_fixtick_unit PROPERTIES TIMEOUT 600)
+# Build 44, the unchanged main/R14Commission.cpp: COM:CUEMODE (disarmed only, digested), a TICK LIVE6 run with COM:RAWT at
+# 60 / 100 / 333 / 1000 frames/s (tick 500 and 250, pose evaluations every 4 ms), a sender pause (one HOLD, one ramp-in),
+# COM:RAW refused in a TICK run, COM:RAWT refused per frame, the timers stopped at the run's end, the per-frame run unchanged.
+foreach(scenario fixtick_mode fixtick_rates fixtick_gap fixtick_compat fixtick_dry)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 600)
+endforeach()

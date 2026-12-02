@@ -26,3 +26,9 @@ CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
 
 # No TLS in this image: no certificate bundle.
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n
+# Build 44 (fixed-tick cue, MEASURED on the spare R14 with FreeRTOS run-time stats, b44\spare\diag e4 against e5): the 16 kB
+# instruction cache that both cores share was the bottleneck of every task running from flash. In a dry six-axis LIVE run with
+# no frames, core 0 was 61 % busy with 16 kB and 35 % with 32 kB (core 1: 29 % -> 19 %); a fixed-tick run at 1000 frames/s lost
+# 22 % of its frames in the USB ring with 16 kB and none with 32 kB (core 0 77 % busy, core 1 45 %); per frame at 333/s lost
+# 17 % with 16 kB and none with 32 kB. The cost: 16 kB less internal RAM for code (the image links; IRAM in idf size).
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y

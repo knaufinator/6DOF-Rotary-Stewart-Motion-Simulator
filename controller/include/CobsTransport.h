@@ -90,6 +90,14 @@ typedef struct {
 void cobs_link_stats(cobs_link_stats_t *out);
 void cobs_link_set_rule(int rule);
 
+// Build 44 (intake study): the console read loop. cmds: CMD frames dispatched; cyc_sum / cyc_max: wall microseconds spent
+// dispatching them (the command handler included; preemption counts); reads: reads that returned bytes; gap_max_us: longest
+// time between two calls of cobs_read_process (the console task did not run); gaps_over_5ms. reset != 0: zero after reading.
+typedef struct {
+    uint32_t cmds; uint64_t cyc_sum; uint32_t cyc_max; uint32_t reads; uint32_t bytes; uint32_t gap_max_us; uint32_t gaps_over_5ms;
+} cobs_console_stats_t;
+void cobs_console_stats(cobs_console_stats_t *out, int reset);
+
 #ifdef __cplusplus
 }
 #endif

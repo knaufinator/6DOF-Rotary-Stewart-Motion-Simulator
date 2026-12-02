@@ -45,6 +45,7 @@ r14::CueTune cue_from(const Canon& k) {
     t.wo.set=true;
     for(int i=0;i<6;++i){t.wo.hp_mhz[i]=k.wash[i];t.wo.lp_mhz[i]=k.wash[6+i];t.wo.gain_milli[i]=k.wash[12+i];t.wo.hp_q_milli[i]=k.wash[18+i];t.wo.lp_q_milli[i]=k.wash[24+i];}
     for(int i=0;i<kWashTiltN;++i)t.wo.tilt[i]=k.wash_tilt[i];
+    t.mode=k.mode[0];if(k.mode[0])t.tick_hz=k.mode[1];   // build 44: COM:CUEMODE
     return t;
 }
 r14::PoseTune tune_from(const Canon& k) {
@@ -81,6 +82,8 @@ void every_field_flips() {
     for(const Vec& v:kVecs) {
         const Canon base=canon_from(v.f);const uint32_t d0=digest(v.game,base);
         for(int i=0;i<kFields;++i) {
+            // Build 44: tick_hz (field 78) is not in the text of a per-frame canon (format 1 exactly): flipped below with mode 1.
+            if(i==kFields1+1 && base.mode[0]==0)continue;
             Canon c=base;++*field_ptr(c,i);
             check(digest(v.game,c)!=d0,std::string("field ")+std::to_string(i)+" +1 flips "+v.name);
             Canon m=base;*field_ptr(m,i)=-*field_ptr(m,i)-1;
@@ -90,7 +93,36 @@ void every_field_flips() {
     }
     // Adjacent-field swaps (a value moved to the next field) change the digest: the separators are part of the text.
     const Canon a=canon_from(kVecs[2].f);
-    for(int i=0;i+1<kFields;++i){Canon c=a;std::swap(*field_ptr(c,i),*field_ptr(c,i+1));if(!(c==a))check(digest(7,c)!=digest(7,a),"swap "+std::to_string(i));}
+    for(int i=0;i+1<kFields1;++i){Canon c=a;std::swap(*field_ptr(c,i),*field_ptr(c,i+1));if(!(c==a))check(digest(7,c)!=digest(7,a),"swap "+std::to_string(i));}
+}
+// Build 44: the cue mode in the canon (format 2). Per frame: the format 1 text exactly (the build 43 digests and a build 43
+// board still match); fixed tick: "P2 ..." + " m=1,<tick>"; tick_hz flips the digest; the board's readback carries the mode.
+void cue_mode() {
+    const Canon ac=canon_from(kVecs[0].f);
+    char t[kTextMax+64];text(1,ac,t,sizeof(t));
+    check(std::strncmp(t,"P1 ",3)==0 && std::strstr(t," m=")==nullptr,"per frame: format 1 text, no m=");
+    check(digest(1,ac)==0xafda4597u,"per frame: the build 43 AC digest afda4597");
+    Canon k=ac;k.mode[0]=1;k.mode[1]=500;text(1,k,t,sizeof(t));
+    const std::string s=t;
+    check(s.rfind("P2 g=1 ",0)==0 && s.size()>8 && s.substr(s.size()-8)==" m=1,500","tick 500: P2 ... m=1,500: "+s);
+    check(digest(1,k)!=digest(1,ac),"tick changes the digest");
+    Canon k2=k;k2.mode[1]=250;check(digest(1,k2)!=digest(1,k),"tick 250 != tick 500");
+    // Mode 0 with a stray tick value: the text ignores it (the board's readback and the app's canon keep it 0).
+    Canon z=ac;z.mode[1]=500;check(digest(1,z)==digest(1,ac),"per frame ignores tick_hz in the text");
+    // Board readback.
+    r14::CueTune ct=cue_from(ac);ct.wo=r14::CueWash{};
+    const r14::PoseTune pt=tune_from(ac);
+    check(board_digest(1,ct,pt)==0xafda4597u,"board, mode FRAME (the boot default): afda4597");
+    ct.tick_hz=250;check(board_digest(1,ct,pt)==0xafda4597u,"board, mode FRAME with tick_hz 250 held: still afda4597");
+    ct.mode=r14::CueTune::kModeTick;ct.tick_hz=500;
+    check(canon_of(ct,pt).mode[0]==1 && canon_of(ct,pt).mode[1]==500,"board readback: m=1,500");
+    bool v500=false,v250=false;
+    for(const Vec& v:kVecs){if(std::string(v.name)=="ac_tick500"){v500=board_digest(1,ct,pt)==v.digest;}}
+    ct.tick_hz=250;
+    for(const Vec& v:kVecs){if(std::string(v.name)=="ac_tick250"){v250=board_digest(1,ct,pt)==v.digest;}}
+    check(v500 && v250,"board digest = the Python vectors ac_tick500 / ac_tick250");
+    check(ct.valid(),"tick 250 valid");ct.tick_hz=1000;check(!ct.valid(),"tick 1000 refused (250 / 500 only)");ct.tick_hz=0;check(!ct.valid(),"tick 0 refused");
+    ct.tick_hz=500;ct.mode=2;check(!ct.valid(),"mode 2 refused");
 }
 void board_readback() {
     // The firmware's parse arithmetic, then the board's readback (canon_of): the same integers for every vector whose
@@ -307,7 +339,7 @@ void washout() {
 }}  // namespace
 
 int main() {
-    vectors();every_field_flips();board_readback();binding_matrix();frames();grammar();washout();
+    vectors();every_field_flips();board_readback();binding_matrix();frames();grammar();washout();cue_mode();
     std::printf("r14_profile: %d checks, %d failed\n",checks,failures);
     return failures?1:0;
 }

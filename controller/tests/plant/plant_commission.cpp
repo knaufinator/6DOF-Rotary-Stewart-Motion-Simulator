@@ -36,11 +36,16 @@
 #include "R14StreamModel.h"   // build 28: kDirInverted for the LIVE6 stand-in
 #include "R14Hardware.h"
 #include "R14Profile.h"   // build 43
+#include "R14CueBench.h"  // build 44 (stubs below)
 #include "CobsTransport.h"
 #include "InverseKinematics.h"
 #include <glue_sdk.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include "R14FixTick.h"   // build 44
+#ifndef ESP_ERR_INVALID_STATE
+#define ESP_ERR_INVALID_STATE 0x103
+#endif
 // Build 29b: the plant's core (defined with the task glue below).
 extern int plant_core,pcnt_task_runs,pcnt_units_core0;
 #include <algorithm>
@@ -96,6 +101,11 @@ bool show_lines=false;
 void sent(std::string line){if(show_lines)std::printf("%9.3f  %s%c",double(plant::cycle/240)*1e-6,line.c_str(),10);lines.push_back(std::move(line));}
 void (*timer_callback)(void*)=nullptr;
 uint64_t next_timer=0,next_tick=0;
+// Build 44: timers after the stage tick (the cue and pose timers of a TICK run). late_us: every firing of extra timer i is
+// delayed by late_us[i] (a busy core, for the tick-lateness tests); 0 = on time.
+struct ExtraTimer { void (*cb)(void*)=nullptr; uint64_t period=0,next=0; bool on=false; uint32_t starts=0,fires=0; uint64_t late_us=0; std::string name; };
+ExtraTimer extra_timers[4];
+int extra_n=0;
 uint64_t now_us(){return plant::cycle/240;}
 // Hooks into calls the firmware makes: the inhibit pin as it was at the last engine stop, a
 // one-shot action at the start of the next engine stop, and a one-shot COM:STOP from another
@@ -244,12 +254,20 @@ void fall_tick() {
 void run_us(uint64_t us) {
     const uint64_t end=now_us()+us;
     while(now_us()<end) {
-        const uint64_t next=std::min(std::min(next_timer,next_tick),end);
+        uint64_t next=std::min(std::min(next_timer,next_tick),end);
+        for(int i=0;i<extra_n;++i)if(extra_timers[i].on)next=std::min(next,extra_timers[i].next+extra_timers[i].late_us);
         if(next>now_us())plant::run_us(next-now_us());
         if(now_us()>=next_timer) {
             watch_tick();rec_tick();fall_tick();
             if(timer_callback)timer_callback(nullptr);
             next_timer+=500;if(next_timer<=now_us())next_timer=now_us()+500; // skip_unhandled_events
+        }
+        // Build 44: the extra timers (skip_unhandled_events as the board's: a period missed is not made up).
+        for(int i=0;i<extra_n;++i) {
+            ExtraTimer& t=extra_timers[i];
+            if(!t.on || now_us()<t.next+t.late_us)continue;
+            ++t.fires;t.cb(nullptr);
+            t.next+=t.period;if(t.next<=now_us())t.next=now_us()+t.period;
         }
         if(now_us()>=next_tick) {
             if(!stale_io)board.sampled=now_us();
@@ -260,7 +278,11 @@ void run_us(uint64_t us) {
                 in_tick=true;r14_commission_tick();in_tick=false;
                 r14_commission_command("COM:STATUS",COBS_SRC_SERIAL);whole.back().post=lines.back();lines.pop_back();
             } else r14_commission_tick();
-            next_tick+=5000;if(next_tick<=now_us())next_tick=now_us()+5000;
+            // Build 44: while a TICK run's timers run, the poll pass every 1 ms as the board's R14IO task does when the commissioning
+            // is busy (R14Hardware.cpp); every older scenario keeps the plant's 5 ms.
+            bool tick_on=false;for(int i=0;i<extra_n;++i)if(extra_timers[i].on)tick_on=true;
+            const uint64_t pass=tick_on?1000:5000;
+            next_tick+=pass;if(next_tick<=now_us())next_tick=now_us()+pass;
         }
     }
 }
@@ -7798,7 +7820,8 @@ struct Queue {unsigned length,size;std::deque<std::vector<uint8_t>> items;};
 QueueHandle_t xQueueCreate(unsigned length,unsigned size){return new Queue{length,size,{}};}
 // The task of R14Commission.cpp (build 25, the pose stage of a LIVE COM:RAW run): a notification runs
 // its body once, in the caller, up to its next ulTaskNotifyTake (which ends the pass by an exception).
-struct PlantTask {TaskFunction_t fn=nullptr;void* arg=nullptr;int takes=0;uint64_t passes=0;bool running=false;} plant_task;
+struct PlantTask {TaskFunction_t fn=nullptr;void* arg=nullptr;int takes=0;uint64_t passes=0;bool running=false;} plant_task,plant_cue_task;
+PlantTask* plant_current=nullptr;   // build 44: the task whose pass runs now (two tasks)
 struct TaskPassEnd {};
 // Build 29b: the core the code runs on. 0 (R14IO, the poll task) but for r14_commission_init, which the
 // board calls on core 1 (StepDirRuntime.cpp); the short task "r14pcnt0" (setup_counter_core0) runs at once
@@ -7819,16 +7842,20 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn,const char* name,uint32_t,void* ar
         try{fn(arg);plant::require(false,"r14pcnt0 returned without vTaskDelete");}catch(const TaskDeleted&){}
         plant_core=was;if(handle)*handle=nullptr;return pdPASS;
     }
-    plant_task.fn=fn;plant_task.arg=arg;*handle=&plant_task;return pdPASS;
+    // Build 44: the cue task of a TICK run ("r14cue") is a second task; every other is the pose task as before.
+    PlantTask* t=name && !std::strcmp(name,"r14cue")?&plant_cue_task:&plant_task;
+    t->fn=fn;t->arg=arg;*handle=t;return pdPASS;
 }
-void xTaskNotifyGive(TaskHandle_t) {
-    if(!plant_task.fn)return;
-    plant_task.takes=0;++plant_task.passes;
-    plant_task.running=true;
-    try{plant_task.fn(plant_task.arg);}catch(const TaskPassEnd&){}
-    plant_task.running=false;
+void xTaskNotifyGive(TaskHandle_t h) {
+    PlantTask* t=h?static_cast<PlantTask*>(h):&plant_task;
+    if(!t->fn)return;
+    PlantTask* was=plant_current;plant_current=t;
+    t->takes=0;++t->passes;
+    t->running=true;
+    try{t->fn(t->arg);}catch(const TaskPassEnd&){}
+    t->running=false;plant_current=was;
 }
-uint32_t ulTaskNotifyTake(int,uint32_t){if(plant_task.takes++)throw TaskPassEnd();return 1;}
+uint32_t ulTaskNotifyTake(int,uint32_t){PlantTask* t=plant_current?plant_current:&plant_task;if(t->takes++)throw TaskPassEnd();return 1;}
 int xQueueSend(QueueHandle_t handle,const void* item,unsigned) {
     auto q=static_cast<Queue*>(handle);if(q->items.size()>=q->length)return pdFALSE;
     const auto p=static_cast<const uint8_t*>(item);q->items.emplace_back(p,p+q->size);return pdTRUE;
@@ -7846,9 +7873,26 @@ int xQueuePeek(QueueHandle_t handle,void* item,unsigned) {
 }
 int xQueueReset(QueueHandle_t handle){static_cast<Queue*>(handle)->items.clear();return pdTRUE;}
 unsigned uxQueueMessagesWaiting(QueueHandle_t handle){return unsigned(static_cast<Queue*>(handle)->items.size());}
-int esp_timer_create(const esp_timer_create_args_t* args,esp_timer_handle_t* out){timer_callback=args->callback;*out=&timer_callback;return ESP_OK;}
-int esp_timer_start_periodic(esp_timer_handle_t,uint64_t period) {
-    plant::require(period==500,"stage tick period");next_timer=now_us()+period;return ESP_OK;
+// Build 44: the first timer made is the stage tick (r14track, 500 us) as before; the others (the cue and pose timers of a
+// TICK run) are extra timers, run by run_us on their own periods, started and stopped per run.
+int esp_timer_create(const esp_timer_create_args_t* args,esp_timer_handle_t* out) {
+    if(!args->name || !std::strcmp(args->name,"r14track")){timer_callback=args->callback;*out=&timer_callback;return ESP_OK;}
+    // A second bring-up in one process makes the same timers again: the slot of that name is reused (stopped).
+    for(int i=0;i<extra_n;++i)if(extra_timers[i].name==args->name){extra_timers[i].on=false;extra_timers[i].cb=args->callback;*out=&extra_timers[i];return ESP_OK;}
+    plant::require(extra_n<4,"too many timers");
+    extra_timers[extra_n]=ExtraTimer{};extra_timers[extra_n].cb=args->callback;extra_timers[extra_n].name=args->name;*out=&extra_timers[extra_n];++extra_n;return ESP_OK;
+}
+int esp_timer_start_periodic(esp_timer_handle_t h,uint64_t period) {
+    if(h==&timer_callback){plant::require(period==500,"stage tick period");next_timer=now_us()+period;return ESP_OK;}
+    ExtraTimer* t=static_cast<ExtraTimer*>(h);
+    plant::require(!t->on,"esp_timer_start_periodic on a running timer");
+    t->period=period;t->next=now_us()+period;t->on=true;++t->starts;return ESP_OK;
+}
+int esp_timer_stop(esp_timer_handle_t h) {
+    if(h==&timer_callback)return ESP_ERR_INVALID_STATE;
+    ExtraTimer* t=static_cast<ExtraTimer*>(h);
+    if(!t->on)return ESP_ERR_INVALID_STATE;
+    t->on=false;return ESP_OK;
 }
 int64_t esp_timer_get_time() {
     uint64_t t=now_us();
@@ -7893,6 +7937,17 @@ bool r14_burst_fire(uint32_t n,uint32_t sym) {
     return true;
 }
 void r14_probe_abort(){++probe_aborts;}
+// Build 44: the bench and the CPU meter are board-only (main/R14CueBench.cpp): the plant refuses the bench and reports no meter.
+bool r14_cuebench_start(const R14CueBenchArgs&){return false;}
+bool r14_cpu_meter(int){sent("CPU:on=0 busy0_pm=-1 busy1_pm=-1 span_ms=0 gap_us=30");return true;}
+void r14_cpu_meter_read(int32_t b[2],int64_t* s){b[0]=b[1]=-1;if(s)*s=0;}
+void r14_rts(int op){sent(op==0?"RTS:reset off":"RTS:off");}
+void r14_rts_prio(int){sent("RTS:prio console=0 ok=0");}
+int plant_console_prio=2;   // build 44b: the plant has no scheduler; the priority asked for is kept for the tests
+void r14_console_prio(int p){plant_console_prio=p;}
+int plant_pose_prio=3;
+void r14_task_prio(void*,int p){plant_pose_prio=p;}
+void r14_console_yield(){}
 // The stream engine on motor 0 as the commissioning side sees it (R14StreamEngine.h): the stand-in above.
 int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0f.state!=0 || !r14m0::bounds(p))return 1;
@@ -8492,10 +8547,212 @@ void combo45() {
     stream_wait(Model::OFF,30000);
     std::printf("combo45: NEEDS_HOME before homing (bound or not), SEEK clears, PROFILE_NOT_BOUND unbound, home->bind->arm->stream, DROP:BUSY kind=43, drop clears and homes, stream after\n");
 }
+// ---- Build 44: the fixed-tick cue (R14FixTick.h, COM:CUEMODE, COM:RAWT, COM:TICK?) through the unchanged R14Commission.cpp ----
+Fields tick_q(){
+    const size_t mark=lines.size();command("COM:TICK?");
+    require(lines.size()==mark+2 && lines[mark].rfind("TICK:",0)==0 && lines[mark+1].rfind("TICKP:",0)==0,"COM:TICK? replies");
+    for(int i=0;i<2;++i)require(lines[mark+i].size()<=448,"COM:TICK? reply longer than a COBS frame carries");
+    Fields f=fields(lines[mark]);const Fields g=fields(lines[mark+1]);for(const auto& kv:g)f[kv.first]=kv.second;
+    lines.resize(mark);return f;
+}
+std::string rawt(uint32_t tok,uint32_t arm,uint32_t dt,uint32_t n,const long v[6],uint32_t tag=0) {
+    char t[220];
+    std::snprintf(t,sizeof(t),"COM:RAWT %lu %lu %lu %lu %ld %ld %ld %ld %ld %ld",(unsigned long)tok,(unsigned long)arm,(unsigned long)dt,(unsigned long)n,v[0],v[1],v[2],v[3],v[4],v[5]);
+    std::string s=t;if(tag)s+=" "+std::to_string(tag);
+    return s;
+}
+// One frame of a smooth six-axis signal (milli-percent) at time t seconds.
+void sig(double t,long v[6]){for(int i=0;i<6;++i)v[i]=lround((i==2?20000.0:9000.0)*std::sin(2*kPi*(0.4+0.13*i)*t)+3000.0*std::sin(2*kPi*(1.9+0.2*i)*t));}
+bool timers_on(){for(int i=0;i<extra_n;++i)if(extra_timers[i].on)return true;return false;}
+uint32_t timer_starts(){uint32_t n=0;for(int i=0;i<extra_n;++i)n+=extra_timers[i].starts;return n;}
+// A TICK LIVE6 run (src 1) from live6_up's armed board: COM:CUEMODE TICK <tick> disarmed, re-arm, open.
+void tick_run_open(int tick,bool frame=false) {
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    prof_send(ac_canon());   // the AC cue set (COM:CUE sets cue_set)
+    require(request(frame?std::string("COM:CUEMODE FRAME"):"COM:CUEMODE TICK "+std::to_string(tick),12),"COM:CUEMODE refused");
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 src 1 refused: "+reason());
+    live6_wait_open();
+}
+// Frames at fin per second for secs (sender clock exact; a frame each 1/fin s); pause_from/pause_ms: nothing sent then.
+uint32_t tick_frames(double fin,double secs,uint32_t& n,double t0,double pause_from=-1,double pause_ms=0) {
+    uint32_t sent=0;const uint32_t dt=uint32_t(std::lround(1e6/fin));
+    const uint64_t start=now_us();double t=0;long k=0;
+    while(t<secs) {
+        const bool paused=pause_from>=0 && t>=pause_from && t<pause_from+pause_ms*1e-3;
+        if(!paused){long v[6];sig(t0+t,v);command(rawt(kToken,arm_id,dt,++n,v));++sent;}
+        ++k;t=double(k)/fin;
+        const uint64_t at=start+uint64_t(std::llround(t*1e6));
+        if(at>now_us())run_us(at-now_us());
+    }
+    return sent;
+}
+void fixtick_mode() {
+    live6_up(1);
+    {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()==m+1 && lines.back().find(" profile=1 fixtick=1")!=std::string::npos,"COM:BUILD? ... profile=1 fixtick=1: "+lines.back());lines.pop_back();}
+    {const Fields q=tick_q();require(num(q,"mode")==0 && num(q,"tick_hz")==500 && num(q,"pose_hz")==250 && num(q,"on")==0,"boot: mode FRAME");}
+    for(const char* bad:{"COM:CUEMODE TICK 1000","COM:CUEMODE TICK 0","COM:CUEMODE TICK 300","COM:CUEMODE TICK","COM:CUEMODE TICK 500 1","COM:CUEMODE FOO","COM:CUEMODE"})expect_err(bad);
+    require(!request("COM:CUEMODE TICK 500",12),"COM:CUEMODE taken while armed");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    require(request("COM:CUEMODE TICK 500",12),"COM:CUEMODE TICK 500 refused disarmed");
+    {const Fields q=tick_q();require(num(q,"mode")==1 && num(q,"tick_hz")==500,"COM:TICK? after COM:CUEMODE TICK 500");}
+    // The digest: the AC profile with mode TICK 500 is the shared vector ac_tick500 (P2 ... m=1,500); FRAME is afda4597 again.
+    r14_commission_profile_gate(true);
+    prof_send(ac_canon());
+    prf::Canon t5=ac_canon();t5.mode[0]=1;t5.mode[1]=500;
+    {const ProfQ q=prof_q();char t[prf::kTextMax+64];prf::text(0,t5,t,sizeof(t));require(q.canon==t,"board canon in TICK 500: "+q.canon);}
+    require(prf::digest(1,t5)==0xb55d1416u,"ac_tick500 vector");
+    require(prof_bind(kToken,1,prf::digest(1,ac_canon())) && num(prof_bind_line(),"match")==0,"a FRAME digest matched a TICK board");
+    require(prof_bind(kToken,1,0xb55d1416u) && num(prof_bind_line(),"match")==1,"the TICK 500 digest did not match");
+    require(request("COM:CUEMODE TICK 250",12),"TICK 250");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="CHANGED_AFTER_BIND","COM:CUEMODE after the bind ends it");}
+    require(request("COM:CUEMODE FRAME",12),"FRAME");
+    require(prof_bind(kToken,1,0xafda4597u) && num(prof_bind_line(),"match")==1,"FRAME: the build 43 digest afda4597 matches again");
+    // A TICK run on the bound TICK profile, tagged frames; the cued engine-0 arm refuses frames in TICK mode.
+    require(request("COM:CUEMODE TICK 500",12),"TICK again");
+    require(prof_bind(kToken,1,0xb55d1416u),"bind tick");
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 on the bound TICK profile refused: "+reason());
+    live6_wait_open();
+    require(timers_on() && extra_n==2,"the TICK run's two timers run");
+    uint32_t n=0;long moved=0;
+    for(int i=0;i<300;++i){long v[6];sig(i*0.003,v);command(rawt(kToken,arm_id,3000,++n,v,1));run_us(3000);for(int a=0;a<6;++a)moved=std::max(moved,std::labs(long(m0f.linked6[a])));}
+    require(moved>50,"the TICK run did not move a lane");
+    run_ms(20);   // the last frames out of the request queue (poll passes every 5 ms on the plant)
+    {const ProfQ q=prof_q();require(num(q.f,"frames")==300,"300 tagged frames taken: "+q.f.at("frames"));}
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+    stream_wait(Model::OFF,12000);
+    require(!timers_on(),"the timers still run after the run's end");
+    {const Fields q=tick_q();require(num(q,"on")==0 && num(q,"frames_rx")==300,"COM:TICK? after the run");}
+    r14_commission_profile_gate(false);
+    arm();
+    {const size_t m=lines.size();command("COM:RAW "+ids()+" 10 1 0 0 0 0 0 0");run_ms(10);require(saw_since(m,"COM:REJECT kind=11 "),"cued engine-0 arm took COM:RAW in TICK mode");}
+    std::printf("fixtick_mode: COM:CUEMODE grammar / disarmed only / digested (P2 m=1,500 = vector, FRAME = afda4597), a bound TICK run, timers stopped at its end\n");
+}
+void fixtick_rates() {
+    live6_up(1);
+    struct Case{double fin;int tick;};
+    for(const Case c:{Case{60,500},Case{100,500},Case{333,500},Case{1000,500},Case{333,250}}) {
+        tick_run_open(c.tick);
+        uint32_t n=0;const double secs=3.0;
+        const uint32_t sent=tick_frames(c.fin,secs,n,0.0);
+        run_ms(20);
+        const Fields q=tick_q();const Fields ps=pose_status();
+        char b[400];std::snprintf(b,sizeof(b),"in %.0f/s tick %d: sent %u rx %ld used %ld over %ld ticks %ld late %ld overruns %ld lag_max %ld pose_hz_milli %ld pose_late %ld in_hz_milli %ld eng %ld gaps %ld",
+            c.fin,c.tick,sent,num(q,"frames_rx"),num(q,"used"),num(q,"over"),num(q,"ticks"),num(q,"late"),num(q,"overruns"),num(q,"lag_max_us"),num(q,"pose_hz_milli"),num(q,"pose_late"),num(q,"in_hz_milli"),num(ps,"eng"),num(ps,"gaps"));
+        std::printf("  %s\n",b);
+        require(num(q,"frames_rx")==long(sent) && num(q,"dups")==0,std::string("frames lost: ")+b);
+        const double ticks_want=secs*c.tick;
+        require(std::fabs(double(num(q,"ticks")+num(q,"idle"))-ticks_want)<=0.02*ticks_want,std::string("tick count: ")+b);
+        require(num(q,"late")==0 && num(q,"overruns")==0,std::string("late ticks on the plant: ")+b);
+        require(std::labs(num(q,"pose_hz_milli")-250000)<=2500 && num(q,"pose_late")==0,std::string("pose not a steady 250 Hz: ")+b);
+        require(num(q,"used")+num(q,"over")<=long(sent) && num(q,"used")+num(q,"over")>=long(sent)-5,std::string("used + over != received: ")+b);
+        // Superseded frames: above the tick rate (only the newest at each tick is stepped on); none below it.
+        require(c.fin>c.tick?num(q,"over")>0:num(q,"over")<=2,std::string("superseded frames: ")+b);
+        require(num(ps,"eng")==r14::PoseStage::RUN && num(ps,"gaps")==0,std::string("not RUN, or a hold: ")+b);
+        // Build 44b: after the first frame (the poll task's) every frame went the console's direct way; the console read at
+        // priority 4 during the run.
+        require(num(q,"direct")>=long(sent)*9/10 && num(q,"direct")<long(sent),std::string("direct intake: ")+std::to_string(num(q,"direct"))+" of "+b);
+        require(plant_console_prio==4,"console priority 4 in a TICK run");
+        require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+        stream_wait(Model::OFF,12000);
+        require(!timers_on(),"timers after the run");
+        require(plant_console_prio==2,"console priority 2 after the run");
+        live6_up(1);
+    }
+    std::printf("fixtick_rates: 60 / 100 / 333 / 1000 frames/s at tick 500 and 333 at tick 250: every frame taken, ticks and the 250 Hz pose on time\n");
+}
+void fixtick_gap() {
+    live6_up(1);
+    for(double fin:{333.0,1000.0,60.0}) {
+        tick_run_open(500);
+        uint32_t n=0;
+        // 4 s (past the 3 s ramp-in), a 200 ms sender pause, 3 s: one HOLD and one ramp-in; then 2 s with 50 ms and 80 ms pauses: none.
+        tick_frames(fin,4.0,n,0.0);
+        const uint32_t before=uint32_t(num(pose_status(),"gaps"));
+        bool held=false;
+        // 200 ms of nothing: at 150 ms the stage holds; its targets (want) do not change to the end of the pause.
+        tick_frames(fin,0.15,n,4.0,0.0,150.0);
+        Fields w0=pose_status();held=num(w0,"eng")==r14::PoseStage::HOLD;
+        tick_frames(fin,0.05,n,4.15,0.0,50.0);
+        {const Fields w1=pose_status();for(const char* k:{"want0","want1","want2","want3","want4","want5"})require(w1.at(k)==w0.at(k),std::string("a target moved in the HOLD: ")+k);}
+        tick_frames(fin,3.0,n,4.2);
+        tick_frames(fin,2.0,n,7.2,0.5,50.0);
+        tick_frames(fin,2.0,n,9.2,0.5,80.0);
+        const Fields ps=pose_status();const Fields q=tick_q();
+        std::printf("  in %.0f/s: held at the pause %d, gaps %ld (before %u) rejoins %ld eng %ld gap_max_us %ld primes %ld held %ld\n",fin,held?1:0,num(ps,"gaps"),before,num(ps,"rejoins"),num(ps,"eng"),
+            num(q,"gap_max_us"),num(q,"primes"),num(q,"held"));
+        require(held && before==0 && num(ps,"gaps")==1 && num(ps,"rejoins")==1 && num(ps,"eng")==r14::PoseStage::RUN,"one HOLD and one ramp-in for the 200 ms pause, none for 50 / 80 ms");
+        require(request("COM:STREAM STOP "+ids(),22),"stream stop");
+        stream_wait(Model::OFF,12000);
+        live6_up(1);
+    }
+    std::printf("fixtick_gap: a 200 ms sender pause -> one HOLD (lanes still) and one ramp-in; 50 / 80 ms pauses -> none; at 333, 1000, 60 frames/s\n");
+}
+void fixtick_compat() {
+    live6_up(1);
+    // FRAME (boot): COM:RAW at 10 ms runs as build 43; COM:RAWT refused; the tick timers never start.
+    require(request("COM:DISARM "+ids(),6),"disarm");prof_send(ac_canon());arm();
+    require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6 FRAME");
+    live6_wait_open();
+    const uint32_t starts=timer_starts();
+    long moved=0;
+    for(uint32_t n=1;n<=100;++n){long v[6];sig(n*0.01,v);command("COM:RAW "+ids()+" 10 "+std::to_string(n)+" "+std::to_string(v[0])+" "+std::to_string(v[1])+" "+std::to_string(v[2])+" "+
+        std::to_string(v[3])+" "+std::to_string(v[4])+" "+std::to_string(v[5]));run_ms(10);for(int a=0;a<6;++a)moved=std::max(moved,std::labs(long(m0f.linked6[a])));}
+    require(moved>50 && cue_frames()==100,"FRAME run: 100 frames cued, lanes moved");
+    {const size_t m=lines.size();long v[6]={};command(rawt(kToken,arm_id,10000,101,v));run_ms(10);require(saw_since(m,"COM:REJECT kind=11 "),"COM:RAWT taken in a FRAME run");}
+    require(timer_starts()==starts && !timers_on(),"a FRAME run started the tick timers");
+    require(request("COM:STREAM STOP "+ids(),22),"stop");stream_wait(Model::OFF,12000);
+    live6_up(1);
+    // TICK: COM:RAW refused and counted; dt_us bounds.
+    tick_run_open(500);
+    {const size_t m=lines.size();command("COM:RAW "+ids()+" 10 1 0 0 0 0 0 0");run_ms(10);require(saw_since(m,"COM:REJECT kind=11 "),"COM:RAW taken in a TICK run");}
+    require(num(tick_q(),"raw_refused")==1,"raw_refused counted");
+    for(const char* dt:{"999","20001","0"}){const std::string l="COM:RAWT "+ids()+" "+dt+" 5 0 0 0 0 0 0";expect_err(l);}
+    {long v[6]={};command(rawt(kToken,arm_id,1000,2,v));command(rawt(kToken,arm_id,20000,3,v));run_ms(10);}
+    // The index rule: an index that does not advance within gap_ms is dropped and counted; after a longer silence a lower one starts again.
+    {long v[6]={};command(rawt(kToken,arm_id,3000,3,v));run_ms(5);command(rawt(kToken,arm_id,3000,2,v));run_ms(5);
+     require(num(tick_q(),"dups")==2,"dups counted: "+tick_q().at("dups"));run_ms(150);command(rawt(kToken,arm_id,3000,1,v));run_ms(5);
+     require(num(tick_q(),"frames_rx")==3,"a restarted source after a silence: taken");}
+    require(request("COM:STREAM STOP "+ids(),22),"stop");stream_wait(Model::OFF,12000);
+    std::printf("fixtick_compat: FRAME runs take COM:RAW only and never start the timers; TICK runs take COM:RAWT only (dt 1000..20000 us), index rule after gap_ms\n");
+}
+void fixtick_dry() {
+    // The spare board's path: LIVE DRY src 1 in TICK mode on a bound profile, field off.
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    prof_send(ac_canon());
+    require(request("COM:CUEMODE TICK 500",12),"tick");
+    r14_commission_abort();board.field=false;run_ms(100);
+    m0f.dry_ok=true;
+    for(int i=0;i<200 && (phase()!=Model::OFF || num(status(),"ref")!=0);++i)run_ms(5);
+    const uint32_t dry=11;
+    require(prof_bind(dry,1,0xb55d1416u) && num(prof_bind_line(),"match")==1,"dry bind tick");
+    require(request("COM:STREAM LIVE DRY "+std::to_string(dry)+" 1 10500 500000 3800 3800 0 50 60 63 0",24),"dry tick stream refused: "+reason());
+    arm_id=uint32_t(num(status(),"arm_id"));
+    live6_wait_open();
+    uint32_t n=0;
+    for(int i=0;i<333;++i){long v[6]={};command(rawt(dry,arm_id,3003,++n,v,1));run_us(3003);}
+    run_ms(20);
+    const Fields q=tick_q();
+    require(num(q,"frames_rx")==333 && num(q,"late")==0 && num(q,"ticks")>=490,"dry tick run: "+std::to_string(num(q,"frames_rx"))+" frames "+std::to_string(num(q,"ticks"))+" ticks");
+    for(int a=0;a<6;++a)require(m0f.linked6[a]==0,"dry: zero frames moved a lane");
+    require(request("COM:STREAM STOP "+std::to_string(dry)+" "+std::to_string(arm_id),22),"dry stop");
+    for(int i=0;i<600 && phase()==Model::STREAM;++i)run_ms(1);
+    require(!timers_on(),"dry: timers after the end");
+    std::printf("fixtick_dry: the spare's dry path in TICK mode on a bound TICK profile\n");
+}
 }  // namespace
 
 int main(int argc,char** argv) {
     std::string name=argc>1?argv[1]:"";
+    {
+        // Build 44: the fixed-tick scenarios (gate off unless the scenario turns it on).
+        r14_commission_profile_gate(false);r14_commission_home_gate(false);
+        void (*fx)()=name=="fixtick_mode"?fixtick_mode:name=="fixtick_rates"?fixtick_rates:name=="fixtick_gap"?fixtick_gap:name=="fixtick_compat"?fixtick_compat:name=="fixtick_dry"?fixtick_dry:nullptr;
+        if(fx){try{fx();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    }
     // Build 43: the profile rule is off for every scenario but profile_* (they predate it; the rule is on at boot on the board).
     r14_commission_profile_gate(false);
     r14_commission_home_gate(false);   // the profile_* scenarios run with the needs-home gate off as the others (set again below)

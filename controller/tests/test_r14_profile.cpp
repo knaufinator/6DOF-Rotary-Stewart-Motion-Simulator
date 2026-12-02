@@ -122,7 +122,7 @@ void cue_mode() {
     for(const Vec& v:kVecs){if(std::string(v.name)=="ac_tick250"){v250=board_digest(1,ct,pt)==v.digest;}}
     check(v500 && v250,"board digest = the Python vectors ac_tick500 / ac_tick250");
     check(ct.valid(),"tick 250 valid");ct.tick_hz=1000;check(!ct.valid(),"tick 1000 refused (250 / 500 only)");ct.tick_hz=0;check(!ct.valid(),"tick 0 refused");
-    ct.tick_hz=500;ct.mode=2;check(!ct.valid(),"mode 2 refused");
+    ct.tick_hz=500;ct.mode=2;check(ct.valid() && ct.ticked(),"build 46: mode 2 (PLAY) valid at 500");ct.mode=3;check(!ct.valid(),"mode 3 refused");
 }
 void board_readback() {
     // The firmware's parse arithmetic, then the board's readback (canon_of): the same integers for every vector whose

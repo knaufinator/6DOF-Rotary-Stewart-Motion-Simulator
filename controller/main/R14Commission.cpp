@@ -1288,7 +1288,10 @@ bool raw_fast(const char* command) {
     if(r.iv_us && tick_run_a.load()) {
         float pct[6];for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
         portENTER_CRITICAL(&track_lock);
-        const bool take=tick_in.ready && r.token==tick_in.token && r.id==tick_in.arm && r.tag==tick_in.tag &&
+        // The profile rule (build 43) as prof_frame applies it: bound, and the frame's tag is the bound game (prof_pub, the poll
+        // task's copy); a cleared binding sends every later frame the general way, where it is refused and counted.
+        const bool prof_ok=!r14_profile_gate.load() || (prof_pub.bound && r.tag && r.tag==prof_pub.game);
+        const bool take=prof_ok && tick_in.ready && r.token==tick_in.token && r.id==tick_in.arm && r.tag==tick_in.tag &&
                         (!tick_poll_have || r.n>tick_poll_last_n || r.rx-tick_poll_last_rx>tick_in.gap_us);
         if(take) {
             tick_ring.put(r.rx,pct);
@@ -1380,6 +1383,8 @@ void r14_commission_tick() {
         portENTER_CRITICAL(&track_lock);const TickIntake ti=tick_in;portEXIT_CRITICAL(&track_lock);
         if(ti.ready && ti.fed!=tick_fed_applied) {
             if(model.stream_feed(ti.token,ti.arm,1,now))model.live_feeds+=ti.fed-tick_fed_applied-1;
+            // and into the binding's count of tagged frames taken (COM:PROFILE? frames), as prof_frame counts each one
+            if(r14_profile_gate.load() && prof.bound){prof.frames+=ti.fed-tick_fed_applied;prof_publish();}
             tick_fed_applied=ti.fed;
         }
     }

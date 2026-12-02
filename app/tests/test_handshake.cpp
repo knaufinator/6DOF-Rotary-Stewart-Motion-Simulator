@@ -21,7 +21,7 @@ std::string command(const std::vector<uint8_t>& wire) {
     return {reinterpret_cast<char*>(raw.data()+1),size_t(n-1)};
 }
 struct Session {
-    Peer peer{false};
+    Peer peer;
     App app;
     std::shared_ptr<UdpTransport> transport;
     Entity& entity() {return app.entities.front();}
@@ -33,7 +33,7 @@ struct Session {
         connect();
     }
     void connect() {
-        transport=std::make_shared<UdpTransport>("127.0.0.1",peer.udp_port,peer.tcp_port);
+        transport=std::make_shared<UdpTransport>("127.0.0.1",peer.udp_port);
         app.beginNetworkHil(entity(),transport);
         require(!entity().hil_handshake_ok,"connect retained stale ready permission");
     }
@@ -147,14 +147,6 @@ void scenario(const std::string& name) {
         require(!s.entity().hil_handshake_ok && !s.entity().hil_handshake_pending,"disconnect retained ready permission");
         s.connect();s.complete();require(s.entity().hil_handshake_ok,"reconnected handshake");
         require(!runtime_fixture::field_on(),"reconnect changed field feed");
-        Peer bridge(true);App bridge_app;bridge_app.entities.emplace_back();
-        auto& e=bridge_app.entities.front();e.config.initDefaults();e.id=2;
-        auto up=std::make_shared<UdpTransport>("127.0.0.1",bridge.udp_port,bridge.tcp_port);
-        bridge.accept_control();bridge_app.beginNetworkHil(e,up);
-        require(e.hil_handshake_ok,"existing bridge bypass behavior changed");
-        bridge.control.close();eventually([&]{return !up->controlConnected();},"bridge disconnect absent");
-        bridge_app.pollHilHandshake(e);
-        require(!e.hil_handshake_ok && !e.hil_handshake_pending,"bridge control loss retained ready permission");
     } else if(name=="identity") {
         rejected("FINGERPRINT?","FINGERPRINT:XYZ,fw=test-r14,proto=1","malformed identity accepted");
         rejected("FINGERPRINT?","FINGERPRINT:001122334455,fw=test-r14,proto=99","unsupported protocol accepted");
@@ -168,6 +160,16 @@ void scenario(const std::string& name) {
         rejected("CONFIG?","CONFIG:garbage","incomplete geometry accepted");
         rejected("CONFIG?","CONFIG:RD=nan,PD=16,L1=7.25,L2=28.5,height=25.52,theta_r=10,theta_p=30","NaN geometry accepted");
         rejected("CONFIG?","CONFIG:RD=-1,PD=16,L1=7.25,L2=28.5,height=25.52,theta_r=10,theta_p=30","negative geometry accepted");
+    } else if(name=="no_host") {
+        // There is no default host (app.cpp leaves a new entity's host empty): a network connect with an empty
+        // host is refused before any packet (no handshake, no serial attached), whatever transport is handed in.
+        App fresh;fresh.entities.emplace_back();Entity& n=fresh.entities.front();n.config.initDefaults();n.id=3;
+        std::memset(n.hil_host,0,sizeof(n.hil_host));
+        Peer peer;auto up=std::make_shared<UdpTransport>("127.0.0.1",peer.udp_port);
+        fresh.beginNetworkHil(n,up);
+        require(n.hil_handshake_phase==HandshakePhase::Failed && !n.hil_handshake_ok && !n.hil_handshake_pending && !n.serial,"empty host connected");
+        require(std::string(n.hil_last_error).find("No host")==0,"empty host: the reason");
+        require(!peer.readable(),"empty host: a packet went out");
     } else throw std::runtime_error("unknown handshake scenario");
     runtime_fixture::check_no_arm();
     require(!runtime_fixture::field_on() && runtime_fixture::motion_count()==0,"handshake generated output request");

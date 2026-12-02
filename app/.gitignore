@@ -1,4 +1,4 @@
-# Generated desktop/bridge build trees. Keep sources and shared presets.
+# Generated desktop build trees. Keep sources and shared presets.
 build/
 build-*/
 cmake-build-*/

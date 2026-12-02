@@ -2,7 +2,7 @@
 # nvs/phy/factory OFFSETS PRESERVED from the old 2MB table so stored servo
 # calibration + mca_cfg survive the repartition. Adds a raw `seq` data
 # partition (custom subtype 0x40, no filesystem) for on-device .m6p storage,
-# read via esp_partition_read / written by the bridge (esptool or chunked serial).
+# read via esp_partition_read / written over USB (esptool or chunked serial).
 # Name,     Type, SubType,  Offset,   Size
 nvs,        data, nvs,      0x9000,   0x6000
 phy_init,   data, phy,      0xf000,   0x1000

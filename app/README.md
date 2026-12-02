@@ -5,8 +5,7 @@
 For the repository-local MCP bridge, isolated hardware-disabled launches and real UI captures, see [App automation](../docs/APP_AUTOMATION.md).
 
 Paths and commands in this overview start at the repository root unless noted
-otherwise. `app/` contains the desktop application and `app/bridge/` its optional
-Linux HIL bridge. Controller firmware is separate in `controller/`; shared guides
+otherwise. `app/` contains the desktop application. Controller firmware is separate in `controller/`; shared guides
 are in `docs/`. The detailed project overview and demos are preserved below.
 
 > **2026-10-26:** R14 is ordered; hardware testing is pending. The recovered R13
@@ -131,7 +130,6 @@ be corrected and externally measured before connecting drives; see the firmware 
 | `controller/test_harness/` | ESP32 step/dir signal analyzer firmware (ESP-to-ESP HIL testing) |
 | `docs/` | App guide, architecture notes, IK research and screenshots |
 | `controller/mini/` | ESP32 hobby-servo firmware variant |
-| `app/bridge/` | Linux HIL bridge service |
 | `controller/stewart-core/` | Shared IK, scaling and cueing Git submodule |
 | `controller/tests/` | Host-side regression tests |
 
@@ -171,7 +169,7 @@ Single native C++ executable — no browser, no server, no runtime dependencies.
 - **Input sources** — Assetto Corsa shared memory plugin, SimTools UDP, test signal generator, recording playback
 - **Test signals** — per-axis sine waves with configurable frequency/amplitude/phase, S-curve ramp envelope, live parameter changes without glitches
 - **Recording & playback** — capture an input source; **Stop Recording** automatically adds a library entry. Playback offers **Play/Stop**, looping and **10–200%** UI speed control.
-- **HIL serial bridge** — auto-detect COM port, COBS binary protocol at up to 1000 Hz, live firmware telemetry and step counters
+- **HIL serial link** — auto-detect COM port, COBS binary protocol at up to 1000 Hz, live firmware telemetry and step counters
 - **3D visualization** — OpenGL Stewart platform renderer per entity with orbit camera
 - **Dynamics pipeline** — MCA washout filters, per-axis low-pass and notch filters, live frequency response curves
 - **Spectrogram** — rolling waterfall heatmap, multi-entity/axis lane selection

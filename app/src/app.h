@@ -22,6 +22,9 @@ static const int INPUT_HISTORY_LEN = 2048;  // ~10s at 200Hz
 #include "AxisScaling.h"
 #include "MotionCueing.h"
 #include "plugin_manager.h"
+#include "input_stream.h"
+#include "r14_link.h"
+#include "game_profile.h"   // build 43: per-game cue profiles
 
 // Forward declaration
 class ITransport;   // SerialPort or UdpTransport (see transport.h)
@@ -182,7 +185,7 @@ struct Entity {
     float           rate_tx_hz;
     float           rate_tel_hz;
 
-    // HIL: transport to the ESP32 — SerialPort (USB) or UdpTransport (network bridge)
+    // HIL: transport to the ESP32 — SerialPort (USB) or UdpTransport (direct Ethernet)
     std::shared_ptr<ITransport> serial;  // nullptr for SIL entities
     int             hil_tx_hz;           // target motion packet send rate
     double          hil_last_tx_time;    // last binary packet send time
@@ -203,14 +206,13 @@ struct Entity {
     uint32_t        hil_tx_raw[6];       // latest baked packet for background TX thread (up to 18-bit)
     float           hil_tx_raw_f[6];     // latest RAW (pre-cueing) input_pct snapshot for CH_DATA_RAW
 
-    // Network HIL transport (Voron bridge). When hil_network, `serial` is a UdpTransport.
-    bool            hil_network;         // true = network bridge transport, false = USB serial
-    char            hil_host[64];        // bridge host (IP or hostname)
-    int             hil_udp_port;        // bridge UDP motion port (default 8767)
-    int             hil_tcp_port;        // bridge line-JSON TCP control port (default 8789)
+    // Network HIL transport (direct to the controller's Ethernet). When hil_network, `serial` is a UdpTransport.
+    bool            hil_network;         // true = network (UDP) transport, false = USB serial
+    char            hil_host[64];        // controller host (IP or hostname)
+    int             hil_udp_port;        // controller UDP port (default 4210 = ETH_UDP_PORT)
 
     // Raw-HIL streaming (CH_DATA_RAW). Gated on device capability + user toggle.
-    bool            hil_cap_raw;         // device advertises raw-HIL (fingerprint caps=raw / network)
+    bool            hil_cap_raw;         // device advertises raw-HIL (fingerprint caps=raw)
     bool            hil_raw_mode;        // user: stream pre-cueing raw telemetry (ESP cues) vs baked
 
     // Cue auto-sync (raw-HIL): snapshot of the cue params last pushed to the
@@ -247,10 +249,6 @@ struct Entity {
     float           history_time[HISTORY_LEN];         // timestamps (seconds)
     int             history_head;                       // write index
     int             history_count;                      // how many valid samples
-
-    // Placeholder: frequency spectrum per axis (not wired yet)
-    float           spectrum[6][SPECTRUM_BINS];         // magnitude bins
-    float           spectrum_freq_max;                  // max frequency (Hz)
 
     // Dynamics apply S-curve transition (prevents jarring jumps when settings change mid-motion)
     float           last_scaled_pct[6];                 // last pipeline scaled_pct (updated each frame)
@@ -380,8 +378,9 @@ struct App {
     float                 start_ramp_target[6]; // target input_pct at ramp start
     static constexpr float START_RAMP_S = 0.6f; // ramp duration in seconds
     double                frame_time;
-    double                fps;
-    int                   frame_count;
+    double                fps;                  // update() ticks per second (not the draw rate; filters use it as a sample rate)
+    int                   frame_count;          // update() ticks
+    int                   ui_background_fps = 10;   // draw rate while visible, not focused and idle (main.cpp; settings)
 
     // Recording / Playback
     RecordingState        recording;
@@ -433,7 +432,11 @@ struct App {
 
     // Input spectrum (DFT of input_history per axis)
     float                 input_spectrum[6][SPECTRUM_BINS];
-    float                 input_spectrum_freq_max;
+    float                 input_spectrum_freq_max;  // Nyquist of the history's real sample spacing (Hz)
+    // frame_time at which a panel last read input_spectrum (Data Streams Spectrogram tab, Dynamics overlays);
+    // update() computes the spectrum only while this is recent.
+    double                input_spectrum_read_time = -1e9;
+    void                  markInputSpectrumRead() { input_spectrum_read_time = frame_time; }
 
     // Console input logging rate (user-controlled)
     double                last_input_log_time;
@@ -467,6 +470,8 @@ struct App {
     void    saveSettings();
     void    loadSettings();
     bool    settings_dirty;    // set true when any setting changes, checked each frame
+    double  settings_save_due = 0.0;   // auto-save pending at this frame_time (0: none); debounced in update()
+    void    flushSettings();           // write a pending auto-save now (exit)
 
     // Push the entity's cue settings (intensity/gain/invert/washout/tilt) to a
     // raw-HIL device as MCA:* commands so device feel tracks app tuning live.
@@ -476,12 +481,47 @@ struct App {
 
     // Background HIL TX thread (runs independently of UI frame rate)
     std::thread       hil_tx_thread;
-    // Attach a UdpTransport to a HIL entity. Bridge reachable on TCP: raw-HIL bridge mode as
-    // before. No bridge: direct ESP32-over-Ethernet mode, runs the normal FINGERPRINT handshake.
+    // Attach a UdpTransport to a HIL entity: direct ESP32-over-Ethernet mode, runs the normal
+    // FINGERPRINT handshake.
     void              beginNetworkHil(Entity& e, std::shared_ptr<class UdpTransport> up);
     std::atomic<bool> hil_tx_stop{false};
     void              hilTxLoop();
+
+public:
+    // Plugin stream stage (input_stream.h): reads every sample of a plugin that
+    // exports stewart_plugin_stream_read, on its own thread, independent of the
+    // render loop. Measurement and tap only: nothing here reaches a transport.
+    InputStreamStage  input_stream;
+    // R14 bench output (r14_link.h): COM:RAW to a build-25 board from its own thread, fed by
+    // input_stream at the data rate. Opened only by the control API (r14_open). r14_entity:
+    // the entity whose "enabled" also gates it (-1: motion only).
+    R14Link           r14;
+    // Build 43 (game_profile.h, docs/GAME_PROFILES.md): one profile per game, <cwd>/profiles/<key>.json (STEWART_PROFILE_DIR),
+    // the active plugin's selected automatically and handed to the R14 link (profileSync); its parameters restored at load.
+    gp::ProfileStore  profiles;
+    uint32_t          profile_synced_game = 0xffffffffu;
+    uint64_t          profile_synced_rev = 0;
+    R14ProfileArm     profileArm(uint16_t game);
+    void              profileSync(bool force = false);   // render thread: the active plugin's profile -> r14.setProfile
+    std::atomic<int>  r14_entity{-1};
+private:
+    std::thread       stream_thread;
+    std::atomic<bool> stream_stop{false};
+    void              streamLoop();
 };
 
 // Global app instance
+inline void App::flushSettings() {
+    if (settings_save_due > 0.0) { settings_save_due = 0.0; saveSettings(); }
+}
+
 extern App g_app;
+inline std::mutex g_hil_entities_lock;   // HIL TX thread vs the render thread: entity list size and each entity's serial pointer
+
+// UI thread only: one copy of g_app.r14.status() per drawn frame, shared by every panel that shows it
+// (ui_panels.cpp). Panels call it after their Begin() succeeded, so a hidden panel costs nothing.
+const R14LinkStatus& R14StatusFrame();
+
+// Tuning wizard (tune/tune_panel.cpp): the rig model as JSON for stewart_settings.json ("tune_rig").
+std::string TuneRigJson();
+void        TuneRigFromJson(const char* json);

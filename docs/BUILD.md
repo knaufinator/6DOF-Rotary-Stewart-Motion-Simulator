@@ -69,7 +69,6 @@ Install ESP-IDF v5.5.2 following the [official guide](https://docs.espressif.com
 ├── app/                     Desktop C++/OpenGL/ImGui application
 │   ├── CMakeLists.txt       FetchContent dependencies and shared-math target
 │   ├── src/                Application state, UI, rendering and transports
-│   ├── bridge/             Optional Linux serial/WebSocket HIL service
 │   ├── recordings/         Saved motion captures
 │   └── layouts/            UI layout presets
 ├── controller/              Full-size ESP-IDF firmware project
@@ -148,7 +147,7 @@ Alternatively, locate CMake manually:
 #### 2. Configure the Build
 
 ```powershell
-cd C:\Users\Chris\Documents\GitHub\6DOF-Rotary-Stewart-Motion-Simulator\app
+cd <repo>\app
 
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 ```
@@ -272,7 +271,7 @@ cd esp-idf
 
 ```powershell
 # Source the ESP-IDF export script (sets PATH, IDF_PATH, etc.)
-. C:\Users\Chris\esp\v5.5.2\esp-idf\export.ps1
+. $env:USERPROFILE\esp\v5.5.2\esp-idf\export.ps1
 ```
 
 You should see output like:
@@ -421,7 +420,7 @@ If you modify any shared module, **both** the firmware and app need to be rebuil
 
 | Problem | Solution |
 |---------|----------|
-| `idf.py: command not found` | Source the environment: `. C:\Users\Chris\esp\v5.5.2\esp-idf\export.ps1` |
+| `idf.py: command not found` | Source the environment: `. $env:USERPROFILE\esp\v5.5.2\esp-idf\export.ps1` |
 | Wrong IDF version | `idf.py --version` — use the dependency-lock baseline, 5.5.2. Different versions may have incompatible APIs. |
 | `set-target` fails | Run `idf.py fullclean` first, then `idf.py set-target esp32s3` |
 | Flash fails, port busy | Close serial monitors, other COM port tools. Try `idf.py -p COMx flash` with explicit port. |

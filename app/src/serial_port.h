@@ -91,8 +91,18 @@ public:
     // This replaces direct callback invocation to avoid data races.
     std::vector<std::string> drainLines() override;
 
+    // Unit tests only (no port, no reader thread running): feed received bytes through the reader's framing (COBS frames or
+    // ASCII lines) as if ReadFile had returned them.
+    void testFeed(const uint8_t* data, int len);
+    // The reader waits at most this long for a first byte (overlapped read, APP_PERFORMANCE_PLAN stage 1).
+    static constexpr unsigned kReadWaitMs = 50;
+
 private:
     void readerThread();
+    void processRx(const uint8_t* buf, int n);
+    char m_line_buf[2048] = {};      // ASCII line mode: the line being received (reader thread)
+    int  m_line_pos = 0;
+    void* m_wr_event = nullptr;      // HANDLE: the writer thread's overlapped write event
     void writerThread();
     void parseLine(const char* line);
     bool rawWrite(const uint8_t* data, int len);  // actual blocking WriteFile

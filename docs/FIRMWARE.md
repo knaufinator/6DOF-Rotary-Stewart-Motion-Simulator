@@ -2,7 +2,7 @@
 
 One ESP-IDF project at [`controller/`](../controller/CMakeLists.txt) builds every controller profile. Select the hardware at configure time; there is one application entry point, shared console/COBS and BLE implementations, shared handshake formatting, geometry setters and the single `stewart-core` math submodule. Each profile produces a separate flashable image for its chip and wiring.
 
-**2 November 2026:** R14C2 is ordered and awaiting physical testing. R13 single-axis evidence and its pulse engine are retained. The R14 profile keeps normal motion locked. See [current hardware status](../hardware/pcb/6dof2_r14/README.md) and [firmware evidence](../hardware/pcb/6dof2_r14/FIRMWARE_STATUS.md).
+**19 November 2026:** an R14 board is on the bench in an engineering commissioning build, not qualified ([R14 bench status](R14_BENCH_STATUS.md)); R14C2 was ordered on 2 November. R13 single-axis evidence and its pulse engine are retained. The R14 profile keeps normal motion locked. See [current hardware status](../hardware/pcb/6dof2_r14/README.md) and [firmware evidence](../hardware/pcb/6dof2_r14/FIRMWARE_STATUS.md).
 
 | Profile | Chip | Outputs and behavior | Build from `controller/` |
 | --- | --- | --- | --- |
@@ -36,4 +36,4 @@ The shared transport dispatches only the selected profile's motion formats. This
 
 The [unification verification record](testing/firmware-unification/README.md) describes the profile/packet regressions, native builds and preserved-source hashes.
 
-The recovered R13 pulse-engine source and `stewart-core` revision are unchanged. Build and host checks cannot qualify physical timing, Hall wiring, stopping latency or a loaded platform. R14 remains `MotionAdmission<false>`. Follow [R14 bring-up](../hardware/pcb/6dof2_r14/BRINGUP.md); recheck the changed console, handshake and BLE paths on hardware before relying on the new image. Frozen ordered PCB packages are unchanged.
+The recovered R13 pulse-engine source and `stewart-core` revision are unchanged. Build and host checks cannot qualify physical timing, Hall wiring, stopping latency or a loaded platform. R14 remains `MotionAdmission<false>`; bench motion up to 2026-11-19 used only the separate commissioning option ([R14 bench status](R14_BENCH_STATUS.md)). Follow [R14 bring-up](../hardware/pcb/6dof2_r14/BRINGUP.md); recheck the changed console, handshake and BLE paths on hardware before relying on the new image. Frozen ordered PCB packages are unchanged.

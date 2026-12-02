@@ -6,6 +6,7 @@
 #include "FirmwareProfile.h"
 #include "cobs.h"
 
+#include <atomic>
 #include <cstring>
 #include <cstdarg>
 #include <cstdio>
@@ -44,6 +45,29 @@ static bool     s_seq_valid = false;
 static uint8_t s_rx_acc[COBS_MAX_FRAME];
 static int     s_rx_pos = 0;
 
+// console link bookkeeping (COM:LINK?), from boot. rx* belong to the read task, tx/skip/flap/short
+// to the holder of the TX mutex; down is counted by both without a lock.
+static volatile uint32_t s_ln_rx = 0, s_ln_rxbad = 0, s_ln_rxovf = 0;
+static volatile uint32_t s_ln_tx = 0, s_ln_skip = 0, s_ln_flap = 0, s_ln_short = 0, s_ln_down = 0;
+static volatile int      s_link_rule = 1;
+// build 44: the console read loop (cobs_console_stats); written by the console task only.
+static cobs_console_stats_t s_cs = {};
+static int64_t s_cs_last_us = 0;
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+static volatile int64_t  s_link_up_us = 0;      // last time the host flag was read true
+static std::atomic<bool> s_link_was{false};
+
+// The IDF flag drops for about 1 ms after a late tick (usb_serial_jtag_connection_monitor.c).
+// Read in cobs_send and cobs_read_process only, so down is about a lower bound of its drops
+// (two tasks, no lock: a drop at the instant of a true read can count twice).
+static inline bool link_sample(void) {
+    const bool up = usb_serial_jtag_is_connected();
+    if (up) { s_link_up_us = esp_timer_get_time(); s_link_was.store(true); }
+    else if (s_link_was.exchange(false)) s_ln_down++;
+    return up;
+}
+#endif
+
 // ── Init ─────────────────────────────────────────────────────────────
 
 void cobs_transport_init(int baud_rate) {
@@ -54,10 +78,14 @@ void cobs_transport_init(int baud_rate) {
     // Console is the native USB (J11). Install the driver so reads block/poll cleanly and
     // writes are interrupt driven; 4 kB each way covers a 1 kHz motion stream with margin.
     usb_serial_jtag_driver_config_t ucfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    ucfg.rx_buffer_size = 4096;
+    ucfg.rx_buffer_size = 16384;   // build 44: 16 kB (was 4): game frames at up to 1000/s ride out a console pause of ~200 ms
     ucfg.tx_buffer_size = 4096;
     usb_serial_jtag_driver_install(&ucfg);
     usb_serial_jtag_vfs_use_driver();
+    // COBS code and payload bytes can contain CR/LF. Preserve them exactly
+    // instead of applying the console's default text line-ending conversion.
+    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
+    usb_serial_jtag_vfs_set_tx_line_endings(ESP_LINE_ENDINGS_LF);
     (void)baud_rate;   // USB CDC has no baud rate
 #else
     // Set baud rate at runtime (sdkconfig defaults can be wrong after fullclean)
@@ -132,8 +160,16 @@ void cobs_send(uint8_t channel, const uint8_t *payload, int payload_len) {
     // 0 ticks: write what fits in the 4 kB ring and drop the rest. With a terminal attached the
     // ring drains and nothing is lost; without one, no frame costs more than a few microseconds
     // (a 2 ms bound measured as exactly 2 ms added to every Ethernet reply).
-    if (usb_serial_jtag_is_connected())
-        usb_serial_jtag_write_bytes(enc, enc_len, 0);
+    // Rule 0: skipped when the host flag reads false. Rule 1: only once it has read false for
+    // 50 ms; the write cannot block either way.
+    s_ln_tx++;
+    const bool up = link_sample();
+    if (!up && (s_link_rule == 0 || esp_timer_get_time() - s_link_up_us >= 50000)) {
+        s_ln_skip++;
+    } else {
+        if (!up) s_ln_flap++;
+        if (usb_serial_jtag_write_bytes(enc, enc_len, 0) < enc_len) s_ln_short++;
+    }
 #else
     write(s_out_fd, enc, enc_len);
 #endif
@@ -219,7 +255,10 @@ void cobs_dispatch_frame(const uint8_t *data, int len, int source) {
                 int clen = plen;
                 memcpy(cmd, payload, clen);
                 cmd[clen] = '\0';
+                const int64_t c0 = esp_timer_get_time();
                 s_cmd_handler(cmd, source);
+                const uint32_t c = (uint32_t)(esp_timer_get_time() - c0);
+                s_cs.cmds++; s_cs.cyc_sum += c; if (c > s_cs.cyc_max) s_cs.cyc_max = c;
             }
             break;
         default:
@@ -241,26 +280,78 @@ void cobs_motion_stats(cobs_motion_stats_t *out) {
     out->last_source = s_motion_last_src;
 }
 
+void cobs_link_stats(cobs_link_stats_t *out) {
+    if (!out) return;
+    out->rule = s_link_rule;
+    out->rx = s_ln_rx;
+    out->rxbad = s_ln_rxbad;
+    out->rxovf = s_ln_rxovf;
+    out->tx = s_ln_tx;
+    out->skip = s_ln_skip;
+    out->flap = s_ln_flap;
+    out->short_ = s_ln_short;
+    out->down = s_ln_down;
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    out->rxdrop = usb_serial_jtag_rx_drops();   // build 26 (vendored driver, components/)
+#else
+    out->rxdrop = 0;
+#endif
+}
+
+void cobs_link_set_rule(int rule) { s_link_rule = rule ? 1 : 0; }
+
+void cobs_console_stats(cobs_console_stats_t *out, int reset) {
+    if (out) *out = s_cs;
+    if (reset) { s_cs = cobs_console_stats_t{}; s_cs_last_us = 0; }
+}
+
 int cobs_read_process(int timeout_ms) {
     (void)timeout_ms;
+    {
+        const int64_t t = esp_timer_get_time();
+        if (s_cs_last_us) {
+            const int64_t g = t - s_cs_last_us;
+            if (g > (int64_t)s_cs.gap_max_us) s_cs.gap_max_us = (uint32_t)g;
+            if (g > 5000) s_cs.gaps_over_5ms++;
+        }
+        s_cs_last_us = t;
+    }
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    link_sample();
+#endif
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG && defined(ESP_PLATFORM)
+    // Build 44b: straight from the driver's RX ring, up to 512 bytes, waiting at most one tick for data (MEASURED on the
+    // spare: the VFS read in a vTaskDelay(1) loop cost about 50 us per empty pass, 1000 passes a second, and took at most
+    // 128 bytes = 2 frames per read). Same bytes, same order; the VFS layer had no conversion (LF pass-through).
+    uint8_t buf[512];
+    int len = usb_serial_jtag_read_bytes(buf, sizeof(buf), 1);
+#else
     uint8_t buf[128];
     int len = read(s_stdin_fd, buf, sizeof(buf));
+#endif
     if (len <= 0) return 0;
+    s_cs.reads++; s_cs.bytes += (uint32_t)len;
 
     for (int i = 0; i < len; i++) {
         if (buf[i] == 0x00) {
             if (s_rx_pos > 0) {
                 uint8_t decoded[COBS_MAX_FRAME];
                 int dec_len = cobs_decode(s_rx_acc, s_rx_pos, decoded);
-                if (dec_len > 0)
+                if (dec_len > 0) {
+                    s_ln_rx++;
                     dispatch_frame(decoded, dec_len);
+                } else {
+                    s_ln_rxbad++;
+                }
             }
             s_rx_pos = 0;
         } else {
-            if (s_rx_pos < COBS_MAX_FRAME)
+            if (s_rx_pos < COBS_MAX_FRAME) {
                 s_rx_acc[s_rx_pos++] = buf[i];
-            else
+            } else {
                 s_rx_pos = 0;
+                s_ln_rxovf++;
+            }
         }
     }
     return len;

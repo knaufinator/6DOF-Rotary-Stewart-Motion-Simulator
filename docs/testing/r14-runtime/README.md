@@ -31,24 +31,22 @@ The test-only SDK substitutes GPIO, I²C, console USB/VFS, synchronization and s
 
 ## Real desktop transport over loopback
 
-The Windows app build adds two headless CTest scenarios, `desktop_runtime_direct` and `desktop_runtime_bridge`. Both scenarios compile the unchanged desktop `UdpTransport`, use real Winsock UDP/TCP sockets, and link the production COBS/R14 runtime through a small [test-only facade](../../../controller/tests/integration/runtime_fixture.h). Every endpoint binds to `127.0.0.1` on an OS-assigned port. No GUI, serial discovery, settings, recordings, LAN discovery or physical device is involved. Documentation mode remains protected by its separate regression test; it is explicitly disabled only in these active loopback test processes.
+The Windows app build adds a headless CTest scenario, `desktop_runtime_direct` (a second, `desktop_runtime_bridge`, was removed with the HIL network bridge on 30 November 2026). It compiles the unchanged desktop `UdpTransport`, uses real Winsock UDP sockets, and link the production COBS/R14 runtime through a small [test-only facade](../../../controller/tests/integration/runtime_fixture.h). Every endpoint binds to `127.0.0.1` on an OS-assigned port. No GUI, serial discovery, settings, recordings, LAN discovery or physical device is involved. Documentation mode remains protected by its separate regression test; it is explicitly disabled only in these active loopback test processes.
 
 | Check | Observable assertion |
 | --- | --- |
-| Direct/bridge selection | A listening TCP carrier selects bridge mode; a reserved non-listening TCP port selects direct mode |
 | Motion encoding | Fixed independent byte vectors check axis order, little-endian packing, 18-bit masking, channel and direct sequence numbers |
 | Controller delivery | Actual COBS dispatch receives the expected 18-byte payload and carrier source; direct mode records one deliberately dropped frame and a new sender restarting at sequence zero |
-| Diagnostics and field feed | Direct Ethernet requests are rejected by the actual local-only R14 handler; the bridge's explicit serial-carrier substitute can query status and switch the modeled field feed; ARM remains blocked |
+| Diagnostics and field feed | Direct Ethernet requests are rejected by the actual local-only R14 handler; the field feed stays off; ARM remains blocked |
 | Replies and telemetry | Actual firmware response/telemetry encoding reaches the real desktop decoder, with all 12 floats checked; NaN angles cannot replace a valid snapshot |
 | Corrupt frames | Malformed input cannot reach the motion callback; the next diagnostic resynchronizes; malformed firmware output increments the desktop decode-failure count |
-| Bridge control stream | Fragmented/coalesced JSON, malformed-line recovery, status snapshots, response events and newline-delimited outgoing requests use the production TCP parser/writer |
-| Disconnect/reconnect | TCP closure is observed; a closed transport refuses sends; a newly constructed transport reconnects without reviving the field feed or producing an arm edge |
+| Disconnect/reconnect | A closed transport refuses sends; a newly constructed transport reconnects without reviving the field feed or producing an arm edge |
 
-The peer is a **test carrier**, not an emulation of the Voron bridge or W5500 driver. Direct datagrams use the firmware codec and Ethernet source tag; bridge datagrams feed the actual fragmented console decoder as serial input. Outbound firmware COBS bytes are relayed by the peer to the desktop UDP reader. Bridge JSON status/response messages are test inputs, not controller-generated evidence. Serial-carrier authority in this substitute is not a finding that real remote bridge access has been qualified.
+The peer is a **test carrier**, not an emulation of the W5500 driver. Datagrams use the firmware codec and Ethernet source tag. Outbound firmware COBS bytes are relayed by the peer to the desktop UDP reader.
 
-`main.cpp`'s motion callback is replaced by a payload observer in these original carrier scenarios. These scenarios establish packet delivery and modeled board behavior, not motion admission or physical pulses. Mode negotiation means the actual transport's TCP-connect/fallback behavior. The additional handshake scenarios below link the production application protocol. The [independent plant lane](../r14-step-plant/README.md) exercises the unchanged pulse engine; the later [desktop-to-safety lane](../r14-desktop-safety/README.md) joins it through shared safety seams and explicit callback/carrier adapters. Full task/worker execution and a target-side QEMU protocol round trip remain outstanding.
+`main.cpp`'s motion callback is replaced by a payload observer in these original carrier scenarios. These scenarios establish packet delivery and modeled board behavior, not motion admission or physical pulses. The additional handshake scenarios below link the production application protocol. The [independent plant lane](../r14-step-plant/README.md) exercises the unchanged pulse engine; the later [desktop-to-safety lane](../r14-desktop-safety/README.md) joins it through shared safety seams and explicit callback/carrier adapters. Full task/worker execution and a target-side QEMU protocol round trip remain outstanding.
 
-Both scenarios passed ten consecutive runs on local MSVC. The app's four CTest entries pass together, including recording precision and documentation safety. [Direct trace](2026-10-28/desktop-direct.json), [bridge trace](2026-10-28/desktop-bridge.json) and [desktop sensitivity receipt](2026-10-28/desktop-sensitivity.json) retain the local evidence. Traces describe modeled bus/board/callback events with virtual timestamps; socket deadlines use real host time. CI runs the same scenarios and uploads fresh traces.
+Both original scenarios passed ten consecutive runs on local MSVC. The app's four CTest entries passed together, including recording precision and documentation safety. [Direct trace](2026-10-28/desktop-direct.json), the historical bridge trace (2026-10-28/desktop-bridge.json) and [desktop sensitivity receipt](2026-10-28/desktop-sensitivity.json) retain the local evidence. Traces describe modeled bus/board/callback events with virtual timestamps; socket deadlines use real host time. CI runs the same scenarios and uploads fresh traces.
 
 ## Application/controller handshake
 
@@ -100,7 +98,7 @@ The probe ended at its host timeout. This identifies an incomplete emulated W550
 | MCP23017 / INA226 | Production bus/monitor code runs against declared host device models | Real I²C and complete target-side emulation |
 | Alarm GPIO | Production polling and dispatch exercised through host GPIO substitute | Electrical polarity/latency and target-side I/O |
 | MCPWM STEP/DIR | Existing logic tests retained; pulse engine bytes untouched | Peripheral model, independent edge captures and physical timing |
-| Desktop transport/application protocol | Real loopback UDP/TCP, production handshake/retries, firmware queries and board runtime | Full UI/TX/main loops, geometry-correction acknowledgements, real bridge, W5500 and physical USB |
+| Desktop transport/application protocol | Real loopback UDP, production handshake/retries, firmware queries and board runtime | Full UI/TX/main loops, geometry-correction acknowledgements, W5500 and physical USB |
 
 ## Reproduce
 

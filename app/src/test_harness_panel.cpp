@@ -474,9 +474,14 @@ static void DrawConnectionBar() {
         if (ImGui::SmallButton("Disconnect")) DisconnectHarness();
     } else {
         ImGui::Text("Analyzer: not connected");
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 250);
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 320);
 
-        auto ports = SerialPort::enumerate();
+        // Port list cached (a device enumeration costs 1-5 ms): read once, on Refresh, and at most every 3 s
+        // while the combo is open.
+        static std::vector<ComPortInfo> ports;
+        static double s_enum_time = -1.0;
+        const double now = Now();
+        if (s_enum_time < 0.0) { ports = SerialPort::enumerate(); s_enum_time = now; }
         static int sel = 0;
         if (sel >= (int)ports.size()) sel = 0;
 
@@ -484,6 +489,11 @@ static void DrawConnectionBar() {
         if (!ports.empty()) {
             if (ImGui::BeginCombo("##th_port", ports[sel].port.c_str(),
                     ImGuiComboFlags_WidthFitPreview)) {
+                if (now - s_enum_time >= 3.0) {
+                    std::string cur = ports[sel].port;
+                    ports = SerialPort::enumerate(); s_enum_time = now; sel = 0;
+                    for (int i = 0; i < (int)ports.size(); i++) if (ports[i].port == cur) sel = i;
+                }
                 for (int i = 0; i < (int)ports.size(); i++) {
                     if (ImGui::Selectable(ports[i].port.c_str(), i == sel)) sel = i;
                 }
@@ -495,6 +505,8 @@ static void DrawConnectionBar() {
         } else {
             ImGui::TextColored(ImVec4(0.8f, 0.4f, 0.4f, 1.0f), "No COM ports found");
         }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Refresh##th_ports")) { ports = SerialPort::enumerate(); s_enum_time = now; }
     }
 }
 

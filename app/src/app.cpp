@@ -110,16 +110,125 @@ App::App()
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    // 1 ms scheduler granularity: the HIL TX loop paces datagrams at up to 1 kHz and the
-    // default 15.6 ms timer resolution would turn that into bursts.
-    timeBeginPeriod(1);
+    // APP_PERFORMANCE_PLAN stage 1: no process-wide timeBeginPeriod(1) any more. The HIL TX loop paces on a high-resolution
+    // waitable timer (hil_tx_pacer.h) and holds timeBeginPeriod(1) itself only while a HIL board's serial port is open.
+    // The R14 link and the stream thread use their own high-resolution timers.
 #endif
 
     // Scan for plugins in the plugins/ directory next to the executable
     if (!IsDocumentationMode()) plugin_mgr.scanDirectory("plugins");
+    // Build 43: the game profiles (one JSON per game), a profile for every plugin that declares a game (the shipped default,
+    // or the plugin's own parameter defaults), and the hooks: the profile restores the parameters at every activation; a
+    // parameter change is kept in the profile (saved) and reaches the R14 link (a bound run on the old values ends).
+    if (!IsDocumentationMode()) {
+        const char* pd = getenv("STEWART_PROFILE_DIR");
+        profiles.setDir(pd && *pd ? pd : "profiles");
+        for (auto& p : plugin_mgr.plugins()) {
+            if (!p.valid || !p.game_id) continue;
+            gp::GameProfile g = profiles.ensure(p.game_id, p.game_key, p.game_name);
+            bool add = false;
+            for (const auto& pv : p.param_values) if (!g.plugin_params.count(pv.name)) { g.plugin_params[pv.name] = pv.value; add = true; }
+            std::string err;
+            if (add && !profiles.put(g, err)) fprintf(stderr, "[profiles] %s: %s\n", g.key.c_str(), err.c_str());
+            if (!profiles.save(p.game_id, err)) fprintf(stderr, "[profiles] save %s: %s\n", g.key.c_str(), err.c_str());
+        }
+        plugin_mgr.setActivateHook([this](PluginInstance& p) {
+            if (!p.game_id) return;
+            gp::GameProfile g;
+            if (!profiles.get(p.game_id, g)) g = profiles.ensure(p.game_id, p.game_key, p.game_name);
+            for (auto& pv : p.param_values) { auto it = g.plugin_params.find(pv.name); if (it != g.plugin_params.end()) pv.value = it->second; }
+            // Build 44: a plugin with "raw_emit" (AC Raw) sends every new sample for a fixed-tick profile, one per 10 ms otherwise.
+            for (auto& pv : p.param_values) if (pv.name == "raw_emit") pv.value = g.cue_mode == gp::CUE_FIXED_TICK ? 1.0f : 0.0f;
+            // Build 44b: iRacing ("rate_mode"): a fixed-tick profile takes every 360 Hz sub-sample (mode 2); per frame never mode 2.
+            for (auto& pv : p.param_values) if (pv.name == "rate_mode" && p.game_id == 2) { if (g.cue_mode == gp::CUE_FIXED_TICK) pv.value = 2.0f; else if (pv.value >= 1.5f) pv.value = 0.0f; }
+            r14.setProfile(profileArm(p.game_id));   // selecting a plugin selects its profile
+        });
+        plugin_mgr.setParamHook([this](const PluginInstance& p, const char* name, float value) {
+            if (!p.game_id) return;
+            profiles.setParam(p.game_id, name, value);
+            r14.setProfile(profileArm(p.game_id));
+        });
+    }
+
+    // Plugin stream thread: after the scan, so it never runs beside a DLL load.
+    if (!IsDocumentationMode()) {
+        input_stream.allocate();
+        // Every sample also goes to the R14 bench output (which ignores it unless a run is in hand).
+        input_stream.setSink([](void* ctx, const HostSample& h) {
+            R14Sample s;
+            s.seq = h.s.seq;
+            s.has_src = (h.s.flags & STEWART_STREAM_SRC_TIME) != 0;
+            s.resync = (h.s.flags & STEWART_STREAM_RESYNC) != 0;
+            s.src_us = h.s.t_src_us;
+            for (int i = 0; i < 6; i++) s.pct[i] = h.s.output[i];
+            s.t_host_s = h.t_host_s;
+            s.game = uint16_t(h.game);   // build 43: the tag travels with the sample to the link
+            static_cast<App*>(ctx)->r14.push(s);
+            // Tuning wizard lap capture (one atomic load while not recording).
+            if (tune::capture_active()) {
+                tune::CaptureSample c; c.seq = s.seq; c.has_src = s.has_src; c.resync = s.resync; c.src_us = s.src_us; c.t_host_s = s.t_host_s;
+                for (int i = 0; i < 6; i++) c.pct[i] = s.pct[i];
+                tune::capture_push(c);
+            }
+        }, this);
+        plugin_mgr.setStreamNotifyEvent(input_stream.notifyEvent());   // perf41: before any activation
+        stream_stop.store(false);
+        stream_thread = std::thread(&App::streamLoop, this);
+    }
+}
+
+// Build 43: the link's view of one game's profile (its lines, digest, revision; a refusal when it cannot be sent).
+R14ProfileArm App::profileArm(uint16_t game) {
+    R14ProfileArm a;
+    gp::GameProfile p;
+    if (!game || !profiles.get(game, p)) return a;
+    a.set = true; a.game = game; a.key = p.key; a.name = p.name; a.digest = gp::digest(p); a.lines = gp::lines(p);
+    a.canon = gp::canon_text(p); a.rev = profiles.rev(game); a.hz = p.hz;
+    a.cue_mode = p.cue_mode; a.tick_hz = p.tick_hz; a.send_cap = p.send_cap; a.mode_line = gp::mode_line(p); a.playout = p.playout;   // build 44; 46: PLAY
+    std::string d; if (const char* no = gp::refusal(p, &d)) a.refusal = std::string(no) + ": " + d;
+    return a;
+}
+// Build 43 (render thread, every frame): the active plugin's game and its profile's revision; a change goes to the link.
+void App::profileSync(bool force) {
+    const uint32_t g = plugin_mgr.activeGame();
+    const uint64_t rev = g ? profiles.rev(uint16_t(g)) : 0;
+    if (!force && g == profile_synced_game && rev == profile_synced_rev) return;
+    profile_synced_game = g; profile_synced_rev = rev;
+    // Build 44: the active plugin's raw_emit follows the profile's cue mode (fixed tick: every sample; per frame: 10 ms frames).
+    if (g) {
+        gp::GameProfile p;
+        if (profiles.get(uint16_t(g), p)) {
+            const float want = p.cue_mode == gp::CUE_FIXED_TICK ? 1.0f : 0.0f;
+            auto it = p.plugin_params.find("raw_emit");
+            if (it != p.plugin_params.end() && it->second != want) plugin_mgr.setParam("raw_emit", want);   // the hook saves it (rev + 1)
+            if (g == 2) {   // build 44b: iRacing rate mode 2 (every _ST sub-sample) for fixed tick; per frame falls back to 60 Hz rows
+                auto r = p.plugin_params.find("rate_mode"); const float cur = r != p.plugin_params.end() ? r->second : 0.0f;
+                const float rw = p.cue_mode == gp::CUE_FIXED_TICK ? 2.0f : (cur >= 1.5f ? 0.0f : cur);
+                if (rw != cur || r == p.plugin_params.end()) plugin_mgr.setParam("rate_mode", rw);
+            }
+        }
+    }
+    r14.setProfile(profileArm(uint16_t(g)));
+}
+
+// Reads the active plugin's sample stream about every millisecond. Touches
+// only plugin_mgr.streamRead() (try-lock, never blocks the render thread for
+// longer than one read) and input_stream. No entity, no transport.
+void App::streamLoop() {
+    input_stream.run(
+        InputStreamStage::ReadGameFn([this](StewartStreamSample* out, int max, StewartStreamInfo* info, uint32_t* epoch, uint32_t* game) {
+            return plugin_mgr.streamRead(out, max, info, epoch, game);   // build 43: each sample tagged with its plugin's game
+        }),
+        stream_stop, &plugin_mgr.streamNotifyArmed());
 }
 
 App::~App() {
+    // The R14 output ends in order first (COM:STREAM STOP if a run is in hand), then the port closes.
+    r14.close();
+    // Stop the stream thread first: no plugin code may run on it while the
+    // plugins are shut down and unloaded below.
+    stream_stop.store(true);
+    if (stream_thread.joinable()) stream_thread.join();
     plugin_mgr.deactivateActive();
     plugin_mgr.unloadAll();
     hil_tx_stop.store(true);
@@ -129,66 +238,90 @@ App::~App() {
 #endif
 }
 
+#include "hil_tx_pacer.h"   // APP_PERFORMANCE_PLAN stage 1: the HIL TX thread's waits
+#include <mutex>
+
+// APP_PERFORMANCE_PLAN stage 1, item 8d: the entity list is read here while the render thread can resize it (addEntity,
+// removeEntity, the settings load's clear) and reset an entity's serial port. This lock is held while this thread walks the
+// list; the render thread's paths that change the list must take it too (outside this region: see the stage 1 report).
+// g_hil_entities_lock (app.h, one inline definition so test targets without app.cpp link): every path that resizes `entities` or resets/assigns an entity's `serial` takes it
+
 void App::hilTxLoop() {
-    using clock = std::chrono::steady_clock;
     double last_send[32] = {};   // per-entity send schedule (entities beyond 32 are not streamed)
-    auto now_sec = []() -> double {
-        return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+    HilTxPacer pacer;            // high-resolution timer waits (no spin, no process-wide timeBeginPeriod)
+    bool period1 = false;        // timeBeginPeriod(1) held: only while a HIL board's serial port is open
+    auto any_hil_open = [this]() {
+        std::lock_guard<std::mutex> g(g_hil_entities_lock);
+        for (auto& e : entities) if (e.type == EntityType::HIL && e.serial && e.serial->isOpen()) return true;
+        return false;
+    };
+    auto hold_period = [&](bool want) {
+#ifdef _WIN32
+        if (want && !period1) { timeBeginPeriod(1); period1 = true; }
+        else if (!want && period1) { timeEndPeriod(1); period1 = false; }
+#else
+        (void)want;
+#endif
     };
 
     double last_motion_true = 0.0;
     while (!hil_tx_stop.load()) {
+        g_hil_tx_wakes.tick();   // APP_PERFORMANCE_PLAN stage 1 (thread_perf.h, the r14_perf verb)
         // Gate the stream on motion: incoming frames auto-switch the device
         // DEMO->LIVE, so streaming while stopped locks out on-device demo
         // playback. 3s grace after STOP lets the ramp-home frames land; the
         // device cue washout settles the rest.
         {
-            double now = now_sec();
+            double now = HilTxPacer::now();
             if (motion_started) last_motion_true = now;
             if (!motion_started && now - last_motion_true > 3.0) {
+                hold_period(any_hil_open());
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }
         }
         int ei = 0;
         double next_due = 1e300;   // earliest upcoming send across entities, for pacing
-        for (auto& e : entities) {
-            if (ei >= 32) break;
-            if (e.type != EntityType::HIL || !e.serial || !e.serial->isOpen() || !e.hil_handshake_ok) { ei++; continue; }
+        bool any_open = false;
+        {
+            std::lock_guard<std::mutex> g(g_hil_entities_lock);
+            for (auto& e : entities) {
+                if (ei >= 32) break;
+                if (e.type == EntityType::HIL && e.serial && e.serial->isOpen()) any_open = true;
+                if (e.type != EntityType::HIL || !e.serial || !e.serial->isOpen() || !e.hil_handshake_ok) { ei++; continue; }
 
-            double interval = 1.0 / (double)e.hil_tx_hz;
-            double now = now_sec();
-            if (now - last_send[ei] >= interval) {
-                // schedule on the grid, not on "now", so a late wake-up does not drift the rate
-                last_send[ei] = (now - last_send[ei] < 2.0 * interval) ? last_send[ei] + interval : now;
-                if (e.hil_raw_mode && e.hil_cap_raw) {
-                    // RAW HIL: stream pre-cueing input_pct (app axis order, no swap).
-                    // The ESP runs the single cue engine and swaps axes after cueing.
-                    float f[6];
-                    memcpy(f, e.hil_tx_raw_f, sizeof(f));
-                    e.serial->sendCobsDataRaw(f);
-                } else {
-                    // BAKED: hil_tx_raw already carries MCA dynamics, tilt
-                    // coordination, intensity, axis gain, and the surge<->sway swap.
-                    uint32_t raw[6];
-                    memcpy(raw, e.hil_tx_raw, sizeof(raw));
-                    e.serial->sendCobsData(raw, e.config.bit_depth);
+                double interval = 1.0 / (double)e.hil_tx_hz;
+                double now = HilTxPacer::now();
+                if (now - last_send[ei] >= interval) {
+                    // schedule on the grid, not on "now", so a late wake-up does not drift the rate
+                    last_send[ei] = (now - last_send[ei] < 2.0 * interval) ? last_send[ei] + interval : now;
+                    if (e.hil_raw_mode && e.hil_cap_raw) {
+                        // RAW HIL: stream pre-cueing input_pct (app axis order, no swap).
+                        // The ESP runs the single cue engine and swaps axes after cueing.
+                        float f[6];
+                        memcpy(f, e.hil_tx_raw_f, sizeof(f));
+                        e.serial->sendCobsDataRaw(f);
+                    } else {
+                        // BAKED: hil_tx_raw already carries MCA dynamics, tilt
+                        // coordination, intensity, axis gain, and the surge<->sway swap.
+                        uint32_t raw[6];
+                        memcpy(raw, e.hil_tx_raw, sizeof(raw));
+                        e.serial->sendCobsData(raw, e.config.bit_depth);
+                    }
                 }
+                double due = last_send[ei] + interval;
+                if (due < next_due) next_due = due;
+                ei++;
             }
-            double due = last_send[ei] + interval;
-            if (due < next_due) next_due = due;
-            ei++;
         }
-        // Pace to the next due send: coarse sleep (1 ms granularity, see timeBeginPeriod) until
-        // ~1.2 ms before, then spin. Idle (no HIL) falls back to a 2 ms nap.
-        double wait = (next_due < 1e299) ? next_due - now_sec() : 0.002;
-        if (wait > 0.0012) {
-            std::this_thread::sleep_for(std::chrono::duration<double>(wait - 0.0010));
-        } else if (wait > 0) {
-            double until = next_due;
-            while (now_sec() < until) std::this_thread::yield();
-        }
+        hold_period(any_open);
+        // Pace to the next due send: one high-resolution timer wait to its absolute due time (before stage 1: a 1 ms-granularity
+        // sleep then a yield spin, a whole core at 1 kHz). Nothing due (motion on, no HIL board streaming): a 50 ms wait
+        // (before: a 1-2 ms nap forever).
+        if (next_due < 1e299) pacer.waitUntil(next_due, true);
+        else pacer.waitUntil(HilTxPacer::now() + HilTxPacer::kIdleWaitS, false);
     }
+    hold_period(false);
 }
 
 static const char* SETTINGS_FILE = "stewart_settings.json";
@@ -273,11 +406,10 @@ static void saveEntityToJSON(cJSON* ej, const Entity& e) {
         cJSON_AddNumberToObject(hil, "tx_hz", e.hil_tx_hz);
         cJSON_AddNumberToObject(hil, "tick_rate_us", e.hil_tick_rate_us);
         cJSON_AddBoolToObject(hil, "auto_connect", e.hil_auto_connect);
-        // Network bridge transport
+        // Network transport (direct to the controller's Ethernet)
         cJSON_AddBoolToObject(hil, "network", e.hil_network);
         cJSON_AddStringToObject(hil, "host", e.hil_host);
         cJSON_AddNumberToObject(hil, "udp_port", e.hil_udp_port);
-        cJSON_AddNumberToObject(hil, "tcp_port", e.hil_tcp_port);
         cJSON_AddBoolToObject(hil, "raw_mode", e.hil_raw_mode);
         if (e.hil_fingerprint[0] != '\0')
             cJSON_AddStringToObject(hil, "fingerprint", e.hil_fingerprint);
@@ -426,7 +558,9 @@ static void loadEntityFromJSON(Entity& e, cJSON* ej) {
         if ((val = cJSON_GetObjectItem(hil, "network"))) e.hil_network = cJSON_IsTrue(val);
         if ((val = cJSON_GetObjectItem(hil, "host")) && cJSON_IsString(val)) snprintf(e.hil_host, sizeof(e.hil_host), "%s", val->valuestring);
         if ((val = cJSON_GetObjectItem(hil, "udp_port"))) e.hil_udp_port = val->valueint;
-        if ((val = cJSON_GetObjectItem(hil, "tcp_port"))) e.hil_tcp_port = val->valueint;
+        // "tcp_port" (the removed HIL bridge's control port) may still be in older files: ignored. An entity saved
+        // in bridge mode loads as a direct network entity with the same host and UDP port; network entities never
+        // auto-connect, so nothing is contacted until the user presses Connect.
         if ((val = cJSON_GetObjectItem(hil, "raw_mode"))) e.hil_raw_mode = cJSON_IsTrue(val);
         if ((val = cJSON_GetObjectItem(hil, "fingerprint"))) snprintf(e.hil_fingerprint, sizeof(e.hil_fingerprint), "%s", val->valuestring);
     }
@@ -443,6 +577,7 @@ void App::saveSettings() {
 
     // Recording
     cJSON_AddNumberToObject(root, "record_rate_hz", record_rate_hz);
+    cJSON_AddNumberToObject(root, "ui_background_fps", ui_background_fps);
 
     // Input source
     cJSON_AddNumberToObject(root, "input_source", (int)input_source);
@@ -453,11 +588,24 @@ void App::saveSettings() {
         if (pname) cJSON_AddStringToObject(root, "active_plugin_name", pname);
     }
 
+    // Tuning wizard: the rig model (tune/tune_rig.h), its values and their source tags.
+    {
+        cJSON* tr = cJSON_Parse(TuneRigJson().c_str());
+        if (tr) cJSON_AddItemToObject(root, "tune_rig", tr);
+    }
+
     // Dynamics panel selection + panel visibility
     cJSON_AddNumberToObject(root, "selected_dynamics_id", selected_dynamics_id);
     cJSON_AddBoolToObject(root, "show_dynamics",      show_dynamics);
     cJSON_AddBoolToObject(root, "show_console",       show_console);
     cJSON_AddBoolToObject(root, "show_data_streams",  show_data_streams);
+
+    {
+        // APP42b: replaced by the required rig_load (unset / unloaded / loaded; saved only once chosen) and the torque-off dwell.
+        cJSON* lr = cJSON_AddObjectToObject(root, "r14_rig_load");
+        cJSON_AddStringToObject(lr, "value", r14wire::rig_load_name(r14.rigLoad()));
+        cJSON_AddNumberToObject(lr, "dwell_ms", (double)r14.rigDwellMs());
+    }
 
     // Entities — full serialization
     cJSON* ents = cJSON_AddArrayToObject(root, "entities");
@@ -508,6 +656,8 @@ void App::loadSettings() {
 
     // Recording
     if ((val = cJSON_GetObjectItem(root, "record_rate_hz")))    record_rate_hz = val->valueint;
+    if ((val = cJSON_GetObjectItem(root, "ui_background_fps")) && cJSON_IsNumber(val))
+        ui_background_fps = val->valueint < 1 ? 1 : val->valueint > 60 ? 60 : val->valueint;
 
     // Input source (old Manual=0 maps to Plugin; only CapturePlayback/Plugin are valid now)
     if ((val = cJSON_GetObjectItem(root, "input_source"))) {
@@ -516,6 +666,12 @@ void App::loadSettings() {
             input_source = InputSource::CapturePlayback;
         else
             input_source = InputSource::Plugin;
+    }
+
+    // Tuning wizard rig model (tagged APP-SETTINGS where the file carries no tag).
+    if ((val = cJSON_GetObjectItem(root, "tune_rig"))) {
+        char* t = cJSON_PrintUnformatted(val);
+        if (t) { TuneRigFromJson(t); cJSON_free(t); }
     }
 
     // Active plugin name (resolve index after plugins are already scanned)
@@ -548,14 +704,24 @@ void App::loadSettings() {
     if ((val = cJSON_GetObjectItem(root, "show_data_streams")))
         show_data_streams = cJSON_IsTrue(val);
 
+    // APP42b: the rig_load setting (absent: unset, dwell 3000 ms). The APP42 "r14_loaded_rig" key is not read (rig_load has no default).
+    if ((val = cJSON_GetObjectItem(root, "r14_rig_load")) && cJSON_IsObject(val)) {
+        cJSON* v = cJSON_GetObjectItem(val, "value"); cJSON* dw = cJSON_GetObjectItem(val, "dwell_ms");
+        const int rl = cJSON_IsString(v) ? r14wire::rig_load_of(v->valuestring) : -1;
+        r14.setRigLoad(rl < 0 ? r14wire::RL_UNSET : rl, cJSON_IsNumber(dw) ? (long long)dw->valuedouble : 3000);
+    }
+
     // Entities — clear and recreate from saved data
     cJSON* ents = cJSON_GetObjectItem(root, "entities");
     if (ents && cJSON_IsArray(ents) && cJSON_GetArraySize(ents) > 0) {
         // Close any existing HIL serial connections before clearing
-        for (auto& e : entities) {
-            if (e.serial) { e.serial->close(); e.serial.reset(); }
+        {
+            std::lock_guard<std::mutex> hg(g_hil_entities_lock);
+            for (auto& e : entities) {
+                if (e.serial) { e.serial->close(); e.serial.reset(); }
+            }
+            entities.clear();
         }
-        entities.clear();
 
         cJSON* ej;
         cJSON_ArrayForEach(ej, ents) {
@@ -616,9 +782,8 @@ Entity& App::addEntity(const char* name, EntityType type) {
     e.hil_last_reconnect = 0.0;
     memset(e.hil_tx_raw_f, 0, sizeof(e.hil_tx_raw_f));
     e.hil_network = false;
-    snprintf(e.hil_host, sizeof(e.hil_host), "%s", "192.168.1.168");  // Voron default
-    e.hil_udp_port = 8767;
-    e.hil_tcp_port = 8789;
+    memset(e.hil_host, 0, sizeof(e.hil_host));   // no default host: the user sets it (no network connect until then)
+    e.hil_udp_port = 4210;                       // the controller's ETH_UDP_PORT
     e.hil_cap_raw = false;
     e.hil_raw_mode = false;
     memset(e.hil_fingerprint, 0, sizeof(e.hil_fingerprint));
@@ -643,9 +808,6 @@ Entity& App::addEntity(const char* name, EntityType type) {
     memset(e.history_time, 0, sizeof(e.history_time));
     e.history_head = 0;
     e.history_count = 0;
-    // Init placeholder spectrum
-    memset(e.spectrum, 0, sizeof(e.spectrum));
-    e.spectrum_freq_max = 30.0f;  // placeholder max freq
     // Init dynamics transition
     memset(e.last_scaled_pct, 0, sizeof(e.last_scaled_pct));
     e.dyn_transition_active = false;
@@ -658,7 +820,7 @@ Entity& App::addEntity(const char* name, EntityType type) {
     e.cue_sync_valid = false;
     e.cue_push_time = 0.0;
     e.cue_persisted = true;
-    entities.push_back(e);
+    { std::lock_guard<std::mutex> hg(g_hil_entities_lock); entities.push_back(e); }
     log(e.id, "system", "Entity '%s' created (type: %s)", name, type == EntityType::SIL ? "SIL" : "HIL");
     return entities.back();
 }
@@ -667,7 +829,7 @@ void App::removeEntity(int id) {
     for (auto it = entities.begin(); it != entities.end(); ++it) {
         if (it->id == id) {
             log(id, "system", "Entity '%s' removed", it->name);
-            entities.erase(it);
+            { std::lock_guard<std::mutex> hg(g_hil_entities_lock); entities.erase(it); }
             return;
         }
     }
@@ -1533,6 +1695,14 @@ void App::requestSourceSwitch(InputSource target) {
 // ── Update ──────────────────────────────────────────────────────────
 
 void App::update() {
+    // R14 bench output gate (review M2): motion on and, if one is bound, its entity enabled.
+    {
+        const int ei = r14_entity.load();
+        bool g = motion_started;
+        if (ei >= 0) g = g && ei < (int)entities.size() && entities[ei].enabled;
+        r14.setGate(g);
+    }
+    profileSync();   // build 43: the active plugin's profile (a switch, a deactivation, an edit) to the R14 link
     // ── Source-switch ramp-to-home ──
     if (source_switch_active) {
         double elapsed = frame_time - source_switch_start;
@@ -1749,29 +1919,47 @@ void App::update() {
         }
     }
 
-    // Compute input spectrum (simple DFT, updated every ~100ms)
+    // Compute the input spectrum (DFT, every ~100 ms), only while a panel shows it (markInputSpectrumRead()
+    // within the last 0.5 s: the Data Streams Spectrogram tab, the Dynamics spectrum overlays).
+    // Bin k is the frequency k / SPECTRUM_BINS * Nyquist, where the Nyquist comes from the real spacing of the
+    // history timestamps (the history is pushed at most once per update(), not at record_rate_hz). The angle of
+    // sample n in bin k is then -pi * k * n / SPECTRUM_BINS whatever the spacing, so a fixed table of
+    // 2 * SPECTRUM_BINS twiddles replaces the sin / cos per sample (the magnitudes are the same as before).
     {
         static double last_dft_time = 0.0;
-        if (frame_time - last_dft_time >= 0.1 && input_history_count >= 64) {
+        if (frame_time - input_spectrum_read_time < 0.5 &&
+            frame_time - last_dft_time >= 0.1 && input_history_count >= 64) {
             last_dft_time = frame_time;
-            input_spectrum_freq_max = (float)record_rate_hz * 0.5f;  // Nyquist
 
-            // Use ~1 second rolling window for responsive spectrum display
-            int max_window = record_rate_hz;  // 1 second of samples
+            // Window: record_rate_hz samples (as before), at most the history.
             int N = input_history_count;
-            if (N > max_window) N = max_window;
+            if (N > record_rate_hz) N = record_rate_hz;
             if (N > INPUT_HISTORY_LEN) N = INPUT_HISTORY_LEN;
-            int start = (input_history_head - N + INPUT_HISTORY_LEN) % INPUT_HISTORY_LEN;
+            const int start = (input_history_head - N + INPUT_HISTORY_LEN) % INPUT_HISTORY_LEN;
+            const int newest = (input_history_head - 1 + INPUT_HISTORY_LEN) % INPUT_HISTORY_LEN;
+            const double span = (double)input_history_time[newest] - (double)input_history_time[start];
+            const double dt = (N > 1 && span > 1e-6) ? span / (double)(N - 1) : 1.0 / (double)record_rate_hz;
+            input_spectrum_freq_max = (float)(0.5 / dt);   // Nyquist of the real sample spacing
 
+            static double tw_cos[2 * SPECTRUM_BINS], tw_sin[2 * SPECTRUM_BINS];
+            static bool tw_ready = false;
+            if (!tw_ready) {
+                for (int m = 0; m < 2 * SPECTRUM_BINS; m++) {
+                    const double angle = -M_PI * (double)m / (double)SPECTRUM_BINS;
+                    tw_cos[m] = cos(angle); tw_sin[m] = sin(angle);
+                }
+                tw_ready = true;
+            }
+            static float x[INPUT_HISTORY_LEN];
             for (int axis = 0; axis < 6; axis++) {
+                for (int n = 0; n < N; n++) x[n] = input_history[axis][(start + n) % INPUT_HISTORY_LEN];
                 for (int k = 0; k < SPECTRUM_BINS; k++) {
-                    double freq = (double)k / (double)SPECTRUM_BINS * input_spectrum_freq_max;
                     double re = 0.0, im = 0.0;
+                    int m = 0;   // (k * n) mod 2 * SPECTRUM_BINS
                     for (int n = 0; n < N; n++) {
-                        int si = (start + n) % INPUT_HISTORY_LEN;
-                        double angle = -2.0 * M_PI * freq * (double)n / (double)record_rate_hz;
-                        re += input_history[axis][si] * cos(angle);
-                        im += input_history[axis][si] * sin(angle);
+                        re += x[n] * tw_cos[m];
+                        im += x[n] * tw_sin[m];
+                        m += k; if (m >= 2 * SPECTRUM_BINS) m -= 2 * SPECTRUM_BINS;
                     }
                     input_spectrum[axis][k] = (float)(sqrt(re * re + im * im) / (double)N);
                 }
@@ -1886,8 +2074,7 @@ skip_input_processing:
             // Detect lost connection
             if (e.serial && !e.serial->isOpen()) {
                 log(e.id, "hil", "Connection lost on %s", e.hil_port);
-                e.serial->close();
-                e.serial.reset();
+                { std::lock_guard<std::mutex> hg(g_hil_entities_lock); e.serial->close(); e.serial.reset(); }
                 e.transport.usb_connected = false;
             }
             // Auto-reconnect: retry every 3 seconds if auto_connect is enabled.
@@ -1911,7 +2098,7 @@ skip_input_processing:
                     DEV_LOG("hil", "Opening serial port %s at %d baud", e.hil_port, e.hil_baud);
                     if (sp->open(e.hil_port, e.hil_baud)) {
                         sp->setCobsMode(true);
-                        e.serial = sp;
+                        { std::lock_guard<std::mutex> hg(g_hil_entities_lock); e.serial = sp; }
                         e.transport.usb_connected = true;
                         snprintf(e.transport.usb_port, sizeof(e.transport.usb_port), "%s", e.hil_port);
                         e.hil_tel_seq = 0;
@@ -2043,38 +2230,6 @@ skip_input_processing:
 
         // Record history
         e.pushHistory(frame_time);
-
-        // Per-entity DFT (for spectrogram, every ~100ms)
-        {
-            static double last_entity_dft[8] = {};
-            int ei = (int)(&e - &entities[0]);
-            if (ei < 8 && e.history_count >= 64 && frame_time - last_entity_dft[ei] >= 0.1) {
-                last_entity_dft[ei] = frame_time;
-                // Estimate sample rate from history timestamps
-                int N = e.history_count;
-                if (N > HISTORY_LEN) N = HISTORY_LEN;
-                int newest = (e.history_head - 1 + HISTORY_LEN) % HISTORY_LEN;
-                int oldest = (e.history_head - N + HISTORY_LEN) % HISTORY_LEN;
-                double dt = (double)(e.history_time[newest] - e.history_time[oldest]);
-                float sr = (dt > 0.01) ? (float)((N - 1) / dt) : 60.0f;
-                e.spectrum_freq_max = sr * 0.5f;
-
-                int start = oldest;
-                for (int axis = 0; axis < 6; axis++) {
-                    for (int k = 0; k < SPECTRUM_BINS; k++) {
-                        double freq = (double)k / (double)SPECTRUM_BINS * (double)e.spectrum_freq_max;
-                        double re = 0.0, im = 0.0;
-                        for (int n = 0; n < N; n++) {
-                            int si = (start + n) % HISTORY_LEN;
-                            double angle = -2.0 * M_PI * freq * (double)n / (double)sr;
-                            re += e.history_input[axis][si] * cos(angle);
-                            im += e.history_input[axis][si] * sin(angle);
-                        }
-                        e.spectrum[axis][k] = (float)(sqrt(re * re + im * im) / (double)N);
-                    }
-                }
-            }
-        }
     }
 
     // Auto-save: compare settings against last-saved snapshot each frame
@@ -2094,7 +2249,6 @@ skip_input_processing:
         static bool   s_hil_net[8] = {};
         static char   s_hil_host[8][64] = {};
         static int    s_hil_udp[8] = {};
-        static int    s_hil_tcp[8] = {};
         static bool   s_hil_raw[8] = {};
         static int    s_dyn_id = -1;
         static bool   s_inited = false;
@@ -2122,7 +2276,6 @@ skip_input_processing:
                     if (s_hil_net[ei] != entities[ei].hil_network) return false;
                     if (strcmp(s_hil_host[ei], entities[ei].hil_host) != 0) return false;
                     if (s_hil_udp[ei] != entities[ei].hil_udp_port) return false;
-                    if (s_hil_tcp[ei] != entities[ei].hil_tcp_port) return false;
                     if (s_hil_raw[ei] != entities[ei].hil_raw_mode) return false;
                 }
             }
@@ -2152,17 +2305,19 @@ skip_input_processing:
                     s_hil_net[ei] = entities[ei].hil_network;
                     snprintf(s_hil_host[ei], sizeof(s_hil_host[ei]), "%s", entities[ei].hil_host);
                     s_hil_udp[ei] = entities[ei].hil_udp_port;
-                    s_hil_tcp[ei] = entities[ei].hil_tcp_port;
                     s_hil_raw[ei] = entities[ei].hil_raw_mode;
                 }
             }
         };
 
+        // Debounced: a change is written 0.75 s after the last change (a slider drag changes a value every frame;
+        // it was written every frame), and at exit (flushSettings in main.cpp).
         if (!s_inited) { take_snapshot(); s_inited = true; }
         else if (!snapshot_matches()) {
             take_snapshot();
-            saveSettings();
+            settings_save_due = frame_time + 0.75;
         }
+        if (settings_save_due > 0.0 && frame_time >= settings_save_due) flushSettings();
     }
 }
 

@@ -61,7 +61,7 @@ class CaptureReportTests(unittest.TestCase):
                 asyncio.run(session.validate_guards(reports))
             report = json.loads((reports / "live-validation.json").read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "PASS")
-            self.assertEqual(len(report["checks"]), 24)
+            self.assertEqual(len(report["checks"]), 23)   # hil_stream_test left the guard list with the bridge
             self.assertEqual([path.name for path in reports.iterdir()], ["live-validation.json"])
 
 

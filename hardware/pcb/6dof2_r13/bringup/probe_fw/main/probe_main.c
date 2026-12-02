@@ -637,7 +637,7 @@ static void cmd_w5udp(const char *secs_s, const char *mhz_s, const char *mode_s,
     w5_cmd(SCR_OPEN);
     uint8_t sr = w5_r8(S0_SR, W5_BSB_S0_REG);
     uint8_t ver = w5_r8(0x0039, W5_BSB_COMMON), phy = w5_r8(W5_PHYCFGR, W5_BSB_COMMON);
-    out("w5udp.start mode=%s port=%d spi_khz=%d versionr=0x%02x phycfgr=0x%02x s0_sr=0x%02x(expect 0x22) ip=192.168.1.198 secs=%d\n",
+    out("w5udp.start mode=%s port=%d spi_khz=%d versionr=0x%02x phycfgr=0x%02x s0_sr=0x%02x(expect 0x22) secs=%d\n",
         echo ? "echo" : "sink", port, actual_khz, ver, phy, sr, secs);
     if (sr != 0x22) { spi_device_release_bus(s_w5fast); ERR("socket did not open in UDP mode"); return; }
 

@@ -3,6 +3,8 @@
 > **Current status — 2026-10-26:** R14 is ordered, confirmed by the owner.
 > See [current PCB/schematic and decisions](6dof2_r14/README.md) and
 > [firmware evidence](6dof2_r14/FIRMWARE_STATUS.md). Hardware testing is pending.
+> **Update 2026-11-19:** an R14 board is on the bench in an engineering commissioning build;
+> acceptance testing is still pending. See the [R14 bench status](../../docs/R14_BENCH_STATUS.md).
 > Dated sections below are history and do not establish current qualification.
 
 
@@ -46,6 +48,10 @@ Hardware/package status: [6DOF2_BOARD.md](6DOF2_BOARD.md).
   commanded, the step engine already loads core 1 enough that an SPI polling transaction
   there took ~1 ms instead of ~15 us; whatever ISR runs continuously should idle when there
   is nothing to step.
+  Note 2026-11-19: R14 commissioning builds run a reworked step engine from a polling task and
+  showed agreement between the booked count and a pulse counter on the axis 0 STEP pin over
+  six-motor runs. This item stays open: one axis, counted at the MCU pin, commissioning build
+  only. See the [R14 bench status](../../docs/R14_BENCH_STATUS.md).
 - [ ] **F03 (original text) — Fix physical pulse generation and counting.** In
   `controller/include/SharedMcpwmStepEngine.h`, actively suppress the waveform during
   direction-setup/hold guards, idle, final-step completion and stop. Confirm the IDF
@@ -101,7 +107,7 @@ Hardware/package status: [6DOF2_BOARD.md](6DOF2_BOARD.md).
   in `UdpTransport` runs the FINGERPRINT handshake over UDP and streams DATA18_SEQ.
   `PEERMAC:<mac>` + W5500 SEND_MAC lets the board answer hosts that ignore ARP (Wi-Fi laptops);
   mirrored sends never block the receive path.
-  Still to do: flood tolerance test, Wi-Fi/BLE wrappers untouched, bridge mode unchanged.
+  Still to do: flood tolerance test, Wi-Fi/BLE wrappers untouched.
 - [ ] **F07 (original text) — One versioned Ethernet protocol.** `EthernetTransport.cpp` currently
   delivers a 12-byte payload to `main.cpp`'s 18-byte / six-uint24 decoder. Update the
   host and all enabled network transports together, with exact length, byte order,
@@ -109,7 +115,7 @@ Hardware/package status: [6DOF2_BOARD.md](6DOF2_BOARD.md).
   while disarmed observations cannot energize outputs. Wi-Fi/BLE wrappers need the
   same audit if built.
 - [x] **F08 — Unique W5500 MAC.** 2026-10-08: `esp_read_mac(ESP_MAC_ETH)` is written to the
-  driver before start (90:70:69:8d:49:63 on the first article). Multi-board test still open.
+  driver before start (02:00:00:00:00:63 on the first article). Multi-board test still open.
 - [ ] **F08 (original text) — Unique W5500 MAC.** Derive/assign a valid unique Ethernet MAC from the
   ESP identity before netif attachment/start. Test DHCP, reconnect/link recovery,
   duplicate/invalid packets, and a multi-board network. Current code leaves this unset.
@@ -224,7 +230,7 @@ The September 22 review found these defects in the actual full-controller source
 including existing staged GPIO21 / active-HIGH E-stop changes. An isolated build with
 ESP-IDF 5.5.2 succeeded, but no electrical or motor test was performed. Source review
 and build success are not functional acceptance. Original detailed evidence is in
-`G:/My Drive/projects/6dof/pcb/reviews/2026-09-22/` (`firmware_review.md`,
+the local project archive (not in the repository) (`firmware_review.md`,
 `electrical_review.md`, `REVIEW.md`); these local paths are not portable repository
 deliverables. This TODO preserves the actionable requirements within the repository.
 

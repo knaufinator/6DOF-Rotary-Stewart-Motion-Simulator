@@ -156,7 +156,7 @@ typedef enum {
 static volatile InputMode inputMode = INPUT_SERIAL;
 
 // ── Motion Source (OFF / DEMO / LIVE) ────────────────────────────────
-// The "easy button" selector (HIL_BRIDGE.md). OFF homes + gates all motion
+// The "easy button" selector. OFF homes + gates all motion
 // (one-tap kill); DEMO plays the embedded sequence; LIVE accepts streamed
 // motion (CH_DATA baked or CH_DATA_RAW pre-cue). Persists a boot default in
 // NVS (generalizes the old play_on_boot). Default boot source = DEMO.

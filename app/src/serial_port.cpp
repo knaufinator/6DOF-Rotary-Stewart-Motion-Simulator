@@ -155,8 +155,10 @@ bool SerialPort::open(const char* port, int baud) {
     snprintf(path, sizeof(path), "\\\\.\\%s", port);
     const bool native_usb = is_native_usb_serial_jtag(port);
 
+    // APP_PERFORMANCE_PLAN stage 1: overlapped, so the reader can block on received data (below) while the writer thread's
+    // WriteFile is not queued behind it (a synchronous handle serialises every read and write on the file object).
     SET_H(CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
 
     if (H() == INVALID_HANDLE_VALUE) {
         return false;
@@ -187,12 +189,14 @@ bool SerialPort::open(const char* port, int baud) {
         return false;
     }
 
-    // Set timeouts: very short read timeout so writer thread can interleave
-    // (synchronous handle — read and write serialize, so read must release fast)
+    // Timeouts. Before stage 1 the handle was synchronous (reads and writes serialise) and the read returned after 1 ms so the
+    // writer could get in, then the reader slept 1 ms: ~1000 wakes/s per open port. Now the handle is overlapped (reads and
+    // writes no longer serialise) and a read returns at once with whatever bytes are there, else waits for the first byte,
+    // at most kReadWaitMs (MAXDWORD / MAXDWORD / constant: the documented "return on the first byte" mode).
     COMMTIMEOUTS timeouts = {};
     timeouts.ReadIntervalTimeout = MAXDWORD;
-    timeouts.ReadTotalTimeoutMultiplier = 0;
-    timeouts.ReadTotalTimeoutConstant = 1;
+    timeouts.ReadTotalTimeoutMultiplier = MAXDWORD;
+    timeouts.ReadTotalTimeoutConstant = kReadWaitMs;
     timeouts.WriteTotalTimeoutMultiplier = 0;
     timeouts.WriteTotalTimeoutConstant = 50;
     SetCommTimeouts(H(), &timeouts);
@@ -228,14 +232,20 @@ void SerialPort::close() {
     m_reader_stop.store(true);
     m_writer_stop.store(true);
     m_write_cv.notify_all();
+    if (m_writer.joinable()) m_writer.join();   // first: a write in flight completes (never cancelled)
+#ifdef _WIN32
+    // The reader may be waiting (up to kReadWaitMs) for a first byte: cancel its read so it ends now. Only the reader has
+    // I/O in flight at this point (the writer has ended).
+    if (H() != INVALID_HANDLE_VALUE && m_reader.joinable()) CancelIoEx(H(), nullptr);
+#endif
     if (m_reader.joinable()) m_reader.join();
-    if (m_writer.joinable()) m_writer.join();
 
 #ifdef _WIN32
     if (H() != INVALID_HANDLE_VALUE) {
         CloseHandle(H());
         SET_H(INVALID_HANDLE_VALUE);
     }
+    if (m_wr_event) { CloseHandle((HANDLE)m_wr_event); m_wr_event = nullptr; }
 #endif
 }
 
@@ -255,8 +265,17 @@ bool SerialPort::rawWrite(const uint8_t* data, int len) {
     if (!m_open.load()) return false;
 #ifdef _WIN32
     if (H() == INVALID_HANDLE_VALUE) { m_open.store(false); return false; }
+    // Overlapped handle (writer thread only): start the write, then wait for it here, as the synchronous WriteFile did (the
+    // write timeout, WriteTotalTimeoutConstant 50 ms, still bounds it). Only the writer thread writes: one write at a time.
+    if (!m_wr_event) m_wr_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!m_wr_event) { m_open.store(false); return false; }
+    OVERLAPPED ov = {}; ov.hEvent = (HANDLE)m_wr_event;
     DWORD written = 0;
-    if (!WriteFile(H(), data, len, &written, nullptr)) {
+    if (!WriteFile(H(), data, len, nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) {
+        m_open.store(false);
+        return false;
+    }
+    if (!GetOverlappedResult(H(), &ov, &written, TRUE)) {
         m_open.store(false);
         return false;
     }
@@ -352,30 +371,45 @@ ESP32Telemetry SerialPort::getLatestTelemetry() const {
 
 void SerialPort::readerThread() {
 #ifdef _WIN32
-    char line_buf[2048];
-    int line_pos = 0;
-
+    // APP_PERFORMANCE_PLAN stage 1: the read blocks until the first byte arrives (at most kReadWaitMs, see open()), on an
+    // overlapped handle so the writer thread is never queued behind it. Before: a 1 ms read then Sleep(1), ~1000 wakes/s.
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) { m_open.store(false); return; }
+    m_line_pos = 0;
     while (!m_reader_stop.load()) {
         uint8_t buf[256];
         DWORD bytesRead = 0;
-
-        if (!ReadFile(H(), buf, sizeof(buf), &bytesRead, nullptr)) {
-            if (GetLastError() != ERROR_TIMEOUT) {
+        OVERLAPPED ov = {}; ov.hEvent = ev;
+        BOOL ok = ReadFile(H(), buf, sizeof(buf), nullptr, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = TRUE;
+        if (ok) ok = GetOverlappedResult(H(), &ov, &bytesRead, TRUE);
+        if (!ok) {
+            const DWORD e = GetLastError();
+            if (e == ERROR_OPERATION_ABORTED && m_reader_stop.load()) break;   // close() cancelled the read
+            if (e != ERROR_TIMEOUT && e != ERROR_OPERATION_ABORTED) {
                 m_open.store(false);
                 break;
             }
             continue;
         }
-
-        if (bytesRead == 0) {
-            Sleep(1);
-            continue;
-        }
+        if (bytesRead == 0) continue;   // kReadWaitMs without a byte
         m_rx_bytes.fetch_add((int)bytesRead);
+        processRx(buf, (int)bytesRead);
+    }
+    CloseHandle(ev);
+#endif
+}
 
+void SerialPort::testFeed(const uint8_t* data, int len) { processRx(data, len); }
+
+// The received bytes into frames (COBS mode) or lines (ASCII mode). Reader thread (or testFeed with no reader).
+void SerialPort::processRx(const uint8_t* buf, int bytesRead) {
+    char* line_buf = m_line_buf;
+    int& line_pos = m_line_pos;
+    {
         if (m_cobs_mode) {
             // ── COBS mode: accumulate bytes, split on 0x00, decode frames ──
-            for (DWORD i = 0; i < bytesRead; i++) {
+            for (int i = 0; i < bytesRead; i++) {
                 if (buf[i] == 0x00) {
                     m_cobs_delimiters++;
                     if (m_cobs_pos > 0) {
@@ -398,7 +432,7 @@ void SerialPort::readerThread() {
             }
         } else {
             // ── Legacy ASCII line mode ──
-            for (DWORD i = 0; i < bytesRead; i++) {
+            for (int i = 0; i < bytesRead; i++) {
                 char c = (char)buf[i];
                 if (c == '\n' || c == '\r') {
                     if (line_pos > 0) {
@@ -440,13 +474,12 @@ void SerialPort::readerThread() {
                         line_pos = 0;
                     }
                 } else {
-                    if (line_pos < (int)sizeof(line_buf) - 1)
+                    if (line_pos < (int)sizeof(m_line_buf) - 1)
                         line_buf[line_pos++] = c;
                 }
             }
         }
     }
-#endif
 }
 
 std::vector<std::string> SerialPort::drainLines() {

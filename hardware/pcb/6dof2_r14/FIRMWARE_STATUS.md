@@ -1,8 +1,17 @@
 # R14 firmware and R13 evidence
 
-Updated 2026-11-02. R14C2 is ordered, awaiting physical testing. This snapshot
+Snapshot of 2026-11-02 (see the 2026-11-19 update below). R14C2 is ordered, awaiting physical testing. This snapshot
 changes no firmware. This document records source and build evidence; no R14 image
 was flashed and no new motor test was performed during repository preparation.
+
+**Update 2026-11-19.** The paragraph above describes the repository preparation of
+2026-11-02 and is no longer the current state. Since then an R14 board has been flashed
+with engineering commissioning builds (`R14_AXIS0_COMMISSION=ON`, commissioning
+revisions 3 to 11) and has moved six motors on the bench. The normal build is unchanged
+in this respect: `MotionAdmission<false>`, no arming, no homing. None of the acceptance
+cases in [BRINGUP.md](BRINGUP.md) has been run as written. Summary of what was and was
+not exercised: [R14 bench status](../../../docs/R14_BENCH_STATUS.md). The run data is
+local bench evidence, not in the repository.
 
 ## Provenance
 
@@ -22,14 +31,14 @@ attributed byte-for-byte to the final image.
 Ten verified source/host files were integrated, with before/after hashes retained
 in the preparation evidence. Their exact recovered bytes are also retained in the
 [repository evidence](review/r13-recovered-source/README.md). The complete capture stays outside Git at
-`G:/My Drive/projects/6dof/firmware/handoffs/2026-10-25-r13-tested-baseline/`.
+the local project archive (not in the repository).
 This machine-specific location is provenance, not a portable documentation link.
 
 ## Current implementation
 
 | Feature | State and remaining evidence |
 | --- | --- |
-| Shared MCPWM engine | Recovered R13 timing/accounting and DIR guard integrated; only axis 0 physically demonstrated in the retained test evidence |
+| Shared MCPWM engine | Recovered R13 timing/accounting and DIR guard integrated; only axis 0 physically demonstrated in the retained R13 test evidence. 2026-11-19: R14 commissioning builds run a reworked engine on six motors, see [bench status](../../../docs/R14_BENCH_STATUS.md) |
 | Drive scaling | Default electronic gear 2:1 restored in the main application; finite/range validation added; shared-core generic defaults preserved |
 | Stop/resume | New quiescence protocol drains accounted periods before stopping the timer; three quiet periods on resume; new code requires pad-level validation |
 | Native USB tools | DTR asserted, RTS deasserted; bench GPIO47/48 readback retained; PCBv2 does not initialize the old GPIO48 RGB LED |
@@ -39,7 +48,7 @@ This machine-specific location is provenance, not a portable documentation link.
 | Driver 5 V | INA226 bus-voltage conversion and freshness checked; this wiring does not measure current |
 | Drive alarms | Direct MCU inputs GPIO1/2/15/16/18/40 sampled independently of I²C; new alarms request common pulse stop |
 | Operator request | Explicit software request replaces obsolete physical hold-to-run admission; health, calibration and bounded seek remain required |
-| Normal motion/homing | **Not physically qualified.** Default R14 build keeps motion admission locked; diagnostics cannot arm torque or start homing |
+| Normal motion/homing | **Not physically qualified.** Default R14 build keeps motion admission locked; diagnostics cannot arm torque or start homing. 2026-11-19: bench motion has been run only in the separate commissioning build |
 
 ## Build variants
 
@@ -86,4 +95,4 @@ The normal R14 build still reports `motion_qualified=0` and denies motion admiss
 R14C2 was confirmed ordered on 2 November 2026. The
 [C2 order record](ORDER_RECORD_C2.json) freezes the current prepared package. The original
 [26 October record](ORDER_RECORD.json) remains historical evidence for its own
-package. Physical R14 testing is pending; normal motion admission remains locked. See [BRINGUP.md](BRINGUP.md) for the acceptance record.
+package. Physical R14 acceptance testing is pending; normal motion admission remains locked. Commissioning-build bench runs up to 2026-11-19 are summarised in the [R14 bench status](../../../docs/R14_BENCH_STATUS.md). See [BRINGUP.md](BRINGUP.md) for the acceptance record.

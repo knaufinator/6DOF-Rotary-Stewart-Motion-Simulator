@@ -1,0 +1,21 @@
+# The unattended ladder of the stream of MOTOR 0 (rev 11 build 23), for r14_stream_m0_bench.py run --steps.
+# One run a line: <label> <arguments of r14_stream_m0.py>. Early reversal: a leg is N pulses, then the
+# direction turns; N stays far inside the 13888 of the firmware (20 arm degrees); the bound of the owner is
+# 41666 (60 arm degrees).
+# Above 250000 pulses/s the motor is not expected to follow the profile (its speed limit is 1:1 at 250000),
+# so the legs are short there: uncentred N at most 2000 (2.9 arm degrees), centred at most 4000 (+-2.9).
+# No --limit, no --stop, no --dry: the tool refuses them. Every run at most 20 s. The rates go up only.
+# Pin counter set 1 counts axes 1 2 3 on their STEP pins, set 2 axes 4 5; axis 0 is always counted.
+s01-100k-c400      --rate 100000 --n 400  --centred 1 --cycles 10   --pads-set 1
+s02-100k-n2000     --rate 100000 --n 2000 --cycles 25   --pads-set 1
+s03-200k-n2000     --rate 200000 --n 2000 --cycles 50   --pads-set 1
+s04-250k-n2000     --rate 250000 --n 2000 --cycles 60   --pads-set 1
+s05-300k-c400      --rate 300000 --n 400  --centred 1 --cycles 100  --pads-set 1
+s06-300k-n2000     --rate 300000 --n 2000 --cycles 75   --pads-set 1
+s07-400k-c400      --rate 400000 --n 400  --centred 1 --cycles 100  --pads-set 1
+s08-400k-n2000     --rate 400000 --n 2000 --cycles 100  --pads-set 1
+s09-500k-c400      --rate 500000 --n 400  --centred 1 --cycles 100  --pads-set 1
+s10-500k-n1000     --rate 500000 --n 1000 --cycles 50   --pads-set 1
+s11-500k-n2000     --rate 500000 --n 2000 --cycles 125  --pads-set 1
+s12-500k-c4000     --rate 500000 --n 4000 --centred 1 --cycles 125  --pads-set 2
+s13-500k-n2000-10s --rate 500000 --n 2000 --cycles 1250 --pads-set 1

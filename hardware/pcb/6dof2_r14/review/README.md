@@ -1,6 +1,6 @@
 # R14 design review
 
-R14C2 was confirmed **ordered on 2 November 2026; physical testing is pending**. The [ordered snapshot report](2026-11-02-ordered/README.md) and [matching exports](../exports/2026-11-02-ordered/README.md) are the current handoff.
+R14C2 was confirmed **ordered on 2 November 2026; physical testing is pending**. (2026-11-19: commissioning-build bench runs have started, acceptance testing has not; see the [R14 bench status](../../../../docs/R14_BENCH_STATUS.md).) The [ordered snapshot report](2026-11-02-ordered/README.md) and [matching exports](../exports/2026-11-02-ordered/README.md) are the current handoff.
 
 The [1 November R14C2 stock-revision report](2026-11-01-stock/README.md) is the retained implementation review: all 324 required parts, native/CAM/STEP checks, sourcing and explicit fabrication gates. The [pre-order candidate package](../exports/2026-11-01-stock/README.md) contains the saved master and fresh exports. Firmware and safety interfaces are unchanged; physical qualification is pending.
 

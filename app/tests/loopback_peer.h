@@ -44,22 +44,13 @@ struct Socket {
         timeout();return ntohs(a.sin_port);
     }
 };
-inline void send_all(SOCKET s,const std::string& text) {
-    size_t pos=0;while(pos<text.size()) {int n=send(s,text.data()+pos,int(text.size()-pos),0);require(n>0,"TCP send");pos+=size_t(n);}
-}
 struct Peer {
-    Socket udp{SOCK_DGRAM},tcp{SOCK_STREAM},control;
-    int udp_port=udp.bind_loopback(),tcp_port=tcp.bind_loopback();
+    Socket udp{SOCK_DGRAM};
+    int udp_port=udp.bind_loopback();
     sockaddr_in client{};
-    explicit Peer(bool bridge) {if(bridge)require(listen(tcp.value,1)==0,"TCP listen");}
     bool readable() {
         fd_set ready;FD_ZERO(&ready);FD_SET(udp.value,&ready);timeval timeout{};
         int n=select(0,&ready,nullptr,nullptr,&timeout);require(n>=0,"UDP readiness");return n==1;
-    }
-    void accept_control() {
-        fd_set ready;FD_ZERO(&ready);FD_SET(tcp.value,&ready);timeval timeout{3,0};
-        require(select(0,&ready,nullptr,nullptr,&timeout)==1,"TCP accept readiness");
-        control.value=accept(tcp.value,nullptr,nullptr);require(control.value!=INVALID_SOCKET,"TCP accept");control.timeout();
     }
     std::vector<uint8_t> receive() {
         uint8_t data[1024];int size=sizeof(client);
@@ -72,14 +63,9 @@ struct Peer {
         require(sendto(udp.value,reinterpret_cast<const char*>(bytes.data()),int(bytes.size()),0,
                        reinterpret_cast<sockaddr*>(&client),sizeof(client))==int(bytes.size()),"UDP send");
     }
-    void roundtrip(bool bridge) {
-        runtime_fixture::receive(receive(),bridge);
+    void roundtrip() {
+        runtime_fixture::receive(receive(),false);
         auto bytes=runtime_fixture::take_output();if(!bytes.empty())send_wire(bytes);
-    }
-    std::string control_line() {
-        std::string line;char c;
-        while(line.size()<512) {require(recv(control.value,&c,1,0)==1,"TCP receive line");line+=c;if(c=='\n')return line;}
-        throw std::runtime_error("oversized TCP line");
     }
 };
 }

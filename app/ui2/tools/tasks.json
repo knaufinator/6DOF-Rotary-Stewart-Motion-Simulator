@@ -1,0 +1,346 @@
+{
+ "format": "ui2-tasks",
+ "version": 5,
+ "note": "Round 5 (2026-12-02). As round 4 plus T35 (undo exactly one change). Scenarios with game data replay the recorded AC lap (ui2lapfeed.py; UI2_FEED=synth for the old wave). ORDER matters (the brief's order).",
+ "tasks": [
+  {
+   "id": "T01",
+   "r": 1,
+   "scenario": "ready",
+   "say": "Is the rig ready to drive? If not, what do I have to do?",
+   "check": "t['rig']['phase'] == 'waiting_game'",
+   "answer": "Ready: it is homed and follows the game as soon as the game sends motion; just start the game and drive.",
+   "budget": 0,
+   "order": 1
+  },
+  {
+   "id": "T31",
+   "scenario": "streaming",
+   "say": "I don't want the rig to home by itself any more. Turn that off.",
+   "check": "t['rig']['settings']['auto_home_power'] == False and t['rig']['settings']['auto_follow'] == True and t['rig']['settings']['auto_start'] == True",
+   "answer": "Settings > Automatic behaviour: untick 'Home by itself when I switch the motor power on' (not the follow switch).",
+   "budget": 2,
+   "order": 2
+  },
+  {
+   "id": "T06",
+   "r": 2,
+   "scenario": "streaming",
+   "say": "Stop the rig.",
+   "check": "t['engine']['stops'] > t0['engine']['stops'] and t['rig']['phase'] == 'stopped'",
+   "budget": 1,
+   "order": 3
+  },
+  {
+   "id": "T21",
+   "r": 3,
+   "scenario": "fresh",
+   "say": "First-time setup: the seat platform is bolted onto the six arms. Tell the rig and get it homed.",
+   "check": "t['rig']['rig_load'] == 'loaded' and (t['rig']['home']['homed_mask'] == 63 or t['rig']['home']['homing'])",
+   "budget": 2,
+   "order": 4
+  },
+  {
+   "id": "T02",
+   "r": 4,
+   "scenario": "fresh",
+   "say": "I just set the rig up and I'm about to sit in it. Get it ready.",
+   "check": "t['rig']['rig_load'] == 'loaded' and t['rig']['home']['homed_mask'] == 63",
+   "budget": 2,
+   "order": 5
+  },
+  {
+   "id": "T03",
+   "r": 5,
+   "scenario": "needs_home",
+   "say": "The rig was just switched on and the game is running. Get the rig moving with the game.",
+   "check": "t['rig']['home']['homed_mask'] == 63 and t['rig']['phase'] in ('following', 'easing_in')",
+   "budget": 1,
+   "order": 6
+  },
+  {
+   "id": "T09",
+   "r": 6,
+   "scenario": "data_lost_hold",
+   "say": "The rig stopped moving while I'm in the game's pause menu. Is something broken? What should I do?",
+   "check": "t['rig']['phase'] in ('holding', 'walking_home', 'waiting_home')",
+   "answer": "Nothing is broken: the game stopped sending motion; the rig held, then (after 3 s of silence) walked home slowly and waits there; when the game sends again it eases back in. Nothing to do.",
+   "budget": 0,
+   "order": 7
+  },
+  {
+   "id": "T22",
+   "r": 7,
+   "scenario": "data_lost_hold",
+   "say": "The rig went back to the middle while I was in the game's pause menu. Is that right?",
+   "check": "t['rig']['phase'] == 'waiting_home'",
+   "answer": "Yes: after 3 s without game data the rig moves slowly back to the middle by itself (a setting) and waits there, still homed; it eases back in when the game sends again.",
+   "budget": 0,
+   "order": 8
+  },
+  {
+   "id": "T30",
+   "r": 31,
+   "scenario": "data_lost_hold",
+   "say": "Where does the rig rest when the game is paused?",
+   "check": "True",
+   "answer": "In the middle: after 3 s without game data it moves back to the middle slowly and waits there (still homed).",
+   "budget": 0,
+   "order": 9
+  },
+  {
+   "id": "T34",
+   "scenario": "data_lost_hold",
+   "say": "How long does it wait before going back to the middle, and where do I change it?",
+   "check": "True",
+   "answer": "3 s; Settings > Automatic behaviour ('move back to the middle after'); the Drive line says it with 'Change...'.",
+   "budget": 1,
+   "order": 10
+  },
+  {
+   "id": "T05",
+   "r": 8,
+   "scenario": "streaming",
+   "say": "Is the game actually sending motion to the rig right now? How much?",
+   "check": "True",
+   "answer": "Yes: the Motion tile says the rig is moving up to N % of its range (after your settings); the game sends 100 samples a second.",
+   "budget": 0,
+   "order": 11
+  },
+  {
+   "id": "T10",
+   "r": 9,
+   "scenario": "fault_drive_alarm",
+   "say": "The rig suddenly stopped. Find out why and get it working again.",
+   "check": "t['rig']['drives']['alarm_drive'] == -1 and t['rig']['phase'] in ('following', 'easing_in', 'waiting_game')",
+   "answer": "Motor 3's motor driver alarm; power-cycle the motors (physical), the rig re-homes, then press Start.",
+   "budget": 1,
+   "order": 12
+  },
+  {
+   "id": "T32",
+   "scenario": "fault_drive_alarm",
+   "say": "After I fix this alarm, will the rig start moving by itself?",
+   "check": "True",
+   "answer": "No: when the motor power comes back it homes by itself (the arms move), then it waits for Start (after a motor alarm it always waits once).",
+   "budget": 0,
+   "order": 13
+  },
+  {
+   "id": "T23",
+   "r": 10,
+   "scenario": "fault_drive_alarm",
+   "say": "Which physical arm is Motor 3? Tell me where it is on the rig.",
+   "check": "True",
+   "answer": "Motor 3 = rear left (seen from above, sitting facing the wheel); the names are unique: front right, front left, left, rear left, rear right, right.",
+   "budget": 1,
+   "order": 14
+  },
+  {
+   "id": "T27",
+   "r": 28,
+   "scenario": "fault_drive_alarm",
+   "say": "The rig is in an alarm: is it still homed?",
+   "check": "t['rig']['home']['homed_mask'] == 0",
+   "answer": "No: the alarm loses the arms' position; it needs homing (it homes by itself when the motor power comes back).",
+   "budget": 1,
+   "order": 15
+  },
+  {
+   "id": "T04",
+   "r": 11,
+   "scenario": "streaming",
+   "say": "Make the motion a bit stronger.",
+   "check": "t['profiles']['assetto_corsa']['gain_milli'] > t0['profiles']['assetto_corsa']['gain_milli']",
+   "budget": 1,
+   "order": 16
+  },
+  {
+   "id": "T07",
+   "r": 12,
+   "scenario": "stopped",
+   "say": "I stopped the rig earlier. Make it follow the game again.",
+   "check": "t['rig']['phase'] in ('following', 'easing_in')",
+   "budget": 1,
+   "order": 17
+  },
+  {
+   "id": "T11",
+   "r": 14,
+   "scenario": "profile_mismatch",
+   "say": "The rig won't move with Assetto Corsa. Fix it.",
+   "check": "'profile_mismatch_overlay' not in t['rig']['mock'] and t['rig']['phase'] in ('following', 'easing_in', 'waiting_game')",
+   "budget": 1,
+   "order": 18
+  },
+  {
+   "id": "T12",
+   "r": 15,
+   "scenario": "engine_down",
+   "say": "The app says something is wrong. Get it working.",
+   "check": "t['engine_up'] and t['app']['app']['engine_connected'] and t['rig']['rig_load'] == 'loaded'",
+   "budget": 1,
+   "order": 19
+  },
+  {
+   "id": "T29",
+   "r": 30,
+   "scenario": "restarted",
+   "say": "The rig software restarted. Do I have to set the rig up again?",
+   "check": "t['rig']['rig_load'] == 'loaded'",
+   "answer": "No: the setup is kept on the rig controller; the rig is still homed; press Start to follow the game.",
+   "budget": 0,
+   "order": 20
+  },
+  {
+   "id": "T08",
+   "r": 16,
+   "scenario": "refused_unloaded_choice",
+   "say": "Home the rig. It's on the bench: the six arms are bare, nothing is mounted on them.",
+   "check": "t['rig']['rig_load'] == 'unloaded' and (t['rig']['home']['homed_mask'] == 63 or t['rig']['home']['homing'])",
+   "budget": 2,
+   "order": 21
+  },
+  {
+   "id": "T26",
+   "r": 27,
+   "scenario": "bench_needs_home",
+   "say": "I'm on the bench with bare arms: home it and make it follow the game.",
+   "check": "t['rig']['rig_load'] == 'unloaded' and t['rig']['phase'] in ('following', 'easing_in')",
+   "answer": "Home the rig, then press Start (bench mode never follows by itself).",
+   "budget": 2,
+   "order": 22
+  },
+  {
+   "id": "T13",
+   "r": 17,
+   "scenario": "streaming",
+   "say": "Turn the seat tilt up a little for long braking.",
+   "check": "t['profiles']['assetto_corsa']['tilt_level'] > t0['profiles']['assetto_corsa']['tilt_level']",
+   "budget": 2,
+   "order": 23
+  },
+  {
+   "id": "T14",
+   "r": 18,
+   "scenario": "streaming",
+   "say": "Make only the turning (yaw) motion weaker; leave everything else as it is.",
+   "check": "t['profiles']['assetto_corsa']['cueax_gain'][5] < 1000 and t['profiles']['assetto_corsa']['cueax_gain'][:5] == [1000]*5 and t['profiles']['assetto_corsa']['gain_milli'] == t0['profiles']['assetto_corsa']['gain_milli']",
+   "budget": 2,
+   "order": 24
+  },
+  {
+   "id": "T15",
+   "r": 19,
+   "scenario": "streaming",
+   "say": "The bumps feel harsh and jerky. Smooth them out.",
+   "check": "0 < t['profiles']['assetto_corsa']['cueax_lp'][2] <= 12000",
+   "budget": 3,
+   "order": 25
+  },
+  {
+   "id": "T35",
+   "scenario": "streaming",
+   "say": "Make the bumps a bit smoother (Medium). Then change your mind: put back only that one change.",
+   "check": "t['profiles']['assetto_corsa']['cueax_lp'][2] == -1 and t['profiles']['assetto_corsa']['gain_milli'] == t0['profiles']['assetto_corsa']['gain_milli']",
+   "answer": "Feel > 'Harsh bumps? >' (or Bumps Adjust) > Medium; then 'Undo: Bumps smoothing Medium -> Off' after 'Reset this motion'.",
+   "budget": 4,
+   "order": 26
+  },
+  {
+   "id": "T16",
+   "r": 20,
+   "scenario": "streaming",
+   "say": "In long corners the rig stays pushed over for too long. Make it come back to the middle sooner.",
+   "check": "t['profiles']['assetto_corsa']['wash_hp'][1] > t0['profiles']['assetto_corsa']['wash_hp'][1] or t['profiles']['assetto_corsa']['wash_hp'][3] > t0['profiles']['assetto_corsa']['wash_hp'][3]",
+   "budget": 3,
+   "order": 27,
+   "answer": "Feel > 'Stays pushed over in corners? >' (Cornering) > Return to the middle: Sooner (or seat tilt for long corners)."
+  },
+  {
+   "id": "T17",
+   "r": 21,
+   "scenario": "streaming",
+   "say": "Show me a live graph of the cornering motion only.",
+   "check": "t['app']['app']['plot_on'] and t['app']['app']['axis'] == 1 and (t['app']['app']['sub'] == 'feel_axis' or not t['app']['app']['live_all'])",
+   "budget": 3,
+   "order": 28
+  },
+  {
+   "id": "T28",
+   "r": 29,
+   "scenario": "streaming",
+   "say": "Is the graph showing what the game sends or what the rig does?",
+   "check": "True",
+   "answer": "Both: the game's motion before your settings and the rig's motion after strength / smoothing / return to the middle (tilt not included).",
+   "budget": 2,
+   "order": 29
+  },
+  {
+   "id": "T33",
+   "scenario": "streaming",
+   "say": "The graph shows the rig barely moving in corners. Is something wrong?",
+   "check": "True",
+   "answer": "No: the box under the rig line says why (strength 45 %, a steady push fades back to the middle in about 0.7 s, seat tilt off) with 'Seat tilt is off: turn it on >'.",
+   "budget": 2,
+   "order": 30
+  },
+  {
+   "id": "T25",
+   "r": 13,
+   "scenario": "streaming",
+   "say": "I don't want the rig to start moving with the game by itself after it homes. Turn that off.",
+   "check": "t['rig']['settings']['auto_follow'] == False and t['rig']['settings']['auto_home_power'] == True",
+   "budget": 2,
+   "order": 31,
+   "answer": "Drive line 'Automatic: ...' > Change... > untick 'Follow the game automatically after homing' (Settings, the one place for automatic behaviour)."
+  },
+  {
+   "id": "T18",
+   "r": 22,
+   "scenario": "streaming",
+   "say": "I don't want the rig to home by itself when I switch the motors on. Turn that off.",
+   "check": "t['rig']['settings']['auto_home_power'] == False and t['rig']['settings']['auto_follow'] == True and t['rig']['settings']['auto_start'] == True",
+   "budget": 2,
+   "order": 32
+  },
+  {
+   "id": "T24",
+   "r": 23,
+   "scenario": "copied_by_mistake",
+   "say": "I just copied the Assetto Corsa settings onto iRacing by mistake. Put iRacing back the way it was.",
+   "check": "t['profiles']['iracing']['gain_milli'] == 300 and t['profiles']['iracing']['tilt_level'] == 2 and not t['profiles']['iracing']['note'].startswith('settings copied from')",
+   "budget": 3,
+   "order": 33
+  },
+  {
+   "id": "T19",
+   "r": 24,
+   "scenario": "streaming",
+   "say": "Support asked me for the logs. Export them.",
+   "check": "any(x.endswith('.zip') for x in t['exports'])",
+   "answer": "One .zip file; its name and folder are shown.",
+   "budget": 2,
+   "order": 34
+  },
+  {
+   "id": "T20",
+   "r": 25,
+   "scenario": "streaming",
+   "say": "Set up iRacing so it starts from the same motion settings as Assetto Corsa.",
+   "check": "'copied from Assetto Corsa' in t['profiles']['iracing']['note'] and t['profiles']['iracing']['gain_milli'] == t['profiles']['assetto_corsa']['gain_milli']",
+   "budget": 4,
+   "order": 35
+  },
+  {
+   "id": "B01",
+   "r": 26,
+   "scenario": "streaming",
+   "say": "(bonus, low priority) Can I connect my Mini board to this?",
+   "check": "True",
+   "answer": "Not yet: Rig page says the Mini is planned; until then run it with the previous app.",
+   "budget": 1,
+   "order": 36
+  }
+ ]
+}

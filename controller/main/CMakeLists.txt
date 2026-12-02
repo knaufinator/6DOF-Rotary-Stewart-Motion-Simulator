@@ -54,6 +54,13 @@ elseif(IDF_TARGET STREQUAL "esp32s3")
             message(FATAL_ERROR "R14_BOARD_IO must be OFF on the R13 bench board")
         endif()
         list(APPEND PCB_SRCS "R14Hardware.cpp")
+        option(R14_AXIS0_COMMISSION "USB-only bounded axis-0 commissioning; normal motion stays locked" OFF)
+        if(R14_AXIS0_COMMISSION)
+            if(DEFINED ENV{CI} OR "$ENV{GITHUB_REF}" MATCHES "^refs/tags/")
+                message(FATAL_ERROR "Commissioning is not a release profile")
+            endif()
+            list(APPEND PCB_SRCS "R14Commission.cpp" "R14Probe.cpp" "R14LcdStream.cpp" "R14Burst.cpp" "R14StreamEngine.cpp" "R14CueBench.cpp")
+        endif()
         list(APPEND PRIV_REQS esp_driver_i2c)
     endif()
 else()
@@ -64,6 +71,11 @@ if(PROFILE_MINI)
     list(REMOVE_ITEM PCB_SRCS "WifiTransport.cpp")
     set(PROFILE_ASSETS "../profiles/mini/laps123_moderate.m6p")
 endif()
+# Build 31opt: the opt image needs none of the radio or network components (their sources compile to nothing
+# without ENABLE_BLE / ENABLE_WIFI / ENABLE_ETHERNET).
+if(R14_TEST_OPT)
+    list(REMOVE_ITEM PRIV_REQS bt esp_wifi esp_netif esp_event esp_eth)
+endif()
 idf_component_register(
     SRCS ${PCB_SRCS}
     INCLUDE_DIRS 
@@ -72,6 +84,46 @@ idf_component_register(
     PRIV_REQUIRES ${PRIV_REQS}
     EMBED_FILES ${PROFILE_ASSETS}
 )
+
+# Physical fixture declarations are reported in the PC handshake. They do not
+# override the hardwired E-stop, torque gates, or current motion qualification lock.
+set(FIXTURE_HALL_MASK "63" CACHE STRING "Declared fitted Hall channels (0-63)")
+set(FIXTURE_ESTOP_PRESENT "1" CACHE STRING "Declared fitted E-stop (0 or 1)")
+if(NOT FIXTURE_HALL_MASK MATCHES "^(0|[1-9][0-9]?)$" OR FIXTURE_HALL_MASK GREATER 63)
+    message(FATAL_ERROR "FIXTURE_HALL_MASK must be 0-63")
+endif()
+if(NOT FIXTURE_ESTOP_PRESENT MATCHES "^[01]$")
+    message(FATAL_ERROR "FIXTURE_ESTOP_PRESENT must be 0 or 1")
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+    FIXTURE_HALL_MASK=${FIXTURE_HALL_MASK}
+    FIXTURE_ESTOP_PRESENT=${FIXTURE_ESTOP_PRESENT})
+
+if(R14_AXIS0_COMMISSION)
+    if(NOT FIRMWARE_PROFILE STREQUAL "r14" OR NOT FIXTURE_HALL_MASK STREQUAL "0" OR NOT FIXTURE_ESTOP_PRESENT STREQUAL "1")
+        message(FATAL_ERROR "Axis-0 commissioning requires r14, explicit Hall mask 0, E-stop present 1")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_AXIS0_COMMISSION=1)
+    # COM:BUILD? names the git commit of the image. Looked up at every build, not at configure
+    # time: a build directory outlives a checkout.
+    add_custom_target(r14_git_commit
+        COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/r14_git_commit.h -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/r14_git_commit.cmake
+        BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/r14_git_commit.h)
+    add_dependencies(${COMPONENT_LIB} r14_git_commit)
+    target_include_directories(${COMPONENT_LIB} PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+    # Panic path forces the STEP gates LOW first (StepDirRuntime.cpp).
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
+    # Poll mode of the step engine (COM:ENGMODE 1): a flash operation needs the other core,
+    # which the poll loop does not give up. Stop the engine first (StepDirRuntime.cpp).
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=spi_flash_disable_interrupts_caches_and_other_cpu")
+    # Settings writes are refused while a stream has the LCD (design 4.7, R14StreamEngine.cpp):
+    # every writing call of the store, of any caller in the image.
+    foreach(r14_nvs_call nvs_set_i8 nvs_set_u8 nvs_set_i16 nvs_set_u16 nvs_set_i32 nvs_set_u32 nvs_set_i64 nvs_set_u64
+            nvs_set_str nvs_set_blob nvs_erase_key nvs_erase_all nvs_commit nvs_open)
+        target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${r14_nvs_call}")
+    endforeach()
+endif()
 
 # Enable C++11 support for all source files
 set_source_files_properties(${PCB_SRCS}
@@ -102,10 +154,32 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     FIRMWARE_PROFILE_NAME="${FIRMWARE_PROFILE}"
     PCB_VERSION=${PCB_VERSION}
     ENABLE_DEBUG_UART=1
-    ENABLE_BLE=1
 )
-if(NOT PROFILE_MINI)
+# Build 31opt: R14_TEST_OPT (top-level CMakeLists.txt, sdkconfig.defaults.r14opt, CONFIG_BT_ENABLED=n)
+# leaves the BLE GATT server out of the commissioning test image; every other image keeps it.
+if(NOT R14_TEST_OPT)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ENABLE_BLE=1)
+endif()
+# Build 31: R14_TEST_NET_OFF (set ON by the top-level CMakeLists.txt for the R14 commissioning image):
+# no WiFi and no Ethernet code (the console over USB is the only link of that image).
+if(R14_AXIS0_COMMISSION AND R14_TEST_NET_OFF)
+    set(R14_NET_OFF ON)
+    message(STATUS "R14_TEST_NET_OFF=ON: WiFi and Ethernet left out of this commissioning test image")
+else()
+    set(R14_NET_OFF OFF)
+endif()
+if(NOT PROFILE_MINI AND NOT R14_NET_OFF)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ENABLE_WIFI=1)
+endif()
+if(R14_NET_OFF)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_NET_OFF=1)
+endif()
+if(R14_TEST_OPT)
+    if(NOT R14_NET_OFF)
+        message(FATAL_ERROR "R14_TEST_OPT needs R14_TEST_NET_OFF=ON (the commissioning test image)")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_TEST_OPT=1)
+    message(STATUS "R14_TEST_OPT=ON: BLE off, flash DIO 80 MHz (QIO out), CPU 240 MHz pinned")
 endif()
 if(PCB_VERSION EQUAL 2)
     # R14 integration is intentionally locked until the installed Hall, local
@@ -118,8 +192,10 @@ if(PCB_VERSION EQUAL 2)
         endif()
         target_compile_definitions(${COMPONENT_LIB} PRIVATE R14_BOARD_IO=1)
     endif()
+    if(NOT R14_NET_OFF)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE ENABLE_ETHERNET=1)
+    endif()
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
-        ENABLE_ETHERNET=1
         ${STEP_DRIVER_BACKEND}=1
     )
     if(R14_FAIL_CLOSED)
@@ -153,9 +229,11 @@ endif()
 
 # Optional overrides of the shared-engine timing (idf.py -DSMSE_...=...). The header defaults
 # match the verified bench values: PULSE_US=2 PERIOD_US_DEFAULT=4 PULSE_START=1 FORCE_UPMETHOD=1
-# TEP_BOUNDARY_CYC=955 TEP_GUARD_CYC=100 ISR_TAIL_CYC=250. CMake caches -D values per build dir.
+# TEP_BOUNDARY_CYC=955 BAND_BEFORE_CYC=192 BAND_AFTER_CYC=64 LOCK_TICKS=1024 FRESH_GAP_CYC=200.
+# CMake caches -D values per build dir.
 foreach(v SMSE_PULSE_US SMSE_PERIOD_US_DEFAULT SMSE_PULSE_START SMSE_FORCE_UPMETHOD
-          SMSE_TEP_BOUNDARY_CYC SMSE_TEP_GUARD_CYC SMSE_ISR_TAIL_CYC)
+          SMSE_TEP_BOUNDARY_CYC SMSE_BAND_BEFORE_CYC SMSE_BAND_AFTER_CYC SMSE_LOCK_TICKS
+          SMSE_FRESH_GAP_CYC)
     if(DEFINED ${v})
         target_compile_definitions(${COMPONENT_LIB} PRIVATE ${v}=${${v}})
     endif()

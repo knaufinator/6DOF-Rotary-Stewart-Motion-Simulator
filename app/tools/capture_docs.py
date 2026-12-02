@@ -196,8 +196,8 @@ class CaptureSession:
                 raise AssertionError("invalid window request resized the app")
             self.checks.append({"check": "invalid window rejected", "arguments": arguments, **result, "pass": True})
         for command, args in [
-            ("hil_connect", {"host": "127.0.0.1", "udp_port": 1, "tcp_port": 1}),
-            ("hil_stream_test", {}), ("hil_command", {"command": "VERSION?"}),
+            ("hil_connect", {"host": "127.0.0.1", "udp_port": 1}),
+            ("hil_command", {"command": "VERSION?"}),
             ("geometry_push", {}), ("mca_push", {}), ("mca_save", {}),
             ("plugin", {"action": "activate", "index": 0}),
         ]:

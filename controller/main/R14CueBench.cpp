@@ -6,6 +6,8 @@
 #include "esp_cpu.h"
 #include "esp_timer.h"
 #include "esp_freertos_hooks.h"
+#include "CobsTransport.h"
+#include <cstdio>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -155,4 +157,53 @@ bool r14_cpu_meter(int op) {
     int32_t b[2];int64_t span=0;r14_cpu_meter_read(b,&span);
     serial_printf("CPU:on=%d busy0_pm=%ld busy1_pm=%ld span_ms=%ld gap_us=%ld\r\n",meter_on.load()?1:0,(long)b[0],(long)b[1],(long)(span/1000),(long)kIdleGapUs);
     return true;
+}
+
+namespace {
+#if configGENERATE_RUN_TIME_STATS
+struct RtsBase { TaskHandle_t h; configRUN_TIME_COUNTER_TYPE rt; };
+RtsBase rts_base[48]; int rts_n=0; int64_t rts_t0=0;
+TaskStatus_t rts_st[48];   // one console task calls this
+configRUN_TIME_COUNTER_TYPE rts_base_of(TaskHandle_t h){for(int i=0;i<rts_n;++i)if(rts_base[i].h==h)return rts_base[i].rt;return 0;}
+#endif
+}
+void r14_task_prio(void* h,int prio){if(h)vTaskPrioritySet(static_cast<TaskHandle_t>(h),UBaseType_t(prio));}
+void r14_console_prio(int prio) {
+    static TaskHandle_t h=nullptr;
+    if(!h)h=xTaskGetHandle("InterfaceMonito");
+    if(!h)h=xTaskGetHandle("InterfaceMonitor");
+    if(h)vTaskPrioritySet(h,UBaseType_t(prio));
+}
+void r14_rts_prio(int prio) {
+    TaskHandle_t h=xTaskGetHandle("InterfaceMonito");   // the name as kept (configMAX_TASK_NAME_LEN 16)
+    if(!h)h=xTaskGetHandle("InterfaceMonitor");
+    if(h)vTaskPrioritySet(h,UBaseType_t(prio));
+    serial_printf("RTS:prio console=%d ok=%d\r\n",prio,h?1:0);
+}
+void r14_rts(int op) {
+    cobs_console_stats_t cs{};
+    if(op==0)cobs_console_stats(&cs,true);
+#if configGENERATE_RUN_TIME_STATS
+    const UBaseType_t n=uxTaskGetSystemState(rts_st,48,nullptr);
+    if(op==0) {
+        rts_n=0;for(UBaseType_t i=0;i<n && i<48;++i){rts_base[rts_n].h=rts_st[i].xHandle;rts_base[rts_n].rt=rts_st[i].ulRunTimeCounter;++rts_n;}
+        rts_t0=esp_timer_get_time();serial_printf("RTS:reset n=%u\r\n",unsigned(n));return;
+    }
+    const int64_t span=esp_timer_get_time()-rts_t0;
+    char line[400];int at=0;
+    for(UBaseType_t i=0;i<n;++i) {
+        const uint64_t d=uint64_t(rts_st[i].ulRunTimeCounter-rts_base_of(rts_st[i].xHandle));
+        const BaseType_t c=xTaskGetCoreID(rts_st[i].xHandle);
+        // per mille of one core over the span (the counter is in microseconds: esp_timer)
+        const unsigned long pm=span>0?(unsigned long)(d*1000ULL/uint64_t(span)):0;
+        at+=snprintf(line+at,sizeof(line)-size_t(at),"%s%s:%d:%u:%lu",at?",":"",rts_st[i].pcTaskName,c==tskNO_AFFINITY?-1:int(c),unsigned(rts_st[i].uxCurrentPriority),pm);
+        if(at>320 || i+1==n){serial_printf("RTS:span_ms=%ld v=%s\r\n",(long)(span/1000),line);at=0;line[0]=0;}
+    }
+#else
+    if(op==0){serial_printf("RTS:reset off\r\n");return;}
+    serial_printf("RTS:off\r\n");
+#endif
+    cobs_console_stats(&cs,false);
+    serial_printf("CONS:cmds=%lu cyc_sum=%llu cyc_max=%lu reads=%lu bytes=%lu gap_max_us=%lu gaps_over_5ms=%lu\r\n",(unsigned long)cs.cmds,(unsigned long long)cs.cyc_sum,
+        (unsigned long)cs.cyc_max,(unsigned long)cs.reads,(unsigned long)cs.bytes,(unsigned long)cs.gap_max_us,(unsigned long)cs.gaps_over_5ms);
 }

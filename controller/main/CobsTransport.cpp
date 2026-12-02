@@ -50,6 +50,9 @@ static int     s_rx_pos = 0;
 static volatile uint32_t s_ln_rx = 0, s_ln_rxbad = 0, s_ln_rxovf = 0;
 static volatile uint32_t s_ln_tx = 0, s_ln_skip = 0, s_ln_flap = 0, s_ln_short = 0, s_ln_down = 0;
 static volatile int      s_link_rule = 1;
+// build 44: the console read loop (cobs_console_stats); written by the console task only.
+static cobs_console_stats_t s_cs = {};
+static int64_t s_cs_last_us = 0;
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
 static volatile int64_t  s_link_up_us = 0;      // last time the host flag was read true
 static std::atomic<bool> s_link_was{false};
@@ -75,7 +78,7 @@ void cobs_transport_init(int baud_rate) {
     // Console is the native USB (J11). Install the driver so reads block/poll cleanly and
     // writes are interrupt driven; 4 kB each way covers a 1 kHz motion stream with margin.
     usb_serial_jtag_driver_config_t ucfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    ucfg.rx_buffer_size = 4096;
+    ucfg.rx_buffer_size = 16384;   // build 44: 16 kB (was 4): game frames at up to 1000/s ride out a console pause of ~200 ms
     ucfg.tx_buffer_size = 4096;
     usb_serial_jtag_driver_install(&ucfg);
     usb_serial_jtag_vfs_use_driver();
@@ -252,7 +255,10 @@ void cobs_dispatch_frame(const uint8_t *data, int len, int source) {
                 int clen = plen;
                 memcpy(cmd, payload, clen);
                 cmd[clen] = '\0';
+                const int64_t c0 = esp_timer_get_time();
                 s_cmd_handler(cmd, source);
+                const uint32_t c = (uint32_t)(esp_timer_get_time() - c0);
+                s_cs.cmds++; s_cs.cyc_sum += c; if (c > s_cs.cyc_max) s_cs.cyc_max = c;
             }
             break;
         default:
@@ -294,14 +300,37 @@ void cobs_link_stats(cobs_link_stats_t *out) {
 
 void cobs_link_set_rule(int rule) { s_link_rule = rule ? 1 : 0; }
 
+void cobs_console_stats(cobs_console_stats_t *out, int reset) {
+    if (out) *out = s_cs;
+    if (reset) { s_cs = cobs_console_stats_t{}; s_cs_last_us = 0; }
+}
+
 int cobs_read_process(int timeout_ms) {
     (void)timeout_ms;
+    {
+        const int64_t t = esp_timer_get_time();
+        if (s_cs_last_us) {
+            const int64_t g = t - s_cs_last_us;
+            if (g > (int64_t)s_cs.gap_max_us) s_cs.gap_max_us = (uint32_t)g;
+            if (g > 5000) s_cs.gaps_over_5ms++;
+        }
+        s_cs_last_us = t;
+    }
 #if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
     link_sample();
 #endif
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG && defined(ESP_PLATFORM)
+    // Build 44b: straight from the driver's RX ring, up to 512 bytes, waiting at most one tick for data (MEASURED on the
+    // spare: the VFS read in a vTaskDelay(1) loop cost about 50 us per empty pass, 1000 passes a second, and took at most
+    // 128 bytes = 2 frames per read). Same bytes, same order; the VFS layer had no conversion (LF pass-through).
+    uint8_t buf[512];
+    int len = usb_serial_jtag_read_bytes(buf, sizeof(buf), 1);
+#else
     uint8_t buf[128];
     int len = read(s_stdin_fd, buf, sizeof(buf));
+#endif
     if (len <= 0) return 0;
+    s_cs.reads++; s_cs.bytes += (uint32_t)len;
 
     for (int i = 0; i < len; i++) {
         if (buf[i] == 0x00) {

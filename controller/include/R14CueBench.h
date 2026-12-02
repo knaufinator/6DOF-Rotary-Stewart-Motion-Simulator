@@ -25,3 +25,14 @@ bool r14_cuebench_start(const R14CueBenchArgs& a);
 bool r14_cpu_meter(int op);
 // Busy share per core in per mille since START (or the last STOP), -1 when the meter never ran. For the fixed-tick status.
 void r14_cpu_meter_read(int32_t busy_pm[2],int64_t* span_us);
+// Build 44 (intake study): COM:RTS RESET | COM:RTS?  per-task run time since RESET (FreeRTOS run-time stats; only in an image
+// built with CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS, otherwise "RTS:off") and the console read loop's counters
+// (CobsTransport: cmd frames, cycles spent dispatching them, longest pause between two reads of the console task).
+// op 0 reset, 1 report.
+void r14_rts(int op);
+// COM:RTS PRIO <n>: the console task's priority (diagnostic). Prints RTS:prio.
+void r14_rts_prio(int prio);
+// Build 44b: the console task's priority, silently (TICK runs: 4 from the open, 2 at the end). Board: vTaskPrioritySet.
+void r14_console_prio(int prio);
+// Build 44b: a task's priority (the pose task in a TICK run: 5 above the cue task, 3 again at the end). h: a TaskHandle_t.
+void r14_task_prio(void* h,int prio);

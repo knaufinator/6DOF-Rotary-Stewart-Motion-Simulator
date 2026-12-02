@@ -67,7 +67,8 @@ using Model=r14::CommissionModel;
 struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1,interval=0; int32_t pose[6]={}; r14::PoseTune tune; int64_t rx=0;
     uint32_t n=0; r14::CueTune cue; int cue_what=0; int op=0; r14m0::Params sp; r14m0::LiveParams lp;
     uint32_t tag=0;     // build 43: COM:RAW's game tag (0 = none given); COM:PROFILE's digest rides in interval, its game in n
-    uint32_t iv_us=0; };  // build 44: COM:RAWT's dt_us (the source's time since its previous sample); 0 for COM:RAW
+    uint32_t iv_us=0;     // build 44: COM:RAWT's dt_us (the source's time since its previous sample); 0 for COM:RAW
+    bool live_q=false; };  // build 44b: queued by raw_fast (counted in tick_queued until the poll task takes it)
 std::atomic<const R14CommissionOps*> ops{nullptr};
 // Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
 // (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
@@ -405,6 +406,7 @@ r14::fixtick::Ticker tick_cue;        // the cue task's own
 struct TickPub {
     uint32_t run=0; int tick_hz=0; r14::fixtick::Stats st;
     uint32_t frames_rx=0,dups=0,refused_raw=0;    // poll side: frames put in the ring, index-not-advancing drops, COM:RAW in a TICK run
+    uint32_t direct=0;                            // build 44b: of frames_rx, taken by the console's direct intake
     int64_t gap_max=0;                            // largest arrival gap between two frames of the run, us
     int64_t first_rx=0,last_rx=0;
     uint32_t cyc_max=0; uint64_t cyc_sum=0; uint32_t cyc_n=0;   // the cue task's compute per wake in cycles (ticks of the wake)
@@ -412,7 +414,17 @@ struct TickPub {
     uint32_t pose_evals=0,pose_late=0; int64_t pose_dt_max=0,pose_t0=0,pose_tlast=0;   // pose task: evaluations, intervals > 6 ms
     uint32_t pose_wakes_lost=0;
 } tick_pub;
-uint32_t tick_poll_last_n=0; int64_t tick_poll_last_rx=0; bool tick_poll_have=false;   // poll task: the index rule (C3)
+uint32_t tick_poll_last_n=0; int64_t tick_poll_last_rx=0; bool tick_poll_have=false;   // the index rule (C3); under track_lock since 44b
+// Build 44b: the DIRECT intake of a TICK run (MEASURED, b44\spare\diag: every COM:RAW(T) cost about 1 ms on the console and
+// again on the poll task R14IO through the request queue, on a core 0 the stream engine's service already holds at 35-55 %; the
+// console starved and the USB ring overflowed above 80-130 frames/s). Once the poll task has taken a TICK run's first frame (its
+// start values, the bind, the tag), the console puts every further frame of that run straight into tick_ring: same token, arm,
+// tag and index rule; anything else (or while frames of the run still wait in the queue) takes the general path as before.
+// The poll task books the direct frames into the model (stream_feed) at its next pass. Under track_lock.
+struct TickIntake { bool ready=false; uint32_t token=0,arm=0,tag=0; int64_t gap_us=0; uint32_t fed=0; int64_t fed_rx=0; };
+TickIntake tick_in;
+std::atomic<int32_t> tick_queued{0};   // COM:RAW(T) frames in the request queue not yet taken by the poll task
+uint32_t tick_fed_applied=0;           // poll task: tick_in.fed already booked into the model
 inline bool tick_mode_now(){portENTER_CRITICAL(&track_lock);const bool t=cue_tune.mode==r14::CueTune::kModeTick;portEXIT_CRITICAL(&track_lock);return t;}
 void tick_stop();
 
@@ -539,13 +551,21 @@ bool tick_start(int tick_hz) {
     if(!cue_timer || !pose_timer || !cue_task_h || !pose_task_h || !r14::CueTune::tick_ok(tick_hz))return false;
     esp_timer_stop(cue_timer);esp_timer_stop(pose_timer);
     tick_run_a.store(true);
+    // Build 44b: the console reads at the poll task's priority (4, time-sliced with it) during a TICK run; 2 again at its end.
+    // MEASURED (b44\spare\diag): at 2 the console starved behind the poll task; at 6 the poll task starved behind the console.
+    r14_console_prio(4);
+    // Build 44b: the pose task above the cue task (5 > 4) in a TICK run: the cue catches up late ticks on their own samples
+    // (C4), the pose stage has no catch-up (MEASURED: at 3, below the cue, 4 ms evaluations were lost at 333-500 frames/s).
+    r14_task_prio(pose_task_h,5);
     return esp_timer_start_periodic(cue_timer,uint64_t(1000000/tick_hz))==ESP_OK &&
            esp_timer_start_periodic(pose_timer,uint64_t(r14::fixtick::kPosePeriodUs))==ESP_OK;
 }
 void tick_stop() {
+    portENTER_CRITICAL(&track_lock);tick_in=TickIntake{};portEXIT_CRITICAL(&track_lock);   // build 44b: no direct intake from here on
     if(!tick_run_a.exchange(false))return;
     if(cue_timer)esp_timer_stop(cue_timer);
     if(pose_timer)esp_timer_stop(pose_timer);
+    r14_console_prio(2);r14_task_prio(pose_task_h,3);
 }
 void cue_tick_cb(void*){if(tick_run_a.load() && cue_task_h)xTaskNotifyGive(cue_task_h);}
 void pose_tick_cb(void*){if(tick_run_a.load() && pose_task_h)xTaskNotifyGive(pose_task_h);}
@@ -967,7 +987,7 @@ void fire() {
 // reference (HELD) if torque and power stand, and faults if not.
 void aborted(const Model::Inputs& in) {
     if(model.abort(in)==Model::STOP)stopped(true); else inhibit();
-    xQueueReset(requests);
+    xQueueReset(requests);tick_queued.store(0);   // build 44b: nothing of a frame waits any more
 }
 // One accepted pose packet to the stage (COM:POSE, or the cue output of a COM:RAW frame). The
 // first packet of an arm starts the stage, at the reference or at held counts.
@@ -1165,7 +1185,13 @@ bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
         if(!r.iv_us){portENTER_CRITICAL(&track_lock);++tick_pub.refused_raw;portEXIT_CRITICAL(&track_lock);return false;}
         if(!(cue_set && p->axis_scales && model.stream_feed(r.token,r.id,1,now)))return false;
         const int64_t gap_us=int64_t(tune.gap_ms)*1000;
-        if(tick_poll_have && r.n<=tick_poll_last_n && r.rx-tick_poll_last_rx<=gap_us){portENTER_CRITICAL(&track_lock);++tick_pub.dups;portEXIT_CRITICAL(&track_lock);return true;}
+        {
+            portENTER_CRITICAL(&track_lock);
+            const bool dup=tick_poll_have && r.n<=tick_poll_last_n && r.rx-tick_poll_last_rx<=gap_us;
+            if(dup)++tick_pub.dups;
+            portEXIT_CRITICAL(&track_lock);
+            if(dup)return true;
+        }
         float pct[6];for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
         const bool first=live_first;
         LiveSetup s;
@@ -1182,8 +1208,10 @@ bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
         TickPub& q=tick_pub;++q.frames_rx;
         if(q.frames_rx==1)q.first_rx=r.rx; else if(r.rx-q.last_rx>q.gap_max)q.gap_max=r.rx-q.last_rx;
         q.last_rx=r.rx;
-        portEXIT_CRITICAL(&track_lock);
         tick_poll_have=true;tick_poll_last_n=r.n;tick_poll_last_rx=r.rx;
+        // Build 44b: the first frame opens the direct intake for this run (its token, arm, tag; the index rule's gap).
+        if(first){tick_in.ready=true;tick_in.token=r.token;tick_in.arm=r.id;tick_in.tag=r.tag;tick_in.gap_us=gap_us;tick_in.fed=0;tick_in.fed_rx=0;tick_fed_applied=0;}
+        portEXIT_CRITICAL(&track_lock);
         if(first){stream=11;live_first=false;}
         return true;
     }
@@ -1216,6 +1244,66 @@ bool signed_value(const char*& p,int32_t& value,int32_t lo,int32_t hi) {
     value=int32_t(n);p=end;return true;
 }
 bool ending(const char* p) {while(*p==' ')++p;return !*p;}
+// Build 44: the game frames' fast path (COM:RAW / COM:RAWT). MEASURED on the spare (b44\spare\diag, FreeRTOS run-time stats):
+// a COM:RAW took 1.5 ms of console CPU in a dry LIVE run (walking the console's long command chain through the flash cache
+// that core 1's renderer and cue share), so the console took about 130 frames a second and the USB ring overflowed above
+// that. Here a frame is recognised by its first bytes and parsed with no library call; the request and every bound and
+// reply are those of the general path below (which still parses them identically for the host tests' direct calls).
+// The same values unsigned_value / signed_value accept (digits, a sign for the signed ones, nothing but a space after).
+bool fast_u(const char*& p,uint32_t& v) {
+    while(*p==' ')++p;
+    if(*p<'0'||*p>'9')return false;
+    uint64_t n=0;
+    while(*p>='0'&&*p<='9'){n=n*10u+uint64_t(*p-'0');++p;if(n>UINT32_MAX)return false;}
+    if(n>UINT32_MAX || (*p && *p!=' '))return false;
+    v=uint32_t(n);return true;
+}
+bool fast_s(const char*& p,int32_t& v,int32_t lo,int32_t hi) {
+    while(*p==' ')++p;
+    bool neg=false;if(*p=='-'||*p=='+'){neg=*p=='-';++p;}
+    if(*p<'0'||*p>'9')return false;
+    int64_t n=0;
+    while(*p>='0'&&*p<='9'){n=n*10+int64_t(*p-'0');++p;if(n>int64_t(INT32_MAX)+1)return false;}
+    if(neg)n=-n;
+    if(n<lo || n>hi || (*p && *p!=' '))return false;
+    v=int32_t(n);return true;
+}
+// true: handled (queued, or answered COM:ERR as the general path does).
+bool raw_fast(const char* command) {
+    Request r;r.rx=esp_timer_get_time();r.kind=11;
+    const char* p=command+8;
+    if(command[7]=='T'){r.iv_us=1;p=command+9;}
+    bool valid=fast_u(p,r.token) && r.token && fast_u(p,r.id) && r.id;
+    if(valid && r.iv_us)valid=fast_u(p,r.iv_us) && r.iv_us>=r14::fixtick::kIvMinUs && r.iv_us<=r14::fixtick::kIvMaxUs && fast_u(p,r.n) && r.n;
+    else if(valid)valid=fast_u(p,r.interval) && fast_u(p,r.n) && r.n;
+    for(int i=0;i<6 && valid;++i)valid=fast_s(p,r.pose[i],-100000,100000);
+    if(valid && !ending(p))valid=fast_u(p,r.tag) && r14::profile::tag_ok(r.tag);
+    valid=valid && ending(p);
+    if(!valid){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+    // Build 44b: the direct intake of a TICK run (TickIntake above), from the poll task's first frame of the run on. A frame the
+    // direct rules do not take (token, arm, tag, index) goes the general way. Frames of the run queued before the first one was
+    // taken are older than the direct ones: the index rule drops them there (counted dups; MEASURED: a queue-empty condition
+    // here kept a 1000/s stream on the slow queue path for the whole run).
+    if(r.iv_us && tick_run_a.load()) {
+        float pct[6];for(int i=0;i<6;++i)pct[i]=float(r.pose[i])*1e-3f;
+        portENTER_CRITICAL(&track_lock);
+        const bool take=tick_in.ready && r.token==tick_in.token && r.id==tick_in.arm && r.tag==tick_in.tag &&
+                        (!tick_poll_have || r.n>tick_poll_last_n || r.rx-tick_poll_last_rx>tick_in.gap_us);
+        if(take) {
+            tick_ring.put(r.rx,pct);
+            TickPub& q=tick_pub;++q.frames_rx;
+            if(q.frames_rx==1)q.first_rx=r.rx; else if(r.rx-q.last_rx>q.gap_max)q.gap_max=r.rx-q.last_rx;
+            q.last_rx=r.rx;++q.direct;
+            tick_poll_have=true;tick_poll_last_n=r.n;tick_poll_last_rx=r.rx;
+            ++tick_in.fed;tick_in.fed_rx=r.rx;
+        }
+        portEXIT_CRITICAL(&track_lock);
+        if(take)return true;
+    }
+    r.live_q=true;tick_queued.fetch_add(1);
+    if(xQueueSend(requests,&r,0)!=pdTRUE){tick_queued.fetch_sub(1);serial_printf("COM:ERR request queue full\r\n");}
+    return true;
+}
 }
 
 void r14_commission_init(const R14CommissionOps* callbacks) {
@@ -1225,7 +1313,7 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     raw_ops=callbacks;booked_ops=*callbacks;
     booked_ops.position=booked_position;booked_ops.target=booked_target;booked_ops.set_axis0=booked_set_axis0;
     booked_ops.set_target=booked_set_target;booked_ops.reset_axis0=booked_reset_axis0;booked_ops.reset_axis=booked_reset_axis;
-    requests=xQueueCreate(8,sizeof(Request));
+    requests=xQueueCreate(24,sizeof(Request));   // build 44: 24 (was 8): game frames at up to 1000/s, iRacing's six at once
     cue_q=xQueueCreate(16,sizeof(CueJob));   // build 26: COM:RAW of a LIVE run to the cue stage in the pose task
     if(!requests || !cue_q || !setup_counter_core0())return;   // build 29b: on core 0 (G7)
     if(xTaskCreatePinnedToCore(pose_task,"r14pose",4096,nullptr,3,&pose_task_h,1)!=pdPASS)pose_task_h=nullptr;
@@ -1274,6 +1362,15 @@ void r14_commission_tick() {
     if(!ready.load())return;
     prof_watch();   // build 43: a phase change since the last tick (an early return of the last tick included)
     const uint64_t now=esp_timer_get_time();r14::BoardInputs board;
+    // Build 44b: the frames the console took directly since the last pass are booked into the model (stream_feed: last_keep,
+    // live_feeds), as the general path books each one.
+    if(tick_run_a.load()) {
+        portENTER_CRITICAL(&track_lock);const TickIntake ti=tick_in;portEXIT_CRITICAL(&track_lock);
+        if(ti.ready && ti.fed!=tick_fed_applied) {
+            if(model.stream_feed(ti.token,ti.arm,1,now))model.live_feeds+=ti.fed-tick_fed_applied-1;
+            tick_fed_applied=ti.fed;
+        }
+    }
     // The stream of motor 0: what it has linked is the booked count of axis 0. Its result
     // (the engine has given the pads back) is taken before the sample of this tick.
     R14StreamM0Result m0r;bool m0_ended=false;
@@ -1385,6 +1482,7 @@ void r14_commission_tick() {
     Request r;
     bool took_live=false;   // build 26: this pass took a COM:RAW of the LIVE run
     if(xQueueReceive(requests,&r,0)==pdTRUE) {
+        if(r.kind==11 && r.live_q)tick_queued.fetch_sub(1);   // build 44b
         bool accepted=false;
         if(r.kind==14) {
             // COM:PRB ENTER: only disarmed with nothing in flight (phase OFF). Gate closed,
@@ -1521,7 +1619,7 @@ void r14_commission_tick() {
                     const bool tick=r.lp.src==1 && ctn.mode==r14::CueTune::kModeTick;
                     if(tick) {
                         portENTER_CRITICAL(&track_lock);tick_ring.clear();tick_pub=TickPub{};tick_pub.run=live_run.load();tick_pub.tick_hz=ctn.tick_hz;tick_setup.run=0;portEXIT_CRITICAL(&track_lock);
-                        tick_poll_have=false;tick_poll_last_n=0;tick_poll_last_rx=0;
+                        portENTER_CRITICAL(&track_lock);tick_poll_have=false;tick_poll_last_n=0;tick_poll_last_rx=0;tick_in=TickIntake{};portEXIT_CRITICAL(&track_lock);tick_fed_applied=0;tick_queued.store(0);   // 44b: under the lock (the console reads them)
                     }
                     portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;portEXIT_CRITICAL(&track_lock);
                     pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);
@@ -1873,6 +1971,7 @@ void r14_commission_tick() {
         if(probe_hold.load() || abort_requested.load() || r14_stream_m0_state()==0 ||
            !(model.phase==Model::STREAM && model.stream_live && model.stream_stage==Model::S_RUN))break;
         if(xQueuePeek(requests,&r,0)!=pdTRUE || r.kind!=11 || xQueueReceive(requests,&r,0)!=pdTRUE)break;
+        if(r.live_q)tick_queued.fetch_sub(1);   // build 44b
         if(!live_raw(r,now,p))
             serial_printf("COM:REJECT kind=%d token=%lu arm_id=%lu\r\n",r.kind,(unsigned long)r.token,(unsigned long)model.arm_id);
     }
@@ -1990,6 +2089,8 @@ bool r14_commission_command(const char* command,int source) {
     // A running probe test ends as well (its pads go low; the hold stands until COM:PRB EXIT).
     if(!std::strcmp(command,"COM:STOP")) {r14_commission_abort();r14_probe_abort();serial_printf("COM:STOP requested; pulse inhibit asserted\r\n");return true;}
     if(source!=COBS_SRC_SERIAL){serial_printf("COM:ERR USB console only\r\n");return true;}
+    // Build 44: game frames first (raw_fast: measured 1.5 ms per frame through the chain below).
+    if(command[4]=='R' && command[5]=='A' && command[6]=='W' && (command[7]==' ' || (command[7]=='T' && command[8]==' ')))return raw_fast(command);
     if(!std::strcmp(command,"COM:STATUS")) {
         portENTER_CRITICAL(&track_lock);const PosePub s=pose_pub;portEXIT_CRITICAL(&track_lock);
         // state, ref, reason, away, exact, pos, target, pad, goal, span and perr are one sample
@@ -2506,16 +2607,16 @@ bool r14_commission_command(const char* command,int source) {
         //   task's compute of a wake, cycles at 240 MHz), cue1_cyc_max (wakes of one tick); pose_evals / pose_hz_milli /
         //   pose_dt_max_us / pose_late (> 6 ms) / pose_lost (4 ms wakes missed); gap_max_us (largest arrival gap); holds /
         //   rejoins (the pose stage's gaps and rejoins); in_hz_milli: mean frame rate received; cpu0_pm / cpu1_pm (COM:CPU).
-        portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;const TickPub q=tick_pub;const PosePub ps=pose_pub;portEXIT_CRITICAL(&track_lock);
+        portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;const TickPub q=tick_pub;const PosePub ps=pose_pub;const TickIntake tin=tick_in;portEXIT_CRITICAL(&track_lock);
         int32_t cpu[2];int64_t span=0;r14_cpu_meter_read(cpu,&span);
         const int64_t in_span=q.last_rx-q.first_rx,pose_span=q.pose_tlast-q.pose_t0;
         const long in_hz=q.frames_rx>1 && in_span>0?long(int64_t(q.frames_rx-1)*1000000000LL/in_span):0;
         const long pose_hz=q.pose_evals>1 && pose_span>0?long(int64_t(q.pose_evals-1)*1000000000LL/pose_span):0;
         wide_printf("TICK:mode=%d tick_hz=%d pose_hz=%d fixtick=1 run=%lu on=%d frames_rx=%lu used=%lu over=%lu dups=%lu raw_refused=%lu ticks=%lu idle=%lu late=%lu overruns=%lu"
-            " lag_max_us=%ld lag_mean_us=%ld gap_max_us=%ld in_hz_milli=%ld\r\n",
+            " lag_max_us=%ld lag_mean_us=%ld gap_max_us=%ld in_hz_milli=%ld direct=%lu queued=%ld ready=%d\r\n",
             t.mode,t.tick_hz,r14::fixtick::kPoseHz,(unsigned long)q.run,tick_run_a.load()?1:0,(unsigned long)q.frames_rx,(unsigned long)q.st.used,(unsigned long)q.st.overwritten,
             (unsigned long)q.dups,(unsigned long)q.refused_raw,(unsigned long)q.st.ticks,(unsigned long)q.st.idle,(unsigned long)q.st.late,(unsigned long)q.st.overruns,
-            (long)q.st.lag_max,(long)(q.st.ticks+q.st.idle?int64_t(q.st.lag_sum/uint64_t(q.st.ticks+q.st.idle)):0),(long)q.gap_max,in_hz);
+            (long)q.st.lag_max,(long)(q.st.ticks+q.st.idle?int64_t(q.st.lag_sum/uint64_t(q.st.ticks+q.st.idle)):0),(long)q.gap_max,in_hz,(unsigned long)q.direct,(long)tick_queued.load(),tin.ready?1:0);
         wide_printf("TICKP:cue_cyc_max=%lu cue_cyc_mean=%lu cue1_cyc_max=%lu primes=%lu held=%lu bad=%lu pose_evals=%lu pose_hz_milli=%ld pose_dt_max_us=%ld pose_late=%lu pose_lost=%lu"
             " holds=%lu rejoins=%lu eng=%d cpu0_pm=%ld cpu1_pm=%ld\r\n",
             (unsigned long)q.cyc_max,(unsigned long)(q.cyc_n?q.cyc_sum/q.cyc_n:0),(unsigned long)q.tick_cyc_max,(unsigned long)q.st.primes,(unsigned long)q.st.held,(unsigned long)q.st.bad,
@@ -2777,6 +2878,18 @@ bool r14_commission_command(const char* command,int source) {
         portENTER_CRITICAL(&track_lock);a.cue=cue_tune;portEXIT_CRITICAL(&track_lock);
         a.pose=tune;o->axis_scales(a.scale);a.ik=o->ik;a.n=int(n);a.prio=int(prio);
         if(!r14_cuebench_start(a))serial_printf("COM:ERR cuebench: busy or no task\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:RTS RESET") || !std::strcmp(command,"COM:RTS?")) {
+        // Build 44 (intake study): per-task run time since RESET and the console read loop's counters (R14CueBench.h).
+        r14_rts(command[7]==' '?0:1);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:RTS PRIO ",13)) {
+        // Build 44 (intake study, diagnostic): the console task's priority (1..20), to find what starves the intake.
+        const char* q=command+13;int32_t v=0;
+        if(!signed_value(q,v,1,20) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        r14_rts_prio(int(v));
         return true;
     }
     if(!std::strcmp(command,"COM:CPU START") || !std::strcmp(command,"COM:CPU STOP") || !std::strcmp(command,"COM:CPU?")) {

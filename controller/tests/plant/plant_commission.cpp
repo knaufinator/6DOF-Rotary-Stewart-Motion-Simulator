@@ -7479,6 +7479,12 @@ void r14_probe_abort(){++probe_aborts;}
 bool r14_cuebench_start(const R14CueBenchArgs&){return false;}
 bool r14_cpu_meter(int){sent("CPU:on=0 busy0_pm=-1 busy1_pm=-1 span_ms=0 gap_us=30");return true;}
 void r14_cpu_meter_read(int32_t b[2],int64_t* s){b[0]=b[1]=-1;if(s)*s=0;}
+void r14_rts(int op){sent(op==0?"RTS:reset off":"RTS:off");}
+void r14_rts_prio(int){sent("RTS:prio console=0 ok=0");}
+int plant_console_prio=2;   // build 44b: the plant has no scheduler; the priority asked for is kept for the tests
+void r14_console_prio(int p){plant_console_prio=p;}
+int plant_pose_prio=3;
+void r14_task_prio(void*,int p){plant_pose_prio=p;}
 // The stream engine on motor 0 as the commissioning side sees it (R14StreamEngine.h): the stand-in above.
 int r14_stream_m0_start(const r14m0::Params& p,bool dry) {
     if(m0f.state!=0 || !r14m0::bounds(p))return 1;
@@ -8049,9 +8055,14 @@ void fixtick_rates() {
         // Superseded frames: above the tick rate (only the newest at each tick is stepped on); none below it.
         require(c.fin>c.tick?num(q,"over")>0:num(q,"over")<=2,std::string("superseded frames: ")+b);
         require(num(ps,"eng")==r14::PoseStage::RUN && num(ps,"gaps")==0,std::string("not RUN, or a hold: ")+b);
+        // Build 44b: after the first frame (the poll task's) every frame went the console's direct way; the console read at
+        // priority 4 during the run.
+        require(num(q,"direct")>=long(sent)*9/10 && num(q,"direct")<long(sent),std::string("direct intake: ")+std::to_string(num(q,"direct"))+" of "+b);
+        require(plant_console_prio==4,"console priority 4 in a TICK run");
         require(request("COM:STREAM STOP "+ids(),22),"stream stop");
         stream_wait(Model::OFF,12000);
         require(!timers_on(),"timers after the run");
+        require(plant_console_prio==2,"console priority 2 after the run");
         live6_up(1);
     }
     std::printf("fixtick_rates: 60 / 100 / 333 / 1000 frames/s at tick 500 and 333 at tick 250: every frame taken, ticks and the 250 Hz pose on time\n");

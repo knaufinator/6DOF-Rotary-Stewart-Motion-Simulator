@@ -1,6 +1,6 @@
 # Desktop App Automation and Safe Documentation Captures
 
-The repository-local MCP bridge is [`app/tools/stewart_mcp.py`](../app/tools/stewart_mcp.py). It exposes the native application's loopback JSON control API over MCP stdio. It is separate from the optional Linux HIL bridge in `app/bridge/`.
+The repository-local MCP bridge is [`app/tools/stewart_mcp.py`](../app/tools/stewart_mcp.py). It exposes the native application's loopback JSON control API over MCP stdio.
 
 **Verified host: Windows.** The Python bridge uses portable paths, but the desktop control server is currently implemented only for Windows (`ControlServer::start` returns false on other platforms). A POSIX Python environment alone does not make this app-control workflow available on Linux/macOS.
 

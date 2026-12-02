@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="370" viewBox="0 0 1060 370" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker></defs>
+<rect width="1060" height="370" fill="#ffffff"/>
+<text x="16" y="26" font-size="17" font-weight="600" fill="#1f2328">Too much asked: clip each arm on its own, or do a portion of it (the pose governor)</text>
+<rect x="30" y="50" width="480" height="168" rx="7" fill="#fff5f5" stroke="#8c959f" stroke-width="1.2"/>
+<text x="40" y="68" font-size="13.0" fill="#1f2328" font-weight="600">Without the governor (build 33b, or COM:GOV on 0)</text>
+<text x="40" y="85.0" font-size="12.5" fill="#57606a">Each arm's lane holds it back on its own (rate 250 / block).</text>
+<text x="40" y="102.0" font-size="12.5" fill="#57606a">Arms asked for more fall behind; the others do not.</text>
+<text x="40" y="119.0" font-size="12.5" fill="#57606a">The six arm angles now describe a pose nobody asked for:</text>
+<text x="40" y="136.0" font-size="12.5" fill="#57606a">a sideways shift or a pitch nod inside a heave bump.</text>
+<text x="40" y="153.0" font-size="12.5" fill="#57606a">The spread of the six lags grows (divergence);</text>
+<text x="40" y="170.0" font-size="12.5" fill="#57606a">past the ceiling the run ends LIVE_DIVERGENCE.</text>
+<text x="40" y="187.0" font-size="12.5" fill="#57606a">SIMULATION, 12 laps, gain 1.0: every lap would end at 4,000.</text>
+<rect x="550" y="50" width="480" height="168" rx="7" fill="#f0fff4" stroke="#8c959f" stroke-width="1.2"/>
+<text x="560" y="68" font-size="13.0" fill="#1f2328" font-weight="600">With the governor (build 34, COM:GOV on 1)</text>
+<text x="560" y="85.0" font-size="12.5" fill="#57606a">One decision, before the IK, for the whole platform.</text>
+<text x="560" y="102.0" font-size="12.5" fill="#57606a">Each give-up group gets a fraction s from 0 to 1 (1 = all of it).</text>
+<text x="560" y="119.0" font-size="12.5" fill="#57606a">It takes the largest fractions that keep every arm</text>
+<text x="560" y="136.0" font-size="12.5" fill="#57606a">inside 0.95 x 500k pps and inside 59.5 deg, in order:</text>
+<text x="560" y="153.0" font-size="12.5" fill="#57606a">heave first, then surge + sway, rotations last.</text>
+<text x="560" y="170.0" font-size="12.5" fill="#57606a">The IK turns ONE real pose into six arms: they stay together.</text>
+<text x="560" y="187.0" font-size="12.5" fill="#57606a">SIMULATION, 12 laps, gain 1.0: 0 laps end; 95 % of heave kept.</text>
+<text x="30" y="244" font-size="13" fill="#1f2328" text-anchor="start" font-weight="600">Give-up order (default) and what each setting does:</text>
+<rect x="30" y="258" width="190" height="30" rx="7" fill="#ffffff" stroke="#1b9e5a" stroke-width="1.2"/>
+<text x="40" y="276" font-size="13.0" fill="#1f2328" font-weight="600">1st: heave</text>
+<line x1="220" y1="273" x2="240" y2="273" stroke="#8c959f" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="240" y="258" width="190" height="30" rx="7" fill="#ffffff" stroke="#e8790f" stroke-width="1.2"/>
+<text x="250" y="276" font-size="13.0" fill="#1f2328" font-weight="600">2nd: surge + sway</text>
+<line x1="430" y1="273" x2="450" y2="273" stroke="#8c959f" stroke-width="1.6" marker-end="url(#ar)"/>
+<rect x="450" y="258" width="190" height="30" rx="7" fill="#ffffff" stroke="#8a5bd1" stroke-width="1.2"/>
+<text x="460" y="276" font-size="13.0" fill="#1f2328" font-weight="600">last: roll, pitch, yaw</text>
+<text x="30" y="310" font-size="12" fill="#57606a" text-anchor="start">fade-back rate (rise): how fast a trimmed group comes back, 25 /s = 0 to 1 in 40 ms.   return tau: how fast what was given up is caught up (30 ms).</text>
+<text x="30" y="330" font-size="12" fill="#57606a" text-anchor="start">budget share (use 0.95): the 5 % kept for the IK's curvature.   budget period (per 5.5 ms): the board's measured time between evaluations.</text>
+<text x="30" y="350" font-size="12" fill="#57606a" text-anchor="start">Never the wrong way: an axis moves the way the game moves it, a little less, or holds still (firmware host test, 240,000+ evaluations).</text>
+</svg>

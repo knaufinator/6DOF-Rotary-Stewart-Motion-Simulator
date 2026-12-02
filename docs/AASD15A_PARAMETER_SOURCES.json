@@ -1,0 +1,30 @@
+{
+  "source": "vendor cncdrive AASD-15A technical manual (PDF, not in the repository)",
+  "sha256": "dd18d18dd7f47e8fc29ccd4f841eb98c9b1eb0d5f31520be9d67bc3058e1de29",
+  "catalogue_pdf_pages": [
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45
+  ],
+  "auxiliary_list_pdf_page": 28,
+  "Pn_count": 220,
+  "Fn_count": 13,
+  "actual_drive_readbacks": "not captured by this documentation task",
+  "firmware_base": "daebf15b583b5e30bad6037ec6179f78f0cd3af7 plus fixture-handshake/USB changes",
+  "cross_check_sources": [
+    {
+      "file": "aqtronic edition of the AASD-15A manual (PDF, not in the repository)",
+      "sha256": "d94f53bd3a9fe6d2d76479561b7cadb42b20ee1c762f1dd5da8b669fe7555656"
+    }
+  ],
+  "firmware_source_hashes": {
+    "controller/main/StepDirRuntime.cpp": "5754caa8ea514f86e0e6d9682a036ff5d95f0beb1f0df18e4ad44efe23091178",
+    "controller/include/R14MotionAdmission.h": "3e921182a8684faaf7e6a8821dc6de6de3ec31fffaf264060e4ceafb8086df8b",
+    "controller/include/FixtureConfig.h": "67cf4fc54405cde10168624e91900d0f92bf35e78f6ce9ba500fd436e6fb8ab2"
+  }
+}

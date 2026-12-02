@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="350" viewBox="0 0 1060 350" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker></defs>
+<rect width="1060" height="350" fill="#ffffff"/>
+<text x="16" y="26" font-size="17" font-weight="600" fill="#1f2328">Where the time goes: game sample to seat (slow cue)</text>
+<text x="40" y="70" font-size="12.5" fill="#57606a" text-anchor="start">One bar = one slow cue on its way to the seat. Total about 85-95 ms (REASONED). The drive is about 40 ms of it (MEASURED fit, DRIVE_LAG.md).</text>
+<rect x="40" y="90" width="50.0" height="46" fill="#d0d7de" stroke="#ffffff"/>
+<text x="65.0" y="118" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">~5 ms</text>
+<rect x="90.0" y="90" width="240.0" height="46" fill="#fff1a8" stroke="#ffffff"/>
+<text x="210.0" y="118" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">19-28 ms</text>
+<rect x="330.0" y="90" width="60.0" height="46" fill="#ffe08a" stroke="#ffffff"/>
+<text x="360.0" y="118" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">~6 ms</text>
+<rect x="390.0" y="90" width="100.0" height="46" fill="#ffd166" stroke="#ffffff"/>
+<text x="440.0" y="118" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">~10 ms</text>
+<rect x="490.0" y="90" width="40.0" height="46" fill="#e7d4ff" stroke="#ffffff"/>
+<text x="510.0" y="118" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">~4 ms</text>
+<rect x="530.0" y="90" width="150.0" height="46" fill="#b4e7c2" stroke="#ffffff"/>
+<text x="605.0" y="118" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">15 ms</text>
+<rect x="680.0" y="90" width="260.0" height="46" fill="#7fd49a" stroke="#ffffff"/>
+<text x="810.0" y="118" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">24-28 ms</text>
+<rect x="40" y="153" width="14" height="14" fill="#d0d7de" stroke="none"/>
+<text x="60" y="164" font-size="12" fill="#1f2328" text-anchor="start">game sampling  (~5 ms)</text>
+<rect x="520" y="153" width="14" height="14" fill="#fff1a8" stroke="none"/>
+<text x="540" y="164" font-size="12" fill="#1f2328" text-anchor="start">cue washout low-pass (moderate preset, 8-12 Hz)  (19-28 ms)</text>
+<rect x="40" y="175" width="14" height="14" fill="#ffe08a" stroke="none"/>
+<text x="60" y="186" font-size="12" fill="#1f2328" text-anchor="start">pose low-pass 40 Hz  (~6 ms)</text>
+<rect x="520" y="175" width="14" height="14" fill="#ffd166" stroke="none"/>
+<text x="540" y="186" font-size="12" fill="#1f2328" text-anchor="start">interpolation  (~10 ms)</text>
+<rect x="40" y="197" width="14" height="14" fill="#e7d4ff" stroke="none"/>
+<text x="60" y="208" font-size="12" fill="#1f2328" text-anchor="start">board engine  (~4 ms)</text>
+<rect x="520" y="197" width="14" height="14" fill="#b4e7c2" stroke="none"/>
+<text x="540" y="208" font-size="12" fill="#1f2328" text-anchor="start">drive S-curve 20/10 ms  (15 ms)</text>
+<rect x="40" y="219" width="14" height="14" fill="#7fd49a" stroke="none"/>
+<text x="60" y="230" font-size="12" fill="#1f2328" text-anchor="start">drive position loop, FF off  (24-28 ms)</text>
+<line x1="530.0" y1="78" x2="530.0" y2="148" stroke="#1a7f37" stroke-width="1.4" stroke-dasharray="4,3"/>
+<text x="536.0" y="88" font-size="11.5" fill="#1a7f37" text-anchor="start">pulses leave the board</text>
+<text x="40" y="264" font-size="13" fill="#1f2328" text-anchor="start" font-weight="600">What it means at the arm (MEASURED on motor 0, bench-g31, camera):</text>
+<text x="52" y="286" font-size="12" fill="#57606a" text-anchor="start">- At 500k pps the arm runs 350 deg/s (97 % of 360) and trails the command by about 10 deg (25-30 ms of following).</text>
+<text x="52" y="306" font-size="12" fill="#57606a" text-anchor="start">- A 33 deg move is 91 ms of pulses but 162 ms from start to stop. In a back-and-forth sweep the arm turns about 5.7 deg short of the commanded end.</text>
+<text x="52" y="326" font-size="12" fill="#57606a" text-anchor="start">- The drive passes 1 Hz at 99 %, 3 Hz at 92 % and 6 Hz at 75 % (REASONED from the fit): it is the main low-pass for kerbs and road texture.</text>
+</svg>

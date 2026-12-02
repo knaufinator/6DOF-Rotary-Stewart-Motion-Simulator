@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="460" viewBox="0 0 1060 460" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/></marker></defs>
+<rect width="1060" height="460" fill="#ffffff"/>
+<text x="16" y="26" font-size="17" font-weight="600" fill="#1f2328">Tilt coordination: a slow lean that lets gravity stand in for a sustained G</text>
+<path d="M122.4,352.9 L337.6,307.1 L334.3,291.5 L119.1,337.2 Z" stroke="#57606a" stroke-width="1.5" fill="#d0d7de"/>
+<path d="M168.0,326.8 L124.7,219.5" stroke="#57606a" stroke-width="7" fill="none"/>
+<circle cx="159.7" cy="191.6" r="16" fill="#d0d7de" stroke="#57606a"/>
+<line x1="60" y1="370" x2="400" y2="370" stroke="#8c959f" stroke-width="1"/>
+<line x1="330" y1="140" x2="330" y2="230" stroke="#0969da" stroke-width="2.2" marker-end="url(#ar)"/>
+<text x="340" y="190" font-size="14" fill="#0969da" text-anchor="start" font-weight="600">g</text>
+<line x1="330" y1="230" x2="290" y2="222" stroke="#cf222e" stroke-width="2.2" marker-end="url(#ar)"/>
+<text x="250" y="250" font-size="12" fill="#cf222e" text-anchor="start">g sin(theta) presses into the seat back</text>
+<text x="60" y="420" font-size="12" fill="#57606a" text-anchor="start">Accelerating: the seat tilts back (nose up), so the driver is pressed into the seat back as a car pushes him.</text>
+<text x="60" y="440" font-size="12" fill="#57606a" text-anchor="start">Braking: nose down, into the belts. Right turn: left side down, pulled to the left. Shown tilted back here, exaggerated.</text>
+<rect x="470" y="60" width="560" height="262" rx="7" fill="#fffbea" stroke="#8c959f" stroke-width="1.2"/>
+<text x="480" y="78" font-size="13.0" fill="#1f2328" font-weight="600">COM:TILT (build 26d+; profile TILT_MIX.md)</text>
+<text x="480" y="95.0" font-size="12.5" fill="#57606a">angle = asin(k x sustained acceleration / g), k = 0.07 surge and sway</text>
+<text x="480" y="112.0" font-size="12.5" fill="#57606a">low-pass 0.5 Hz: only the sustained part tilts</text>
+<text x="480" y="129.0" font-size="12.5" fill="#57606a">rate limit 3 deg/s: below what the inner ear notices as rotation</text>
+<text x="480" y="146.0" font-size="12.5" fill="#57606a">angle limit 4 deg; washout 0 (held for as long as the G lasts)</text>
+<text x="480" y="163.0" font-size="12.5" fill="#57606a">the quick onset still comes from the washout channel (surge, sway)</text>
+<text x="480" y="180.0" font-size="12.5" fill="#57606a"></text>
+<text x="480" y="197.0" font-size="12.5" fill="#57606a">SIMULATION (354 s recorded drive, onset gain 0.25):</text>
+<text x="480" y="214.0" font-size="12.5" fill="#57606a">mean tilt braking -2.17 deg, accelerating +0.67 deg,</text>
+<text x="480" y="231.0" font-size="12.5" fill="#57606a">left turn +2.72 deg, right turn -2.91 deg; rate never over 3.00 deg/s</text>
+<text x="480" y="248.0" font-size="12.5" fill="#57606a"></text>
+<text x="480" y="265.0" font-size="12.5" fill="#57606a">Level 0 = COM:TILT OFF: NOT zero tilt. The preset's own tilt stays,</text>
+<text x="480" y="282.0" font-size="12.5" fill="#57606a">band-passed (0.5 Hz low-pass, 0.3 Hz washout): about 0.2 deg,</text>
+<text x="480" y="299.0" font-size="12.5" fill="#57606a">gone within 4 s, and in a turn it first leans the wrong way.</text>
+</svg>

@@ -28,3 +28,40 @@ Desktop.ini
 # Other legacy PCB designs, libraries, scripts and evidence stay visible.
 /hardware/pcb/legacy/easyeda-mcp/
 /hardware/pcb/legacy/pro-api-sdk/
+
+# Build outputs, firmware images and local captures (never committed).
+build/
+build-*/
+**/build-r14-*/
+cmake-build-*/
+*.elf
+*.bin
+*.map
+sdkconfig.old
+*.etl
+*.acraw
+*.ibt
+*.lfscap
+*.avi
+*.mp4
+*.log
+**/logs/
+**/caps/
+
+# Vendor manuals and their text extractions stay local (copyright).
+.parameter-research/
+*.pdf
+
+# Local secrets, device identities and per-machine settings.
+token
+**/engine_home/
+engine_settings.json
+*.local.json
+tools/local_rig.json
+.env
+*.env
+
+# Local artifact folders of the desktop tools.
+SHA256SUMS
+/app/ui2/bin/
+/app/ui2/run/

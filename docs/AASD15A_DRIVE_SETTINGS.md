@@ -1,139 +1,128 @@
-# AASD-15A drive settings ? tested R13 configuration and history
+# AASD-15A settings for the current R14 firmware
 
+Updated **16 November 2026**; electronic gear, scaling and status corrected **1 December 2026**. This is the current setup authority; the [older R13 trial](history/AASD15A_DRIVE_SETTINGS_PRE_20261116.md) is retained for history and must not override it.
 
-## Verified capture update ? 2026-10-25
+**Full list:** [all Pn000-Pn219 and Fn000-Fn012](AASD15A_PARAMETER_REFERENCE.md). **Record actual values:** [six-drive parameter worksheet](AASD15A_PARAMETER_READBACK.csv). Reserved Pn slots are included so no identifier is silently omitted.
 
-The recovered final R13 bench capture uses **Pn098=2, Pn102=1 and Pn051=3000**.
-With the 2,500-line encoder and 50:1 gearbox this is 5,000 input pulses per motor
-revolution, 694.444 pulses per arm degree, and **?50,000 pulses for ?72?**. The
-current main firmware defaults agree. This is one-axis bench evidence, not a
-six-axis or loaded-platform acceptance result.
+## What is actually known
 
-R14 adds externally controlled SRV-ON. Do not carry the historical automatic
-power-on servo-enable setting into R14: its exact drive polarity/parameter
-configuration must be qualified with the new latch circuit. Use the
-[R14 firmware evidence](../hardware/pcb/6dof2_r14/FIRMWARE_STATUS.md) and
-[qualification plan](../hardware/pcb/6dof2_r14/BRINGUP.md).
+**Changed since this sheet was written:** on 22 November 2026 **Pn098 = 1** was set on all six drives (electronic gear 1:1). The firmware and app have been built for gear 1 since then (`gear=1` in the board's `BUILD:` line). Pn102 = 1 is assumed, not read back. The short list of everything changed from the original setup is in the [main README](../README.md#aasd-15a-drive-settings).
 
-## Historical October 11 trial
+The 25 October recovered R13 capture records **Pn098=2, Pn102=1 and Pn051=3000**. That is historical one-axis evidence, not a new readback of the current R14-connected drive. Pn033=0 was recorded during the earlier no-Hall bench preparation. Other earlier trial values are labelled below. We do not have a complete current M0-M5 parameter dump or verified motor model code; the worksheet intentionally leaves all current readback columns blank.
 
-The table and procedure below describe the earlier 1:1 trial. They are retained
-for history and must not override the captured 2:1 configuration above.
+The ESP32 firmware controls STEP/DIR and R14 servo enable. It does **not** read/write AASD Pn/Fn registers over the current USB link. `CONFIG?` / `DRIVE:` report the controller's own geometry/scaling, not the drive's actual stored settings. Saving settings in the PC app or changing the fixture defines does not program the drive.
 
-Status: **bench trial values, 11 October 2026.** For one unloaded drive on the R13
-board, used with the bring-up sequence in
-`hardware/pcb/6dof2_r13/bringup/M1_OUTPUT_TEST_PLAN.md`. That means the probe firmware
-for steps 0–11, then the controller `R13_BENCH_ONE_AXIS` build for step 12
-(`controller/include/R13BenchAxis.h`). Values marked *Target* are where we expect to
-land after bench tuning; they are not yet verified on hardware.
+## Settings required by the R14 interface
 
-**Wiring hold from the bring-up plan:** DB25 pin 23 (ALARM) must not reach the drive
-until step 7 passes. Bench "motor 1" is axis 0 = DB25 **J3, silkscreen `MOTOR 0`**.
-The silkscreen is zero-based.
+These are required design settings or explicit reference values, **not claims that they have been entered/read back on this drive**. Match the actual drive's manual/firmware variant before writing.
 
-Manuals (Drive-synced): `G:\My Drive\projects\6dof\docs\`
-- `AASD_Servo_Drive_Technical_Manual_cncdrive.pdf` — parameter detail pages used here
-- `AASD-15A_manual_aqtronic.pdf` — second translation; clearer wording for Pn110
-- `AASD-15A_Installation_Manual_60ST-M01330.pdf` — numbering differs in places; do not
-  use it for Pn numbers
+| Pn | Setting / disposition | Reason |
+|---|---|---|
+| Pn000 | Preserve; do not initialize | Governs factory initialization. No reset is part of this setup. |
+| Pn001 | Match the physical motor nameplate; current code unknown | Motor codes vary with drive/motor revision. Do not copy a generic motor code. |
+| Pn002 | **2** | Position control. |
+| Pn003 | **0** for R14 external SON | R14 uses its latch-controlled SRV-ON. Historical R13 value 1 automatically enables at power-on and is not the R14 design setting. Qualify actual enable behavior. |
+| Pn033 | **0** | Disable all drive-autonomous origin return, including power-on homing. |
+| Pn051 | **3000 rpm** | Project requirement; retained captured baseline. Bound commissioning speed/pulses in firmware instead of silently changing this setting. |
+| Pn052 | **+1: SON** | SigIn1 is CN2 pin 6 / SRV-ON. Positive assignment means low-level asserted. Historical value 22 assigned GOH and must not be retained on this R14 enable input. |
+| Pn053-Pn055 | Record existing assignments | SigIn2-4 are not commanded by the current R14 drive connector. Audit for unintended functions/logic; do not assume defaults. |
+| Pn056-Pn059 | Record actual input-filter times | Pn056 affects SON response. Needed for enable/stop timing; no tuned value established. |
+| Pn061 | **+1: Alarm** | SigOut2 / CN2 pin 23. The manual defines Alarm ON as no alarm; positive output function sinks low when ON. This matches optocoupler LOW healthy / HIGH fault-or-open at the MCU. Qualify off, fault and cable-open behavior. |
+| Pn060, Pn062, Pn063 | Record existing assignments | Other SigOut contacts are not the R14 alarm input. |
+| Pn064-Pn067 | Record existing communications setup | Current controller does not use drive Modbus. Drive baud/framing are unrelated to ESP32 USB settings. |
+| Pn068, Pn069 | **0** for external input ownership | Prevent an unreviewed communication-control mask from overriding SON, GOH, INH or gear select. |
+| Pn070, Pn071 | Record; not an external-input configuration substitute | Input state registers for functions assigned to communication control. |
+| Pn082 | **0**, no forced outputs | Do not force the alarm output healthy. Also leave Fn006 output forcing cancelled. |
+| Pn096 | **0** | Pulse + direction. Not CW/CCW or quadrature. |
+| Pn097 | **0 reference**, final sign calibrated | Reference forward command is CCW in this manual. Gearbox/camera sign must be measured; changing polarity invalidates direction/home calibration. |
+| Pn098 | **1** | Electronic-gear numerator 1. Set on all six drives, 22 November 2026 (was 2 on the R13 bench, 80 in the 2020 build). |
+| Pn099-Pn101 | Record; do not select alternate numerators | Pn098 is selected only when Gn1/Gn2 are OFF. Audit input assignments/communication masks that could select another gear. |
+| Pn102 | **1** | Electronic-gear denominator. Assumed unchanged; not read back. |
+| Pn117 | **0** | External pulse command source. Value 1 selects the drive's internal position commands. |
 
-The parameter *summary* table in the cncdrive PDF is mis-aligned when extracted (names
-shifted against numbers). Use the per-parameter detail pages. Always confirm the value
-range shown on the drive display matches the table below before writing.
+Drive manual cross-checks: PDF page 18 CN2 pin roles; 47 Pn002/Pn003; 53-54 drive homing; 55-58 input/output assignments and masks; 61-64 pulse mode, gear, following error, filtering and source; 77-78 Gn1/Gn2 and Alarm semantics. The full catalogue references the 1-based PDF pages of the cncdrive manual.
 
-## How to set and save
+## Homing: controller-owned, drive automatic return disabled
 
-1. `MODE` until `Pn` is shown, arrows to the number, `SET` to open, edit, hold `SET`
-   ~1 s to confirm.
-2. **Save:** `MODE` to `Fn`, run **`Fn001`** (writes all Pn to EEPROM, ~3 s). Without
-   this the drive reverts at the next power-up.
-3. Power-cycle and read the changed values back. Record before/after values.
+The Hall array connects to the **controller**, not to the drive's REF input. Intended controller homing uses bounded STEP/DIR seeks, a measured Hall edge, backoff/reapproach and a signed offset to the desired arm reference. It does not require enabling the drive's internal origin-return program.
 
-## Settings
+| Pn | Drive-side homing function | Current firmware disposition |
+|---|---|---|
+| Pn033 | Origin trigger: 0 disabled; 1 GOH level; 2 GOH rising edge; 3 automatic at power-on | **0 required**. Never use 3 for this setup. |
+| Pn034 | Reference search direction/source: REF, travel-limit input, or encoder Z | Inactive with Pn033=0; preserve and record. Not controller seek-direction calibration. |
+| Pn035 | Final-origin method relative to the reference/Z | Inactive. Manual table says 0-2 while prose enumerates 1-3; do not resolve by guessing. |
+| Pn036 | High portion of drive home offset | Inactive. Not the controller arm-horizontal offset. |
+| Pn037 | Low portion of drive home offset | Inactive. Manual describes combined offset as 10000*Pn036 + Pn037. |
+| Pn038 | First drive homing speed | Inactive; not the controller's bounded seek pulse frequency. |
+| Pn039 | Second drive homing speed | Inactive; not controller slow-edge speed. |
+| Pn040 | Drive homing acceleration time | Inactive; preserve/read back. |
+| Pn041 | Drive homing deceleration time | Inactive; preserve/read back. |
+| Pn042 | Drive home settling delay | Inactive; preserve/read back. |
+| Pn043 | Drive HOME output timing | Inactive; HOME is not the Hall signal sampled by R14. |
+| Pn044 | Acceptance of commands after drive homing | Inactive; preserve/read back. |
 
-| Param | Meaning (manual) | Original 2020 | **Bench start** | Target | Notes |
-|---|---|---|---|---|---|
-| Pn002 | Control mode: 0 torque, 1 speed, **2 position** | 2 | **2** | 2 | Step/dir position mode |
-| Pn003 | Servo enable: 0 = SigIn SON, **1 = auto-enable at power-on** | 1 | **1** | 1 | R13 leaves DB25 pin 6 (SRV-ON) unconnected, so this is required. Motor holds torque whenever drive power is on; the drive power switch is the torque-off |
-| Pn033 | Origin-return trigger: **0 off**, 1 GOH level, 2 GOH edge, 3 power-on auto | 3 | **0** ✅ set | 0 | No Hall/home sensor on the bench |
-| Pn052 | SigIn1 function | 22 (homing trigger GOH) | 1 (default) | 1 | 22 is harmless while Pn033=0, but would start a homing search if Pn033 were ever 1/2 |
-| Pn096 | Pulse input: **0 pulse+direction**, 1 CW/CCW, 2 quadrature | 0 | **0** | 0 | Board sends STEP + DIR |
-| Pn097 | Direction logic: 0 = CCW for forward | 0 | **0** | — | Flip to 1 if direction is reversed |
-| Pn098 | Electronic gear numerator 1 | 80 | **1** | 1 | 1:1 = 10000 pulses per motor rev (2500-line encoder ×4) |
-| Pn102 | Electronic gear denominator | 1 | **1** | 1 | Ratio must stay within 1/127 … 127 |
-| Pn109 | Command filter: 0 none, 1 first-order smoothing, **2 S-curve** | 2 | **2** | 2, or 1 once firmware is jerk-limited | |
-| Pn110 | First-order filter time (used only when Pn109=1) | 50 | leave | 5–10 ms if Pn109=1 | Ignored in S-curve mode — the old 50 had no effect |
-| Pn111 | S-curve **Ta**, straight (ramp) part | 300 | **20 ms** | 5–10 ms | Smaller = faster acceleration |
-| Pn112 | S-curve **Ts**, arc (rounding) part | 150 | **10 ms** | 5 ms | Larger = smoother, less jolt |
-| — | Total filter delay T = Ta + Ts | 450 ms | **30 ms** | 10–15 ms | ≈2–4 command periods at the 250 Hz cue loop |
-| Pn113 | Position-loop feed-forward gain | 0 | **0** | 50–80 % | Cuts following error; raise in steps while watching for overshoot |
-| Pn114 | Feed-forward filter time | 5 (default) | 5 | 2–5 ms | |
-| Pn103 | Position-deviation alarm (×1000 pulses) | 50 (default) | **20** | 10–20 | 20 = 2 motor revs at 1:1; trips sooner on a bind or runaway |
-| Pn051 | Motor top-speed limit (r/min) | 3000 (default) | **300** | 1500 | Drive-side cap. 1500 r/min = 250 kHz at 1:1, the firmware ceiling |
-| Pn115/116 | Position-loop gains | default | default | tune under load | Gains tuned on a bare motor do not carry over to the arm |
+Relevant input assignments are SON=1, GOH=22 and REF=23; Pn052-Pn055 choose functions, while Pn068/Pn069 choose input versus communication ownership. Pn006/Pn007/Pn077 govern the drive's own travel-limit handling, not software arm-angle limits. Do not disable real wired travel-limit protection. No numeric controller seek envelope or horizontal offset has been physically established for the attached arm.
 
-The `app/README.md` table that listed Pn110/111/112 = 50/50/50 was a transcription error
-(introduced 2026-02-24); the original 2020 values were 50/300/150 as above.
+**Implementation status (1 December 2026):** controller-owned Hall homing is implemented (firmware homing builds 37 to 41) and has run on the rig on all six axes (30 November 2026); a clean six-axis pass is still owed. The home offsets are stored on the controller, not in the drive. No Pn setting takes part in homing.
 
-## Speed and resolution at 1:1
+## Filtering, gains, stopping and motor-specific settings
 
-The R13 step engine tops out at **250 kHz per motor** (4 µs period, 2 µs pulse); the
-AASD differential input accepts up to 500 kHz.
-
-| Electronic gear | Pulses / motor rev | Motor speed at 250 kHz | Arm speed (50:1) | Arm resolution |
-|---|---|---|---|---|
-| **1:1 (earlier trial)** | 10 000 | 1500 r/min | 180 °/s | 0.00072 ° |
-| 2:1 | 5 000 | 3000 r/min (rated) | 360 °/s | 0.0014 ° |
-| 80:1 (2020) | 125 | 3000 r/min at 6.25 kHz | 360 °/s | 0.058 ° |
-
-At 1:1 the motor cannot reach its rated 3000 r/min (that would need 500 kHz). If the
-platform needs more than 180 °/s at the arm, switch to 2:1.
-
-Platform firmware soft limits are ±100 000 steps per motor, ≈ ±72 ° at the arm at 1:1.
-This is the earlier 1:1 count calculation. The captured 2:1 configuration uses ?50,000 pulses. Do not increase limits to bypass a calibration or mechanical-travel mismatch.
-
-## Differential STEP/DIR — nothing to set
-
-The ESP32-S3 drives one GPIO per signal (motor 1: STEP = GPIO4, DIR = GPIO10). The
-AM26LS31 line drivers produce each ± pair. The drive's PP/PD pulse inputs accept
-differential directly (the manual recommends AM26LS31). Board-side DB25:
-
-| DB25 | Signal |
+| Parameters | Established disposition |
 |---|---|
-| 3 / 14 | STEP+ / STEP− |
-| 4 / 5 | DIR+ / DIR− |
-| 10 | COM (circuit ground) |
-| 23 | ALARM (not yet used by firmware) |
-| 6 | SRV-ON — unconnected on R13 |
+| Pn004/Pn005 | Servo-disable stop behavior and deceleration. Record and qualify against gravity/load and actual stop architecture. There is no universal value established here. |
+| Pn008-Pn015 | Torque limits and overload detection. Preserve motor-matched setup and record; do not copy generic limits or defeat alarms for a motion test. |
+| Pn019/Pn020/Pn085 | Motor-dependent current, speed and pole pairs. Verify against the correct motor/drive variant. |
+| Pn029-Pn032 | Brake sequencing, if a compatible mechanical brake is fitted. Do not assume a brake exists. |
+| Pn076 | Drive EMG-reset behavior; not the controller PCB E-stop-loop configuration. |
+| Pn078/Pn083/Pn084/Pn086 | Drive DC-bus supervision and regenerative braking. These concern the drive power stage, not PCB 12 V. No generic replacements specified. |
+| Pn103 | Following-error alarm. Earlier trial proposed 20 in units of 1000 pulses. This is not a measured R14 value; verify counter units before converting it to motor/arm angle. It is not a travel limit. |
+| Pn109 | Earlier trial used 2, S-curve. No loaded-R14 tuning established. |
+| Pn110 | Earlier recorded 50 ms; used only for first-order mode Pn109=1. |
+| Pn111/Pn112 | Earlier trial 20 ms / 10 ms (Ta/Ts); not current verified readbacks or mandatory values. |
+| Pn113/Pn114 | Earlier trial 0 percent feedforward / 5 ms filter. Prior proposed 50-80 percent tuning was not an accepted required setting. |
+| Pn115/Pn116, Pn152-Pn156, Pn167, Pn192-Pn197, Pn205/Pn206 | Position, speed and current-loop gains/filters. Preserve and capture the matched baseline; tune only from measured response. |
+| Pn118-Pn133 | Internal position program parameters: not the selected external-pulse command path. |
+| Pn146-Pn151, Pn157-Pn176, Pn186-Pn191, Pn198-Pn204 | Primarily speed/torque command paths: not commanded by this position-mode firmware. Some common loop/protection settings still apply; not a blanket permission to change them. |
+| Pn177-Pn179 | Panel JOG speed/ramps. Not firmware pulse-speed settings and not used for controller homing. |
 
-Verify the cable against the drive's CN2 pinout; do not wire the drive's open-collector /
-24 V pulse inputs.
+## All Fn auxiliary functions
 
-## Bench tuning procedure
+Fn entries are **actions**, not a bank of persistent settings to copy.
 
-Run this only after bring-up plan steps 0–9 have passed with the probe firmware.
+| Fn | Action | Use for this firmware |
+|---|---|---|
+| Fn000 | Read alarm history | Diagnostic; retain history in the run evidence. |
+| Fn001 | Save Pn parameters to EEPROM | Run after deliberate changes; wait for successful completion (manual approximately 3 seconds). |
+| Fn002 | Panel JOG / trial operation | Can move independently of the ESP32; not part of this controller test procedure. |
+| Fn003 | Clear resettable drive alarms | Diagnose cause first with motion inhibited. Does not establish controller home or grant re-arm. |
+| Fn004 | Initialize factory parameters according to Pn000 | Do not execute for this setup. |
+| Fn005 | Clear position deviation | Not Hall homing or an arm reference; do not mask a following-error fault during motion. |
+| Fn006 | Force SigOut states: 0 cancel, 1 high, 2 low | Leave forcing cancelled; never use to make an alarm look healthy. |
+| Fn007 | Analog torque-command calibration | Not used by STEP/DIR position commands. |
+| Fn008 | Analog speed-command calibration | Not used by STEP/DIR position commands. |
+| Fn009 | Drive DC-bus voltage calibration | Factory/service function; no setup operation specified. |
+| Fn010 | Temperature calibration | Factory/service function. |
+| Fn011 | Clear alarm history | Preserve history during bring-up instead. |
+| Fn012 | Encoder-zero calibration | Factory/service encoder alignment; **not controller Hall homing**. Do not execute as a home command. |
 
-1. Board: J2 link in, wire clamped across both screws of the `E-STOP LOOP` terminal
-   (pulling it is the hardware stop). 12 V applied, USB on J11.
-2. Controller built with `-DR13_BENCH_ONE_AXIS=ON`. Run
-   `python controller/tools/cobs_console.py --port COMx -i`, then `BENCH:STATUS`
-   (expect `loop=CLOSED`), then `BENCH:ARM`.
-3. `BENCH:PULSE 1000 1000` (0.1 motor rev at 1:1) to confirm direction, then
-   `BENCH:PULSE 1000 -1000` back. Limits: ≤5000 Hz, ≤10 000 pulses; the sign is the
-   direction.
-4. Repeat at `BENCH:PULSE 5000 10000` (1 motor rev in 2 s), both directions. Listen and
-   watch: grinding, buzz, or overshoot at the end of a move means the drive filter is
-   too sharp.
-5. Step Pn111 → 10 → 5 and Pn112 → 5, saving with Fn001 each time. Then raise Pn113 in
-   ~20 % steps. Watch position deviation on the drive `dn` monitor: it should stay small
-   and settle quickly.
-6. Record each combination tried and the result in this file. `BENCH:STOP` ends a run.
+## Save, audit and scaling
 
-At 1:1 the bench cap of 5000 Hz is 30 r/min (3.6 °/s at the arm). Profiles faster
-than that need the controller's platform path, after the bench gates pass.
+For each drive record nameplate, motor model, drive software version, firmware image/hash, parameter before/after values and readback photos. Use the CSV's M0-M5 columns and evidence/date columns. Blank means unknown, not zero or factory default. Reserved/internal parameters must remain untouched.
 
-## Trial log
+Use the drive panel Pn menu to edit/confirm the intended parameter, then Fn001 to save, wait for completion, and read back after a controlled power cycle. Secure the arm/load before removing power because torque may be lost. Power-cycle requirements vary by parameter; check the individual manual entry and actual drive revision. Do not run Fn004 as a preliminary step.
 
-| Date | Pn111 | Pn112 | Pn113 | Speed / test | Result |
-|---|---|---|---|---|---|
-| | | | | | |
+At encoder 2500 lines counted x4, Pn098/Pn102 = 1/1 and a 50:1 gearbox:
+
+- Input pulses/motor revolution = 2500*4 = **10000**.
+- Input pulses/arm degree = 10000*50/360 = **1388.889** (500000 per arm revolution).
+- 500 kHz = 3000 motor rpm = 360 arm degrees/s mathematically; this is not an approved test speed.
+
+The earlier 2/1 gear gave 5000 pulses per motor revolution and 694.444 per arm degree; values and logs from before 22 November 2026 use that scale.
+
+Controller NVS drive overrides can supersede compiled defaults. Save `CONFIG?`/`DRIVE:` together with physical Pn098/Pn102 readbacks and the actual gearbox/encoder identification before relying on those conversions.
+
+## Sources and status
+
+Primary source is the vendor's cncdrive technical manual (not in the repository). Cross-check translation: the aqtronic edition of the manual (not in the repository). The separately named installation guide has differing parameter numbering and is not the numbering authority for this sheet. Source file hashes are in [source metadata](AASD15A_PARAMETER_SOURCES.json). The public [aqtronic-hosted drive manual](https://aqtronic.com/wp-content/uploads/2025/04/AASD-15A-manual.pdf) is an additional access link, not proof of a matching physical drive revision.
+
+Firmware sources: [scaling initialization](../controller/main/StepDirRuntime.cpp), [motion admission](../controller/include/R14MotionAdmission.h), [fixture declarations](../controller/include/FixtureConfig.h), and the [R14 ordered-board decisions](../hardware/pcb/6dof2_r14/DECISIONS.md). The earlier R13 setup and historical values are retained in the linked history file. This documentation update changes no parameters, firmware, wiring or motor state.

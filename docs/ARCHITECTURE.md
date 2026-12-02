@@ -16,7 +16,6 @@ The [app guide](APP_GUIDE.md) documents the user interface.
 | STEP/DIR runtime | [`StepDirRuntime.cpp`](../controller/main/StepDirRuntime.cpp): drive I/O, alarms, guarded step targets and telemetry. |
 | PWM runtime | [`MiniRuntime.cpp`](../controller/main/MiniRuntime.cpp): hobby-servo output, fixed-rate cue task, calibration and embedded playback. |
 | Signal analyzer | [`controller/test_harness/main/main.c`](../controller/test_harness/main/main.c): a separate ESP-IDF application for measuring step/direction signals. |
-| Optional network bridge | [`app/bridge/`](../app/bridge/): a separate process relaying desktop motion/control traffic to a serial-connected device. |
 
 The desktop compiles the three shared math implementations into `stewart_math`
 in [`app/CMakeLists.txt`](../app/CMakeLists.txt). The unified controller project consumes
@@ -51,8 +50,8 @@ the device's `caps=raw` capability and the entity's raw-mode setting.
 [`transport.h`](../app/src/transport.h) defines `ITransport` for direct serial
 and network HIL. [`serial_port.cpp`](../app/src/serial_port.cpp) implements COBS
 framing over serial; [`udp_transport.cpp`](../app/src/udp_transport.cpp) sends
-motion over UDP and control over TCP through the bridge. These are distinct
-from the controller's direct Ethernet/WiFi motion listeners.
+the same COBS frames as UDP datagrams straight to the controller's own
+Ethernet listener and runs the same FINGERPRINT handshake as USB.
 
 The application uses background HIL transmission and transport worker threads,
 mutexes and queues. Thread count depends on active transports and connections.

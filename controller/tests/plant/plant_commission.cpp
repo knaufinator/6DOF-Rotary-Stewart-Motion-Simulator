@@ -25,6 +25,8 @@
 #include "SharedMcpwmStepEngine.h"
 #include "R14Commission.h"
 #include "R14Gear.h"   // build 30
+#include "R14AutoHome.h"   // build 46
+#include "R14FixTick.h"    // build 46 (kPlayDelayUs)
 #include "R14CommissionModel.h"
 #include "R14PoseStage.h"
 #include "R14CueStage.h"
@@ -127,6 +129,9 @@ bool store_fails=false;int store_writes=0;
 // 41000 at gear 2), as if the store held it, so their numbers stand bit for bit. A scenario of the limit
 // itself sets 0 here: then the store alone answers, as on the board (nothing stored: the default 60).
 int32_t boot_limit_md=r14limit::kBuild29Milli;
+// Build 46: the scenarios of builds before 46 boot with the silence walk off (home_aft 0: the build-41 hold forever), as if the
+// store held it, so they run as written; a build-46 scenario sets -1 (the store alone: nothing stored = the 3000 ms default).
+int32_t boot_home_after=0;
 struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,target=0,pad=0; uint64_t us=0; bool await=false; } crit;
 // Review fixes of build 3. time_creep: every reading of the clock is later than the one
 // before (as on the board), so a time taken elsewhere in a tick is not the time of the sample.
@@ -200,7 +205,8 @@ const R14CommissionOps ops_table={
     [](float scale[6]){if(no_scales){for(int i=0;i<6;++i)scale[i]=NAN;return;}AxisScaleConfig sc;computeAxisScalesFromGeometry(&sc,&geometry,0.90f);for(int i=0;i<6;++i)scale[i]=sc.scale[i];},
     [](const char* key,int32_t* value){
         auto it=store.find(key);
-        if(it==store.end()){if(boot_limit_md>0 && !std::strcmp(key,"arm_lim_md")){*value=boot_limit_md;return true;}return false;}
+        if(it==store.end()){if(boot_limit_md>0 && !std::strcmp(key,"arm_lim_md")){*value=boot_limit_md;return true;}
+                            if(boot_home_after>=0 && !std::strcmp(key,"home_aft")){*value=boot_home_after;return true;}return false;}
         *value=it->second;return true;},
     [](const char* key,int32_t value){
         // As the firmware's store: no flash write with the engine running.
@@ -7626,6 +7632,10 @@ bool r14_hardware_snapshot(r14::BoardInputs& in) {
 bool r14_hardware_torque_clock(){++torque_clocks;if(!no_clock)board.torque=true;return true;}
 // Build 42b: torque clear asserted: the all-six latch and its readback drop (no_release: the latch does not drop).
 bool r14_hardware_torque_release(){++torque_releases;if(!no_release)board.torque=false;return true;}
+// Build 46: the field switch the automatic homing uses (field_dead: the feed never comes good) and the reset cause of this boot.
+int field_requests=0;bool field_dead=false,plant_poweron=true;
+void r14_hardware_field_request(bool on){++field_requests;board.field=on && !field_dead;}
+bool r14_hardware_power_on_reset(){return plant_poweron;}
 // As the driver: the lowest free unit, none when all are taken.
 int pcnt_new_unit(const pcnt_unit_config_t* c,pcnt_unit_handle_t* out) {
     plant::require(c->high_limit==30000 && c->low_limit==-30000,"pad counter limits");
@@ -8169,7 +8179,8 @@ void profile_handshake() {
     // Build 45: the homing tag of 42b (homing=42 ... hint=1 drop=1) beside profile=1 and the run_cap=0 marker.
     {const size_t m=lines.size();command("COM:BUILD?");const std::string b=lines.back();
      require(lines.size()==m+1 && b.find(" profile=1")!=std::string::npos && b.find(" homing=42 seek_keep_ms=0 keep_ms=0 hint=1 drop=1")!=std::string::npos &&
-             b.size()>=10 && b.compare(b.size()-10,10," run_cap=0")==0,"COM:BUILD? build 45 capabilities: "+b);lines.pop_back();}
+             b.find(" run_cap=0 fixtick=1 silence=1 autohome=1 playout=1")!=std::string::npos &&
+             b.compare(b.size()-31,31," silence=1 autohome=1 playout=1")==0,"COM:BUILD? build 46 capabilities (45's run_cap=0, 44's fixtick=1, 46's last): "+b);lines.pop_back();}
     {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="BOOT" && num(q.f,"gate")==1 && num(q.f,"binds")==0,"boot: no binding");}
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
@@ -8589,7 +8600,7 @@ uint32_t tick_frames(double fin,double secs,uint32_t& n,double t0,double pause_f
 }
 void fixtick_mode() {
     live6_up(1);
-    {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()==m+1 && lines.back().find(" profile=1 fixtick=1")!=std::string::npos,"COM:BUILD? ... profile=1 fixtick=1: "+lines.back());lines.pop_back();}
+    {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()==m+1 && lines.back().find(" profile=1 run_cap=0 fixtick=1")!=std::string::npos,"COM:BUILD? ... profile=1 run_cap=0 fixtick=1 (build 46 order): "+lines.back());lines.pop_back();}
     {const Fields q=tick_q();require(num(q,"mode")==0 && num(q,"tick_hz")==500 && num(q,"pose_hz")==250 && num(q,"on")==0,"boot: mode FRAME");}
     for(const char* bad:{"COM:CUEMODE TICK 1000","COM:CUEMODE TICK 0","COM:CUEMODE TICK 300","COM:CUEMODE TICK","COM:CUEMODE TICK 500 1","COM:CUEMODE FOO","COM:CUEMODE"})expect_err(bad);
     require(!request("COM:CUEMODE TICK 500",12),"COM:CUEMODE taken while armed");
@@ -8743,6 +8754,442 @@ void fixtick_dry() {
     require(!timers_on(),"dry: timers after the end");
     std::printf("fixtick_dry: the spare's dry path in TICK mode on a bound TICK profile\n");
 }
+
+// ---- Build 46: walk home on silence (owner A66), COM:HOMEAFTER / COM:SILENCE? ----
+Fields sil_q(){return query("COM:SILENCE?","SILENCE:");}
+bool lanes_zero(){for(int a=0;a<6;++a)if(m0f.linked6[a]!=0)return false;return true;}
+// The largest change of any lane between two samples (10 ms apart).
+struct LaneStep {
+    int32_t prev[6]={};long maxd=0;
+    void reset(){for(int a=0;a<6;++a)prev[a]=m0f.linked6[a];maxd=0;}
+    void sample(){for(int a=0;a<6;++a){maxd=std::max(maxd,std::labs(long(m0f.linked6[a])-long(prev[a])));prev[a]=m0f.linked6[a];}}
+};
+// A bound AC LIVE6 run (src 1, max_s 0): per frame (COM:RAW, digest afda4597) or TICK 500 (COM:RAWT, digest b55d1416).
+void sil_open(bool tick) {
+    if(phase()!=Model::OFF)require(request("COM:DISARM "+ids(),6),"disarm");
+    prof_send(ac_canon());
+    require(request(tick?"COM:CUEMODE TICK 500":"COM:CUEMODE FRAME",12),"COM:CUEMODE");
+    prf::Canon c=ac_canon();if(tick){c.mode[0]=1;c.mode[1]=500;}
+    require(prof_bind(kToken,1,prf::digest(1,c)) && num(prof_bind_line(),"match")==1,"bind");
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"reference: "+reason());
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+live6_src1(0),23),"LIVE6: "+reason());
+    live6_wait_open();
+}
+void sil_frame(bool tick,uint32_t& n) {
+    if(!tick){long v[6];sig(double(n)*0.01,v);for(int i=0;i<6;++i)v[i]/=3;char x[220];std::snprintf(x,sizeof(x),"COM:RAW %s 10 %lu %ld %ld %ld %ld %ld %ld 1",ids().c_str(),(unsigned long)++n,v[0],v[1],v[2],v[3],v[4],v[5]);command(x);run_ms(10);return;}
+    long v[6];sig(double(n)*0.01,v);for(int i=0;i<6;++i)v[i]/=3;
+    command(rawt(kToken,arm_id,10000,++n,v,1));run_ms(10);
+}
+void sil_feed(bool tick,uint32_t& n,int ms,LaneStep* ls=nullptr){for(int t=0;t<ms;t+=10){sil_frame(tick,n);if(ls)ls->sample();}}
+void sil_quiet(int ms,LaneStep* ls=nullptr){for(int t=0;t<ms;t+=10){run_ms(10);if(ls)ls->sample();}}
+bool bound_now(){return num(prof_q().f,"bound")==1;}
+void silence46_run(bool tick) {
+    boot_home_after=-1;   // nothing stored: the board's own default
+    r14_commission_profile_gate(true);
+    live6_up(1);
+    {const Fields s=sil_q();require(num(s,"home_after_ms")==3000 && num(s,"stored")==0 && s.at("phase")=="NONE","boot: home_after 3000 by default: "+s.at("home_after_ms"));}
+    uint32_t n=0;sil_open(tick);
+    LaneStep ls;sil_feed(tick,n,5000);ls.reset();sil_feed(tick,n,2000,&ls);const long steady=ls.maxd;
+    require(lanes_moved()>50,"the run does not move");
+    // 1. Silence: HOLD at once, still to 3 s, WALKING_HOME at 3 s, WAITING_HOME at home; the run, the binding stay.
+    sil_quiet(200);
+    {const Fields s=sil_q();require(s.at("phase")=="HOLD" && phase()==Model::STREAM,"HOLD after 200 ms: "+s.at("phase"));}
+    int32_t held[6];for(int a=0;a<6;++a)held[a]=m0f.linked6[a];
+    int t=200;
+    while(sil_q().at("phase")=="HOLD" && t<4000){run_ms(10);t+=10;for(int a=0;a<6;++a)if(sil_q().at("phase")=="HOLD")require(m0f.linked6[a]==held[a],"a lane moved in the HOLD at "+std::to_string(t)+" ms");}
+    {const Fields s=sil_q();require(s.at("phase")=="WALKING_HOME" && t>=2990 && t<=3100 && num(s,"walks")==1,"WALKING_HOME at "+std::to_string(t)+" ms: "+s.at("phase"));}
+    const int walk_at=t;ls.reset();
+    while(sil_q().at("phase")=="WALKING_HOME" && t<15000){run_ms(10);t+=10;ls.sample();}
+    const long walkstep=ls.maxd;
+    {const Fields s=sil_q();require(s.at("phase")=="WAITING_HOME" && num(s,"home")==1 && phase()==Model::STREAM,"WAITING_HOME: "+s.at("phase")+" "+reason());}
+    run_ms(1000);
+    require(lanes_zero(),"WAITING_HOME: a lane is not home");
+    require(bound_now(),"the binding ended in the walk");
+    std::printf("silence46_%s: HOLD at once, WALKING_HOME at %d ms, home after %d ms (largest lane step %ld per 10 ms, steady %ld)\n",tick?"tick":"frame",walk_at,t-walk_at,walkstep,steady);
+    require(walkstep<=steady+60,"the walk home faster than the game's own motion");
+    // 2. Ten minutes of silence: still waiting at home, the run and the binding kept.
+    for(int m=0;m<10;++m) {
+        run_ms(60000);
+        require(phase()==Model::STREAM && sil_q().at("phase")=="WAITING_HOME" && lanes_zero() && bound_now(),"waiting at home after "+std::to_string(m+1)+" min: "+reason());
+    }
+    // 3. Frames back at home: three good ones, ramp in from home (in_ms), no jerk.
+    ls.reset();sil_feed(tick,n,4000,&ls);
+    {const Fields s=sil_q();require(s.at("phase")=="NONE" && num(s,"back_home")==1 && lanes_moved()>50,"frames back at home: "+s.at("phase"));}
+    std::printf("  back at home: largest lane step %ld per 10 ms in the ramp-in\n",ls.maxd);
+    require(ls.maxd<=steady*3/2+60,"a jerk at the ramp-in from home");
+    // 4. Frames back during the walk (1 s into it): brake where it is, ramp in from there.
+    sil_feed(tick,n,3000);sil_quiet(4000);
+    require(sil_q().at("phase")=="WALKING_HOME","not walking 1 s into the walk");
+    long mid=0;for(int a=0;a<6;++a)mid=std::max(mid,std::labs(long(m0f.linked6[a])));
+    ls.reset();sil_feed(tick,n,4000,&ls);
+    {const Fields s=sil_q();require(s.at("phase")=="NONE" && num(s,"back_walk")==1 && num(s,"walks")==3-1,"frames back during the walk: "+s.at("phase")+" walks "+s.at("walks"));}
+    std::printf("  back during the walk (lanes %ld from home): largest lane step %ld per 10 ms\n",mid,ls.maxd);
+    require(ls.maxd<=steady*3/2+60,"a jerk at the rejoin during the walk");
+    // 5. Frames back at once (200 ms): a HOLD and a rejoin, no walk.
+    const long w0=num(sil_q(),"walks");
+    sil_quiet(200);sil_feed(tick,n,4000);
+    require(num(sil_q(),"walks")==w0 && sil_q().at("phase")=="NONE","a 200 ms pause walked");
+    {const ProfQ q=prof_q();require(num(q.f,"bound")==1 && num(q.f,"frames")>=long(n)-5,"the binding / its frames after every silence: "+q.f.at("frames"));}
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop");stream_wait(Model::OFF,30000);
+    // 6. COM:HOMEAFTER 0 = never (build 41): 20 s of silence stay HOLD, no walk.
+    require(request("COM:HOMEAFTER 0",46) && store.at("home_aft")==0,"COM:HOMEAFTER 0");
+    sil_open(tick);sil_feed(tick,n,4000);sil_quiet(200);
+    for(int a=0;a<6;++a)held[a]=m0f.linked6[a];
+    sil_quiet(20000);
+    {const Fields s=sil_q();require(s.at("phase")=="HOLD" && num(s,"walks")==0 && num(s,"home_after_ms")==0,"HOMEAFTER 0: "+s.at("phase"));}
+    for(int a=0;a<6;++a)require(m0f.linked6[a]==held[a],"HOMEAFTER 0: a lane moved");
+    require(request("COM:STREAM STOP "+ids(),22),"stream stop 2");stream_wait(Model::OFF,30000);
+    std::printf("silence46_%s: 10 min waiting at home kept the run and the binding; back at home / during the walk / at once without a jerk; 0 = never\n",tick?"tick":"frame");
+}
+void silence46_frame(){silence46_run(false);}
+void silence46_tick(){silence46_run(true);}
+void silence46_cmd() {
+    boot_home_after=-1;live6_up(1);
+    for(const char* b:{"COM:HOMEAFTER 499","COM:HOMEAFTER 600001","COM:HOMEAFTER -1","COM:HOMEAFTER","COM:HOMEAFTER 1000 1","COM:HOMEAFTER x"})expect_err(b);
+    require(!request("COM:HOMEAFTER 2000",46),"COM:HOMEAFTER taken while armed");
+    require(!store.count("home_aft"),"stored while armed");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    for(int v:{0,500,600000,2000}){require(request("COM:HOMEAFTER "+std::to_string(v),46) && store.at("home_aft")==v,"COM:HOMEAFTER "+std::to_string(v));
+        const Fields s=query("COM:HOMEAFTER?","SILENCE:");require(num(s,"home_after_ms")==v && num(s,"stored")==1,"readback");}
+    store_fails=true;require(!request("COM:HOMEAFTER 9000",46) && num(sil_q(),"home_after_ms")==2000,"a failed store changes nothing");store_fails=false;
+    std::printf("silence46_cmd: grammar, disarmed only, stored, a failed store changes nothing\n");
+}
+
+// ---- Build 46: auto-home as a board feature (owner A44-A49) through the unchanged R14Commission.cpp ----
+// A boot with nothing armed (bring_up's first half): the drives' alarm lines as given, the arms placed by place() before init.
+void boot46(uint8_t alarms,void(*place)()=nullptr,bool field=true) {
+    plant::initialize();plant::timing.record_events=false;
+    board=Board{};board.alarm=alarms;board.field=field;gate();
+    initDefaultStewartConfig(&geometry);geometry.virtual_gear=2.0f;computeStepsPerDegree(&geometry);
+    const float zero[6]={0,0,0,0,0,0};calculateAllServoAngles(zero,&geometry,home_angles);
+    SharedMcpwmStepEngine::MotorConfig cfg[6];
+    for(int i=0;i<6;++i) {
+        cfg[i].stepPin=10+i;cfg[i].dirPin=i<3?20+i:33+i-3;cfg[i].invertDir=(i%2)==1;cfg[i].softLimitMin=-1000000;cfg[i].softLimitMax=1000000;
+        plant::axes[i].minimum=-1000000;plant::axes[i].maximum=1000000;plant::axes[i].hall_at=-2000000;
+    }
+    require(engine.init(cfg),"engine initialization failed");require(engine.start(),"engine start failed");
+    engine.stop();engine.emergencyStop();
+    bool limits=engine.setSoftLimits(0,-500,500);for(int i=1;i<6;++i)limits=engine.setSoftLimits(i,0,0) && limits;require(limits,"soft limits");
+    if(place)place();
+    next_tick=now_us()+5000;
+    plant_core=1;r14_commission_init(&ops_table);plant_core=0;
+    watch=Watch{};watch_reset();watch.rate=200000;watch.burst=true;watch.burst_all=true;
+    r14_commission_home_gate(true);auto_below=false;
+}
+// The store as COM:AUTOHOME / COM:GEAR CONFIRM / COM:HOMECAL SAVE leave it (the plant's rig: kOff42 / kMx42 / dir +1).
+void ah_store(bool on_power,bool at_boot,int load,bool params=true,int32_t gear_cf=2,int32_t speed=10000,int32_t appr=2000) {
+    r14auto::Settings s;s.on_power=on_power;s.at_boot=at_boot;s.rig_load=load;s.have_params=params;
+    s.p.speed=speed;s.p.approach=appr;s.p.travel=110000;s.p.reps=1;s.p.timeout_s=120;s.p.far=true;
+    require(r14auto::save([](const char* k,int32_t v){store[k]=v;return true;},s),"seed settings");
+    if(gear_cf)store["gear_cf"]=gear_cf;
+    r14home::Cal c;
+    for(int a=0;a<6;++a) {
+        r14home::CalCmd m;m.op=4;m.axis=a;m.max=int32_t(kMx42[a]);require(!r14home::apply_cal(c,m,2),"seed max");
+        r14home::CalCmd x;x.op=0;x.axis=a;x.offset=kOff42[a];x.dir=1;x.clock=0;require(!r14home::apply_cal(c,x,2),"seed cal");
+    }
+    require(r14home::save([](const char* k,int32_t v){store[k]=v;return true;},c),"seed calibration");
+    for(int a=0;a<6;++a)hp42[a]=deg2(kEdge42[a])+kOff42[a];
+}
+struct AhQ { Fields s,a; };
+AhQ ah_q() {
+    const size_t m=lines.size();command("COM:AUTOHOME?");
+    require(lines.size()==m+2 && lines[m].rfind("AUTOHOME:",0)==0 && lines[m+1].rfind("AUTOHOMEA:",0)==0,"COM:AUTOHOME? replies");
+    for(int i=0;i<2;++i)require(lines[m+i].size()<=448,"COM:AUTOHOME? reply longer than a COBS frame carries: "+std::to_string(lines[m+i].size()));
+    AhQ q;q.s=fields(lines[m]);q.a=fields(lines[m+1]);lines.resize(m);return q;
+}
+// Run until an automatic attempt ends (or ms pass): its AUTOHOME:END line (empty: none), lowest / highest count per axis.
+struct AhEnd { Fields end; bool ended=false; int64_t lo[6]={},hi[6]={},start[6]={}; uint64_t ms=0; };
+AhEnd ah_wait(size_t mark,uint64_t ms) {
+    AhEnd r;for(int a=0;a<6;++a)r.start[a]=r.lo[a]=r.hi[a]=plant::axes[a].physical;
+    for(uint64_t t=0;t<ms;t+=10) {
+        run_ms(10);
+        for(int a=0;a<6;++a){const int64_t x=plant::axes[a].physical;r.lo[a]=std::min(r.lo[a],x);r.hi[a]=std::max(r.hi[a],x);}
+        for(size_t i=mark;i<lines.size();++i)if(lines[i].rfind("AUTOHOME:END ",0)==0){r.end=fields(lines[i]);r.ended=true;r.ms=t;return r;}
+    }
+    return r;
+}
+void ah_power_cycle(uint64_t off_ms=1000){board.alarm=0x3f;run_ms(off_ms);board.alarm=0;}
+void ah_homed_check(const char* what) {
+    for(int a=0;a<6;++a)require(std::llabs(plant::axes[a].physical-hp42[a])<=12,std::string(what)+": axis "+std::to_string(a)+" not home ("+std::to_string(plant::axes[a].physical-hp42[a])+")");
+    const Fields h=home_q();require(h.at("homed")=="0x3f" && num(h,"needs_home")==0,std::string(what)+": not homed "+h.at("homed"));
+    require(store.count("ah_live") && store.at("ah_live")==0,std::string(what)+": ah_live not cleared at the end");
+}
+void ah_zero_motion(uint64_t n0,int clocks0,const int64_t at[6],const char* what) {
+    require(edges_all()==n0,std::string(what)+": steps after a refusal");
+    require(torque_clocks==clocks0,std::string(what)+": torque was clocked (armed) on a refusal");
+    for(int a=0;a<6;++a)require(plant::axes[a].physical==at[a],std::string(what)+": an arm moved");
+}
+// The 42b start matrix through the board-initiated path: start state x trigger x rig_load.
+int ah_state_kind=0;
+void ah_place() {
+    switch(ah_state_kind) {
+    case 0: break;                                                                     // fallen: every arm at its bottom (CLOSED, no hint)
+    case 1: for(int a=0;a<6;++a)plant::axes[a].physical=deg2(kEdge42[a]+kW42/2);break;   // in the magnets (OPEN)
+    case 2: seed42(7000,0);break;                                                       // paused high, rest-saved hints (NVS, above)
+    case 3: seed42(7000,1);break;                                                       // power lost in motion (STALE)
+    }
+}
+void ah46_matrix(const std::string& st,const std::string& trig,const std::string& load) {
+    const bool boot=trig=="boot",loaded_rig=load=="loaded";
+    ah_state_kind=st=="fallen"?0:st=="magnet"?1:st=="paused"?2:3;
+    hall_reset();store.clear();zones42();
+    ah_store(!boot,boot,loaded_rig?r14auto::RL_LOADED:r14auto::RL_UNLOADED);
+    loaded42(loaded_rig);
+    const size_t mark0=lines.size();
+    boot46(boot?0x00:0x3f,ah_place);
+    if(ah_state_kind==2 || ah_state_kind==3){int64_t at[6];for(int a=0;a<6;++a)at[a]=plant::axes[a].physical;(void)at;}
+    if(!boot){run_ms(4000);require(!saw_since(mark0,"AUTOHOME:TRIGGER"),"a trigger with the drives off");board.alarm=0;}
+    const uint64_t n0=edges_all();const int c0=torque_clocks;
+    run_ms(1);int64_t at[6];for(int a=0;a<6;++a)at[a]=plant::axes[a].physical;
+    const AhEnd e=ah_wait(mark0,400000);
+    require(e.ended,"no automatic attempt ended");
+    const std::string res=e.end.at("result"),act=e.end.at("action");
+    const AhQ q=ah_q();
+    require(q.a.at("result")==res && num(q.a,"attempts")==1,"COM:AUTOHOME? result / attempts: "+q.a.at("result"));
+    std::printf("ah46_m_%s_%s_%s: result %s action %s in %llu ms (trigger %s)\n",st.c_str(),trig.c_str(),load.c_str(),res.c_str(),act.c_str(),(unsigned long long)e.ms,e.end.at("trig").c_str());
+    if(loaded_rig) {
+        require(res=="HOMED" && (act=="DROP" || act=="BELOW" || act=="PLAIN"),"loaded: not homed: "+res+" "+reason());
+        ah_homed_check("loaded");
+    } else if(ah_state_kind==1) {
+        require(res=="HOMED" && act=="PLAIN","unloaded, in the magnets: "+res);
+        ah_homed_check("unloaded magnet");
+        for(int a=0;a<6;++a)require(e.start[a]-e.lo[a]<=r14home::md_counts(r14home::kDownCeilMd,2)+16,"unloaded: axis "+std::to_string(a)+" went down more than 10 degrees unconfirmed");
+    } else {
+        static const char* const kGuard[]={"CLOSED_NO_HINT","CLOSED_HINT_STALE","CLOSED_HINT_GEAR","HINT_LEFT_MAGNET","HINT_BELOW_BUT_OPEN","ABOVE_NEEDS_CONFIRM"};
+        bool named=false;for(const char* g:kGuard)if(res==g)named=true;
+        require(named,"unloaded, unsure start: not a guard refusal: "+res);
+        if(ah_state_kind==0)require(res=="CLOSED_NO_HINT","unloaded fallen: "+res);
+        ah_zero_motion(n0,c0,at,"unloaded refusal");
+        require(home_q().at("homed")=="0x00" && num(home_q(),"needs_home")==1,"a refusal leaves needs-home");
+        require(store.at("ah_live")==0,"ah_live after a refusal");
+    }
+    if(boot)require(store.count("ah_boot") && store.at("ah_boot")==1,"a boot attempt marks ah_boot");
+    // One attempt per trigger: nothing more for 30 s.
+    run_ms(30000);require(num(ah_q().a,"attempts")==1,"a second attempt without a trigger");
+}
+void ah46_blank() {
+    hall_reset();store.clear();zones42();
+    const size_t m=lines.size();boot46(0x00,nullptr,false);
+    const uint64_t n0=edges_all();
+    run_ms(6000);
+    {const AhQ q=ah_q();require(q.a.at("result")=="SETTING_OFF" && num(q.a,"skipped")==1 && num(q.a,"attempts")==0 && q.s.at("stored")=="NONE" && num(q.s,"on_power")==0 && num(q.s,"at_boot")==0,"blank boot: "+q.a.at("result"));}
+    ah_power_cycle();run_ms(4000);
+    {const AhQ q=ah_q();require(num(q.a,"skipped")==2 && num(q.a,"attempts")==0,"blank power cycle");}
+    require(!saw_since(m,"AUTOHOME:") && field_requests==0 && torque_clocks==0 && edges_all()==n0 && !board.field,"a blank board did something");
+    std::printf("ah46_blank: a blank board: boot and a drive power cycle recorded SETTING_OFF, no line, no field, no torque, zero steps\n");
+}
+void ah46_unset() {
+    hall_reset();store.clear();zones42();ah_store(true,true,r14auto::RL_UNSET);
+    const size_t m=lines.size();boot46(0x00);const uint64_t n0=edges_all();
+    const AhEnd e=ah_wait(m,6000);require(e.ended && e.end.at("result")=="RIG_LOAD_UNSET","unset: "+(e.ended?e.end.at("result"):std::string("none")));
+    ah_power_cycle();const size_t m2=lines.size();const AhEnd e2=ah_wait(m2,6000);
+    require(e2.ended && e2.end.at("result")=="RIG_LOAD_UNSET" && num(ah_q().a,"refusals")==2,"unset power");
+    require(field_requests==0 && torque_clocks==0 && edges_all()==n0,"rig_load unset moved something");
+    std::printf("ah46_unset: rig_load unset: RIG_LOAD_UNSET at boot and at power-on, readable in COM:AUTOHOME?, nothing switched on or moved\n");
+}
+void ah46_partial() {
+    hall_reset();store.clear();zones42();ah_store(true,false,r14auto::RL_LOADED);loaded42(true);
+    const size_t m=lines.size();boot46(0x3f);run_ms(1000);
+    board.alarm=0x38;run_ms(15000);
+    require(saw_since(m,"AUTOHOME:POWER event=PARTIAL") && !saw_since(m,"AUTOHOME:TRIGGER"),"three drives on: PARTIAL, no trigger");
+    board.alarm=0x00;run_ms(5000);
+    require(!saw_since(m,"AUTOHOME:TRIGGER") && num(ah_q().a,"partials")>=1,"the rest on later: no trigger");
+    board.alarm=0x3f;run_ms(1000);
+    // staggered power-on: one drive a second
+    for(int k=1;k<=6;++k){board.alarm=uint8_t(0x3f>>k);run_ms(1000);}
+    const AhEnd e=ah_wait(m,400000);
+    require(e.ended && e.end.at("result")=="HOMED" && e.end.at("trig")=="POWER","staggered power-on: "+(e.ended?e.end.at("result"):std::string("none")));
+    ah_homed_check("staggered");
+    std::printf("ah46_partial: three drives on for 15 s: PARTIAL, nothing; the rest later: nothing; a full off and a staggered on (6 s): homed (%s)\n",e.end.at("action").c_str());
+}
+void ah46_once() {
+    hall_reset();store.clear();zones42();ah_store(true,false,r14auto::RL_UNLOADED);
+    const size_t m=lines.size();boot46(0x3f);run_ms(1000);board.alarm=0;
+    const AhEnd e=ah_wait(m,10000);require(e.ended && e.end.at("result")=="CLOSED_NO_HINT","first: "+(e.ended?e.end.at("result"):std::string("none")));
+    run_ms(60000);
+    {const AhQ q=ah_q();require(num(q.a,"attempts")==1 && num(q.a,"refusals")==1,"a retry without a trigger");}
+    ah_power_cycle();const size_t m2=lines.size();const AhEnd e2=ah_wait(m2,10000);
+    require(e2.ended && num(ah_q().a,"attempts")==2,"the next power-on: a second attempt");
+    std::printf("ah46_once: a refused attempt is not retried (60 s); the next power-on is the next attempt\n");
+}
+void ah46_gear() {
+    // stored confirmation of another gear: not taken at boot (GEAR_NEVER_CONFIRMED); COM:GEAR CONFIRM persists; COM:GEAR clears.
+    hall_reset();store.clear();zones42();ah_store(false,true,r14auto::RL_LOADED,true,1);loaded42(true);
+    const size_t m=lines.size();boot46(0x00);
+    const AhEnd e=ah_wait(m,6000);require(e.ended && e.end.at("result")=="GEAR_NEVER_CONFIRMED","gear: "+(e.ended?e.end.at("result"):std::string("none")));
+    require(num(gear_q(),"confirmed")==0,"a stored confirmation of gear 1 taken at gear 2");
+    require(request("COM:GEAR CONFIRM 2",27) && store.at("gear_cf")==2 && num(ah_q().s,"gear_cf")==2,"COM:GEAR CONFIRM 2 not stored");
+    require(request("COM:GEAR 1",27) && store.at("gear_cf")==0 && num(gear_q(),"confirmed")==0,"COM:GEAR 1 did not void the stored confirmation");
+    require(request("COM:GEAR 2",27) && request("COM:GEAR CONFIRM 2",27) && store.at("gear_cf")==2,"confirm again");
+    std::printf("ah46_gear: a stored confirmation of another gear is not taken (GEAR_NEVER_CONFIRMED); CONFIRM is stored, COM:GEAR voids it\n");
+}
+void ah46_field() {
+    hall_reset();store.clear();zones42();ah_store(true,true,r14auto::RL_LOADED);loaded42(true);
+    const size_t m=lines.size();boot46(0x00,nullptr,false);
+    const AhEnd e=ah_wait(m,400000);
+    require(e.ended && e.end.at("result")=="HOMED" && field_requests==1 && board.field,"field off at boot: "+(e.ended?e.end.at("result"):std::string("none")));
+    ah_homed_check("field");
+    // the feed dead: FIELD_NOT_GOOD after 3 s, nothing armed, nothing moved
+    field_dead=true;board.field=false;run_ms(100);
+    const uint64_t n0=edges_all();const int c0=torque_clocks;int64_t at[6];for(int a=0;a<6;++a)at[a]=plant::axes[a].physical;
+    ah_power_cycle();const size_t m2=lines.size();const AhEnd e2=ah_wait(m2,10000);
+    require(e2.ended && e2.end.at("result")=="FIELD_NOT_GOOD","field dead: "+(e2.ended?e2.end.at("result"):std::string("none")));
+    ah_zero_motion(n0,c0,at,"field dead");
+    std::printf("ah46_field: field off at boot: switched on by the board, homed; the feed dead: FIELD_NOT_GOOD, nothing moved\n");
+}
+void ah46_abort() {
+    hall_reset();store.clear();zones42();ah_store(true,false,r14auto::RL_LOADED);loaded42(true);
+    size_t m=lines.size();boot46(0x3f);run_ms(1000);
+    // (a) E-stop held at the power-on: ESTOP, nothing
+    board.estop=true;board.alarm=0;
+    {const AhEnd e=ah_wait(m,6000);require(e.ended && e.end.at("result")=="ESTOP","estop at the trigger: "+(e.ended?e.end.at("result"):std::string("none")));}
+    board.estop=false;run_ms(100);
+    // (b) E-stop in the homing (after it started moving): the seek / drop ends with its fault, no retry
+    ah_power_cycle();m=lines.size();
+    {for(int t=0;t<20000 && !said(m,"AUTOHOME:DECIDE");t+=10)run_ms(10);run_ms(1500);board.estop=true;
+     const AhEnd e=ah_wait(m,20000);board.estop=false;
+     require(e.ended && e.end.at("result")!="HOMED","estop in the homing ended it: "+(e.ended?e.end.at("result"):std::string("none")));
+     std::printf("  E-stop in the homing: %s\n",e.end.at("result").c_str());}
+    run_ms(500);
+    // (c) COM:STOP while it waits for the field; a PC request meanwhile is AUTOHOME:BUSY
+    field_dead=true;board.field=false;ah_power_cycle();m=lines.size();
+    {for(int t=0;t<5000 && !said(m,"AUTOHOME:TRIGGER");t+=10)run_ms(10);
+     const size_t k=lines.size();command("COM:REF "+std::to_string(kToken)+" 63");run_ms(10);require(said(k,"AUTOHOME:BUSY kind=1 state=FIELD"),"a PC request in the attempt");
+     command("COM:STOP");const AhEnd e=ah_wait(m,2000);require(e.ended && e.end.at("result")=="STOPPED","COM:STOP: "+(e.ended?e.end.at("result"):std::string("none")));}
+    field_dead=false;
+    std::printf("ah46_abort: E-stop at the trigger ESTOP; E-stop in the homing ends it; COM:STOP ends it (STOPPED); PC requests AUTOHOME:BUSY meanwhile\n");
+}
+void ah46_dry() {
+    hall_reset();store.clear();zones42();ah_store(true,false,r14auto::RL_LOADED);loaded42(true);
+    const size_t m=lines.size();boot46(0x3f);run_ms(500);
+    require(request("COM:AUTOHOME DRY 1",47),"DRY 1");
+    const uint64_t n0=edges_all();const int c0=torque_clocks;int64_t at[6];
+    run_ms(1000);for(int a=0;a<6;++a)at[a]=plant::axes[a].physical;
+    board.alarm=0;
+    const AhEnd e=ah_wait(m,8000);
+    require(e.ended && e.end.at("result").rfind("DRY_",0)==0,"dry: "+(e.ended?e.end.at("result"):std::string("none")));
+    ah_zero_motion(n0,c0,at,"dry");
+    require(!store.count("ah_live"),"a dry attempt wrote ah_live");
+    std::printf("ah46_dry: COM:AUTOHOME DRY 1: every check and the decision (%s), nothing armed, nothing stored\n",e.end.at("result").c_str());
+}
+void ah46_guard_run(int live,int bootf,bool poweron,const char* want) {
+    hall_reset();store.clear();zones42();ah_store(false,true,r14auto::RL_LOADED);loaded42(true);
+    if(live>=0)store["ah_live"]=live;
+    if(bootf>=0)store["ah_boot"]=bootf;
+    plant_poweron=poweron;
+    const size_t m=lines.size();boot46(0x00);
+    const AhEnd e=ah_wait(m,400000);
+    require(e.ended && e.end.at("result")==want,std::string("guard: want ")+want+", got "+(e.ended?e.end.at("result"):std::string("none")));
+}
+void ah46_guard_live() {
+    ah46_guard_run(1,-1,true,"BOOT_GUARD_UNFINISHED");
+    run_ms(500);require(store.at("ah_live")==0 && ah_q().a.at("guard")=="BOOT_GUARD_UNFINISHED","ah_live cleared after it was reported");
+    std::printf("ah46_guard_live: restarted during an automatic attempt: BOOT_GUARD_UNFINISHED, no motion, the flag cleared\n");
+}
+void ah46_guard_reset() {
+    const uint64_t n0=edges_all();(void)n0;
+    ah46_guard_run(0,1,false,"BOOT_GUARD_RESET");
+    require(num(ah_q().a,"poweron_reset")==0,"reset cause");
+    // ah_boot cleared after 10 minutes up, at rest
+    run_ms(590000);require(store.at("ah_boot")==1,"cleared too early");
+    run_ms(15000);require(store.at("ah_boot")==0,"ah_boot not cleared after 10 minutes");
+    std::printf("ah46_guard_reset: a recent boot attempt and a non-power-on reset (brown-out / panic / watchdog): BOOT_GUARD_RESET; ah_boot cleared after 10 min up\n");
+}
+void ah46_guard_poweron() {
+    ah46_guard_run(0,1,true,"HOMED");ah_homed_check("power-on reset");
+    std::printf("ah46_guard_poweron: a recent boot attempt and a real power-on reset: allowed, homed\n");
+}
+void ah46_owner_speeds() {
+    hall_reset();store.clear();zones42();ah_store(false,true,r14auto::RL_UNLOADED,true,2,6000,500);
+    ah_state_kind=1;const size_t m=lines.size();boot46(0x00,ah_place);
+    const AhEnd e=ah_wait(m,600000);
+    require(e.ended && e.end.at("result")=="HOMED","owner speeds: "+(e.ended?e.end.at("result"):std::string("none")));
+    ah_homed_check("owner speeds");
+    std::printf("ah46_owner_speeds: 6 deg/s search, 0.5 deg/s approach, 110 deg FAR: homed from the magnets in %llu ms\n",(unsigned long long)e.ms);
+}
+void ah46_cmd() {
+    hall_reset();store.clear();zones42();boot46(0x3f);run_ms(500);
+    {const AhQ q=ah_q();require(q.s.at("stored")=="NONE" && num(q.s,"on_power")==0 && num(q.s,"at_boot")==0 && q.s.at("rig_load")=="unset" && num(q.s,"params")==0,"blank");}
+    for(const char* b:{"COM:AUTOHOME POWER 2","COM:AUTOHOME LOAD heavy","COM:AUTOHOME PARAMS 6000 500","COM:AUTOHOME SIMPOWER 40","COM:AUTOHOME FOO","COM:AUTOHOME DRY","COM:AUTOHOME PARAMS 6000 500 110000 1 120 FAST"})expect_err(b);
+    require(request("COM:AUTOHOME POWER 1",47) && (store.at("ah_flags")&1),"POWER 1");
+    require(request("COM:AUTOHOME BOOT 1",47) && (store.at("ah_flags")&2),"BOOT 1");
+    require(request("COM:AUTOHOME LOAD loaded",47) && ((store.at("ah_flags")>>4)&3)==2,"LOAD loaded");
+    require(request("COM:AUTOHOME PARAMS 6000 500 110000 1 120 FAR",47) && store.at("ah_speed")==6000 && store.at("ah_appr")==500 && store.at("ah_travel")==110000 && (store.at("ah_flags")&0x300)==0x300,"PARAMS");
+    require(!request("COM:AUTOHOME PARAMS 400 500 110000 1 120",47),"approach above speed taken");
+    {const AhQ q=ah_q();require(q.s.at("stored")=="OK" && num(q.s,"on_power")==1 && num(q.s,"at_boot")==1 && q.s.at("rig_load")=="loaded" && num(q.s,"speed_mdps")==6000 && num(q.s,"far")==1,"readback");}
+    require(request("COM:AUTOHOME CLEAR",47) && store.at("ah_flags")==0,"CLEAR");
+    require(request("COM:AUTOHOME POWER 1",47),"POWER 1 again");
+    // SIMPOWER (RAM): the power watch only. The real lines say off (0x3f): the trigger fires and the real check refuses.
+    require(request("COM:AUTOHOME SIMPOWER 3f",47),"SIMPOWER 3f");run_ms(1000);
+    const size_t m=lines.size();require(request("COM:AUTOHOME SIMPOWER 00",47),"SIMPOWER 00");
+    const AhEnd e=ah_wait(m,5000);
+    require(e.ended && e.end.at("result")=="RIG_LOAD_UNSET" && num(ah_q().s,"sim")==1,"SIMPOWER trigger: "+(e.ended?e.end.at("result"):std::string("none")));
+    require(request("COM:AUTOHOME SIMPOWER OFF",47) && num(ah_q().s,"sim")==0 && !store.count("ah_sim"),"SIMPOWER OFF");
+    // armed: refused
+    board.alarm=0;run_ms(3000);
+    require(request("COM:REF "+std::to_string(kToken)+" 63",1),"ref");arm();
+    require(!request("COM:AUTOHOME BOOT 0",47),"a setting taken while armed");
+    std::printf("ah46_cmd: grammar, every setting stored as its key, PARAMS bounds, CLEAR, SIMPOWER drives the watch only, refused while armed\n");
+}
+
+// ---- Build 46: the play-out of every sample (COM:CUEMODE PLAY, cue mode 2) ----
+uint32_t play_digest(int mode,int hz){prf::Canon c=ac_canon();c.mode[0]=mode;c.mode[1]=hz;return prf::digest(1,c);}
+void play_open(int mode) {
+    if(phase()!=Model::OFF)require(request("COM:DISARM "+ids(),6),"disarm");
+    prof_send(ac_canon());
+    require(request(mode==2?"COM:CUEMODE PLAY 500":"COM:CUEMODE TICK 500",12),"COM:CUEMODE");
+    require(prof_bind(kToken,1,play_digest(mode,500)) && num(prof_bind_line(),"match")==1,"bind");
+    arm();
+    require(request("COM:STREAM LIVE "+ids()+kLive6Src1,23),"LIVE6: "+reason());
+    live6_wait_open();
+}
+// iRacing's timing: 60 rows a second, six 360/s samples each (dt 2778 us), sent within ~1 ms at the row's end.
+uint32_t play_rows(int rows,uint32_t& n) {
+    uint32_t sent=0;const uint64_t t0=now_us();
+    for(int row=0;row<rows;++row) {
+        const uint64_t at=t0+uint64_t(row+1)*16667;if(at>now_us())run_us(at-now_us());
+        for(int k=0;k<6;++k){long v[6];sig(double(n)/360.0,v);command(rawt(kToken,arm_id,2778,++n,v,1));++sent;run_us(150);}
+    }
+    run_ms(40);
+    return sent;
+}
+void play46_burst() {
+    r14_commission_profile_gate(true);live6_up(1);
+    uint32_t n=0;
+    // build 44's newest-sample hold, then the play-out, both 10 s of iRacing bursts
+    play_open(1);const uint32_t s1=play_rows(600,n);const Fields z=tick_q();
+    require(request("COM:STREAM STOP "+ids(),22),"stop");stream_wait(Model::OFF,12000);live6_up(1);
+    play_open(2);const uint32_t s2=play_rows(600,n);const Fields p=tick_q();
+    std::printf("play46_burst: newest-sample hold (TICK 500): rx %ld used %ld over %ld (%.1f %%); play-out (PLAY 500): rx %ld used %ld over %ld (%.1f %%) late %ld resync %ld lag mean %ld max %ld us\n",
+        num(z,"frames_rx"),num(z,"used"),num(z,"over"),100.0*num(z,"used")/std::max(1L,num(z,"frames_rx")),num(p,"frames_rx"),num(p,"used"),num(p,"over"),
+        100.0*num(p,"used")/std::max(1L,num(p,"frames_rx")),num(p,"play_late"),num(p,"play_resync"),num(p,"play_lag_mean_us"),num(p,"play_lag_max_us"));
+    // The run's first burst: its second frame comes 150 us after the first, while the first still waits in the request queue (the plant's
+    // console does not yield as the board's does): one frame of the first burst may be dropped by the index rule (dups), in both modes.
+    std::printf("  dups: hold %ld, play %ld\n",num(z,"dups"),num(p,"dups"));
+    require(num(z,"frames_rx")+num(z,"dups")>=long(s1)-1 && num(p,"frames_rx")>=long(s2)-1,"frames lost");
+    require(num(p,"play")==1 && num(p,"mode")==2 && num(z,"play")==0,"play flag");
+    require(num(p,"used")==num(p,"frames_rx") && num(p,"over")==0,"the play-out did not use every sub-sample it received");
+    require(num(z,"used")<long(s1)/2,"the newest-sample hold used more than half (it should not, at 500 Hz)");
+    require(num(p,"play_lag_max_us")<=r14::fixtick::kPlayDelayUs,"added delay above kPlayDelayUs");
+    require(num(pose_status(),"eng")==r14::PoseStage::RUN,"not RUN in the play-out");
+    // more than 500 samples a source second refused in PLAY (dt < 2000)
+    {const size_t m=lines.size();long v[6]={};command(rawt(kToken,arm_id,1000,++n,v,1));run_ms(10);(void)m;require(num(tick_q(),"raw_refused")>=1,"dt 1000 taken in PLAY");}
+    require(request("COM:STREAM STOP "+ids(),22),"stop 2");stream_wait(Model::OFF,12000);
+}
+void play46_digest() {
+    live6_up(1);r14_commission_profile_gate(true);
+    for(const char* b:{"COM:CUEMODE PLAY 300","COM:CUEMODE PLAY","COM:CUEMODE PLAY 500 1"})expect_err(b);
+    require(!request("COM:CUEMODE PLAY 500",12),"PLAY taken while armed");
+    require(request("COM:DISARM "+ids(),6),"disarm");
+    prof_send(ac_canon());require(request("COM:CUEMODE PLAY 500",12),"PLAY 500");
+    prf::Canon c=ac_canon();c.mode[0]=2;c.mode[1]=500;
+    {const ProfQ q=prof_q();char t[prf::kTextMax+64];prf::text(0,c,t,sizeof(t));require(q.canon==t && q.canon.find(" m=2,500")!=std::string::npos,"board canon in PLAY 500: "+q.canon);}
+    require(prof_bind(kToken,1,play_digest(1,500)) && num(prof_bind_line(),"match")==0,"a TICK digest matched a PLAY board");
+    require(prof_bind(kToken,1,play_digest(2,500)) && num(prof_bind_line(),"match")==1,"the PLAY digest did not match");
+    {const Fields q=tick_q();require(num(q,"mode")==2 && num(q,"tick_hz")==500,"COM:TICK? mode 2");}
+    std::printf("play46_digest: COM:CUEMODE PLAY grammar, disarmed only, canon m=2,500 digest %08x (TICK 500 %08x does not match)\n",play_digest(2,500),play_digest(1,500));
+}
 }  // namespace
 
 int main(int argc,char** argv) {
@@ -8752,6 +9199,24 @@ int main(int argc,char** argv) {
         r14_commission_profile_gate(false);r14_commission_home_gate(false);
         void (*fx)()=name=="fixtick_mode"?fixtick_mode:name=="fixtick_rates"?fixtick_rates:name=="fixtick_gap"?fixtick_gap:name=="fixtick_compat"?fixtick_compat:name=="fixtick_dry"?fixtick_dry:nullptr;
         if(fx){try{fx();return 0;}catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>16?lines.size()-16:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}}
+    }
+    {
+        // Build 46: walk home on silence, auto-home, play-out (each scenario sets the gates it needs; both off here).
+        r14_commission_profile_gate(false);r14_commission_home_gate(false);
+        static const std::pair<const char*,void(*)()> k46[]={{"silence46_frame",silence46_frame},{"silence46_tick",silence46_tick},{"silence46_cmd",silence46_cmd},
+            {"ah46_cmd",ah46_cmd},{"ah46_blank",ah46_blank},{"ah46_unset",ah46_unset},{"ah46_partial",ah46_partial},{"ah46_once",ah46_once},{"ah46_gear",ah46_gear},
+            {"ah46_field",ah46_field},{"ah46_abort",ah46_abort},{"ah46_dry",ah46_dry},{"ah46_guard_live",ah46_guard_live},{"ah46_guard_reset",ah46_guard_reset},
+            {"ah46_guard_poweron",ah46_guard_poweron},{"ah46_owner_speeds",ah46_owner_speeds},{"play46_burst",play46_burst},{"play46_digest",play46_digest}};
+        void (*f46)()=nullptr;for(const auto& k:k46)if(name==k.first)f46=k.second;
+        std::string mst,mtr,mld;
+        if(name.rfind("ah46_m_",0)==0) {
+            const std::string r=name.substr(7);const size_t a=r.find('_'),b=r.find('_',a+1);
+            if(a!=std::string::npos && b!=std::string::npos){mst=r.substr(0,a);mtr=r.substr(a+1,b-a-1);mld=r.substr(b+1);}
+        }
+        if(f46 || !mst.empty()) {
+            try{if(f46)f46(); else ah46_matrix(mst,mtr,mld);return 0;}
+            catch(const std::exception& e){std::fprintf(stderr,"%s: FAILED: %s\n",name.c_str(),e.what());for(size_t i=lines.size()>30?lines.size()-30:0;i<lines.size();++i)std::fprintf(stderr,"  %s\n",lines[i].c_str());return 1;}
+        }
     }
     // Build 43: the profile rule is off for every scenario but profile_* (they predate it; the rule is on at boot on the board).
     r14_commission_profile_gate(false);

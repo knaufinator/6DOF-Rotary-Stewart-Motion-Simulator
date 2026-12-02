@@ -112,12 +112,17 @@ struct CueTune {
     //   mode 1 (TICK): a fixed tick of the board clock at tick_hz (250 or 500), coefficients computed for tick_hz, each tick
     //   on the newest received sample (zero-order hold: nothing interpolated, no frame index, no kSkipMax); frames
     //   (COM:RAWT) at any rate from 50 to 1000 per second. hz (COM:CUE) is not used by a TICK run.
+    //   mode 2 (PLAY, build 46, COM:CUEMODE PLAY <hz>): mode 1 with the play-out of every sample: each COM:RAWT sample is
+    //   put into the ring at a play time on the board clock made from the source's own clock (the sum of its dt_us) plus a
+    //   fixed delay (R14FixTick.h PlayOut, kPlayDelayUs), not at its arrival, so a burst of sub-samples (iRacing: six 360/s
+    //   samples within ~1 ms per 60 Hz row) is played one per tick in order instead of the newest only. Digested as m=2,<hz>.
     int mode=0;
     int tick_hz=500;
-    static constexpr int kModeFrame=0,kModeTick=1;
+    static constexpr int kModeFrame=0,kModeTick=1,kModePlay=2;
     static bool tick_ok(int h){return h==250 || h==500;}
+    bool ticked() const {return mode==kModeTick || mode==kModePlay;}   // build 46: both fixed-tick modes
     // The rate the coefficients of a run of this mode are computed for.
-    int run_hz() const {return mode==kModeTick?tick_hz:hz;}
+    int run_hz() const {return ticked()?tick_hz:hz;}
     static constexpr float kKnee=0.8f;   // soft limit is exactly linear below kKnee * lim_pct
     static constexpr int kSkipMax=10;    // most frame indices stepped over by interpolation
     static constexpr float kGainMax=2.0f,kLinMax=200.0f,kAngMax=0.7f;  // kLin/kAng: COM:POSE bounds
@@ -134,7 +139,7 @@ struct CueTune {
                tilt.valid() && (!tilt.on || tilt.lp_hz<=0.4f*float(hz)) &&
                ax.valid() &&  // build 35: per-axis corners are at most kLpMaxMhz = 0.4 * the lowest rate
                wo.valid(hz) &&  // build 43: the washout override's bounds at this rate
-               (mode==kModeFrame || (mode==kModeTick && tick_ok(tick_hz)));   // build 44 (every bound above at hz holds at 250 / 500)
+               (mode==kModeFrame || (ticked() && tick_ok(tick_hz)));   // build 44 (every bound above at hz holds at 250 / 500); 46: PLAY
     }
 };
 

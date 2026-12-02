@@ -28,6 +28,8 @@
 //      mode 0 (per frame, the build 41 / 43 cue): the text is format 1 EXACTLY ("P1 ...", no m=), so every per-frame profile
 //               keeps its build 43 digest and a build 43 board (which knows no mode) still matches it;
 //      mode 1 (fixed tick): "P2 ..." with " m=1,<tick_hz>" appended after wt= (a build 43 board can never match it).
+//      mode 2 (build 46, fixed tick with the play-out of every sample, COM:CUEMODE PLAY): " m=2,<tick_hz>" (a build 44/45 board
+//               can never match it: it refuses COM:CUEMODE PLAY and holds mode 0 or 1).
 // 3. Digest: 32-bit FNV-1a over the bytes of the canonical text (no terminator): h = 2166136261; for each byte b:
 //    h ^= b; h *= 16777619 (mod 2^32). Printed as 8 lower-case hex digits. The game id is part of the text, so two games
 //    with the same cue values still have different digests.

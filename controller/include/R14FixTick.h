@@ -116,6 +116,48 @@ public:
     void reset_fwd(){fwd_seq=0;}
 };
 
+// Build 46 (cue mode 2, COM:CUEMODE PLAY; build 44's finding: the newest-sample hold used ~29 % of iRacing's 360/s
+// sub-samples because the six of a 60 Hz row arrive within ~1 ms): the play-out of every sample. Each sample's ring time is
+// not its arrival but a PLAY time on the board clock:
+//   src   the source's own clock: the sum of the COM:RAWT dt_us since the run's first sample (that sample: 0);
+//   off   board time minus source time, the smallest seen (o = rx - src): the earliest-arriving sample sets the transport
+//         delay. It leaks up by kLeakPpm of source time (a source clock slower than the board's), and a sample later than
+//         off + kResyncUs (a pause, a clock step) re-anchors it on that sample (resyncs);
+//   play  src + off + kPlayDelayUs, never before the sample's arrival (a late one plays at once: late) and never before the
+//         previous sample's play time (order kept).
+// With six samples 2.78 ms apart in source time and ticks every 2 ms (500 Hz) or 4 ms (250 Hz: every second one), each
+// sample of a burst gets its own tick at 500 Hz. The newest sample of a row is played kPlayDelayUs (+ jitter below the
+// minimum) after it arrived: that is the added lag. Rates above kPlayMaxHz are refused in this mode (the 16-sample ring must
+// hold kPlayDelayUs of samples).
+// Start (and every re-anchor): off starts kStartBackUs below the first sample's o, as if that sample were the first of a
+// burst whose last arrives with it (iRacing: five more within the next 13.9 ms of source time). Then a burst's samples keep
+// their source spacing from its first one on; a steady source starts with the delay kPlayDelayUs - kStartBackUs and the leak
+// raises off to its lowest o within a few seconds.
+constexpr int64_t kPlayDelayUs=20000;     // one 60 Hz row (16.7 ms) + 3.3 ms of row jitter
+constexpr int64_t kStartBackUs=15000;
+constexpr int64_t kResyncUs=50000;        // a sample this much later than its expected arrival re-anchors the clock
+constexpr int64_t kLeakPpm=1000;          // 1 ms per second of source time (clock drift is ~50 ppm)
+constexpr uint32_t kPlayIvMinUs=2000;     // dt_us >= 2000: at most 500 samples per source second
+struct PlayOut {
+    int64_t src=0,off=0,prev=0,lag_max=0,lag_sum=0;
+    bool have=false;
+    uint32_t n=0,late=0,resyncs=0;
+    void start(){*this=PlayOut{};}
+    int64_t play(int64_t rx,uint32_t dt_us) {
+        if(have)src+=int64_t(dt_us);
+        const int64_t o=rx-src;
+        if(!have || o>off+kResyncUs){if(have)++resyncs;off=o-kStartBackUs;have=true;}
+        else if(o<off)off=o;
+        else {off+=int64_t(dt_us)*kLeakPpm/1000000;if(off>o)off=o;}
+        int64_t t=src+off+kPlayDelayUs;
+        if(t<rx){t=rx;++late;}
+        if(n && t<prev)t=prev;
+        prev=t;++n;
+        const int64_t lag=t-rx;if(lag>lag_max)lag_max=lag;lag_sum+=lag;
+        return t;
+    }
+};
+
 }  // namespace fixtick
 }  // namespace r14
 

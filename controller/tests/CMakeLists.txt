@@ -512,3 +512,28 @@ foreach(scenario fixtick_mode fixtick_rates fixtick_gap fixtick_compat fixtick_d
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 600)
 endforeach()
+# Build 46 (pure logic): walk home on silence (R14PoseStage.h), auto-home (R14AutoHome.h: settings, drive power watch, decision
+# table, reboot guard), the play-out of every sample (R14FixTick.h PlayOut) on iRacing's burst timing.
+add_executable(r14-auto46-unit test_r14_auto46.cpp)
+target_include_directories(r14-auto46-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(r14-auto46-unit PRIVATE stewart_math)
+add_test(NAME commission_auto46_unit COMMAND r14-auto46-unit)
+set_tests_properties(commission_auto46_unit PROPERTIES TIMEOUT 600)
+# Build 46, the unchanged main/R14Commission.cpp: walk home on silence in a bound LIVE6 run (per frame and TICK; at home, during
+# the walk, at once; 0 = never; 10 minutes waiting; the binding kept), COM:HOMEAFTER / COM:SILENCE?; the automatic homing at
+# boot and at drive power-on through the real request path (the 42b start matrix x both triggers x both rig_load values, a blank
+# board, rig_load unset, partial power, one attempt per trigger, the reboot guard, gear / field / E-stop / COM:STOP), COM:AUTOHOME;
+# the play-out (COM:CUEMODE PLAY) of iRacing bursts.
+foreach(scenario silence46_frame silence46_tick silence46_cmd ah46_cmd ah46_blank ah46_unset ah46_partial ah46_once ah46_gear ah46_field
+                 ah46_abort ah46_dry ah46_guard_live ah46_guard_reset ah46_guard_poweron ah46_owner_speeds play46_burst play46_digest)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
+endforeach()
+foreach(st fallen magnet paused stale)
+    foreach(trig boot power)
+        foreach(load unloaded loaded)
+            add_test(NAME plant_ah46_m_${st}_${trig}_${load} COMMAND r14-plant-commission ah46_m_${st}_${trig}_${load})
+            set_tests_properties(plant_ah46_m_${st}_${trig}_${load} PROPERTIES TIMEOUT 1800)
+        endforeach()
+    endforeach()
+endforeach()

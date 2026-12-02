@@ -34,6 +34,7 @@
 #include "R14ProfileBoard.h"   // build 43: per-game cue profiles, the handshake and the per-frame tag
 #include "R14CueBench.h"       // build 44: COM:CUEBENCH, COM:CPU (board: main/R14CueBench.cpp; the plant links stubs)
 #include "R14FixTick.h"        // build 44: the fixed-tick cue (COM:CUEMODE TICK, COM:RAWT, COM:TICK?)
+#include "R14AutoHome.h"       // build 46: auto-home as a board feature (COM:AUTOHOME), walk home on silence (COM:HOMEAFTER)
 #include "CobsTransport.h"
 #include "debug_uart.h"
 #include "driver/gpio.h"
@@ -193,7 +194,13 @@ struct PosePub {
     int64_t ik_sum=0;   // build 28: the evaluations' wall time summed, us (preemption included), for the CPU figures
     // Engagement: gain and held-count weight in thousandths, state, at rest on the reference.
     int32_t g=0,b=0; int eng=0; bool parked=false; uint32_t gaps=0,jumps=0,rejoins=0;
+    // Build 46: the silence phase (R14PoseStage.h Silence) and its counters; home_after_ms in force for this run.
+    uint8_t sil=0; uint32_t walks=0,walks_home=0,back_walk=0,back_home=0; int32_t home_after=0;
 } pose_pub;
+// Build 46: since boot, every run (pose_pub restarts with each run): walks started / reached home, the last phase change.
+std::atomic<uint32_t> sil_walks_total{0};
+// home_after_a: the silence walk time of the pose stage (R14PoseStage.h home_after_ms), NVS home_aft, default 3000 ms, 0 = never.
+std::atomic<int32_t> home_after_a{r14::PoseStage::kHomeAfterDefaultMs};
 // Counts of the six axes when a stage starts (under track_lock), and the pose sequence number.
 int32_t pose_base[6]={};
 uint32_t pose_seq=0;
@@ -425,6 +432,8 @@ std::atomic<bool> tick_run_a{false};
 r14::fixtick::Ring tick_ring;
 LiveSetup tick_setup;                 // the run's start values (live_setup's shape; ct mode TICK)
 r14::fixtick::Ticker tick_cue;        // the cue task's own
+r14::fixtick::PlayOut tick_play;      // build 46: the play-out of a PLAY run (cue mode 2); under track_lock
+bool tick_play_on=false;              // build 46: the run in hand is a PLAY run (ring times are play times)
 struct TickPub {
     uint32_t run=0; int tick_hz=0; r14::fixtick::Stats st;
     uint32_t frames_rx=0,dups=0,refused_raw=0;    // poll side: frames put in the ring, index-not-advancing drops, COM:RAW in a TICK run
@@ -448,7 +457,7 @@ TickIntake tick_in;
 std::atomic<int32_t> tick_queued{0};   // COM:RAW(T) frames in the request queue not yet taken by the poll task
 std::atomic<bool> tick_first_wait{false};   // the console waited for this run's first frame already (reset at the run's open)
 uint32_t tick_fed_applied=0;           // poll task: tick_in.fed already booked into the model
-inline bool tick_mode_now(){portENTER_CRITICAL(&track_lock);const bool t=cue_tune.mode==r14::CueTune::kModeTick;portEXIT_CRITICAL(&track_lock);return t;}
+inline bool tick_mode_now(){portENTER_CRITICAL(&track_lock);const bool t=cue_tune.ticked();portEXIT_CRITICAL(&track_lock);return t;}
 void tick_stop();
 
 void inhibit() {
@@ -489,6 +498,7 @@ void pose_tick(const R14CommissionOps* p) {
     // A run starts at the counts the axes hold: the reference, or the counts of a held stop.
     if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;ik_sum=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;}
     stage.live=live;   // build 31css2: LIVE books want as issued (rejoin from the counts given, review R2)
+    stage.home_after_ms=home_after_a.load(std::memory_order_relaxed);   // build 46: walk home on silence (0 = hold forever)
     int32_t cost=-1;
     // Build 44: in a TICK run the pose task is woken by its own 4 ms timer and evaluates at every wake (div 8 = 4 ms is
     // the period its filters are computed for); otherwise every div-th 500 us tick as before.
@@ -520,6 +530,9 @@ void pose_tick(const R14CommissionOps* p) {
         if(cost>=0) {
             pose_pub.g=milli(stage.g);pose_pub.b=milli(stage.b);pose_pub.eng=stage.eng;
             pose_pub.gaps=stage.gaps;pose_pub.jumps=stage.jumps;pose_pub.rejoins=stage.rejoins;
+            if(stage.walks>pose_pub.walks)sil_walks_total.fetch_add(stage.walks-pose_pub.walks);
+            pose_pub.sil=stage.silence();pose_pub.walks=stage.walks;pose_pub.walks_home=stage.walks_home;
+            pose_pub.back_walk=stage.back_walk;pose_pub.back_home=stage.back_home;pose_pub.home_after=stage.home_after_ms;
         }
         pose_pub.parked=stage.parked(mask);
     }
@@ -955,6 +968,159 @@ void drop_pass(uint64_t now,const Model::Inputs& in,const R14CommissionOps* p) {
     default:break;
     }
 }
+// ---- Build 46: walk home on silence (owner A66) and auto-home as a board feature (owner A44-A49) ----
+bool home_after_stored=false;
+// The auto-home (R14AutoHome.h). Poll task only, except ah_pub (status_lock).
+r14auto::Settings ah_set;
+int ah_stored=r14auto::ST_NONE;
+r14auto::PowerWatch ah_pw;
+const char* ah_guard=nullptr;          // the boot guard's refusal computed at boot (boot trigger only)
+bool ah_live_nvs=false,ah_boot_nvs=false,ah_live_clear=false,ah_poweron=false,ah_cf_stored=false;
+int32_t ah_gear_cf=0;                  // the persistent gear confirmation as stored
+uint64_t ah_boot_us=0;
+bool ah_sim_on=false;uint8_t ah_sim_mask=0x3f;   // COM:AUTOHOME SIMPOWER: the alarm mask fed to the power watch ONLY
+bool ah_dry=false;                     // COM:AUTOHOME DRY 1: every check and the decision, then stop before anything is armed
+constexpr uint32_t kAutoToken=11;      // the board's own COM:REF token for an automatic homing (the app's token_auto default)
+constexpr uint64_t kAhFieldWaitUs=3000000,kAhFieldSettleUs=300000,kAhArmUs=3000000,kAhSeekStartUs=500000;
+enum AhState : int { AH_IDLE=0, AH_FIELD, AH_ARMING, AH_SEEK, AH_DONE, AH_FAIL };
+const char* ah_state_name(int s){static const char* const n[]={"IDLE","FIELD","ARMING","SEEK","DONE","FAIL"};return s>=0 && s<=AH_FAIL?n[s]:"?";}
+struct AutoRun {
+    int state=AH_IDLE,trig=r14auto::T_NONE,action=r14auto::A_NONE,axis=-1; uint32_t seq=0; uint64_t t0=0,t1=0,good_since=0;
+    const char* result="NONE"; uint8_t below=0; int32_t drop_ms=0; uint32_t seek_seq0=0,drop_seq0=0,refused0=0; bool field_asked=false,dry=false;
+} ah;
+struct AhPub {
+    r14auto::Settings s; int stored=0; int state=AH_IDLE,trig=0,action=0,axis=-1; uint32_t seq=0; const char* result="NONE";
+    int power=0,last_event=0; uint8_t lines=0x3f,alarms=0x3f; bool sim=false,dry=false,armed_watch=false,live_nvs=false,boot_nvs=false,poweron=false;
+    const char* guard=nullptr; uint32_t attempts=0,refusals=0,homed_n=0,skipped=0,ignored=0,triggers=0,partials=0; int32_t gear_cf=0;
+} ah_pub;
+uint32_t ah_attempts=0,ah_refusals=0,ah_homed_n=0,ah_skipped=0,ah_ignored=0;
+// Build 46: the newest COM:SEEK6 refusal of the request path (the automatic homing reads it when its seek did not start).
+const char* seek6_refused_why="NONE";uint32_t seek6_refused_n=0;
+bool ah_busy(){return ah.state>=AH_FIELD && ah.state<=AH_SEEK;}
+bool ah_rest(const R14CommissionOps* p){return p && !model.active() && !probe_hold.load() && r14_stream_m0_state()==0 && !drop_busy();}
+void ah_end(const char* result,int axis,uint64_t now,const R14CommissionOps* p) {
+    const bool homed6=!std::strcmp(result,"HOMED");
+    const bool skip=!std::strcmp(result,"SETTING_OFF");
+    ah.result=result;ah.axis=axis;ah.state=homed6?AH_DONE:AH_FAIL;ah.t1=now;
+    if(homed6)++ah_homed_n; else if(skip)++ah_skipped; else if(std::strncmp(result,"DRY_",4))++ah_refusals;
+    // The attempt is over: ah_live back to 0 (now if the store takes it, else at the next rest).
+    if(ah_live_nvs){if(ah_rest(p) && p->setting_set && p->setting_set(r14auto::kKeyLive,0))ah_live_nvs=false; else ah_live_clear=true;}
+    serial_printf("AUTOHOME:END seq=%lu trig=%s result=%s action=%s axis=%d homed=0x%02x needs_home=%d\r\n",(unsigned long)ah.seq,r14auto::trigger_name(ah.trig),
+        result,r14auto::action_name(ah.action),axis,(unsigned)homed,(homed&0x3f)==0x3f?0:1);
+}
+// One trigger: one attempt (no retry). A trigger while an attempt is in hand is counted and ignored.
+void ah_trigger(int trig,uint64_t now,const Model::Inputs& in,const r14::BoardInputs& board,const R14CommissionOps* p) {
+    if(ah_busy()){++ah_ignored;serial_printf("AUTOHOME:IGNORED trig=%s state=%s\r\n",r14auto::trigger_name(trig),ah_state_name(ah.state));return;}
+    const uint32_t seq=ah.seq+1;ah=AutoRun{};ah.seq=seq;ah.trig=trig;ah.t0=ah.t1=now;ah.dry=ah_dry;
+    r14auto::Pre q;q.trigger=trig;q.s=ah_set;q.guard=trig==r14auto::T_BOOT?ah_guard:nullptr;q.gear=r14gear::now();q.gear_cf=r14gear::confirmed().load();
+    q.estop=in.estop;q.alarms=board.alarm_mask;q.homed=homed;
+    q.idle=(model.phase==Model::OFF || model.phase==Model::FAULT) && ah_rest(p) && !pad_set;
+    // The trigger's switch off (a blank board, and every board that never set it): recorded quietly (COM:AUTOHOME? result
+    // SETTING_OFF, skipped), nothing printed, nothing switched on, nothing stored.
+    {const char* w=r14auto::pre_refusal(q);if(w && !std::strcmp(w,"SETTING_OFF")){ah.result="SETTING_OFF";ah.state=AH_FAIL;++ah_skipped;return;}}
+    serial_printf("AUTOHOME:TRIGGER seq=%lu trig=%s on_power=%d at_boot=%d rig_load=%s alarms=0x%02x estop=%d phase=%d\r\n",(unsigned long)seq,r14auto::trigger_name(trig),
+        ah_set.on_power?1:0,ah_set.at_boot?1:0,r14auto::rig_load_name(ah_set.rig_load),(unsigned)board.alarm_mask,in.estop?1:0,int(model.phase));
+    if(const char* why=r14auto::pre_refusal(q)){ah_end(why,-1,now,p);return;}
+    ++ah_attempts;
+    if(!ah.dry) {
+        // Before anything is switched on: the attempt is marked (a restart in it is seen at the next boot: BOOT_GUARD_UNFINISHED),
+        // and a boot attempt is marked recent (BOOT_GUARD_RESET for a non-power-on restart within kBootGuardClearUs).
+        bool ok=p && p->setting_set && p->setting_set(r14auto::kKeyLive,1);
+        if(ok)ah_live_nvs=true;
+        if(ok && trig==r14auto::T_BOOT){ok=p->setting_set(r14auto::kKeyBoot,1);if(ok)ah_boot_nvs=true;}
+        if(!ok){ah_end("NVS_WRITE",-1,now,p);return;}
+    }
+    if(!in.power_ok){r14_hardware_field_request(true);ah.field_asked=true;}
+    ah.state=AH_FIELD;ah.t1=now;
+}
+void ah_queue_disarm() {
+    if(model.phase!=Model::ARMED)return;
+    Request d;d.kind=6;d.token=kAutoToken;d.id=model.arm_id;d.internal=true;d.rx=int64_t(esp_timer_get_time());xQueueSend(requests,&d,0);
+}
+void autohome_pass(uint64_t now,const Model::Inputs& in,const r14::BoardInputs& board,const R14CommissionOps* p) {
+    // Drive power from the alarm lines (or the test hook's mask: the power watch only; every check below reads the real lines).
+    const uint8_t lines=ah_sim_on?ah_sim_mask:board.alarm_mask;
+    const int ev=ah_pw.step(now,lines);
+    if(ev==r14auto::E_PARTIAL && (ah_set.on_power || ah_set.at_boot))serial_printf("AUTOHOME:POWER event=PARTIAL lines=0x%02x (only some drives on: no automatic homing)\r\n",(unsigned)lines);
+    if(ev==r14auto::E_BOOT_ON || ev==r14auto::E_POWER_ON) {
+        if(ev==r14auto::E_BOOT_ON?ah_set.at_boot:ah_set.on_power)serial_printf("AUTOHOME:POWER event=%s lines=0x%02x\r\n",r14auto::event_name(ev),(unsigned)lines);
+        ah_trigger(ev==r14auto::E_BOOT_ON?r14auto::T_BOOT:r14auto::T_POWER,now,in,board,p);
+    }
+    // The stores the attempt left to clear: ah_live at its end, ah_boot after kBootGuardClearUs up (both only at rest).
+    if(!ah_busy() && ah_rest(p) && p->setting_set) {
+        if(ah_live_clear && p->setting_set(r14auto::kKeyLive,0)){ah_live_clear=false;ah_live_nvs=false;}
+        if(ah_boot_nvs && now-ah_boot_us>=r14auto::kBootGuardClearUs && p->setting_set(r14auto::kKeyBoot,0))ah_boot_nvs=false;
+    }
+    switch(ah.state) {
+    case AH_FIELD: {
+        if(in.estop){ah_end("ESTOP",-1,now,p);break;}
+        if(board.alarm_mask&0x3f){ah_end((board.alarm_mask&0x3f)==0x3f?"DRIVES_OFF":"DRIVE_ALARM",-1,now,p);break;}
+        if(!in.power_ok || !in.io_ok){ah.good_since=0;if(now-ah.t1>kAhFieldWaitUs)ah_end(in.io_ok?"FIELD_NOT_GOOD":"INPUT_FAULT",-1,now,p);break;}
+        if(!ah.good_since)ah.good_since=now;
+        if(now-ah.good_since<kAhFieldSettleUs)break;
+        // The field is on and good: the sensors read. The board's own checks of the plain request (as COM:SEEK6 63 mode 1 runs
+        // them), the 42b start guard of the plain request, the torque history: the decision of the app's decide42.
+        r14home::Request6 q;q.mask=63;q.mode=1;q.speed=ah_set.p.speed;q.approach=ah_set.p.approach;q.travel=ah_set.p.travel;
+        q.reps=ah_set.p.reps;q.timeout_s=ah_set.p.timeout_s;q.beyond=ah_set.p.far;
+        r14auto::Post po;po.rig_load=ah_set.rig_load;po.hall_closed=in.hall_closed;po.torque_off=torque_off;po.off_us=torque_off && now>torque_off_since?now-torque_off_since:0;
+        r14home::Params sp[6];int bad=-1;
+        po.params_refusal=r14home::make_params6(q,r14gear::now(),r14limit::now_counts(),home_cal,sp,&bad);po.params_axis=bad;
+        if(!po.params_refusal) {
+            uint8_t refused=0;int32_t need[6]={};int pb=-1;
+            po.plan_refusal=r14home::plan_start6(sp,63,in.hall_closed,hints.ram,r14gear::now(),home_cal,&pb,&refused,need);po.plan_axis=pb;
+            po.plain_all_u=!po.plan_refusal;
+            for(int a=0;a<6 && po.plain_all_u;++a)po.plain_all_u=r14home::plan_code(sp[a].plan)=='U';
+        }
+        const r14auto::Decision d=r14auto::post_decide(po);
+        ah.action=d.action;ah.below=d.below;ah.drop_ms=d.drop_ms;
+        serial_printf("AUTOHOME:DECIDE seq=%lu action=%s why=%s axis=%d hall=0x%02x torque_off=%d off_ms=%lu plain_u=%d\r\n",(unsigned long)ah.seq,
+            r14auto::action_name(d.action),d.why?d.why:"NONE",d.axis,(unsigned)in.hall_closed,po.torque_off?1:0,(unsigned long)(po.off_us/1000),po.plain_all_u?1:0);
+        if(d.why){ah_end(d.why,d.axis,now,p);break;}
+        if(ah.dry){ah_end(d.action==r14auto::A_PLAIN?"DRY_PLAIN":d.action==r14auto::A_BELOW?"DRY_BELOW":"DRY_DROP",-1,now,p);break;}
+        Request a;a.kind=1;a.token=kAutoToken;a.mask=63;a.internal=true;a.rx=int64_t(now);
+        Request b;b.kind=2;b.token=kAutoToken;b.internal=true;b.rx=int64_t(now);
+        if(xQueueSend(requests,&a,0)!=pdTRUE || xQueueSend(requests,&b,0)!=pdTRUE){ah_end("QUEUE_FULL",-1,now,p);break;}
+        ah.state=AH_ARMING;ah.t1=now;
+        break;
+    }
+    case AH_ARMING:
+        if(model.phase==Model::ARMED && in.torque && in.pulse) {
+            Request c;c.kind=33;c.token=kAutoToken;c.id=model.arm_id;c.count=63;c.op=0;c.cue_what=1;
+            c.pose[0]=ah_set.p.speed;c.pose[1]=ah_set.p.approach;c.pose[2]=ah_set.p.travel;c.pose[3]=ah_set.p.reps;c.pose[4]=ah_set.p.timeout_s;
+            c.pose[5]=(ah_set.p.far?1:0)|(int32_t(ah.below)<<8);c.mask=0;c.interval=uint32_t(ah.drop_ms);c.internal=true;c.rx=int64_t(now);
+            ah.seek_seq0=model.seek6_seq;ah.drop_seq0=drop.seq;ah.refused0=seek6_refused_n;
+            if(xQueueSend(requests,&c,0)!=pdTRUE){ah_queue_disarm();ah_end("QUEUE_FULL",-1,now,p);break;}
+            ah.state=AH_SEEK;ah.t1=now;
+            break;
+        }
+        if(in.estop){ah_end("ESTOP",-1,now,p);break;}
+        if(now-ah.t1>kAhArmUs || (model.phase==Model::FAULT && now-ah.t1>100000)){ah_queue_disarm();ah_end(model.phase==Model::FAULT?model.reason:"ARM_FAILED",-1,now,p);}
+        break;
+    case AH_SEEK:
+        if(ah.action==r14auto::A_DROP) {
+            if(drop.seq!=ah.drop_seq0) {
+                if(drop.state==D_DONE)ah_end("HOMED",-1,now,p);
+                else if(drop.state==D_FAIL)ah_end(drop.result,-1,now,p);
+            } else if(seek6_refused_n!=ah.refused0 || now-ah.t1>kAhSeekStartUs){ah_queue_disarm();ah_end(seek6_refused_n!=ah.refused0?seek6_refused_why:"SEEK_NOT_STARTED",-1,now,p);}
+            break;
+        }
+        if(model.seek6_seq!=ah.seek_seq0) {
+            if(model.phase!=Model::SEEK6) {
+                if(model.seek6_result()==r14home::R_OK && (homed&0x3f)==0x3f)ah_end("HOMED",-1,now,p);
+                else ah_end(model.seek6_reason,model.seek6_fault_axis,now,p);
+            }
+        } else if(seek6_refused_n!=ah.refused0 || now-ah.t1>kAhSeekStartUs){ah_queue_disarm();ah_end(seek6_refused_n!=ah.refused0?seek6_refused_why:"SEEK_NOT_STARTED",-1,now,p);}
+        break;
+    default:break;
+    }
+}
+void ah_publish(const r14::BoardInputs& board) {
+    AhPub q;q.s=ah_set;q.stored=ah_stored;q.state=ah.state;q.trig=ah.trig;q.action=ah.action;q.axis=ah.axis;q.seq=ah.seq;q.result=ah.result;
+    q.power=ah_pw.state;q.last_event=ah_pw.last_event;q.lines=ah_sim_on?ah_sim_mask:board.alarm_mask;q.alarms=board.alarm_mask;q.sim=ah_sim_on;q.dry=ah_dry;
+    q.armed_watch=ah_pw.armed;q.live_nvs=ah_live_nvs;q.boot_nvs=ah_boot_nvs;q.poweron=ah_poweron;q.guard=ah_guard;
+    q.attempts=ah_attempts;q.refusals=ah_refusals;q.homed_n=ah_homed_n;q.skipped=ah_skipped;q.ignored=ah_ignored;q.triggers=ah_pw.triggers;q.partials=ah_pw.partials;q.gear_cf=ah_gear_cf;
+    portENTER_CRITICAL(&status_lock);ah_pub=q;portEXIT_CRITICAL(&status_lock);
+}
 void publish(const Model::Inputs& in) {
     phase.store(model.phase);referenced.store(model.referenced);
     StatusPub s;
@@ -1314,6 +1480,8 @@ bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
         // is gone), into the ring with its arrival time. Index rule (C3): an index that does not advance within gap_ms of
         // the frame before is dropped and counted (taken, no reply); after a longer silence any index starts again.
         if(!r.iv_us){portENTER_CRITICAL(&track_lock);++tick_pub.refused_raw;portEXIT_CRITICAL(&track_lock);return false;}
+        // Build 46: a PLAY run takes at most 500 samples per source second (dt_us >= 2000): the ring must hold the play delay.
+        {portENTER_CRITICAL(&track_lock);const bool fast=tick_play_on && r.iv_us<r14::fixtick::kPlayIvMinUs;if(fast)++tick_pub.refused_raw;portEXIT_CRITICAL(&track_lock);if(fast)return false;}
         if(!(cue_set && p->axis_scales && model.stream_feed(r.token,r.id,1,now)))return false;
         const int64_t gap_us=int64_t(tune.gap_ms)*1000;
         {
@@ -1335,7 +1503,7 @@ bool live_raw(const Request& r,uint64_t now,const R14CommissionOps* p) {
         }
         portENTER_CRITICAL(&track_lock);
         if(first)tick_setup=s;
-        tick_ring.put(r.rx,pct);
+        tick_ring.put(tick_play_on?tick_play.play(r.rx,r.iv_us):r.rx,pct);   // build 46: a PLAY run's ring time is the play time
         TickPub& q=tick_pub;++q.frames_rx;
         if(q.frames_rx==1)q.first_rx=r.rx; else if(r.rx-q.last_rx>q.gap_max)q.gap_max=r.rx-q.last_rx;
         q.last_rx=r.rx;
@@ -1421,10 +1589,10 @@ bool raw_fast(const char* command) {
         // The profile rule (build 43) as prof_frame applies it: bound, and the frame's tag is the bound game (prof_pub, the poll
         // task's copy); a cleared binding sends every later frame the general way, where it is refused and counted.
         const bool prof_ok=!r14_profile_gate.load() || (prof_pub.bound && r.tag && r.tag==prof_pub.game);
-        const bool take=prof_ok && tick_in.ready && r.token==tick_in.token && r.id==tick_in.arm && r.tag==tick_in.tag &&
+        const bool take=prof_ok && tick_in.ready && (!tick_play_on || r.iv_us>=r14::fixtick::kPlayIvMinUs) && r.token==tick_in.token && r.id==tick_in.arm && r.tag==tick_in.tag &&
                         (!tick_poll_have || r.n>tick_poll_last_n || r.rx-tick_poll_last_rx>tick_in.gap_us);
         if(take) {
-            tick_ring.put(r.rx,pct);
+            tick_ring.put(tick_play_on?tick_play.play(r.rx,r.iv_us):r.rx,pct);   // build 46: a PLAY run's ring time is the play time
             TickPub& q=tick_pub;++q.frames_rx;
             if(q.frames_rx==1)q.first_rx=r.rx; else if(r.rx-q.last_rx>q.gap_max)q.gap_max=r.rx-q.last_rx;
             q.last_rx=r.rx;++q.direct;
@@ -1486,6 +1654,19 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     // Build 42: the position hints of the last rest save (none without the keys; STALE when the axes moved after it).
     hints.boot(callbacks->setting_get);hint_seek=false;torque_off=true;torque_ever_on=false;torque_off_since=esp_timer_get_time();torque_last_off_us=0;hint_homed0=0;last_refusal="NONE";last_refused=0;
     for(int i=0;i<6;++i)last_plan[i]='-';
+    // Build 46: the silence walk time (NVS home_aft; none or out of range: 3000 ms), the auto-home settings (none: all off),
+    // the persistent gear confirmation (taken only when it equals the stored gear), the reboot guard of the boot trigger.
+    {int32_t v=0;home_after_stored=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyHomeAfter,&v) && r14::PoseStage::home_after_ok(v);
+     home_after_a.store(home_after_stored?v:r14::PoseStage::kHomeAfterDefaultMs);}
+    ah_stored=r14auto::load(callbacks->setting_get,ah_set);
+    {int32_t v=0;ah_cf_stored=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyGearCf,&v);ah_gear_cf=ah_cf_stored?v:0;
+     if(ah_gear_cf!=0 && ah_gear_cf==r14gear::now())r14gear::confirmed().store(ah_gear_cf);}
+    {int32_t l=0,b=0;ah_live_nvs=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyLive,&l) && l==1;
+     ah_boot_nvs=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyBoot,&b) && b==1;
+     ah_poweron=r14_hardware_power_on_reset();
+     ah_guard=r14auto::boot_guard(ah_live_nvs,ah_boot_nvs,ah_poweron);
+     if(ah_live_nvs)ah_live_clear=true;   // reported once (the boot trigger's refusal); cleared at the first rest
+     ah_boot_us=esp_timer_get_time();ah_pw=r14auto::PowerWatch{};ah=AutoRun{};}
     ops.store(&booked_ops);ready.store(true);
 }
 // Build 39: the host tests' switch of the needs-home gate (on at boot; nothing on the board calls this).
@@ -1603,6 +1784,7 @@ void r14_commission_tick() {
     if(abort_requested.exchange(false)) {
         aborted(in);
         if(drop_busy())drop_fail("DROP_STOPPED",now);   // build 42b: COM:STOP / E-stop ends a torque-drop homing (torque stays off)
+        if(ah_busy())ah_end("STOPPED",-1,now,p);         // build 46: COM:STOP / E-stop ends an automatic homing (no retry)
         prof_clear("STOP");   // build 43: COM:STOP ends a binding in every phase
         in=inputs(board,esp_timer_get_time(),model.mask);publish(in);return;
     }
@@ -1642,6 +1824,10 @@ void r14_commission_tick() {
             // Build 42b: nothing but the torque-drop homing's own requests while it runs (COM:STOP still ends it).
             serial_printf("DROP:BUSY kind=%d state=%s\r\n",r.kind,drop_state_name(drop.state));
         }
+        else if(ah_busy() && !r.internal) {
+            // Build 46: nothing but the automatic homing's own requests while it runs (COM:STOP still ends it).
+            serial_printf("AUTOHOME:BUSY kind=%d state=%s\r\n",r.kind,ah_state_name(ah.state));
+        }
         else if(r.kind==14) {
             // COM:PRB ENTER: only disarmed with nothing in flight (phase OFF). Gate closed,
             // engine stopped; it stays so, because no other request is taken under the hold.
@@ -1673,7 +1859,14 @@ void r14_commission_tick() {
             if(accepted && r.op==0) {
                 accepted=p->set_gear!=nullptr && p->set_gear(int(r.n)) && r14gear::now()==int(r.n);
                 if(accepted)r14gear::confirmed().store(0);
-            } else if(accepted)r14gear::confirmed().store(int(r.n));
+                // Build 46: a new stored gear voids the persistent confirmation (written only when one was stored).
+                if(accepted && ah_gear_cf!=0 && p->setting_set && p->setting_set(r14auto::kKeyGearCf,0)){ah_gear_cf=0;ah_cf_stored=true;}
+            } else if(accepted) {
+                // Build 46 (owner A47: the board confirms the gear itself): the confirmation is kept in NVS (gear_cf) and taken
+                // again at boot when it equals the stored gear. A store that fails keeps it for this boot only (as build 30).
+                r14gear::confirmed().store(int(r.n));
+                if(ah_gear_cf!=int32_t(r.n) && p->setting_set && p->setting_set(r14auto::kKeyGearCf,int32_t(r.n))){ah_gear_cf=int32_t(r.n);ah_cf_stored=true;}
+            }
             const int g=r14gear::now(),cf=r14gear::confirmed().load();const char* why=r14gear::arm_refusal(g,cf);
             serial_printf("GEAR:gear=%d confirmed=%d arm_ok=%d why=%s\r\n",g,cf,why?0:1,why?why:"NONE");
         } else if(r.kind==28) {
@@ -1685,6 +1878,36 @@ void r14_commission_tick() {
             if(accepted)accepted=p->setting_set!=nullptr && p->setting_set(kLimitKey,r.count);
             if(accepted){r14limit::slot().store(r.count);limit_stored=true;}
             limit_reply();
+        } else if(r.kind==46) {
+            // Build 46, COM:HOMEAFTER <ms>: the silence walk time (R14PoseStage.h home_after_ms), 0 or 500..600000. Between runs
+            // only (phase OFF / FAULT, nothing active: a flash write); the store first, then the setting; a failed store changes nothing.
+            accepted=(model.phase==Model::OFF || model.phase==Model::FAULT) && ah_rest(p) && r14::PoseStage::home_after_ok(r.count);
+            if(accepted)accepted=p->setting_set!=nullptr && p->setting_set(r14auto::kKeyHomeAfter,r.count);
+            if(accepted){home_after_a.store(r.count);home_after_stored=true;}
+            serial_printf("HOMEAFTER:ok=%d ms=%ld stored=%d\r\n",accepted?1:0,(long)home_after_a.load(),home_after_stored?1:0);
+        } else if(r.kind==47) {
+            // Build 46, COM:AUTOHOME <op>: op 0 POWER, 1 BOOT (n 0|1), 2 LOAD (n rig_load), 3 PARAMS (pose[0..4], pose[5] FAR),
+            // 4 CLEAR (all off / unset, no parameters), 5 SIMPOWER (n mask, count 1 on / 0 off: RAM, the power watch only),
+            // 6 DRY (n 0|1, RAM). The stored settings: between runs only (phase OFF / FAULT, nothing active, no automatic homing
+            // in hand); the store first, then RAM.
+            r14auto::Settings s=ah_set;const char* why=nullptr;
+            if(r.op==5){ah_sim_on=r.count!=0;ah_sim_mask=uint8_t(r.n&0x3f);accepted=true;}
+            else if(r.op==6){ah_dry=r.n!=0;accepted=true;}
+            else {
+                if(r.op==0)s.on_power=r.n!=0;
+                else if(r.op==1)s.at_boot=r.n!=0;
+                else if(r.op==2)s.rig_load=int(r.n);
+                else if(r.op==3){r14auto::Params q;q.speed=r.pose[0];q.approach=r.pose[1];q.travel=r.pose[2];q.reps=r.pose[3];q.timeout_s=r.pose[4];q.far=r.pose[5]!=0;
+                                 if(!q.valid())why="PARAMS_RANGE"; else {s.p=q;s.have_params=true;}}
+                else if(r.op==4)s=r14auto::Settings{};
+                else why="BAD_OP";
+                if(!why && !((model.phase==Model::OFF || model.phase==Model::FAULT) && ah_rest(p) && !ah_busy()))why="STATE";
+                if(!why && !r14auto::save(p->setting_set,s))why="NVS_WRITE";
+                if(!why){ah_set=s;ah_stored=r14auto::ST_OK;}
+                accepted=!why;
+            }
+            serial_printf("AUTOHOME:set ok=%d op=%d why=%s on_power=%d at_boot=%d rig_load=%s params=%d sim=%d sim_mask=0x%02x dry=%d\r\n",accepted?1:0,r.op,why?why:"NONE",
+                ah_set.on_power?1:0,ah_set.at_boot?1:0,r14auto::rig_load_name(ah_set.rig_load),ah_set.have_params?1:0,ah_sim_on?1:0,(unsigned)ah_sim_mask,ah_dry?1:0);
         } else if(r.kind==29 && r.op==1) {
             // Build 33, COM:LIVECFG (kind 29 op 1, so no new kind is compared on the way to COM:KEEP): the
             // ceilings of w20 / acc / w100, the same rule as COM:LIVE6CFG (no stream open). All three or none.
@@ -1774,9 +1997,9 @@ void r14_commission_tick() {
                     live_run.fetch_add(1);xQueueReset(cue_q);   // build 26: a new run, before pose_live is set
                     // Build 44: a game run in COM:CUEMODE TICK: an empty ring, fresh counters, both timers from the open on.
                     portENTER_CRITICAL(&track_lock);const r14::CueTune ctn=cue_tune;portEXIT_CRITICAL(&track_lock);
-                    const bool tick=r.lp.src==1 && ctn.mode==r14::CueTune::kModeTick;
+                    const bool tick=r.lp.src==1 && ctn.ticked();   // build 46: TICK or PLAY
                     if(tick) {
-                        portENTER_CRITICAL(&track_lock);tick_ring.clear();tick_pub=TickPub{};tick_pub.run=live_run.load();tick_pub.tick_hz=ctn.tick_hz;tick_setup.run=0;portEXIT_CRITICAL(&track_lock);
+                        portENTER_CRITICAL(&track_lock);tick_ring.clear();tick_play.start();tick_play_on=ctn.mode==r14::CueTune::kModePlay;tick_pub=TickPub{};tick_pub.run=live_run.load();tick_pub.tick_hz=ctn.tick_hz;tick_setup.run=0;portEXIT_CRITICAL(&track_lock);
                         portENTER_CRITICAL(&track_lock);tick_poll_have=false;tick_poll_last_n=0;tick_poll_last_rx=0;tick_in=TickIntake{};portEXIT_CRITICAL(&track_lock);tick_fed_applied=0;tick_queued.store(0);tick_first_wait.store(false);   // 44b: under the lock (the console reads them)
                     }
                     portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;portEXIT_CRITICAL(&track_lock);
@@ -2129,7 +2352,7 @@ void r14_commission_tick() {
                 if(!up){model.fault("SEEK_SETUP_FAILED");stopped(true);}
                 else {accepted=true;pad_peak=PadPeak{};}
             }
-            if(why)serial_printf("SEEK6:REFUSED reason=%s axis=%d\r\n",why,bad);
+            if(why){serial_printf("SEEK6:REFUSED reason=%s axis=%d\r\n",why,bad);seek6_refused_why=why;++seek6_refused_n;}   // build 46: read by the automatic homing
             if(refused)serial_printf("SEEK6:GUARD refused=0x%02x hall=0x%02x need=%ld,%ld,%ld,%ld,%ld,%ld\r\n",(unsigned)refused,(unsigned)in.hall_closed,
                 (long)need[0],(long)need[1],(long)need[2],(long)need[3],(long)need[4],(long)need[5]);
         } else if(r.kind==32) {
@@ -2263,6 +2486,8 @@ void r14_commission_tick() {
     }
     // Build 42b: the torque-drop homing's stages (one step a pass).
     drop_pass(now,in,p);
+    // Build 46: the drive power watch and the automatic homing (one step a pass).
+    autohome_pass(now,in,board,p);ah_publish(board);
     // Build 42: a rest save of the hints (R14Homing.h HintKeeper): only outside a run (not active: OFF, FAULT, HELD - a
     // COM:STOP pause where the arms stand), every count still for kHintRestUs, at most one save per kHintGapUs, only when a
     // hint moved by more than kHintSaveMd or the store says the axes moved since the last save. The store refuses a write
@@ -2422,8 +2647,8 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
-            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag,kR14FixTickTag);   // build 45: " run_cap=0" (no LIVE run time limit); build 44: " fixtick=1"; build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
+            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag,kR14FixTickTag,r14auto::kR14Build46Tag);   // build 45: " run_cap=0" (no LIVE run time limit); build 44: " fixtick=1"; build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
@@ -2450,6 +2675,74 @@ bool r14_commission_command(const char* command,int source) {
         serial_printf("PERR:peak=%ld at_us=%lld diff=%ld diff_at_us=%lld n=%lu tol=%d arm_id=%lu bad=%lu\r\n",
             (long)c.peak.perr,(long long)c.peak.perr_us,(long)c.peak.diff,(long long)c.peak.diff_us,(unsigned long)c.peak.n,
             Model::kTrackPadTolerance,(unsigned long)c.arm_id,(unsigned long)c.peak.bad);
+        return true;
+    }
+    if(!std::strcmp(command,"COM:SILENCE?") || !std::strcmp(command,"COM:HOMEAFTER?")) {
+        // Build 46, read-only, any phase: walk home on silence (R14PoseStage.h). phase: NONE (following, ramping, no run) /
+        // HOLD / WALKING_HOME / WAITING_HOME of the run in hand; silent_ms: since the newest packet the pose stage took (-1: no
+        // run); walks / home / back_walk / back_home: this run; total: walks since boot; home_after_ms: the setting in force.
+        portENTER_CRITICAL(&track_lock);const PosePub q=pose_pub;const bool on=pose_on;const int64_t t0=pose_in.t0;portEXIT_CRITICAL(&track_lock);
+        const int64_t silent=on && t0>0?(int64_t(esp_timer_get_time())-t0)/1000:-1;
+        // park_budget_ms / home_budget_ms: the board's own limits of an ordered stop (COM:PARK: out_ms + in_ms/2 + 2 s of the tune
+        // in force; the walk home after a LIVE run's end at the travel limit: ceil(limit / home step) x 12 ms + 2 s), for the host's
+        // own waits (build 46, owner: the app never reports a fault while the board still walks home correctly).
+        const unsigned long park_ms=(unsigned long)((tune.out_ms>20000?20000:tune.out_ms)+(tune.in_ms>20000?20000:tune.in_ms)/2+2000),home_ms=(unsigned long)(Model::home_budget_us(r14limit::now_counts())/1000);
+        serial_printf("SILENCE:phase=%s eng=%d silent_ms=%lld home_after_ms=%ld stored=%d run=%d walks=%lu home=%lu back_walk=%lu back_home=%lu total=%lu run_home_after_ms=%ld"
+            " park_budget_ms=%lu home_budget_ms=%lu\r\n",
+            r14::PoseStage::silence_name(on?q.sil:0),q.eng,(long long)silent,(long)home_after_a.load(),home_after_stored?1:0,on?1:0,(unsigned long)q.walks,(unsigned long)q.walks_home,
+            (unsigned long)q.back_walk,(unsigned long)q.back_home,(unsigned long)sil_walks_total.load(),(long)q.home_after,park_ms,home_ms);
+        return true;
+    }
+    if(!std::strncmp(command,"COM:HOMEAFTER ",14)) {
+        // Build 46: COM:HOMEAFTER <ms> (0 = never; 500..600000), request kind 46 (stored in NVS, between runs only).
+        const char* q=command+14;uint32_t v=0;
+        if(!unsigned_value(q,v) || !ending(q) || !r14::PoseStage::home_after_ok(int32_t(v>600000u?600001u:v))){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=46;c.count=int32_t(v);
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
+    if(!std::strcmp(command,"COM:AUTOHOME?")) {
+        // Build 46, read-only, any phase: the auto-home settings, the drive power watch and the last automatic attempt.
+        portENTER_CRITICAL(&status_lock);const AhPub q=ah_pub;portEXIT_CRITICAL(&status_lock);
+        static const char* const kSt[3]={"NONE","OK","BAD"};
+        wide_printf("AUTOHOME:on_power=%d at_boot=%d rig_load=%s params=%d speed_mdps=%ld approach_mdps=%ld travel_md=%ld reps=%ld timeout_s=%ld far=%d stored=%s gear_cf=%ld"
+            " power=%s lines=0x%02x alarms=0x%02x watch_armed=%d last_event=%s sim=%d dry=%d\r\n",
+            q.s.on_power?1:0,q.s.at_boot?1:0,r14auto::rig_load_name(q.s.rig_load),q.s.have_params?1:0,(long)q.s.p.speed,(long)q.s.p.approach,(long)q.s.p.travel,(long)q.s.p.reps,
+            (long)q.s.p.timeout_s,q.s.p.far?1:0,kSt[q.stored>=0 && q.stored<3?q.stored:0],(long)q.gear_cf,r14auto::power_name(q.power),(unsigned)q.lines,(unsigned)q.alarms,
+            q.armed_watch?1:0,r14auto::event_name(q.last_event),q.sim?1:0,q.dry?1:0);
+        // The second line (each under a COBS frame): the last automatic attempt and the counters.
+        wide_printf("AUTOHOMEA:state=%s seq=%lu trig=%s action=%s result=%s axis=%d attempts=%lu refusals=%lu homed_n=%lu skipped=%lu ignored=%lu triggers=%lu partials=%lu"
+            " guard=%s live_nvs=%d boot_nvs=%d poweron_reset=%d homed=0x%02x\r\n",
+            ah_state_name(q.state),(unsigned long)q.seq,r14auto::trigger_name(q.trig),
+            r14auto::action_name(q.action),q.result,q.axis,(unsigned long)q.attempts,(unsigned long)q.refusals,(unsigned long)q.homed_n,(unsigned long)q.skipped,
+            (unsigned long)q.ignored,(unsigned long)q.triggers,(unsigned long)q.partials,q.guard?q.guard:"NONE",q.live_nvs?1:0,q.boot_nvs?1:0,q.poweron?1:0,(unsigned)homed_pub.load());
+        return true;
+    }
+    if(!std::strncmp(command,"COM:AUTOHOME ",13)) {
+        // Build 46: COM:AUTOHOME POWER 0|1 | BOOT 0|1 | LOAD unset|unloaded|loaded | PARAMS <speed_mdps> <approach_mdps> <travel_md>
+        // <reps> <timeout_s> [FAR] | CLEAR | SIMPOWER <mask hex 00..3f>|OFF | DRY 0|1   (request kind 47)
+        const char* q=command+13;Request c;c.kind=47;
+        auto word=[&](const char* w)->bool{const size_t n=std::strlen(w);if(std::strncmp(q,w,n) || (q[n] && q[n]!=' '))return false;q+=n;while(*q==' ')++q;return true;};
+        auto bit=[&](uint32_t& v)->bool{return unsigned_value(q,v) && v<=1 && ending(q);};
+        bool ok=false;uint32_t v=0;
+        if(word("POWER")){c.op=0;ok=bit(v);c.n=v;}
+        else if(word("BOOT")){c.op=1;ok=bit(v);c.n=v;}
+        else if(word("DRY")){c.op=6;ok=bit(v);c.n=v;}
+        else if(word("LOAD")){c.op=2;const int l=r14auto::rig_load_of(q);ok=l>=0;c.n=uint32_t(l);}
+        else if(word("CLEAR")){c.op=4;ok=ending(q);}
+        else if(word("SIMPOWER")) {
+            c.op=5;
+            if(word("OFF")){ok=ending(q);c.count=0;c.n=0x3f;}
+            else {char* end=nullptr;const unsigned long m=std::strtoul(q,&end,16);ok=end!=q && m<=0x3f && ending(end);c.count=1;c.n=uint32_t(m);}
+        } else if(word("PARAMS")) {
+            c.op=3;ok=true;
+            for(int i=0;i<5 && ok;++i){int32_t x=0;ok=signed_value(q,x,1,1000000);c.pose[i]=x;}
+            while(*q==' ')++q;
+            if(ok && !std::strncmp(q,"FAR",3) && (!q[3] || q[3]==' ')){c.pose[5]=1;q+=3;}
+            ok=ok && ending(q);
+        }
+        if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
     if(!std::strcmp(command,"COM:PADS?")) {
@@ -2817,6 +3110,8 @@ bool r14_commission_command(const char* command,int source) {
         bool ok=false;
         if(!std::strcmp(q,"FRAME")){c.op=r14::CueTune::kModeFrame;c.count=500;ok=true;}
         else if(!std::strncmp(q,"TICK ",5)){q+=5;int32_t h=0;ok=signed_value(q,h,250,500) && ending(q) && r14::CueTune::tick_ok(h);c.op=r14::CueTune::kModeTick;c.count=h;}
+        // Build 46: COM:CUEMODE PLAY <250|500>: TICK with the play-out of every sample (R14FixTick.h PlayOut; digested m=2,<hz>).
+        else if(!std::strncmp(q,"PLAY ",5)){q+=5;int32_t h=0;ok=signed_value(q,h,250,500) && ending(q) && r14::CueTune::tick_ok(h);c.op=r14::CueTune::kModePlay;c.count=h;}
         if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
@@ -2829,7 +3124,7 @@ bool r14_commission_command(const char* command,int source) {
         //   task's compute of a wake, cycles at 240 MHz), cue1_cyc_max (wakes of one tick); pose_evals / pose_hz_milli /
         //   pose_dt_max_us / pose_late (> 6 ms) / pose_lost (4 ms wakes missed); gap_max_us (largest arrival gap); holds /
         //   rejoins (the pose stage's gaps and rejoins); in_hz_milli: mean frame rate received; cpu0_pm / cpu1_pm (COM:CPU).
-        portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;const TickPub q=tick_pub;const PosePub ps=pose_pub;const TickIntake tin=tick_in;portEXIT_CRITICAL(&track_lock);
+        portENTER_CRITICAL(&track_lock);const r14::CueTune t=cue_tune;const TickPub q=tick_pub;const PosePub ps=pose_pub;const TickIntake tin=tick_in;const r14::fixtick::PlayOut pl=tick_play;const bool plon=tick_play_on;portEXIT_CRITICAL(&track_lock);
         int32_t cpu[2];int64_t span=0;r14_cpu_meter_read(cpu,&span);
         const int64_t in_span=q.last_rx-q.first_rx,pose_span=q.pose_tlast-q.pose_t0;
         const long in_hz=q.frames_rx>1 && in_span>0?long(int64_t(q.frames_rx-1)*1000000000LL/in_span):0;
@@ -2840,10 +3135,10 @@ bool r14_commission_command(const char* command,int source) {
             (unsigned long)q.dups,(unsigned long)q.refused_raw,(unsigned long)q.st.ticks,(unsigned long)q.st.idle,(unsigned long)q.st.late,(unsigned long)q.st.overruns,
             (long)q.st.lag_max,(long)(q.st.ticks+q.st.idle?int64_t(q.st.lag_sum/uint64_t(q.st.ticks+q.st.idle)):0),(long)q.gap_max,in_hz,(unsigned long)q.direct,(long)tick_queued.load(),tin.ready?1:0);
         wide_printf("TICKP:cue_cyc_max=%lu cue_cyc_mean=%lu cue1_cyc_max=%lu primes=%lu held=%lu bad=%lu pose_evals=%lu pose_hz_milli=%ld pose_dt_max_us=%ld pose_late=%lu pose_lost=%lu"
-            " holds=%lu rejoins=%lu eng=%d cpu0_pm=%ld cpu1_pm=%ld\r\n",
+            " holds=%lu rejoins=%lu eng=%d cpu0_pm=%ld cpu1_pm=%ld play=%d play_n=%lu play_late=%lu play_resync=%lu play_lag_max_us=%ld play_lag_mean_us=%ld\r\n",
             (unsigned long)q.cyc_max,(unsigned long)(q.cyc_n?q.cyc_sum/q.cyc_n:0),(unsigned long)q.tick_cyc_max,(unsigned long)q.st.primes,(unsigned long)q.st.held,(unsigned long)q.st.bad,
             (unsigned long)q.pose_evals,pose_hz,(long)q.pose_dt_max,(unsigned long)q.pose_late,(unsigned long)q.pose_wakes_lost,
-            (unsigned long)ps.gaps,(unsigned long)ps.rejoins,ps.eng,(long)cpu[0],(long)cpu[1]);
+            (unsigned long)ps.gaps,(unsigned long)ps.rejoins,ps.eng,(long)cpu[0],(long)cpu[1],plon?1:0,(unsigned long)pl.n,(unsigned long)pl.late,(unsigned long)pl.resyncs,(long)pl.lag_max,(long)(pl.n?pl.lag_sum/int64_t(pl.n):0));
         return true;
     }
     if(!std::strcmp(command,"COM:CUE?")) {

@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#include "esp_system.h"   // build 46: esp_reset_reason
 #include <cstring>
 #include <atomic>
 #if defined(R14_AXIS0_COMMISSION)
@@ -145,4 +146,7 @@ bool r14_hardware_torque_release() {
     // Build 42b: called only by the I/O owner task (the poll pass) for torque-drop homing, pulse inhibit already asserted.
     return io.commissioning_torque_release();
 }
+// Build 46: the automatic homing switches the sensor field on as R14:FIELD=1 does (the I/O task applies it at its next pass).
+void r14_hardware_field_request(bool on) { field_request.store(on ? 1 : 0); }
+bool r14_hardware_power_on_reset() { return esp_reset_reason() == ESP_RST_POWERON; }
 #endif

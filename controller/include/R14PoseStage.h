@@ -93,6 +93,29 @@ public:
     // Build 41: true (the firmware never changes it): a lost stream holds (HOLD). false: build 40, a lost stream
     // eases home (RAMP_OUT); kept only so the host tests of the ease-out mechanics (still used by a park) run as written.
     bool gap_hold=true;
+    // Build 46 (owner A66, 2026-12-02: "Walk home on silence no heartbeat, handshake commands and telem data for now";
+    // supersedes the build-41 hold-forever): home_after_ms > 0: a HOLD whose stream has been silent (no packet at all,
+    // t = now - in.t0) for home_after_ms walks home by itself: RAMP_OUT, the park's ease (g and b to 0 over out_ms,
+    // acceleration <= 4/T^2, speed <= 2/T), then PARKED at home, where it WAITS (still in the run). Packets again: the
+    // build-41 rules unchanged: three good ones in a row; during the walk BRAKE (decelerate to rest where it is), rebase
+    // on the counts there and RAMP_IN (in_ms cross-fade); at home RAMP_IN from home. 0 = never (build 41: hold forever).
+    // The caller sets it (the board setting, NVS home_aft); start() and reset() leave it.
+    int32_t home_after_ms=0;
+    static constexpr int32_t kHomeAfterMinMs=500,kHomeAfterMaxMs=600000,kHomeAfterDefaultMs=3000;
+    static bool home_after_ok(int32_t ms){return ms==0 || (ms>=kHomeAfterMinMs && ms<=kHomeAfterMaxMs);}
+    // Build 46: the silence phase of the run (COM:SILENCE?). walking: RAMP_OUT started by silence; waiting: PARKED after
+    // such a walk. Counters since start(): walks started, walks that reached home, rejoins that began during a walk /
+    // while waiting at home.
+    enum Silence : uint8_t { SIL_NONE=0, SIL_HOLD=1, SIL_WALKING_HOME=2, SIL_WAITING_HOME=3 };
+    bool walking=false,waiting=false;
+    uint32_t walks=0,walks_home=0,back_walk=0,back_home=0;
+    uint8_t silence() const {
+        if(eng==HOLD)return SIL_HOLD;
+        if(eng==RAMP_OUT && walking)return SIL_WALKING_HOME;
+        if(eng==PARKED && waiting)return SIL_WAITING_HOME;
+        return SIL_NONE;
+    }
+    static const char* silence_name(uint8_t s){return s==SIL_HOLD?"HOLD":s==SIL_WALKING_HOME?"WALKING_HOME":s==SIL_WAITING_HOME?"WAITING_HOME":"NONE";}
     PoseTune tune;
     float u[6]={},f[6]={},s[6]={};  // pose after input hold/interpolation, low-pass, slew
     float v[6]={},l[6]={};          // smoothed rate of the engaged pose and the led pose given to the IK
@@ -122,6 +145,7 @@ public:
         for(int i=0;i<6;++i){B[i]=last[i]=want[i]=((mask>>i)&1)?pos[i]:0;if(B[i])away=true;}
         g.set(0);b.set(away?1.0f:0.0f);gp=0;
         eng=PARKED;frozen=false;gaps=jumps=rejoins=0;
+        walking=waiting=false;walks=walks_home=back_walk=back_home=0;   // build 46
         seen_seq=0;prev_rx=0;run=0;first=true;std::memset(prev_in,0,sizeof(prev_in));
         const float fs=1e6f/float(PoseTune::kTickUs*tune.div);
         initInputFilter(&filter,fs);
@@ -172,8 +196,8 @@ public:
         const float Tin=float(tune.in_ms)*1e-3f,Tout=float(tune.out_ms)*1e-3f;
         switch(eng) {
         case PARKED:
-            if(in.park){if(b.x>0)eng=RAMP_OUT;}   // return home from the held counts
-            else if(fresh){rebase(mask);first=false;eng=RAMP_IN;}
+            if(in.park){if(b.x>0)eng=RAMP_OUT;waiting=false;}   // return home from the held counts
+            else if(fresh){if(waiting)++back_home;waiting=false;rebase(mask);first=false;eng=RAMP_IN;}   // build 46: from home after a walk
             break;
         case RAMP_IN:
         case RUN:
@@ -185,8 +209,9 @@ public:
             break;
         case RAMP_OUT:
             if(lost){if(jump && !frozen)++jumps;frozen=true;}
-            if(fresh && !in.park)eng=BRAKE;
-            else if(home(mask))eng=PARKED;
+            if(in.park)walking=false;   // build 46: a park takes over a silence walk (it ends the run at home as before)
+            if(fresh && !in.park){if(walking)++back_walk;walking=false;eng=BRAKE;}   // build 46: packets during the walk
+            else if(home(mask)){eng=PARKED;if(walking){walking=false;waiting=true;++walks_home;}}
             break;
         case BRAKE:
             if(lost || in.park){if(jump)++jumps; else if(lost)++gaps;frozen=true;eng=gap_hold && !in.park?HOLD:RAMP_OUT;}
@@ -197,6 +222,8 @@ public:
             if(in.park)eng=RAMP_OUT;
             else if(lost){if(jump && !frozen)++jumps;frozen=true;}
             else if(fresh)eng=BRAKE;
+            // Build 46: silence (no packet at all) for home_after_ms: walk home (the park's ease), still in the run.
+            if(eng==HOLD && home_after_ms>0 && t>=int64_t(home_after_ms)*1000){eng=RAMP_OUT;walking=true;++walks;}
             break;
         }
         if(eng==RAMP_IN){g.run(1.0f,Tin,dt);b.run(0.0f,Tin,dt);}

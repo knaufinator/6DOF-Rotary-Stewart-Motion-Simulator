@@ -8,8 +8,12 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#include "esp_system.h"   // build 46: esp_reset_reason
 #include <cstring>
 #include <atomic>
+#if defined(R14_AXIS0_COMMISSION)
+#include "R14Commission.h"
+#endif
 
 extern "C" void r14_report_normalized_drive_alarm(int axis);
 extern "C" void r14_report_transport_reconnect(void);
@@ -88,7 +92,12 @@ void task(void*) {
             latest = in;
             xSemaphoreGive(mutex);
         }
+#if defined(R14_AXIS0_COMMISSION)
+        r14_commission_tick();
+        TickType_t delay = pdMS_TO_TICKS(r14_commission_busy() ? 1 : 5);
+#else
         TickType_t delay = pdMS_TO_TICKS(5);
+#endif
         vTaskDelay(delay ? delay : 1);
     }
 }
@@ -96,7 +105,9 @@ void task(void*) {
 
 void r14_hardware_start() {
     mutex = xSemaphoreCreateMutex();
-    if (!mutex || xTaskCreatePinnedToCore(task,"R14IO",4096,nullptr,4,nullptr,0) != pdPASS)
+    // Build 26b: 6144 (was 4096). Spare, build 26 / 25: 468-500 / 548 bytes left at the deepest (LIVE open,
+    // hard stop); the gate wants 1 KB or more.
+    if (!mutex || xTaskCreatePinnedToCore(task,"R14IO",6144,nullptr,4,nullptr,0) != pdPASS)
         r14_report_transport_reconnect();
 }
 
@@ -121,3 +132,21 @@ bool r14_hardware_command(const char* command, int source) {
     }
     return true;
 }
+
+#if defined(R14_AXIS0_COMMISSION)
+bool r14_hardware_snapshot(r14::BoardInputs& out) {
+    if(!mutex || xSemaphoreTake(mutex,pdMS_TO_TICKS(2))!=pdTRUE)return false;
+    out=latest;xSemaphoreGive(mutex);return true;
+}
+bool r14_hardware_torque_clock() {
+    // Called only by the I/O owner task after a validated explicit COM:ARM.
+    return io.commissioning_torque_clock();
+}
+bool r14_hardware_torque_release() {
+    // Build 42b: called only by the I/O owner task (the poll pass) for torque-drop homing, pulse inhibit already asserted.
+    return io.commissioning_torque_release();
+}
+// Build 46: the automatic homing switches the sensor field on as R14:FIELD=1 does (the I/O task applies it at its next pass).
+void r14_hardware_field_request(bool on) { field_request.store(on ? 1 : 0); }
+bool r14_hardware_power_on_reset() { return esp_reset_reason() == ESP_RST_POWERON; }
+#endif

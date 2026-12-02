@@ -2,7 +2,7 @@
 """Drive the running desktop app (control server on localhost:8770) to connect to the
 controller board over Ethernet in direct mode, stream motion at a given rate, and report.
 
-  app_eth_test.py [--host 192.168.1.198] [--hz 1000] [--secs 10]
+  app_eth_test.py --host <board IP> [--hz 1000] [--secs 10]
 
 Steps: ping app -> hil_connect (direct, tcp_port unreachable) -> wait handshake_ok ->
 hil_tx_rate -> motion start -> wait -> INPUT_STAT via hil_command -> read log_tail.
@@ -44,7 +44,7 @@ class Ctl:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="192.168.1.198")
+    ap.add_argument("--host", required=True, help="the board's IP address (its DHCP lease)")
     ap.add_argument("--udp_port", type=int, default=4210)
     ap.add_argument("--hz", type=int, default=0, help="0 = leave the app default")
     ap.add_argument("--secs", type=float, default=10)
@@ -53,15 +53,13 @@ def main():
 
     c = Ctl()
     print("ping:", c.call("ping"))
-    args = dict(name="r13 Ethernet", host=a.host, udp_port=a.udp_port, tcp_port=1)
+    args = dict(name="r13 Ethernet", host=a.host, udp_port=a.udp_port)
     if a.entity >= 0:
         args["entity"] = a.entity   # reuse an existing HIL entity instead of creating one
     r = c.call("hil_connect", **args)
     print("hil_connect:", r)
     res = r.get("result", r)
     ent = res.get("id")
-    if not res.get("direct"):
-        print("NOT in direct mode (a bridge answered on tcp_port?)")
     # wait for the FINGERPRINT handshake
     ok = False
     for i in range(60):

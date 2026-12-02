@@ -39,9 +39,23 @@ struct Register {
     operator uint32_t() const{return value;}
 };
 struct Word {uint32_t val=0;};
+// Interrupt flags of the group: int_raw reads the period-event flag of timer 0 (bit 6) as
+// the model holds it, a write to int_clr with that bit clears it.
+uint32_t int_raw_value();
+void int_clear(uint32_t);
+struct RawValue {operator uint32_t() const{return int_raw_value();}};
+struct RawWord {RawValue val;};
+struct ClearValue {ClearValue& operator=(uint32_t v){int_clear(v);return *this;}};
+struct ClearWord {ClearValue val;};
 struct Gate {Register val;explicit Gate(int op):val(GATE,op){}};
 struct Operator {Gate gen_force;explicit Operator(int op):gen_force(op){}};
-struct Mcpwm {Word int_clr,int_ena;Operator operators[3]{Operator(0),Operator(1),Operator(2)};};
+// Timer count as the engine reads it: 0 from the latch event (+5 cycles, the declared
+// contract), one count per 240 cycles. Reading takes no model time.
+uint32_t timer_value();
+struct TimerValue {operator uint32_t() const{return timer_value();}};
+struct TimerStatus {TimerValue timer_value;};
+struct Timer {TimerStatus timer_status;};
+struct Mcpwm {ClearWord int_clr;RawWord int_raw;Word int_ena;Timer timer[3];Operator operators[3]{Operator(0),Operator(1),Operator(2)};};
 struct GpioBank {Register val;GpioBank(RegisterKind k,int bank):val(k,bank){}};
 struct Gpio {
     Register out_w1ts{GPIO_SET,0},out_w1tc{GPIO_CLEAR,0};

@@ -3,6 +3,8 @@
 > **Current status — 2026-10-26:** R14 is ordered, confirmed by the owner.
 > See [current PCB/schematic and decisions](6dof2_r14/README.md) and
 > [firmware evidence](6dof2_r14/FIRMWARE_STATUS.md). Hardware testing is pending.
+> **Update 2026-11-19:** an R14 board is on the bench in an engineering commissioning build;
+> acceptance testing is still pending. See the [R14 bench status](../../docs/R14_BENCH_STATUS.md).
 > Dated sections below are history and do not establish current qualification.
 
 
@@ -66,7 +68,7 @@ combination on a powered motion platform.
 Development source: EasyEDA Pro **6DOF 2**, project
 `16231355292e4948ba37840dcdf926b0`, PCB `bc0fa261f3c54e66b7be29928385553a`,
 schematic page `fd2c3589563945538936811f609de096`; local tooling/handoff:
-`G:/My Drive/projects/6dof/pcb/`. The repository carries the portable handoff,
+the local project archive (not in the repository). The repository carries the portable handoff,
 not an automatically synchronized live EasyEDA project.
 
 The cancelled/refunded r9 order is historical, not an r12/r13 order. A DRC pass

@@ -1,10 +1,14 @@
 # R14 six-axis controller
 
-**R14C2 ordered on 2 November 2026; awaiting physical testing.** The saved master contains better-stock resistors, six Amphenol DB25 sockets and a Hanrun Ethernet jack. Fresh exports reproduce the reviewed C2 source, CAM and assembly tables. The [ordered snapshot report](review/2026-11-02-ordered/README.md) records checks and acceptance limits. Order placement is confirmed in the conversation; factory-upload bytes and allocation were not independently captured.
+**R14C2 ordered on 2 November 2026. Status 2026-11-19: an R14 board is on the bench in an engineering commissioning build; the acceptance tests in [BRINGUP.md](BRINGUP.md) are not run ([R14 bench status](../../../docs/R14_BENCH_STATUS.md)).** The saved master contains better-stock resistors, six Amphenol DB25 sockets and a Hanrun Ethernet jack. Fresh exports reproduce the reviewed C2 source, CAM and assembly tables. The [ordered snapshot report](review/2026-11-02-ordered/README.md) records checks and acceptance limits. Order placement is confirmed in the conversation; factory-upload bytes and allocation were not independently captured.
 
 The ESP32-S3 controller provides Ethernet, six differential STEP/DIR outputs, independent servo-on latches, protected 12 V Hall-sensor power and direct hardware pulse inhibition. C2 preserves the R14C1 J12 clearance correction, the corrected 11.046 V nominal falling sensor-monitor threshold, Q11 **DMN6075S-7 / C155242**, every firmware interface and the recovered R13 pulse engine. Normal motion admission remains locked pending physical qualification.
 
 [Design decisions](DECISIONS.md) · [Design philosophy](DESIGN_PHILOSOPHY.md) · [Review method](REVIEW_METHOD.md) · [Firmware evidence](FIRMWARE_STATUS.md) · [Bring-up](BRINGUP.md) · [C2 order record](ORDER_RECORD_C2.json) · [Original order record](ORDER_RECORD.json)
+
+## J12 and the home-sensor collector board
+
+J12 "HALL COLLECTOR" is the 8P8C jack for the six home sensors. Contact 1 is ground, contact 2 is the protected `FIELD_12V` sensor feed and contacts 3 to 8 are `HALL_0_FIELD` to `HALL_5_FIELD`. A straight-through cable connects it to the separate [home-sensor collector board](../sensor_collector/README.md), where each sensor lands on its own screw terminal. That package holds the hook-up guide (wire colours, screw order, meter and first power-up checks) and the original collector schematic, PCB and Gerbers. Because contact 2 carries 12 V, the cable must never be plugged into J10 "NETWORK".
 
 ## PCB and schematic
 
@@ -39,7 +43,7 @@ Gerber ZIP, BOM and CPL are separate JLC PCBA inputs. The frozen set records the
 
 The [C2 report](review/2026-11-01-stock/README.md) covers all 324 body outlines, 52,326 component pairs, 1,121 drilled features, 348 board-text envelopes, actual mask/paste/ink and four-layer copper. Fresh native DRC and schematic/PCB comparison are empty. Final measured planar MDI pair mismatch is below 0.001 mm; this does not establish electrical delay matching, 100-ohm impedance or SI/EMI qualification.
 
-The recovered tested R13 laptop firmware remains integrated; retained physical evidence covers one axis. Firmware is unchanged by C2. `MotionAdmission<false>` stays locked. No R14 powered tests have run. Follow [BRINGUP.md](BRINGUP.md), including the actual 15 ft sensor cable, voltage/hysteresis measurements, independent reset/fault/clear and pulse captures, then unloaded axis tests.
+The recovered tested R13 laptop firmware remains integrated; retained physical evidence covers one axis. Firmware is unchanged by C2. `MotionAdmission<false>` stays locked. As of 2026-11-19 an R14 board has been powered and has moved six motors in the engineering commissioning build only ([R14 bench status](../../../docs/R14_BENCH_STATUS.md)); none of the acceptance cases has been run as written. Follow [BRINGUP.md](BRINGUP.md), including the actual 15 ft sensor cable, voltage/hysteresis measurements, independent reset/fault/clear and pulse captures, then unloaded axis tests.
 
 ## Revision history
 

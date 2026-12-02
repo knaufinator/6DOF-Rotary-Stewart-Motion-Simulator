@@ -1,0 +1,43 @@
+# The drive proof of the stream of MOTOR 0 (rev 11 build 24), for r14_stream_m0_bench.py run --steps.
+# The ladder of build 23 (r14_stream_m0_ladder.steps) showed the counts exact at the pin of the CONTROLLER.
+# These steps ask what the DRIVE and the motor did with the pulses: the camera reads arm 0 while a step
+# runs, the pattern holds still at the far end so the camera can read where the arm stands, and R14:STATUS
+# (pulse permission, alarms, torque latch) is read while the stream runs.
+# One run a line: <label> <arguments of r14_stream_m0.py>. Every run at most 20 s (the seconds are at the
+# end of each line). No --limit, no --dry, no hard stop. Motor 0 only. N at most 3800 (5.5 arm degrees).
+# The ORDER is part of the safety and must not be changed:
+#   the plateaus come before the patterns with two rates. A drive that loses pulses at one rate walks the
+#   arm away under a pattern with two rates although the controller books home. A plateau step that passes
+#   bounds that loss per leg; then the patterns with two rates grow 10, 100, 700 cycles, and each must come
+#   home in the camera band before the next. The camera guard of r14_stream_m0.py ends a stream in order
+#   when the arm is read outside the envelope of its pattern.
+# A calibration step (100 000 pulses/s, where the drive is known to follow) reads the far end of the same
+# N with the same camera; the fast steps are judged against it (--plateau-ref), which takes the scale
+# error of the view out. Pin counter set 1 counts axes 1 2 3, set 2 axes 4 5; axis 0 is always counted.
+#
+# 1  step s11 of the ladder again, now with the camera and the drive readings              (1.4 s)
+p01-500k-n2000-cam      --rate 500000 --n 2000 --cycles 125 --pads-set 1 --camera --drive-status
+# 2  calibration plateau, N 2000 (2.88 degrees), hold 1000 ms                                (10.5 s)
+p02-cal100k-n2000       --rate 100000 --n 2000 --cycles 5 --hold-ms 1000 --pads-set 1 --camera --drive-status
+# 3  plateaus at 250k, 400k, 500k, same N, against step 2                        (16.4, 16.4, 18.4 s)
+p03-250k-n2000-hold     --rate 250000 --n 2000 --cycles 8 --hold-ms 1000 --pads-set 1 --camera --drive-status --plateau-ref p02-cal100k-n2000
+p04-400k-n2000-hold     --rate 400000 --n 2000 --cycles 8 --hold-ms 1000 --pads-set 1 --camera --drive-status --plateau-ref p02-cal100k-n2000
+p05-500k-n2000-hold     --rate 500000 --n 2000 --cycles 9 --hold-ms 1000 --pads-set 1 --camera --drive-status --plateau-ref p02-cal100k-n2000
+# 4  larger N at 500k. MODEL: the command the drive filter passes on peaks at N / 20 ms: 150 000 pulses/s
+#    (60 % of the motor ceiling) at N 3000, 190 000 (76 %) at N 3800. Each with its own calibration.
+#                                                                          (10.6, 12.4, 10.7, 12.4 s)
+p06-cal100k-n3000       --rate 100000 --n 3000 --cycles 5 --hold-ms 1000 --pads-set 1 --camera --drive-status
+p07-500k-n3000-hold     --rate 500000 --n 3000 --cycles 6 --hold-ms 1000 --pads-set 1 --camera --drive-status --plateau-ref p06-cal100k-n3000
+p08-cal100k-n3800       --rate 100000 --n 3800 --cycles 5 --hold-ms 1000 --pads-set 1 --camera --drive-status
+p09-500k-n3800-hold     --rate 500000 --n 3800 --cycles 6 --hold-ms 1000 --pads-set 1 --camera --drive-status --plateau-ref p08-cal100k-n3800
+# 5  two rates: out at 500k, back at 100k, N 2000; 10, 100, 700 cycles (25 ms a cycle)   (0.6, 2.8, 17.8 s)
+#    1000 cycles would be 25.3 s, over the 20 s of an unattended run: 700 here.
+p10-500k-100k-c10       --rate 500000 --rate-back 100000 --n 2000 --cycles 10  --pads-set 1 --camera --drive-status
+p11-500k-100k-c100      --rate 500000 --rate-back 100000 --n 2000 --cycles 100 --pads-set 1 --camera --drive-status
+p12-500k-100k-c700      --rate 500000 --rate-back 100000 --n 2000 --cycles 700 --pads-set 1 --camera --drive-status
+# 6  the mirror: out at 100k, back at 500k                                               (0.6, 2.8, 17.8 s)
+p13-100k-500k-c10       --rate 100000 --rate-back 500000 --n 2000 --cycles 10  --pads-set 1 --camera --drive-status
+p14-100k-500k-c100      --rate 100000 --rate-back 500000 --n 2000 --cycles 100 --pads-set 1 --camera --drive-status
+p15-100k-500k-c700      --rate 100000 --rate-back 500000 --n 2000 --cycles 700 --pads-set 1 --camera --drive-status
+# 7  500k with the pin counters on axes 4 and 5                                                     (1.4 s)
+p16-500k-n2000-pads2    --rate 500000 --n 2000 --cycles 125 --pads-set 2 --camera --drive-status

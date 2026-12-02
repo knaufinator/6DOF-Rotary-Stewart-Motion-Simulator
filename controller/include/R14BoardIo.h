@@ -91,6 +91,19 @@ public:
         return initialized_ && put(0x15, enabled ? 0x02 : 0);
     }
 
+#if defined(R14_AXIS0_COMMISSION)
+    bool commissioning_torque_clock() {
+        // Explicit all-six latch request. Existing individual alarm/boost clears remain.
+        return initialized_ && put(0x15,0x02) && put(0x14,0x80) &&
+               put(0x15,0x82) && put(0x15,0x02);
+    }
+    // Build 42b: torque clear asserted again (GPA7 low, as initialize() leaves it): the all-six torque latch is
+    // cleared. There is no per-axis torque enable on this board: one latch, one readback (torque_q_all).
+    bool commissioning_torque_release() {
+        return initialized_ && put(0x14,0x00);
+    }
+#endif
+
 private:
     bool put(uint8_t reg, uint8_t value) { return bus_.write(kExpander, reg, &value, 1); }
     RegisterBus& bus_;

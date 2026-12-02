@@ -12,12 +12,14 @@
 #include "FirmwareProfile.h"
 #include "CobsTransport.h"
 #include "freertos/semphr.h"
+#include "driver/usb_serial_jtag_vfs.h"
 
 namespace {
 std::vector<uint8_t> rx, tx, received;
 size_t offset = 0;
 int packets = 0, raw_packets = 0, commands = 0, last_source = -1;
-bool booted = false;
+bool booted = false, usb_up = true, usb_room = true;
+int64_t now_us = 1000;
 std::string command, replies;
 void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 void reply(const char* fmt, ...) {
@@ -49,17 +51,22 @@ std::string response() {
 SemaphoreHandle_t xSemaphoreCreateMutex() { return reinterpret_cast<void*>(1); }
 BaseType_t xSemaphoreTake(SemaphoreHandle_t,TickType_t) { return pdTRUE; }
 void xSemaphoreGive(SemaphoreHandle_t) {}
-int64_t esp_timer_get_time() { return 1000; }
+int64_t esp_timer_get_time() { return now_us; }
 int simulated_fileno(FILE* f) {return f==stdin?0:1;}
 int simulated_read(int,void* p,size_t n) {
     n=std::min({n,size_t(3),rx.size()-offset});
-    if(n)std::memcpy(p,rx.data()+offset,n);offset+=n;return int(n);
+    if(n)std::memcpy(p,rx.data()+offset,n);
+    auto* bytes = static_cast<uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i)
+        if (simulated_usb_rx_mode == ESP_LINE_ENDINGS_CR && bytes[i] == '\r')
+            bytes[i] = '\n';
+    offset+=n;return int(n);
 }
 int simulated_write(int,const void* p,size_t n) {
     const auto* b=static_cast<const uint8_t*>(p);tx.insert(tx.end(),b,b+n);return int(n);
 }
-bool usb_serial_jtag_is_connected() {return true;}
-int usb_serial_jtag_write_bytes(const void* p,size_t n,unsigned) {return simulated_write(1,p,n);}
+bool usb_serial_jtag_is_connected() {return usb_up;}
+int usb_serial_jtag_write_bytes(const void* p,size_t n,unsigned) {return usb_room?simulated_write(1,p,n):0;}
 void controller_profile_run() {booted=true;}
 void controller_profile_command(char* text,int source) {
     ++commands;command=text;last_source=source;text[0]='X'; // owned mutable copy
@@ -109,6 +116,18 @@ int main() {
         stream(frame(COBS_CH_CMD,256));
         require(commands==1,"oversized framed command was truncated and dispatched");
 
+        // This command's COBS code byte is 0x0d. Console CR translation used
+        // to corrupt it on the physical USB Serial/JTAG path.
+        std::vector<uint8_t> reset{COBS_CH_CMD};
+        const std::string reset_name = "ESTOP:RESET";
+        reset.insert(reset.end(), reset_name.begin(), reset_name.end());
+        stream(reset);
+        require(commands==2 && command==reset_name,
+                "USB carriage-return conversion corrupted the COBS command");
+        require(simulated_usb_rx_mode==ESP_LINE_ENDINGS_LF &&
+                simulated_usb_tx_mode==ESP_LINE_ENDINGS_LF,
+                "USB console is not configured for binary framing");
+
         controller::HandshakeIdentity full(mac,"1.0.0",2,"DATE","TIME");
         controller::HandshakeIdentity mini(mac,"1.0.0",1,"DATE","TIME","mini-6dof","raw");
         require(controller::handshake_identity_query("FINGERPRINT?",16,65535,full,reply),"full query not handled");
@@ -117,9 +136,38 @@ int main() {
         require(replies=="FINGERPRINT:010203040506,fw=1.0.0,proto=1,platform=mini-6dof,caps=raw\r\n","Mini fingerprint changed");
         replies.clear();controller::handshake_identity_query("VERSION?",16,65535,mini,reply);
         require(replies=="VERSION:1.0.0,proto=1,platform=mini-6dof,date=DATE,time=TIME\r\n","Mini version changed");
+        replies.clear();
+        require(controller::handshake_identity_query("FIXTURE?",16,65535,full,reply),"fixture query not handled");
+        require(replies=="FIXTURE:rev=1,hall_mask=63,estop_present=1,hw_estop=-1,hw_all_torque=-1,motion_locked=-1\r\n","fixture declaration wrong");
         struct Config { float RD=1,PD=2,ServoArmLengthL1=3,ConnectingArmLengthL2=4,platformHeight=5,theta_r=6,theta_p=7; } config;
         require(controller::set_geometry_parameter(config,"RD",15.75f) && config.RD==15.75f,"shared geometry setter wrong");
         require(!controller::set_geometry_parameter(config,"not-a-key",0) && config.RD==15.75f,"unknown geometry mutated config");
+        // Console link bookkeeping (COM:LINK?): rule 1 writes through a host flag that reads false
+        // for under 50 ms, rule 0 skips at once; every counter moves by its own cause only.
+        cobs_link_stats_t a{},b{};cobs_link_stats(&a);
+        require(a.rule==1 && a.rx>0 && a.rxbad==1 && a.rxovf==0 && a.tx>0 && a.skip==0 && a.flap==0 && a.short_==0 && a.down==0,
+                "link counters of an undisturbed link");
+        auto moved=[&](uint32_t rx,uint32_t rxbad,uint32_t rxovf,uint32_t tx_,uint32_t skip,uint32_t flap,uint32_t short_,uint32_t down) {
+            cobs_link_stats(&b);
+            return b.rx-a.rx==rx && b.rxbad-a.rxbad==rxbad && b.rxovf-a.rxovf==rxovf && b.tx-a.tx==tx_ && b.skip-a.skip==skip &&
+                   b.flap-a.flap==flap && b.short_-a.short_==short_ && b.down-a.down==down;
+        };
+        tx.clear();usb_up=false;now_us+=49999;cobs_send_str(COBS_CH_RESP,"a");
+        require(!tx.empty() && moved(0,0,0,1,0,1,0,1),"rule 1 dropped a frame in a short flag drop");
+        tx.clear();now_us+=1;cobs_send_str(COBS_CH_RESP,"b");
+        require(tx.empty() && moved(0,0,0,2,1,1,0,1),"rule 1 wrote to a link down for 50 ms");
+        usb_up=true;cobs_send_str(COBS_CH_RESP,"c");
+        require(!tx.empty() && moved(0,0,0,3,1,1,0,1),"frame lost on a link that is up");
+        tx.clear();cobs_link_set_rule(0);usb_up=false;cobs_send_str(COBS_CH_RESP,"d");
+        require(tx.empty() && moved(0,0,0,4,2,1,0,2) && b.rule==0,"rule 0 wrote with the flag false");
+        cobs_link_set_rule(1);usb_up=true;usb_room=false;cobs_send_str(COBS_CH_RESP,"e");usb_room=true;
+        require(tx.empty() && moved(0,0,0,5,2,1,1,2) && b.rule==1,"short write not counted");
+        usb_up=false;cobs_read_process(0);usb_up=true;cobs_read_process(0);
+        require(moved(0,0,0,5,2,1,1,3),"flag drop not seen by the read side");
+        rx.insert(rx.end(),COBS_MAX_FRAME+1,uint8_t(1));rx.insert(rx.end(),{5,0});
+        while(offset<rx.size())cobs_read_process(0);
+        require(moved(0,1,1,5,2,1,1,3),"overflow and bad frame not counted");
+        stream(frame(COBS_CH_LOG,3));require(moved(1,1,1,5,2,1,1,3),"decoded frame not counted");
         std::puts("PASS unified profile entry, protocol isolation, framing, identity and geometry");
         return 0;
     } catch(const std::exception& e) {std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}

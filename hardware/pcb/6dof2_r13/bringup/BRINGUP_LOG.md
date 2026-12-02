@@ -37,7 +37,7 @@ Chip is ESP32-S3 (QFN56) (revision v0.2)
 Features: WiFi, BLE, Embedded PSRAM 2MB (AP_3v3)
 Crystal is 40MHz
 USB mode: USB-Serial/JTAG
-MAC: 90:70:69:8d:49:60
+MAC: 02:00:00:00:00:60
 Manufacturer: 20  Device: 4017  Detected flash size: 8MB
 Flash type set in eFuse: quad (4 data lines), flash voltage 3.3V
 ```
@@ -69,7 +69,7 @@ the main task overflowed its 3.5 kB default stack inside the bias test; fixed wi
 | LEDC tone on STEP0 100 kHz and STEP3 250 kHz | actual = requested, pin returns low |
 | UART0 loopback on J1 | ERR, no jumper fitted (expected); rerun `uartloop` with J1 pin2-pin3 bridged |
 | GPIO47 / GPIO48 | held 1 / 0 throughout; never pulsed |
-| esp_eth W5500 driver (`eth`) | installs and starts, MAC 90:70:69:8d:49:63 (chip ETH MAC), link stays 0 with no cable. Probe 0.3 forgot `gpio_install_isr_service` (fixed in 0.4) |
+| esp_eth W5500 driver (`eth`) | installs and starts, MAC 02:00:00:00:00:63 (chip ETH MAC), link stays 0 with no cable. Probe 0.3 forgot `gpio_install_isr_service` (fixed in 0.4) |
 
 Probe 0.4 (final for this session): self-test still 0 failures; `eth` starts cleanly with the
 ISR service installed, link 0 with no cable.
@@ -87,7 +87,7 @@ Not observable from the MCU: DRIVE_ENABLE (U11.5), VCC5, LOGIC_5V, VCC3V3 levels
 | Check | Result |
 |---|---|
 | PHYCFGR after link | 0xFF: link 1, 100 Mbit, full duplex, auto-negotiated |
-| esp_eth + DHCP | link in about 2 s after driver start, lease 192.168.1.198 /24 gw 192.168.1.254, MAC 90:70:69:8d:49:63 |
+| esp_eth + DHCP | link in about 2 s after driver start, lease 192.0.2.10 /24 gw 192.0.2.1, MAC 02:00:00:00:00:63 |
 | PC ping, 7 packets | 0 lost, 3 to 167 ms (PC side path not characterised; the board is in a polled probe loop) |
 | ARP from PC | resolves to the board's MAC |
 | Repeat after board reboot | same lease, link 0 then 1 within 2 s |
@@ -264,7 +264,7 @@ Tools: `esp_udp_client.py <ip> cmd|rtt|stream` (protocol client, on the Voron at
 Probe 0.8 rebuilt clean on this PC with `idf_build.ps1` (bypasses `export.ps1`; the IDF
 venv here is `idf5.5_py3.11_env`, which is why the handoff's build attempt looked for a
 missing `idf5.5_py3.12_env`). `r13probe.bin` 834,576 B, esp32s3 image, "Project build
-complete". Flashed to COM10 (`USB\VID_303A&PID_1001`, MAC 90:70:69:8d:49:60 = first
+complete". Flashed to COM10 (`USB\VID_303A&PID_1001`, MAC 02:00:00:00:00:60 = first
 article), hash verified, hard reset. `info` / `selftest` / `in` over the native USB console:
 self-test **0 failures** (bias 22/22 PASS, short walk 12 fails=0, W5500 VERSIONR 0x04,
 SIPR round trip PASS, PSRAM 1 MiB 0 bad), die 24.6 C, reset.reason=USB.
@@ -327,7 +327,7 @@ GPIO47 high, GPIO48 low, STEP/DIR low.
 - **Conclusion (to confirm in step 10 with a provoked alarm):** the AASD ALM output
   conducts when the drive is healthy. Healthy operation therefore drives about 49 mA
   continuously through R30 (220 Ω 0603, about 0.53 W at 12 V).
-- The owner chose to leave pin 23 connected and accept the risk of R30/U9 damage on this
+- The decision was to leave pin 23 connected and accept the risk of R30/U9 damage on this
   first article, so that motion testing can continue. Logged for R14 as S2/S2b in
   `R14_TEST_ENHANCEMENTS.md`. The step-7 hold no longer gates motion on this board, but
   still applies to any board that is meant to survive.

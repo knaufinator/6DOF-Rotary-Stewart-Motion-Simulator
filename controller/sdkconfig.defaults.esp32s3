@@ -33,3 +33,7 @@ CONFIG_RMT_ENABLE_DEBUG_LOG=n
 # r13 board: full speed CPU
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+# App partition of 3 MB (partitions_r14.csv); nvs and phy_init offsets unchanged.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_r14.csv"

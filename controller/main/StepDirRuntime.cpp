@@ -25,6 +25,12 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_task_wdt.h"
+#if defined(R14_AXIS0_COMMISSION)
+#include "esp_heap_caps.h"
+#include "esp_private/esp_clk.h"   // esp_clk_cpu_freq (COM:SYS?, build 31opt)
+#include "sdkconfig.h"
+static int64_t s_sysReadyUs = 0;   // build 31opt: esp_timer time at the end of setup (COM:SYS? ready_us)
+#endif
 
 // Project headers
 #include "helpers.h"
@@ -40,6 +46,10 @@
 #include "ControllerMotionPayload.h"
 #if defined(R14_BOARD_IO)
 #include "R14Hardware.h"
+#if defined(R14_AXIS0_COMMISSION)
+#include "R14Commission.h"
+#include "R14Gear.h"
+#endif
 #endif
 #if defined(R13_BENCH_ONE_AXIS) && defined(R14_FAIL_CLOSED) && PCB_VERSION == 2
 #include "R13BenchAxis.h"
@@ -111,6 +121,59 @@ bool r13_engine_latch_comp(int set) {
     return SharedMcpwmStepEngine::instance().latchComp();
 }
 #endif
+#endif
+
+#if defined(R14_AXIS0_COMMISSION)
+#include "esp_attr.h"
+#include "soc/mcpwm_struct.h"
+#include "R14Probe.h"
+#include "R14StreamEngine.h"
+// COM:LOOP: period of the core-1 loop task and how often it feeds the task watchdog.
+static volatile uint32_t g_r14LoopMs = 1, g_r14WdtEvery = 1;
+// COM:ENGMODE (poll mode of the step engine: a task that never blocks owns core 1 while the
+// engine runs). The loop task follows g_r14LoopWantCore by re-creating itself there and says
+// where it is in g_r14LoopCore; the engine is not resumed in poll mode unless that is core 0.
+static volatile int g_r14LoopWantCore = 1, g_r14LoopCore = -1;
+static volatile bool g_r14PollSelected = false, g_r14PollAbortReq = false;
+static volatile uint32_t g_r14PollDeadman = 0, g_r14PollFlashOps = 0, g_r14PollIpc = 0;
+static TaskHandle_t g_r14Ipc1 = nullptr;    // the IPC task of core 1, looked up at COM:ENGMODE 1
+// A flash operation (NVS, OTA, partition write) parks the other core through
+// esp_ipc_call_nonblocking, which raises the IPC task of that core to the highest priority,
+// the poll task's own: at the next tick on core 1 it would be time-sliced in and hold the
+// core with the scheduler suspended for the whole flash operation, the timer running and
+// the gates as last written. Fail closed instead: stop the engine before the flash code
+// asks for the other core. Counted (ENGMODE flash_ops); the watcher in EStopMonitorTask
+// then aborts the commissioning run.
+// Any other esp_ipc call to core 1 (esp_ipc_call, esp_ipc_call_blocking: at the caller's
+// priority, CONFIG_ESP_IPC_USES_CALLERS_PRIORITY) never gets the core while the loop spins
+// and its caller waits for ever: the same watcher sees the IPC task ready (ENGMODE ipc).
+static void __attribute__((noinline)) r14_poll_flash_guard() {
+    SharedMcpwmStepEngine& e = SharedMcpwmStepEngine::instance();
+    if (!e.pollMode() || !e.isRunning()) return;
+    g_r14PollFlashOps = g_r14PollFlashOps + 1;
+    g_r14PollAbortReq = true;
+    e.stop();
+}
+extern "C" void __real_spi_flash_disable_interrupts_caches_and_other_cpu(void);
+extern "C" void IRAM_ATTR __wrap_spi_flash_disable_interrupts_caches_and_other_cpu(void) {
+    if (g_r14PollSelected) r14_poll_flash_guard();   // cache still enabled here
+    r14_stream_engine_flash_op();                    // counted while the stream engine is open
+    __real_spi_flash_disable_interrupts_caches_and_other_cpu();
+}
+static RTC_NOINIT_ATTR uint32_t s_panicGatesMagic, s_panicGates;
+static uint32_t r14_panic_gates() { return s_panicGatesMagic == 0x6a7e5a0eu ? s_panicGates : 0u; }
+// The STEP pulses come from the MCPWM timer itself and the engine only gates them: a gate that
+// is released when the engine stops running (panic, interrupt watchdog) would keep pulsing
+// through the panic print, unbooked. Force all six LOW before anything else.
+extern "C" void __real_esp_panic_handler(void *info);
+extern "C" void IRAM_ATTR __wrap_esp_panic_handler(void *info) {
+    for (int op = 0; op < 3; op++) MCPWM0.operators[op].gen_force.val = (1u << 6) | (1u << 8);
+    r14_stream_engine_panic_hook();  // nothing unless the stream engine has the pads (dry mode)
+    if (s_panicGatesMagic != 0x6a7e5a0eu) { s_panicGatesMagic = 0x6a7e5a0eu; s_panicGates = 0; }
+    s_panicGates = s_panicGates + 1;
+    r14_probe_panic_hook();  // nothing unless a deliberate probe panic/hang test is armed
+    __real_esp_panic_handler(info);
+}
 #endif
 
 #ifdef ENABLE_ETHERNET
@@ -193,6 +256,9 @@ static const gpio_num_t dirPins[6] = {
     (gpio_num_t)DIR_PIN_1, (gpio_num_t)DIR_PIN_2, (gpio_num_t)DIR_PIN_3,
     (gpio_num_t)DIR_PIN_4, (gpio_num_t)DIR_PIN_5, (gpio_num_t)DIR_PIN_6
 };
+// Motors 1, 3 and 5 are mounted mirrored to 0, 2 and 4: their DIR is inverted so that a
+// positive count raises every arm, as the IK assumes (same sign for all six on a heave).
+static const bool motorInverted[6] = { false, true, false, true, false, true };
 #endif
 
 static bool estop_motion_is_blocked();
@@ -506,7 +572,12 @@ static bool estop_motion_is_blocked() {
 // R13 interface is LOW healthy / HIGH alarm, off or open; verify all R14 cables.
 // Hardware clears only the faulted torque latch; common pulse stop uses GPIO47.
 struct R14FaultStopOps {
-    void pause() const { isPausedEStop.store(true); }
+    void pause() const {
+        isPausedEStop.store(true);
+#if defined(R14_AXIS0_COMMISSION)
+        r14_commission_abort();
+#endif
+    }
     void bench_stop(const char* reason) const {
 #if defined(R13_BENCH_ACTIVE)
         r13_bench_stop(reason);
@@ -599,7 +670,7 @@ void setupMotorPins() {
     for (int i = 0; i < STEP_DRIVER_NUM_MOTORS; i++) {
         cfg[i].stepPin          = stepPins[i];
         cfg[i].dirPin           = dirPins[i];
-        cfg[i].invertDir        = false;
+        cfg[i].invertDir        = motorInverted[i];
         // stewartConfig (incl. the drive gear from NVS) is loaded before this task starts
         cfg[i].softLimitMin     = -motorSoftLimitSteps();
         cfg[i].softLimitMax     =  motorSoftLimitSteps();
@@ -628,6 +699,126 @@ void setupMotorPins() {
         for (int i = 0; i < 6; i++) motor_emergencyStop(i);
     }
     StepDriver_report();
+#if defined(R14_AXIS0_COMMISSION)
+    // Allocate the real engine/ISR on core 1; commissioning start leaves timer stopped.
+    if(StepDriver_start()) {
+        StepDriver_stop();StepDriver_emergencyStop();
+        bool limits=StepDriver_setSoftLimits(0,-500,500);
+        for(int i=1;i<6;++i)limits=StepDriver_setSoftLimits(i,0,0) && limits;
+        // Build 30: the gear the R14 code bounds by is the drive scale loaded above (NVS drv_gear or 2).
+        r14gear::slot().store(r14gear::from_steps_per_degree(stewartConfig.steps_per_degree));
+        if(limits) {
+            // IK test mode: counts are relative to the IK angles of the home pose.
+            static float commissionHome[6];
+            static const float homePose[6]={0,0,0,0,0,0};
+            calculateAllServoAngles(homePose,&stewartConfig,commissionHome);
+            static const R14CommissionOps commissionOps={
+                // Build 30: the drive scale is gear 2 (694.444, every build before) or gear 1 (1388.889), and the
+                // gear the R14 code bounds by (r14gear::slot) is that same gear.
+                [](){const int g=r14gear::from_steps_per_degree(stewartConfig.steps_per_degree);
+                     return StepDriver_isInitialized() && !SharedMcpwmStepEngine::instance().stopTimingFault() && g!=0 && g==r14gear::now();},
+                [](){
+                    // Poll mode: core 1 must have been left by the loop task.
+                    if(SharedMcpwmStepEngine::instance().pollMode() && g_r14LoopCore!=0)return false;
+                    StepDriver_resume();return SharedMcpwmStepEngine::instance().isRunning();},
+                [](){StepDriver_stop();},
+                [](){StepDriver_emergencyStop();},
+                [](){StepDriver_resetPosition(0);},
+                [](int i){return StepDriver_getPosition(i);},
+                [](int i){return StepDriver_getTarget(i);},
+                [](int32_t p){return StepDriver_setTarget(0,p);},
+                [](int i){StepDriver_resetPosition(i);},
+                [](int i,int32_t p){return StepDriver_setTarget(i,p);},
+                [](int i,int32_t lo,int32_t hi){return StepDriver_setSoftLimits(i,lo,hi);},
+                [](const float* pose,int32_t* counts){
+                    float a[6];int limited=0;
+                    calculateAllServoAngles(pose,&stewartConfig,a);
+                    for(int i=0;i<6;++i) {
+                        if(a[i]<=IK_SERVO_MIN_RAD || a[i]>=IK_SERVO_MAX_RAD)limited|=1<<i;
+                        counts[i]=(int32_t)lroundf((a[i]-commissionHome[i])*(float)IK_RAD_TO_DEG*stewartConfig.steps_per_degree);
+                    }
+                    return limited;
+                },
+                [](uint32_t s[32],bool reset){
+                    SharedMcpwmStepEngine& e=SharedMcpwmStepEngine::instance();
+                    s[0]=e.isrCount();s[1]=e.isrCycles();s[2]=e.isrMaxCycles();s[3]=e.isrGapMin();s[4]=e.isrGapSum();
+                    e.latchStats(&s[5],&s[6],&s[7],&s[8],&s[9]);
+                    s[10]=e.isrMissed();s[11]=e.resyncs();s[12]=e.skipMax();s[13]=e.bandSkips();s[14]=e.periodCycles();
+                    s[15]=0;for(int i=0;i<6;++i)if(motorInverted[i])s[15]|=1u<<i;
+                    e.frameStats(&s[16]);s[30]=e.isrFallDelay();s[31]=0;
+                    if(reset){e.resetIsrStats();e.resetSinceMax();}
+                },
+                [](uint32_t all,uint32_t step,uint32_t fall){SharedMcpwmStepEngine::instance().setIsrDelay(all,step,fall);},
+                [](uint32_t boundary,uint32_t before,uint32_t after,uint32_t method){
+                    return SharedMcpwmStepEngine::instance().setLatchCal(boundary,before,after,method);},
+                [](uint32_t fresh,uint32_t tol,uint32_t src,uint32_t tvoff,uint32_t skipmax){
+                    return SharedMcpwmStepEngine::instance().setEngCal(fresh,tol,src,tvoff,skipmax);},
+                [](uint32_t c[11]){SharedMcpwmStepEngine::instance().engCal(c);},
+                [](uint32_t op,uint32_t a,uint32_t b)->uint32_t{
+                    SharedMcpwmStepEngine& e=SharedMcpwmStepEngine::instance();
+                    if(op==0){e.histStart(a);return 0;}
+                    if(op==3)return a==10?r14_panic_gates():e.lateRead(a);
+                    if(op==4){e.lateReset(a);return 0;}
+                    if(op==5){g_r14LoopMs=a;g_r14WdtEvery=b;return 0;}
+                    if(op==6) {
+                        if(e.isRunning())return 0;
+                        if(a) {
+                            // The loop task leaves core 1 at its next pass (COM:LOOP: 100 ms at most).
+                            g_r14LoopWantCore=0;
+                            for(int i=0;i<300 && g_r14LoopCore!=0;++i)vTaskDelay(1);
+                            g_r14PollSelected=true;
+                            if(!g_r14Ipc1)g_r14Ipc1=xTaskGetHandle("ipc1");
+                            if(g_r14LoopCore==0 && e.setPollMode(true,b==0xffffffffu?-1:(int32_t)b))return 1;
+                            if(!e.pollMode()){g_r14PollSelected=false;g_r14LoopWantCore=1;}
+                            return 0;
+                        }
+                        if(!e.setPollMode(false))return 0;
+                        g_r14PollSelected=false;g_r14LoopWantCore=1;return 1;
+                    }
+                    if(op==7) {
+                        uint32_t v[8];e.pollInfo(v);
+                        return a<8?v[a]:a==8?(uint32_t)g_r14LoopCore:a==9?g_r14PollDeadman:a==10?g_r14PollFlashOps:
+                               a==11?e.pollTvFail():a==12?g_r14PollIpc:0u;
+                    }
+                    return op==1?e.histRead(a,b):e.histLen(a);},
+                [](int i){return SharedMcpwmStepEngine::instance().getTotalSteps(i);},
+                [](float scale[6]){for(int i=0;i<6;++i)scale[i]=axisScales.scale[i];},
+                // Settings of the commissioning profile, where input_src and tick_us are kept.
+                [](const char* key,int32_t* value){
+                    nvs_handle_t nvs;
+                    if(nvs_open("stewart",NVS_READONLY,&nvs)!=ESP_OK)return false;
+                    const bool ok=nvs_get_i32(nvs,key,value)==ESP_OK;
+                    nvs_close(nvs);return ok;
+                },
+                [](const char* key,int32_t value){
+                    // A flash write: never with the engine running (in poll mode the flash
+                    // guard would stop it and abort the run).
+                    if(SharedMcpwmStepEngine::instance().isRunning())return false;
+                    nvs_handle_t nvs;
+                    if(nvs_open("stewart",NVS_READWRITE,&nvs)!=ESP_OK)return false;
+                    const bool ok=nvs_set_i32(nvs,key,value)==ESP_OK && nvs_commit(nvs)==ESP_OK;
+                    nvs_close(nvs);return ok;
+                },
+                [](uint32_t us){
+                    auto& engine=SharedMcpwmStepEngine::instance();
+                    if(us)engine.setPulseWidthUs(us);
+                    return engine.pulseWidthUs();
+                },
+                // Build 30: COM:GEAR. The engine stopped; the drive scale in RAM changes only after the
+                // store took it. The soft limits are the R14 code's own (not the 72-degree ones of DRIVE:).
+                [](int g)->bool{
+                    if(!r14gear::valid(g) || SharedMcpwmStepEngine::instance().isRunning())return false;
+                    StewartConfig next=stewartConfig;next.virtual_gear=float(g);computeStepsPerDegree(&next);
+                    if(r14gear::from_steps_per_degree(next.steps_per_degree)!=g)return false;
+                    if(driveSaveToNVS(&next)!=0)return false;
+                    stewartConfig=next;r14gear::slot().store(g);
+                    return true;
+                },
+            };
+            r14_commission_init(&commissionOps);
+        }
+    }
+#endif
 #if defined(R13_BENCH_ACTIVE)
     // Bench step 12: the six-axis gate stays closed; only console BENCH: commands drive the
     // engine, after an explicit BENCH:ARM with the stop loop closed. Initialise the engine
@@ -713,6 +904,10 @@ void handleStepDirection() {
     // SSE:   no-op here — the ISR drives all motors autonomously.
     // MCPWM: starts continuous moves + polls completion.
     xSemaphoreTake(xMutex, portMAX_DELAY);
+#if defined(R14_AXIS0_COMMISSION)
+    // Never let the ordinary motion task resume or retarget the commissioning engine.
+    xSemaphoreGive(xMutex);return;
+#endif
 #if defined(R13_BENCH_ACTIVE)
     if (r13_bench_owns_engine()) {          // armed bench axis drives the engine
         xSemaphoreGive(xMutex);
@@ -755,8 +950,16 @@ void GPIOLoopTask(void * pvParameters) {
     esp_task_wdt_add(NULL);
 
     // Initialize motors on core 1 — keeps motor ISRs away from WiFi/BLE core 0.
+#if defined(R14_AXIS0_COMMISSION)
+    // pvParameters != NULL: the task re-created on the other core (COM:ENGMODE); the motors
+    // are set up, and the engine's interrupt stays on core 1.
+    if (pvParameters == NULL)
+#endif
     setupMotorPins();
     xGPIOLoopHandle = xTaskGetCurrentTaskHandle();
+#if defined(R14_AXIS0_COMMISSION)
+    g_r14LoopCore = xPortGetCoreID();
+#endif
 
 #if PCB_VERSION == 1
     // PCBv1: GPTimerScheduler fires every MICRO_INTERVAL_FAST µs, notifies this task.
@@ -804,8 +1007,23 @@ void GPIOLoopTask(void * pvParameters) {
     // MCPWM: handleStepDirection() starts continuous moves + polls done.
     DEBUG_PRINTLN("GPIOLoop: entering StepDriver loop (PCBv2)");
     TickType_t xLastWakeTime = xTaskGetTickCount();
+#if defined(R14_AXIS0_COMMISSION)
+    uint32_t wdtN = 0;
+#endif
     for (;;) {
+#if defined(R14_AXIS0_COMMISSION)
+        if (++wdtN >= g_r14WdtEvery) { wdtN = 0; esp_task_wdt_reset(); }
+        if (g_r14LoopWantCore != xPortGetCoreID()) {
+            // COM:ENGMODE: continue as a new task on the other core. This one does nothing
+            // more, so the two never run the loop body at the same time.
+            if (xTaskCreatePinnedToCore(GPIOLoopTask, "GPIOLoop", 8192, (void*)1, 3, NULL, g_r14LoopWantCore) == pdPASS) {
+                esp_task_wdt_delete(NULL);
+                vTaskDelete(NULL);
+            }
+        }
+#else
         esp_task_wdt_reset();
+#endif
         currentMicros = micros();
         if (currentMicros - previousMicros >= microInterval) {
             int64_t loopStart = currentMicros;
@@ -819,7 +1037,11 @@ void GPIOLoopTask(void * pvParameters) {
         }
         // Yield 1ms so InterfaceMonitorTask (core 0) can process serial/commands.
         // SSE ISR continues firing during this yield — zero motion interruption.
+#if defined(R14_AXIS0_COMMISSION)
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(g_r14LoopMs));
+#else
         vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(1));
+#endif
     }
 #endif
 }
@@ -847,6 +1069,41 @@ void EStopMonitorTask(void * pvParameters) {
     for(;;) {
         // Update watchdog to indicate E-stop monitoring is alive
         esp_task_wdt_reset();
+
+#if defined(R14_AXIS0_COMMISSION)
+        {
+            // Deadman of the poll-mode step engine, watched from this core every 10 ms: the
+            // loop counts its bodies (250000/s while running). The count standing still at
+            // two looks in a row while the loop is supposed to serve (running, no stop asked
+            // for) means core 1 is not serving the engine; that is found 20 to 30 ms after
+            // the loop stopped. A gate that was released then has pulsed unbooked all that
+            // time: all six gates are forced LOW from here at once (which latches the
+            // engine's timing fault: the count is not trusted, no arm until reboot), the
+            // drives are inhibited, and the engine is stopped (up to 6 ms more, gates LOW).
+            // Second detector: the IPC task of core 1 ready or running. Something asked for
+            // that core through esp_ipc; behind the poll loop it never gets it (or, at the
+            // top priority, takes the core from the loop). Same reaction.
+            static SmsePollWatch watch;
+            static uint8_t ipcReady = 0;
+            SharedMcpwmStepEngine& eng = SharedMcpwmStepEngine::instance();
+            const bool serving = eng.pollServing();
+            bool trip = false;
+            if (watch.look(serving, eng.pollBeat())) { g_r14PollDeadman = g_r14PollDeadman + 1; trip = true; }
+            if (serving && g_r14Ipc1) {
+                const eTaskState st = eTaskGetState(g_r14Ipc1);
+                if (st != eReady && st != eRunning) ipcReady = 0;
+                else if (++ipcReady >= 2) { ipcReady = 0; g_r14PollIpc = g_r14PollIpc + 1; trip = true; }
+            } else {
+                ipcReady = 0;
+            }
+            if (trip) {
+                eng.faultGatesLow();
+                r14_commission_abort();
+                StepDriver_stop();
+            }
+            if (g_r14PollAbortReq) { g_r14PollAbortReq = false; r14_commission_abort(); }
+        }
+#endif
 
         // Latch an open NC loop on the raw sample. Debounce is still required
         // before reset, but must not delay stopping an active pulse engine.
@@ -1896,6 +2153,11 @@ void process_data(char * data) {
         char *param = data + 6;
         char *eq = strchr(param, '=');
         if (eq) {
+#if defined(R14_AXIS0_COMMISSION)
+            // Build 30: the R14 profile bounds every stream by the gear (R14Gear.h); its scale is set by
+            // COM:GEAR only (disarmed, counts at 0, owner-confirmed at arm). DRIVE:? still reads it.
+            serial_printf("DRIVE:ERR R14 profile: use COM:GEAR 1|2\r\n"); return;
+#endif
 #if defined(STEP_DRIVER_SHARED_MCPWM)
             if (SharedMcpwmStepEngine::instance().isRunning()) {
                 serial_printf("DRIVE:ERR disarm before changing scale\r\n"); return;
@@ -2238,6 +2500,11 @@ void controller_profile_run()
         gpio_set_level(GPIO_NUM_47, 1);
         gpio_set_level(GPIO_NUM_48, 0);
     }
+#if defined(R14_AXIS0_COMMISSION)
+    // Stream engine (dry mode): the record of a panic or restart is completed and pads left
+    // on LCD_CAM are taken back. Changes nothing when no pad is found there.
+    r14_stream_engine_boot();
+#endif
 #endif
     // Initialize NVS (Non-Volatile Storage)
     esp_err_t ret = nvs_flash_init();
@@ -2275,7 +2542,7 @@ void controller_profile_run()
     // Initialize Stewart platform configuration (NVS overrides defaults)
     initDefaultStewartConfig(&stewartConfig);
 #if PCB_VERSION == 2
-    // R13 bench and onward: AASD-15A electronic gear 2:1 (Pn098=2/Pn102=1, owner 2026-10-20),
+    // R13 bench and onward: AASD-15A electronic gear 2:1 (Pn098=2/Pn102=1),
     // 2500-line encoder, 50:1 planetary — 5 000 pulses per motor turn, 250 000 per arm turn
     // (694.4 per degree), confirmed with the camera against the 1:1 sweep table. At 2:1 the
     // 250 kHz engine ceiling is the motor's rated 3000 r/min = 360 deg/s at the arm.
@@ -2352,10 +2619,22 @@ void controller_profile_run()
     xTaskCreatePinnedToCore(
         InterfaceMonitorTask,    /* Task function. */
         "InterfaceMonitor",      /* name of task. */
+#if defined(R14_AXIS0_COMMISSION)
+        // Build 26b: 10240 (was 8192). Spare, build 26 / 25: 892-1012 / 756 bytes left after console
+        // queries (COM:LIVE?, COM:STREAM?, COM:PRB ENG TASKS?); the gate wants 1 KB or more.
+        10240,
+#else
         8192,                    /* Stack size of task */
+#endif
         NULL,                    /* parameter of the task */
         2,                       /* priority of the task */
         NULL,                    /* Task handle */
+        // Build 26c: core 0 again (build 26/26b had it on core 1). In poll mode (COM:ENGMODE 1) engine 0
+        // runs as the task smse_poll, pinned to core 1 at configMAX_PRIORITIES-1, and it never blocks from
+        // resume() to stop(): from COM:ARM's RESUME on, a console task on core 1 got no CPU at all, so
+        // COM:KEEP waited in the USB ring and R14IO disarmed HOST_LOST after 250 ms (bench, 26b, 03:38).
+        // Nothing the COM:KEEP / COM:STOP / heartbeat path needs may be pinned to the engine's core in
+        // poll mode. The frame-loss fix keeps F1 (cue in r14pose), F3 and F4.
         0);                      /* pin task to core 0 */
     
     xTaskCreatePinnedToCore(
@@ -2405,12 +2684,81 @@ void controller_profile_run()
     led_status_set(LED_STATE_READY);
 #endif
     ESP_LOGI(TAG, "Setup Complete!");
+#if defined(R14_AXIS0_COMMISSION)
+    s_sysReadyUs = esp_timer_get_time();   // build 31opt: COM:SYS? ready_us (boot time to the end of setup)
+#endif
     serial_println("READY");
     
     // app_main returns, tasks continue running
 }
 
+#if defined(R14_AXIS0_COMMISSION)
+// Build 31opt: COM:SYS? reports the clocks and memory of the running image, MEASURED on the board
+// rather than read from the configuration. Read only (heap and clock queries, no allocation, no lock held).
+//   cpu_mhz   the CPU clock now (esp_clk_cpu_freq); pm=0: no power management (no frequency scaling) in the image
+//   flash     the flash mode and clock the image runs (the app log "spi_flash: flash io:" is the proof on the board)
+//   int_*     internal RAM (MALLOC_CAP_INTERNAL): free, largest block, lowest free since boot
+//   dma_*     internal DMA-capable RAM (MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL), the pool of the LCD_CAM/GDMA blocks
+//   ready_us  esp_timer time at the end of setup (boot time from the ROM's start of the app); up_us now
+//   tasks     FreeRTOS tasks; opt/ble/net: the build options of the image
+static void sys_report() {
+    const uint32_t ifree=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const uint32_t ilarge=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    const uint32_t imin=(uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+    const uint32_t dfree=(uint32_t)heap_caps_get_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
+    const uint32_t dlarge=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
+    const uint32_t dmin=(uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL);
+    // The mode the image runs the flash in: a QIO image is written with a DIO header and the second-stage
+    // bootloader switches the chip to QIO (esptool_py Kconfig), so CONFIG_ESPTOOLPY_FLASHMODE says "dio" there.
+#if defined(CONFIG_ESPTOOLPY_FLASHMODE_QIO)
+    const char* fmode="qio";
+#elif defined(CONFIG_ESPTOOLPY_FLASHMODE_QOUT)
+    const char* fmode="qout";
+#else
+    const char* fmode=CONFIG_ESPTOOLPY_FLASHMODE;
+#endif
+#if defined(CONFIG_PM_ENABLE)
+    const int pm=1;
+#else
+    const int pm=0;
+#endif
+#if defined(R14_TEST_OPT)
+    const int opt=1;
+#else
+    const int opt=0;
+#endif
+#if defined(ENABLE_BLE)
+    const int ble=1;
+#else
+    const int ble=0;
+#endif
+#if defined(R14_NET_OFF)
+    const int net=0;
+#else
+    const int net=1;
+#endif
+    serial_printf("SYS:cpu_mhz=%d pm=%d flash=%s/%s int_free=%lu int_largest=%lu int_min=%lu dma_free=%lu dma_largest=%lu dma_min=%lu"
+        " ready_us=%lld up_us=%lld tasks=%u opt=%d ble=%d net=%d\r\n",
+        (int)(esp_clk_cpu_freq()/1000000),pm,fmode,CONFIG_ESPTOOLPY_FLASHFREQ,
+        (unsigned long)ifree,(unsigned long)ilarge,(unsigned long)imin,(unsigned long)dfree,(unsigned long)dlarge,(unsigned long)dmin,
+        (long long)s_sysReadyUs,(long long)esp_timer_get_time(),(unsigned)uxTaskGetNumberOfTasks(),opt,ble,net);
+}
+#endif
+
 void controller_profile_command(char* cmd, int source) {
+#if defined(R14_AXIS0_COMMISSION)
+    if(!strcmp(cmd,"COM:SYS?")){sys_report();return;}   // build 31opt: read only, any phase, nothing changed
+    if(r14_commission_command(cmd,source))return;
+    // Only observational commands, field control and unconditional stop are admitted.
+    const bool readonly=!strcmp(cmd,"FINGERPRINT?") || !strcmp(cmd,"VERSION?") ||
+        !strcmp(cmd,"CONFIG?") || !strcmp(cmd,"FIXTURE?") || !strcmp(cmd,"BITS?") ||
+        !strcmp(cmd,"INPUT?") || !strcmp(cmd,"INPUT_STAT") || !strcmp(cmd,"MSTAT") || !strcmp(cmd,"ESTOP?");
+    const bool board=!strcmp(cmd,"R14:STATUS") || !strcmp(cmd,"R14:FIELD=0") || !strcmp(cmd,"R14:FIELD=1");
+    if(!strcmp(cmd,"ESTOP:FULL") || !strcmp(cmd,"R14:FIELD=0"))r14_commission_abort();
+    if(!readonly && !board && strcmp(cmd,"ESTOP:FULL")) {
+        serial_printf("COM:ERR normal setters/motion/home disabled in commissioning profile\r\n");return;
+    }
+#endif
     (void)source;   // replies go to the console and are mirrored to the Ethernet peer
 #if defined(R13_BENCH_ACTIVE)
     if (r13_bench_command(cmd, source)) return;   // console-only, refuses network sources

@@ -799,6 +799,7 @@ public:
     bool es_booked=false;               // the caller booked the engine's end of this pause
     bool es_resume_cmd=false,es_end_cmd=false,es_waiting=false,es_hold_wait=false;
     bool es_dry_ok=false;               // the caller's test hook (COM:ESTOP SIM): a dry run may pause
+    bool es_force_reref=false;          // build 47b: COM:ESTOP CAL: the next reset re-references (the calibration of D)
     const char* es_wait="NONE";         // why a pause waits (WAIT_MODE, PULSE_GATE_TIMEOUT, OPEN_FAILED, ...)
     uint32_t es_pauses=0,es_resumes=0,es_rerefs=0;   // of the run in hand
     int32_t es_acc_md=0;uint32_t es_pauses_ref=0;    // the caller's books, read at the reset (r14pause::decide)
@@ -857,10 +858,11 @@ public:
             const int sub=es_rel.step(now,in.estop);
             if(sub==r14pause::P_HELD){es_resume_cmd=false;es_hold_wait=false;es_waiting=false;}   // a new press: a new try
             if(!es_rel.settled(now)) return NONE;
-            const bool go=es_end_cmd || es_resume_cmd || (es_set.mode==r14pause::M_RAMP && !es_hold_wait);
+            const bool go=es_end_cmd || es_resume_cmd || ((es_set.mode==r14pause::M_RAMP || es_set.mode==r14pause::M_REHOME) && !es_hold_wait);
             if(!go) {es_waiting=true;if(!es_hold_wait)es_wait="WAIT_MODE";return NONE;}
             es_waiting=false;es_resume_cmd=false;es_hold_wait=false;es_wait="NONE";
-            es_next=es_end_cmd?r14pause::N_END:r14pause::decide(es_set,es_acc_md,es_pauses_ref);
+            es_next=es_end_cmd?r14pause::N_END:es_force_reref?r14pause::N_REREF:r14pause::decide(es_set,es_acc_md,es_pauses_ref);
+            es_force_reref=false;
             stream_stage=S_REARM;es_arm=0;es_t=now;reason="ESTOP_RESUMING";
             if(stream_dry){es_arm=1;es_t=now;return NONE;}   // the dry board has no gate to arm (its inhibit stays asserted)
             return INHIBIT_RELEASE;

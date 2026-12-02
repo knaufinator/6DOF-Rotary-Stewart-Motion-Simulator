@@ -259,7 +259,7 @@ struct M0 {
     r14m0::LiveGen lg;
     // Build 47: the last service that read the motor rule kept (its start, us), and the cut of the hard stop that ended a
     // LIVE6 run on the motors (R14EStopPause.h; es_pad: the E-stop pad read asserted then).
-    int64_t rule_ok_at=0;r14pause::Cut es;bool es_pad=false;
+    int64_t rule_ok_at=0;r14pause::Raw es;bool es_pad=false;
     uint32_t refused=0;                // blocks refused: a pulse of another axis, or a target past the limit
     uint32_t sel_step=0,sel_dir=0;     // the two pads as found
     bool halted=false;
@@ -370,6 +370,27 @@ void dry_fault_locked() {
     step_pads_low();
     e.dead=true;
 }
+// Build 47b: the GPIO21 rising edge (the E-stop / Pause button opens the loop), timestamped by its interrupt (entry latency a few
+// us; the first rising edge after arming only: the slow RC edge may chatter at the threshold). Armed at the open of a LIVE6 session
+// on the motors, read at the hard stop. Every edge (both ways) is also kept in a ring for COM:ESTOP EDGES? (the owner's J2 session
+// on the spare: bounce and edge times).
+std::atomic<int64_t> es_edge_at{0};
+struct EdgeLog { volatile uint32_t n=0; volatile int64_t t[16]={}; volatile uint8_t lvl[16]={}; } es_edges;
+bool es_isr_on=false;
+void IRAM_ATTR es_edge_isr(void*) {
+    const int64_t t=esp_timer_get_time();
+    const uint32_t lv=(GPIO.in>>21)&1u;
+    const uint32_t k=es_edges.n;es_edges.t[k&15]=t;es_edges.lvl[k&15]=uint8_t(lv);es_edges.n=k+1;
+    if(lv && es_edge_at.load(std::memory_order_relaxed)==0)es_edge_at.store(t,std::memory_order_relaxed);
+}
+bool es_edge_install() {
+    if(es_isr_on)return true;
+    const esp_err_t e=gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+    if(e!=ESP_OK && e!=ESP_ERR_INVALID_STATE)return false;
+    if(gpio_set_intr_type(GPIO_NUM_21,GPIO_INTR_ANYEDGE)!=ESP_OK || gpio_isr_handler_add(GPIO_NUM_21,es_edge_isr,nullptr)!=ESP_OK)return false;
+    es_isr_on=gpio_intr_enable(GPIO_NUM_21)==ESP_OK;
+    return es_isr_on;
+}
 // Motor 0 alone: the rule of the stream is broken, or the caller stops it. The inhibit is
 // written first (hard_stop_locked). The pads of axes 1-5 are not the stream's and are not
 // touched, and STEP0 stays the stream's until the close: the blocks that play at the stop
@@ -382,9 +403,8 @@ void m0_fault_locked(int why) {
     // The cut of a LIVE6 run on the motors: the gate may have closed from kGateLeadUs before the last service that read the
     // pad released (an E-stop), or at this inhibit write (any other stop of the engine's own).
     if(m0.on && m0.six && !m0.dry) {
-        const bool es=pad;
-        const int64_t ok=es?(m0.rule_ok_at?m0.rule_ok_at:at-250):at;
-        core.cut(ok,at,es?r14pause::kGateLeadUs:0,m0.es);m0.es_pad=pad;
+        const int64_t ok=pad?(m0.rule_ok_at?m0.rule_ok_at:at-250):at;
+        core.played(ok,at,pad,es_edge_at.load(),m0.es);m0.es_pad=pad;
     }
     e.dead=true;
 }
@@ -1365,7 +1385,7 @@ int m0_open(bool dry,int& detail) {
     m0.dry=dry;m0.hw=hw;m0.last=raw(hw);m0.total=0;m0.limit=m0_params.limit;m0.refused=0;m0.halted=false;m0.gen=r14m0::Gen();
     m0.live=m0_live_way;m0.lg.done=true;m0.lg.quit=false;
     m0.six=false;m0.axes=1;m0.counted=1;m0.gen_max=m0.hold_max=0;m0.can_mode=0;m0.can_lane=-1;m0.can_done=false;
-    m0.rule_ok_at=0;m0.es=r14pause::Cut{};m0.es_pad=false;   // build 47
+    m0.rule_ok_at=0;m0.es=r14pause::Raw{};m0.es_pad=false;   // build 47
     m0.on=true;
     const int64_t t=now_us();
     r14lcd::go();
@@ -1398,6 +1418,7 @@ int m0_open(bool dry,int& detail) {
 // 10+ the transport, 20 the runner, 21 a settings write did not end.
 int live6_open(bool dry,int& detail) {
     detail=0;
+    if(!dry)es_edge_install();   // build 47b: the GPIO21 edge timestamp (once)
     if(dry?!(dry_read().ok && m0_permit.load()):!m0_rule())return 1;
     const uint32_t axes=uint32_t(m0_lp.axes);
     int hw6[kAxes];uint32_t counted=0;
@@ -1445,7 +1466,8 @@ int live6_open(bool dry,int& detail) {
     m0.six=true;m0.axes=axes;m0.counted=counted;m0.lg6.done=true;m0.lg6.quit=false;m0.gen_max=m0.hold_max=0;
     for(int a=0;a<kAxes;++a){m0.hw6[a]=((counted>>a)&1u)?hw6[a]:-1;m0.last6[a]=m0.hw6[a]>=0?raw(m0.hw6[a]):0;m0.total6[a]=0;}
     m0.can_mode=can/10;m0.can_lane=can?can%10:-1;m0.can_done=false;m0.can_sign=0;m0.can_block=2000;m0.can_tries=0;
-    m0.rule_ok_at=0;m0.es=r14pause::Cut{};m0.es_pad=false;   // build 47
+    m0.rule_ok_at=0;m0.es=r14pause::Raw{};m0.es_pad=false;   // build 47
+    es_edge_at.store(0);                                     // build 47b: the next rising edge of GPIO21 is this session's
     m0.on=true;
     const int64_t t=now_us();
     r14lcd::go();
@@ -1856,4 +1878,10 @@ extern "C" void r14_stream_engine_boot(void) {
         }
         down.sel_after=after;down.released=1;
     }
+}
+// Build 47b: the edge interrupt of GPIO21 (installed once, at the first LIVE6 open, or by COM:ESTOP EDGES?) and its ring.
+bool r14_stream_es_edges(int64_t t[16],uint8_t lvl[16],uint32_t& n) {
+    const bool on=es_edge_install();
+    n=es_edges.n;for(int i=0;i<16;++i){t[i]=es_edges.t[i];lvl[i]=es_edges.lvl[i];}
+    return on;
 }

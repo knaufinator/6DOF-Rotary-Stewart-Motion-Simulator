@@ -114,6 +114,7 @@ std::atomic<bool> es_pose_hold{false};       // the pose task starts the stage h
 portMUX_TYPE es_lock=portMUX_INITIALIZER_UNLOCKED;   // es_sbase (poll task writes at an open, the pose task reads)
 int32_t es_sb(int i){portENTER_CRITICAL(&es_lock);const int32_t v=es_sbase[i];portEXIT_CRITICAL(&es_lock);return v;}
 r14pause::Release ah_rel;bool ah_es_retry=false;int ah_es_orig=0;   // build 47: an automatic homing the E-stop aborted
+bool es_cal_pending=false;                   // build 47b: COM:ESTOP CAL asked: the next re-reference solves D
 std::atomic<bool> abort_requested{false}, ready{false};
 // COM:PRB ENTER granted (phase OFF, engine stopped): the stage-1 probes may run and every
 // other request is refused until COM:PRB EXIT. Off at boot; nothing else sets it.
@@ -1295,7 +1296,8 @@ void es_enter_pause() {
 // closed gate held back (the cut's est per axis, also taken off the pads: pad_shift), the bound added to the books.
 void es_book(uint64_t now) {
     auto p=ops.load();
-    const r14pause::Cut& c=tick6.es;
+    // Build 47b: worked backward from the engine's schedule, with D (es_gate_us) as calibrated.
+    const r14pause::Cut c=r14pause::cut_of(tick6.es,es_set.gate);
     int32_t est[6]={},half[6]={};
     if(c.have)for(int a=0;a<6;++a)if((model.stream_axes>>a)&1){est[a]=c.est(a);half[a]=c.half(a);}
     for(int a=0;a<6;++a) {
@@ -1307,8 +1309,9 @@ void es_book(uint64_t now) {
     for(int i=0;i<6;++i){stop_pos[i]=p?p->position(i):0;es_last_est[i]=est[i];es_last_half[i]=half[i];}
     es_last=c;es_last_pad=tick6.es_pad;es_last_us=now;
     model.stream_pause_booked();
-    wide_printf("ESTOP:CUT pauses=%lu have=%d pad=%d lead_us=%ld window_us=%ld amb_blocks=%lu tail_blocks=%lu est=%ld,%ld,%ld,%ld,%ld,%ld half=%ld,%ld,%ld,%ld,%ld,%ld"
-        " pos=%ld,%ld,%ld,%ld,%ld,%ld acc_md=%ld pauses_ref=%lu\r\n",(unsigned long)model.es_pauses,c.have?1:0,tick6.es_pad?1:0,(long)c.lead,(long)(c.hi()-c.lo()),
+    wide_printf("ESTOP:CUT pauses=%lu have=%d pad=%d edge=%d gate_us=%ld edge_to_stop_us=%ld lead_us=%ld window_us=%ld split=%lu amb_blocks=%lu tail_blocks=%lu est=%ld,%ld,%ld,%ld,%ld,%ld half=%ld,%ld,%ld,%ld,%ld,%ld"
+        " pos=%ld,%ld,%ld,%ld,%ld,%ld acc_md=%ld pauses_ref=%lu\r\n",(unsigned long)model.es_pauses,c.have?1:0,tick6.es_pad?1:0,c.have_edge?1:0,(long)(c.gate==r14pause::kGateUnset?-99999:c.gate),
+        (long)(c.have_edge?c.t_stop-c.t_edge:-1),(long)c.lead,(long)(c.hi()-c.lo()),(unsigned long)c.blocks_split,
         (unsigned long)c.blocks_amb,(unsigned long)c.blocks_tail,(long)est[0],(long)est[1],(long)est[2],(long)est[3],(long)est[4],(long)est[5],
         (long)half[0],(long)half[1],(long)half[2],(long)half[3],(long)half[4],(long)half[5],
         (long)stop_pos[0],(long)stop_pos[1],(long)stop_pos[2],(long)stop_pos[3],(long)stop_pos[4],(long)stop_pos[5],(long)es_acc_md(),(unsigned long)es_books.pauses_ref);
@@ -1381,14 +1384,32 @@ void es_reref_rebase(uint64_t now) {
     bool ok=p && model.phase==Model::STREAM && model.stream_stage==Model::S_REREF;
     if(ok)p->stop();
     const uint8_t m=model.stream_axes;
+    // Build 47b: what the re-reference found: the believed count of every axis at the true home (edge + offset) is the error the
+    // pauses since the reference left (believed - true), against their accumulated bound. COM:ESTOP CAL solves D from it.
+    if(ok) {
+        int32_t err[6]={};for(int a=0;a<6;++a)if((m>>a)&1)err[a]=p->position(a);
+        wide_printf("ESTOP:REREF err=%ld,%ld,%ld,%ld,%ld,%ld acc=%ld,%ld,%ld,%ld,%ld,%ld pauses_ref=%lu edges=%lu gate_us=%ld\r\n",
+            (long)err[0],(long)err[1],(long)err[2],(long)err[3],(long)err[4],(long)err[5],(long)es_books.acc[0],(long)es_books.acc[1],(long)es_books.acc[2],
+            (long)es_books.acc[3],(long)es_books.acc[4],(long)es_books.acc[5],(unsigned long)es_books.pauses_ref,(unsigned long)es_books.edges,
+            (long)(es_set.gate==r14pause::kGateUnset?-99999:es_set.gate));
+        if(es_cal_pending) {
+            es_cal_pending=false;
+            const r14pause::Cal r=r14pause::calibrate(es_books,err);
+            bool stored=false;
+            if(r.ok){r14pause::Settings s=es_set;s.gate=int32_t(r.d);if(r14pause::save(p->setting_set,s)){es_set=s;es_stored=r14pause::ST_OK;stored=true;}}
+            serial_printf("ESTOP:CAL ok=%d why=%s d_us=%ld spread_us=%ld axes=%d s2=%lld stored=%d gate_us=%ld\r\n",r.ok?1:0,r.why,(long)r.d,(long)r.spread,r.axes,
+                (long long)r.s2,stored?1:0,(long)(es_set.gate==r14pause::kGateUnset?-99999:es_set.gate));
+        }
+    }
     for(int a=0;a<6 && ok;++a) {
         if(!((m>>a)&1))continue;
         p->reset_axis(a);if(a==0)p->reset_axis0();
         if(a==0)ok=pcnt_unit_clear_count(counter)==ESP_OK;
         for(const auto& sl:pad_slot)if(sl.unit && sl.axis==a && pcnt_unit_clear_count(sl.unit)!=ESP_OK)ok=false;
         ok=ok && p->position(a)==0 && p->target(a)==0;
-        stop_pos[a]=0;unc[a]=0;doubt[a]=0;pad_shift[a]=0;es_books.acc[a]=0;es_books.est_sum[a]=0;
+        stop_pos[a]=0;unc[a]=0;doubt[a]=0;pad_shift[a]=0;es_books.clear_axis(a);
     }
+    if(ok && (m&0x3f)==0x3f)es_books.edges=0;
     if(!ok){model.fault("REREF_REBASE_FAILED");stopped(true);es_last_end="REREF_FAILED";return;}
     if((m&0x3f)==0x3f)es_books.pauses_ref=0;
     homed|=m;
@@ -2054,7 +2075,7 @@ void r14_commission_tick() {
             accepted=r14_probe_release(probe_hold);
         } else if(probe_hold.load()) {
             // Refused: the probes own the board until COM:PRB EXIT.
-        } else if(r14_stream_m0_state()!=0 && r.kind!=3 && r.kind!=22 &&
+        } else if(r14_stream_m0_state()!=0 && r.kind!=3 && r.kind!=22 && r.kind!=48 &&   // build 47b: COM:ESTOP CAL / RESUME in a run
                   !(model.phase==Model::STREAM && model.stream_live && (r.kind==11 || r.kind==25 || r.kind==26))) {
             // Refused: the stream of motor 0 is in hand (or its engine has not given the pads
             // back yet). Only COM:KEEP and COM:STREAM STOP are taken; COM:STOP is no request.
@@ -2251,7 +2272,10 @@ void r14_commission_tick() {
             // Build 47, COM:ESTOP <op>: 0 MODE (n), 1 UNC (count md), 2 NPAUSE (count), 3 RESUME. The settings: between runs only
             // (phase OFF / FAULT, nothing active: a flash write); the store first, then RAM. RESUME: in the pause, released.
             const char* why=nullptr;r14pause::Settings s=es_set;
-            if(r.op==3) {
+            if(r.op==4) {
+                // Build 47b: COM:ESTOP CAL: the next reset re-references; the error it finds calibrates D (stored when it agrees).
+                es_cal_pending=true;model.es_force_reref=true;
+            } else if(r.op==3) {
                 if(r.token!=model.token || r.id!=model.arm_id)why="TOKEN";
                 else if(!model.es_resume(in.estop))why=model.stream_paused()?"NOT_RELEASED":"NOT_PAUSED";
             } else {
@@ -2298,7 +2322,7 @@ void r14_commission_tick() {
                 // Build 47: the counters of the masked axes (and axis 0's) are zeroed: nothing is held back any more; a new
                 // reference clears the bound of those axes (and the count of pauses when it is all six).
                 if(accepted) {
-                    pad_shift[0]=0;for(int i=0;i<6;++i)if((r.mask>>i)&1){pad_shift[i]=0;es_books.acc[i]=0;es_books.est_sum[i]=0;}
+                    pad_shift[0]=0;for(int i=0;i<6;++i)if((r.mask>>i)&1){pad_shift[i]=0;es_books.clear_axis(i);}
                     if((r.mask&0x3f)==0x3f)es_books.pauses_ref=0;
                 }
                 // A new reference is the only thing that clears the count uncertainty.
@@ -2675,7 +2699,7 @@ void r14_commission_tick() {
             if(a==0)ok=pcnt_unit_clear_count(counter)==ESP_OK;
             for(const auto& sl:pad_slot)if(sl.unit && sl.axis==a && pcnt_unit_clear_count(sl.unit)!=ESP_OK)ok=false;
             ok=ok && p->position(a)==0 && p->target(a)==0;
-            stop_pos[a]=0;unc[a]=0;doubt[a]=0;pad_shift[a]=0;es_books.acc[a]=0;es_books.est_sum[a]=0;   // build 47
+            stop_pos[a]=0;unc[a]=0;doubt[a]=0;pad_shift[a]=0;es_books.clear_axis(a);   // build 47
         }
         if(ok)homed|=uint8_t(1u<<a);
         else {model.fault("SEEK_REBASE_FAILED");stopped(true);}
@@ -2692,7 +2716,7 @@ void r14_commission_tick() {
             if(a==0)ok=pcnt_unit_clear_count(counter)==ESP_OK;
             for(const auto& sl:pad_slot)if(sl.unit && sl.axis==a && pcnt_unit_clear_count(sl.unit)!=ESP_OK)ok=false;
             ok=ok && p->position(a)==0 && p->target(a)==0;
-            stop_pos[a]=0;unc[a]=0;doubt[a]=0;pad_shift[a]=0;es_books.acc[a]=0;es_books.est_sum[a]=0;   // build 47
+            stop_pos[a]=0;unc[a]=0;doubt[a]=0;pad_shift[a]=0;es_books.clear_axis(a);   // build 47
         }
         if(ok && (m&0x3f)==0x3f)es_books.pauses_ref=0;
         if(ok)homed|=m;
@@ -2977,9 +3001,10 @@ bool r14_commission_command(const char* command,int source) {
                 st=q.next==r14pause::N_REREF?"REREF_WALK":"END_WALK";
         }
         static const char* const kSt[3]={"NONE","OK","BAD"};
-        wide_printf("ESTOP:state=%s raw=%d sim=%d mode=%s unc_md=%ld npause=%ld stored=%s paused=%d booked=%d wait=%s next=%s reason=%s pauses=%lu resumes=%lu rerefs=%lu"
+        wide_printf("ESTOP:state=%s raw=%d sim=%d mode=%s unc_md=%ld npause=%ld gate_us=%ld stored=%s paused=%d booked=%d wait=%s next=%s reason=%s pauses=%lu resumes=%lu rerefs=%lu"
             " frames=%lu frames_run=%lu events=%lu pauses_ref=%lu acc_md=%ld acc=%ld,%ld,%ld,%ld,%ld,%ld est_sum=%ld,%ld,%ld,%ld,%ld,%ld last_end=%s retry=%d\r\n",
-            st,gpio_get_level(GPIO_NUM_21)!=0?1:0,q.sim,r14pause::mode_name(q.set.mode),(long)q.set.unc_md,(long)q.set.npause,kSt[q.stored>=0 && q.stored<3?q.stored:0],
+            st,gpio_get_level(GPIO_NUM_21)!=0?1:0,q.sim,r14pause::mode_name(q.set.mode),(long)q.set.unc_md,(long)q.set.npause,
+            (long)(q.set.gate==r14pause::kGateUnset?-99999:q.set.gate),kSt[q.stored>=0 && q.stored<3?q.stored:0],
             q.paused?1:0,q.booked?1:0,q.wait,r14pause::next_name(q.next),q.reason,(unsigned long)q.pauses,(unsigned long)q.resumes,(unsigned long)q.rerefs,
             (unsigned long)q.frames,(unsigned long)q.frames_run,(unsigned long)q.events,(unsigned long)q.pauses_ref,(long)q.acc_md,
             (long)q.acc[0],(long)q.acc[1],(long)q.acc[2],(long)q.acc[3],(long)q.acc[4],(long)q.acc[5],
@@ -3012,6 +3037,16 @@ bool r14_commission_command(const char* command,int source) {
         } else if(!std::strncmp(q,"RESUME ",7)) {
             q+=7;if(!unsigned_value(q,c.token) || !unsigned_value(q,c.id) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
             c.op=3;
+        } else if(!std::strcmp(q,"CAL")) {
+            c.op=4;
+        } else if(!std::strcmp(q,"EDGES?")) {
+            // Build 47b, read-only: the GPIO21 edge interrupt's ring (installs it): the last 16 edges, time and level after the edge.
+            int64_t t[16];uint8_t lv[16];uint32_t n=0;const bool on=r14_stream_es_edges(t,lv,n);
+            char b[400];size_t u=0;const uint32_t k0=n>16?n-16:0;
+            for(uint32_t k=k0;k<n && u<sizeof(b)-40;++k)u+=size_t(snprintf(b+u,sizeof(b)-u,"%s%lld:%d",k==k0?"":",",(long long)t[k&15],int(lv[k&15])));
+            if(!u)snprintf(b,sizeof(b),"-");
+            wide_printf("ESTOP:EDGES on=%d n=%lu raw=%d edges=%s\r\n",on?1:0,(unsigned long)n,gpio_get_level(GPIO_NUM_21)!=0?1:0,b);
+            return true;
         } else if(!std::strncmp(q,"SIM ",4)) {
             q+=4;int32_t v=0;if(!signed_value(q,v,-1,1) || !ending(q)){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
             es_sim.store(v);

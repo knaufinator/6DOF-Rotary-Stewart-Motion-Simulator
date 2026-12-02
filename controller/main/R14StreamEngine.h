@@ -102,7 +102,7 @@ struct R14Live6Result {
     int css=0;uint32_t css_blocks=0,css_scaled=0,css_hold=0,css_forced=0;int32_t css_min_pm=1000;
     // Build 47: the cut of the hard stop that ended the run (R14EStopPause.h; es.have false: the run did not end by a hard
     // stop of the engine). es_pad: the E-stop input read asserted at that stop.
-    r14pause::Cut es;bool es_pad=false;
+    r14pause::Raw es;bool es_pad=false;   // build 47b: the raw schedule and times (the commission side works backward from it)
 };
 // 0: started. 1 refused (busy, bounds, axes 1, a canary or no divergence ceiling on the motors),
 // 2 no task, 3 the pin counter of axis 0 was not found. counted: the lanes the caller expects
@@ -113,6 +113,9 @@ int r14_stream_live6_start(const r14m0::LiveParams& p,bool dry,uint32_t counted,
 bool r14_stream_live6_put(const int32_t t[r14m0::kAxes]);
 // The six booked counts of the LIVE6 run in hand. False: none is open.
 bool r14_stream_live6_linked(int32_t v[r14m0::kAxes]);
+// Build 47b: the GPIO21 edge interrupt's ring (t us, level after the edge; n edges since boot, the newest at (n-1) & 15).
+// Installs the interrupt when it is not yet. False: it could not be installed.
+bool r14_stream_es_edges(int64_t t[16],uint8_t lvl[16],uint32_t& n);
 // The books of the LIVE run in hand as they stand (running set). False: none is open (r left alone).
 bool r14_stream_live6_peek(R14Live6Result& r);
 // Build 36 (COM:LIVEM?): the window of the LIVE6 run in hand since the last read (r14m0::LiveGen6 err_w, div_w,

@@ -222,20 +222,23 @@ template<class Port> struct Core {
     // Build 47: the cut of a hard stop (r14pause::Cut): every block of the chain that plays or played (after the revoke the
     // revoked ones hold no pulse) and the blocks retired in the last few ms, classed by their slots against the window
     // [t_ok - lead, t_stop + kGateLagUs]. Call right after stop(), with the lock held.
-    void cut(int64_t t_ok,int64_t t_stop,int64_t lead,r14pause::Cut& c) const {
-        c=r14pause::Cut{};c.have=true;c.t_ok=t_ok;c.t_stop=t_stop;c.lead=lead;
+    // Build 47b (owner: "work backward the count"): the raw schedule is handed over (r14pause::Raw) and the commission side
+    // classes it with its own setting of D (r14pause::cut_of).
+    void played(int64_t t_ok,int64_t t_stop,bool pad,int64_t t_edge,r14pause::Raw& r) const {
+        r=r14pause::Raw{};r.have=true;r.pad=pad;r.t_ok=t_ok;r.t_stop=t_stop;
+        r.have_edge=pad && t_edge>0 && t_edge<=t_stop && t_stop-t_edge<5000;r.t_edge=r.have_edge?t_edge:0;
         for(int i=0;i<kRing;++i) {
             const Chain::Block& b=chain.block[i];
             if(!b.used || b.staged)continue;
             r14pause::Played p;p.t0=chain.start(b.lo);p.t1=chain.start(b.hi+1);
             for(int a=0;a<kAxes;++a){p.pos[a]=b.pos[a];p.neg[a]=b.neg[a];}
-            c.add(p);
+            r.put(p);
         }
         for(int k=0;k<chain.past_n;++k) {
             const Chain::Past& q=chain.past[k];
             r14pause::Played p;p.t0=q.t0;p.t1=q.t1;
             for(int a=0;a<kAxes;++a){p.pos[a]=q.pos[a];p.neg[a]=q.neg[a];}
-            c.add(p);
+            r.put(p);
         }
     }
     // Feeding again: only from quiet, with no fault standing. False: refused.

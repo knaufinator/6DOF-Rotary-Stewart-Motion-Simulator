@@ -533,7 +533,7 @@ endforeach()
 # main/R14Commission.cpp: every phase (fast, slow, HOLD, easing in, walking home, waiting) x 0.2 s / 5 s / 10 min, the lost
 # pulses at the gate against the bound (100 pauses), the re-reference, torque / drive power / field lost in the pause, the
 # auto-home rules, the three es_mode settings, bounce, the E-stop in a resume, the spare's dry path.
-foreach(scenario es47_phases_frame es47_phases_tick es47_loss es47_reref es47_loss_real es47_power es47_modes es47_sim)
+foreach(scenario es47_phases_frame es47_phases_tick es47_loss es47_reref es47_loss_real es47_power es47_modes es47_sim es47_rehome es47_cal)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
 endforeach()

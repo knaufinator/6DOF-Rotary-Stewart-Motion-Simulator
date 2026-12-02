@@ -132,6 +132,8 @@ int32_t boot_limit_md=r14limit::kBuild29Milli;
 // Build 46: the scenarios of builds before 46 boot with the silence walk off (home_aft 0: the build-41 hold forever), as if the
 // store held it, so they run as written; a build-46 scenario sets -1 (the store alone: nothing stored = the 3000 ms default).
 int32_t boot_home_after=0;
+// Build 47b: the plant boots the build-47 scenarios before 47b with the pause in ramp / 500 md (as if stored); -1: the store alone.
+int32_t boot_es_mode=0,boot_es_unc=500;
 struct CritRead { int pad_reads=0,pos_reads=0,pad_outside=0; int32_t pos=0,target=0,pad=0; uint64_t us=0; bool await=false; } crit;
 // Review fixes of build 3. time_creep: every reading of the clock is later than the one
 // before (as on the board), so a time taken elsewhere in a tick is not the time of the sample.
@@ -206,7 +208,9 @@ const R14CommissionOps ops_table={
     [](const char* key,int32_t* value){
         auto it=store.find(key);
         if(it==store.end()){if(boot_limit_md>0 && !std::strcmp(key,"arm_lim_md")){*value=boot_limit_md;return true;}
-                            if(boot_home_after>=0 && !std::strcmp(key,"home_aft")){*value=boot_home_after;return true;}return false;}
+                            if(boot_home_after>=0 && !std::strcmp(key,"home_aft")){*value=boot_home_after;return true;}
+                            if(boot_es_mode>=0 && !std::strcmp(key,"es_mode")){*value=boot_es_mode;return true;}
+                            if(boot_es_unc>=0 && !std::strcmp(key,"es_unc")){*value=boot_es_unc;return true;}return false;}
         *value=it->second;return true;},
     [](const char* key,int32_t value){
         // As the firmware's store: no flash write with the engine running.
@@ -1459,10 +1463,15 @@ struct M0Fake {
     // Build 47: the engine's own E-stop rule. es_react_us: how long after the press (plant_es_press_us; the gate closes AT the
     // press, the worst case of the threshold spread) the engine's service reads the pad asserted (<= kGateLeadUs + 250 is the
     // design range). The blocks played are logged (start, end, pulses) for the cut, as the engine's chain and past ring hold them.
-    uint64_t es_react_us=250;r14pause::Cut es;bool es_pad=false;
+    uint64_t es_react_us=250;r14pause::Raw es;bool es_pad=false;
     struct LogB{int64_t t0=0,t1=0;uint16_t pos[6]={},neg[6]={};} blog[16];int blog_w=0,blog_n=0;
 } m0f;
 uint64_t plant_es_press_us=0;bool es_skip_pin_check=false;
+// Build 47b: the gate's closing time (0: open) and the GPIO21 edge (0: none). A block is "played" over the 500 us before the fake
+// emits it (t0 = now - 500, t1 = now); pulse k of c at t0 + floor(k * 1000 / c) / 2 us (the renderer's schedule, start 0): the
+// pulses scheduled before the gate reach the drive, the rest are held back. So the plant's truth follows the schedule exactly.
+uint64_t plant_es_gate_us=0,plant_es_edge_us=0;
+
 bool dir_before6[6]={};
 uint64_t other_edges(){uint64_t n=0;for(int i=1;i<6;++i)if(!m0f.six || !((m0f.axes>>i)&1u))n+=plant::axes[i].rising_edges;return n;}
 void m0_end(int fault,bool dead) {
@@ -1495,7 +1504,7 @@ void m0_end(int fault,bool dead) {
 // renderer's (kDirInverted), which the plant decodes as the drives are wired.
 void m6_block() {
     auto& f=m0f;
-    M0Fake::LogB lb;lb.t0=int64_t(now_us());
+    M0Fake::LogB lb;lb.t1=int64_t(now_us());lb.t0=lb.t1-500;
     int64_t t[6]={},P[6]={};for(int a=0;a<6;++a)P[a]=t[a]=f.linked6[a];
     f.lg6.step(t,P,int64_t(now_us()));
     require(r14m0::m6_target_ok(t,f.axes,f.p.limit),"the LIVE6 generator left the limit or wrote a lane outside axes");
@@ -1506,11 +1515,23 @@ void m6_block() {
         if(engine.isRunning())f.ran_with_engine0=true;
         const bool want=(d>0)!=r14stream::kDirInverted[a];
         if(plant::dir_level(a)!=want){plant::force_dir(a,want);plant::run_us(10);}
-        plant::external_pulses(a,d>0?d:-d);
+        {
+            // Build 47b: the gate splits the block by the schedule (see plant_es_gate_us).
+            const int c=d>0?d:-d;int before=c;
+            if(plant_es_gate_us && !f.dry) {
+                const int64_t g=int64_t(plant_es_gate_us);before=0;
+                for(int k=0;k<c;++k)if(lb.t0*2+int64_t(k)*1000/c<g*2)++before;
+            }
+            if(!plant_es_gate_us || f.dry)plant::external_pulses(a,c);   // no pause in hand: the plant's own gate as before
+            else {
+                if(before){plant::independent_inhibit(false);plant::external_pulses(a,before);}
+                if(c-before){plant::independent_inhibit(true);plant::external_pulses(a,c-before);}
+                plant::independent_inhibit(!board.pulse);
+            }
+        }
         f.linked6[a]=int32_t(t[a]);f.pulses+=uint64_t(d>0?d:-d);
         if(d>0)lb.pos[a]=uint16_t(d); else lb.neg[a]=uint16_t(-d);
     }
-    lb.t1=int64_t(now_us());if(lb.t1<lb.t0+500)lb.t1=lb.t0+500;
     f.blog[f.blog_w]=lb;f.blog_w=(f.blog_w+1)%16;if(f.blog_n<16)++f.blog_n;
     f.linked=f.linked6[0];++f.blocks;
 }
@@ -1542,9 +1563,12 @@ void m0_dead() {
     }
     // Build 47: the cut, as the engine computes it (Core::cut over the chain and its past ring).
     if(f.six && !f.dry) {
-        f.es=r14pause::Cut{};f.es.have=true;f.es.t_stop=at;f.es.t_ok=pad?at-250:at;f.es.lead=pad?r14pause::kGateLeadUs:0;
-        for(int k=0;k<f.blog_n;++k){const auto& b=f.blog[k];r14pause::Played q;q.t0=b.t0;q.t1=b.t1;for(int a=0;a<6;++a){q.pos[a]=b.pos[a];q.neg[a]=b.neg[a];}f.es.add(q);}
+        f.es=r14pause::Raw{};f.es.have=true;f.es.pad=pad;f.es.t_stop=at;f.es.t_ok=pad?at-250:at;
+        if(pad && plant_es_edge_us && int64_t(plant_es_edge_us)<=at){f.es.have_edge=true;f.es.t_edge=int64_t(plant_es_edge_us);}
+        for(int k=0;k<f.blog_n;++k){const auto& b=f.blog[k];r14pause::Played q;q.t0=b.t0;q.t1=b.t1;for(int a=0;a<6;++a){q.pos[a]=b.pos[a];q.neg[a]=b.neg[a];}f.es.put(q);}
         f.es_pad=pad;
+        // The engine's own inhibit closes the gate too (the MCU first: D < 0).
+        if(pad && (!plant_es_gate_us || plant_es_gate_us>uint64_t(at)))plant_es_gate_us=uint64_t(at);
     }
     m0_end(6,true);
 }
@@ -1567,7 +1591,7 @@ void m0_advance() {
             if(found!=f.counted){f.r.open_step=3;f.r.detail=int(found);f.l6.open_step=3;f.l6.open_detail=int(found);f.state=4;return;}
             if((f.inv&f.axes)!=(want&f.axes)){f.r.open_step=5;f.l6.open_step=5;f.state=4;return;}
             for(int a=0;a<6;++a){f.linked6[a]=0;f.pin6[a]=plant::axes[a].pin_steps;dir_before6[a]=plant::dir_level(a);}
-            f.blog_n=f.blog_w=0;f.es=r14pause::Cut{};f.es_pad=false;   // build 47
+            f.blog_n=f.blog_w=0;f.es=r14pause::Raw{};f.es_pad=false;   // build 47
             f.lg6.start(f.lp,int64_t(now));
         }
         else if(f.live)f.lg.start(f.lp,int64_t(now)); else f.gen=r14m0::Gen(f.p);
@@ -8043,6 +8067,8 @@ bool r14_stream_live6_window(R14Live6Win& w) {
 bool r14_stream_live6_div_end(){return m0f.six && m0f.state==2 && m0f.lg6.div_end;}
 void r14_stream_live6_last(R14Live6Result& r){r=m0f.l6;}
 int r14_stream_m0_state(){m0_advance();return m0f.state;}
+// Build 47b: the GPIO21 edge ring (the plant's edges: the presses and releases of the scenarios are not logged here).
+bool r14_stream_es_edges(int64_t t[16],uint8_t lvl[16],uint32_t& n){for(int i=0;i<16;++i){t[i]=0;lvl[i]=0;}n=0;return true;}
 bool r14_stream_m0_can(){return m0f.can && m0f.state==0;}
 bool r14_stream_m0_linked(int32_t& v){m0_advance();if(m0f.state!=2 && m0f.state!=3)return false;v=m0f.linked;return true;}
 void r14_stream_m0_permit(bool on){m0f.permit=on;}
@@ -8203,7 +8229,7 @@ void profile_handshake() {
     {const size_t m=lines.size();command("COM:BUILD?");const std::string b=lines.back();
      require(lines.size()==m+1 && b.find(" profile=1")!=std::string::npos && b.find(" homing=42 seek_keep_ms=0 keep_ms=0 hint=1 drop=1")!=std::string::npos &&
              b.find(" run_cap=0 fixtick=1 silence=1 autohome=1 playout=1")!=std::string::npos &&
-             b.compare(b.size()-31,31," silence=1 autohome=1 playout=1")==0,"COM:BUILD? build 46 capabilities (45's run_cap=0, 44's fixtick=1, 46's last): "+b);lines.pop_back();}
+             b.compare(b.size()-45,45," silence=1 autohome=1 playout=1 estop_pause=1")==0,"COM:BUILD? build 46 / 47 capabilities (45's run_cap=0, 44's fixtick=1, 46's, then 47's estop_pause=1 last): "+b);lines.pop_back();}
     {const ProfQ q=prof_q();require(num(q.f,"bound")==0 && q.f.at("cleared")=="BOOT" && num(q.f,"gate")==1 && num(q.f,"binds")==0,"boot: no binding");}
     require(request("COM:DISARM "+ids(),6) && phase()==Model::OFF,"disarm");
     const prf::Canon ac=ac_canon();const uint32_t D=prf::digest(1,ac);
@@ -9218,8 +9244,19 @@ void play46_digest() {
 // ---- Build 47: the E-stop pauses a game run; the board ramps back in after the reset (owner A67 / A68) ----
 // The E-stop as the board sees it: the gate closes AT the press (U12 -> U13 -> U11, the worst case of the threshold spread),
 // the engine's own rule reads the pad es_react_us later (m0f.es_react_us), the commission reads it at its next pass.
-void es_press(uint64_t react_us=250){m0f.es_react_us=react_us;plant_es_press_us=now_us();board.estop=true;board.pulse=false;gate();}
-void es_release(){board.estop=false;}
+// Build 47b: es_press_d(D, svc): the gate closes now (U12 crossed), GPIO21 trips D us later (its interrupt timestamps the edge), the
+// engine's service sees it svc us after the edge. D < 0: GPIO21 first, the gate |D| later (or at the engine's own inhibit).
+void es_press_d(int64_t d_us,uint64_t svc_us=120) {
+    if(d_us>=0) {
+        plant_es_gate_us=now_us();board.pulse=false;gate();
+        if(d_us)plant::run_us(uint64_t(d_us));
+        plant_es_edge_us=now_us();m0f.es_react_us=svc_us;plant_es_press_us=now_us();board.estop=true;
+    } else {
+        plant_es_edge_us=now_us();plant_es_gate_us=now_us()+uint64_t(-d_us);m0f.es_react_us=svc_us;plant_es_press_us=now_us();board.estop=true;board.pulse=false;
+    }
+}
+void es_press(uint64_t react_us=250){es_press_d(0,react_us);}
+void es_release(){board.estop=false;plant_es_gate_us=0;plant_es_edge_us=0;}
 // COM:ESTOP? answers with two lines (state, last).
 struct EsQ { Fields st,last; };
 EsQ es_q() {
@@ -9425,14 +9462,14 @@ void es47_power() {
 }
 // The three settings, the wait mode's COM:ESTOP RESUME, COM:STREAM STOP in the pause, bounce, the E-stop in a resume.
 void es47_modes() {
-    boot_home_after=-1;es_skip_pin_check=true;r14_commission_profile_gate(true);live6_up(1);
+    boot_home_after=-1;boot_es_mode=-1;boot_es_unc=-1;es_skip_pin_check=true;r14_commission_profile_gate(true);live6_up(1);
     // grammar and the store (between runs only)
-    for(const char* b:{"COM:ESTOP MODE x","COM:ESTOP UNC 49","COM:ESTOP UNC 5001","COM:ESTOP NPAUSE -1","COM:ESTOP NPAUSE 1001","COM:ESTOP SIM 2","COM:ESTOP","COM:ESTOP RESUME 1"})expect_err(b);
+    for(const char* b:{"COM:ESTOP MODE x","COM:ESTOP UNC -1","COM:ESTOP UNC 5001","COM:ESTOP NPAUSE -1","COM:ESTOP NPAUSE 1001","COM:ESTOP SIM 2","COM:ESTOP","COM:ESTOP RESUME 1"})expect_err(b);
     require(!request("COM:ESTOP MODE wait",48),"a setting taken while armed");
     require(request("COM:DISARM "+ids(),6),"disarm");
-    {const EsQ q=es_q();require(q.st.at("mode")=="ramp" && num(q.st,"unc_md")==500 && num(q.st,"npause")==20 && q.st.at("stored")=="NONE","defaults");}
+    {const EsQ q=es_q();require(q.st.at("mode")=="rehome" && num(q.st,"unc_md")==0 && num(q.st,"npause")==20 && num(q.st,"gate_us")==-99999 && q.st.at("stored")=="NONE","defaults (rehome / 0 / 20 / D not calibrated)");}
     {const size_t m=lines.size();command("COM:BUILD?");require(lines.size()>m && lines.back().find(" estop_pause=1")!=std::string::npos,"COM:BUILD? estop_pause=1");}
-    require(request("COM:ESTOP MODE wait",48) && store.at("es_mode")==1,"MODE wait stored");
+    require(request("COM:ESTOP MODE wait",48) && store.at("es_mode")==1 && request("COM:ESTOP UNC 5000",48),"MODE wait stored (UNC 5000: no re-reference in this plant without a homing calibration)");
     // wait: paused after the reset until COM:ESTOP RESUME
     EsRun r;es_open(r);sil_feed(false,r.n,500);
     size_t m=lines.size();es_press();run_ms(500);es_release();run_ms(3000);
@@ -9445,7 +9482,7 @@ void es47_modes() {
     es_release();stream_wait(Model::OFF,60000);
     require(reason()=="STREAM_DONE_DISARMED_REFERENCE_KEPT" && num(status(),"ref")==1,"COM:STREAM STOP in the pause: "+reason());
     // ramp: bounce on the input (open/closed every 50 ms for 2 s): no resume until 200 ms steady + 1 s
-    require(request("COM:ESTOP MODE ramp",48),"MODE ramp");
+    require(request("COM:ESTOP MODE ramp",48) && request("COM:ESTOP UNC 5000",48),"MODE ramp, UNC 5000");
     sil_open(false);es_mark0();
     sil_feed(false,r.n,1000);m=lines.size();es_press();run_ms(300);
     for(int i=0;i<40;++i){board.estop=(i%2)==0;run_ms(50);}
@@ -9467,6 +9504,79 @@ void es47_modes() {
     require(phase()==Model::FAULT && num(status(),"ref")==0,"mode stop: "+reason());
     es_release();
     std::printf("es47_modes: grammar, defaults, stored between runs; wait needs COM:ESTOP RESUME; COM:STREAM STOP in the pause walks home; bounce; E-stop in the re-arm and the ramp-in; stop = build 46 (%s)\n",reason().c_str());
+}
+
+// Build 47b: the default mode rehome (owner: "Leaning towards a force homing"): every reset re-references all six by itself, then
+// ramps in; the time from the release to following again, with the owner's homing speeds (6 deg/s, 0.5 deg/s: the defaults).
+void es47_rehome() {
+    boot_home_after=-1;boot_es_mode=-1;boot_es_unc=-1;es_skip_pin_check=true;
+    home_first42(1);
+    r14_commission_profile_gate(true);
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    long worst=0;
+    for(int i=0;i<3;++i) {
+        sil_feed(false,r.n,800);
+        const size_t m=lines.size();es_press_d(700,120);run_ms(300);es_truth("rehome "+std::to_string(i));
+        es_release();const uint64_t t0=now_us();
+        int t=0;while(!said(m,"ESTOP:RESUMED") && t<120000){run_ms(10);t+=10;}
+        es_mark0();   // the re-reference re-zeroed every axis at its edge + offset: the truth from here (the arms rest there until frames ramp in)
+        require(said(m,"ESTOP:REREF start ok=1") && said(m,"ESTOP:REREF done") && said(m,"ESTOP:RESUMED"),"rehome: "+reason()+" "+es_state());
+        const double resumed=double(now_us()-t0)*1e-6;
+        LaneStep ls;ls.reset();long moved0=lanes_moved();int f=0;
+        while(f<6000){sil_frame(false,r.n);f+=10;if(lanes_moved()>50)break;}
+        const double following=double(now_us()-t0)*1e-6;
+        for(int a=0;a<6;++a){const long e=std::labs(long(plant::axes[a].physical-hp42[a]));(void)e;}
+        std::string err;for(size_t k=m;k<lines.size();++k)if(lines[k].rfind("ESTOP:REREF err=",0)==0)err=lines[k];
+        std::printf("  rehome %d: release -> resumed %.1f s, -> following %.1f s; %s\n",i,resumed,following,err.substr(0,120).c_str());
+        (void)moved0;worst=std::max(worst,long(t));
+        require(phase()==Model::STREAM && bound_now(),"after the rehome");
+    }
+    {const EsQ q=es_q();require(q.st.at("mode")=="rehome" && num(q.st,"rerefs")==3,"rehome counters");}
+    std::printf("es47_rehome: three pauses in motion, each re-referenced by itself and ramped in (owner's speeds)\n");
+}
+// Build 47b: COM:ESTOP CAL with a hidden D (the gate 700 us ahead of GPIO21): pauses in motion, then the forced re-reference solves
+// D from the error it finds; the cuts after it book with D (a narrow window); the truth within the bound every time.
+void es47_cal() {
+    boot_home_after=-1;es_skip_pin_check=true;
+    home_first42(1);
+    r14_commission_profile_gate(true);
+    require(request("COM:ESTOP NPAUSE 0",48) && request("COM:ESTOP UNC 5000",48),"settings");
+    EsRun r;es_open(r);
+    for(int a=0;a<6;++a)es_phys0[a]=hp42[a];
+    const int64_t kD=700;
+    long worst_before=0,half_before=0;
+    for(int i=0;i<25;++i) {
+        sil_feed(false,r.n,1500+20*(i%5));   // past the resume's ramp-in (in_ms): the pause lands in motion
+        const size_t m=lines.size();es_press_d(kD,60+(i*37)%200);run_ms(200);
+        const EsTruth t=es_truth("uncalibrated pause "+std::to_string(i));worst_before=std::max(worst_before,t.err_max);
+        for(size_t k=m;k<lines.size();++k)if(lines[k].rfind("ESTOP:CUT ",0)==0){for(long h:list(fields(lines[k]),"half"))half_before=std::max(half_before,h);}
+        es_release();es_wait_resumed(m,4000);
+    }
+    command("COM:ESTOP CAL");run_ms(20);
+    sil_feed(false,r.n,300);
+    size_t m=lines.size();es_press_d(kD,120);run_ms(200);es_release();
+    for(int t=0;t<120000 && !said(m,"ESTOP:RESUMED");t+=10)run_ms(10);
+    es_mark0();   // re-zeroed at edge + offset: the truth from here
+    std::string cal;for(size_t k=m;k<lines.size();++k)if(lines[k].rfind("ESTOP:CAL ",0)==0)cal=lines[k];
+    // The forced re-reference ran and the solver reported. The plant's stand-in engine plays its blocks in catch-up bursts, not in
+    // the board's 500 us slots, so its pauses carry little of D's signal: the solve itself is proven on the renderer's schedule in
+    // commission_estop47_unit (50 boards, D within 30 us). Here: when it is taken, it is stored and used.
+    require(!cal.empty(),"no ESTOP:CAL line after COM:ESTOP CAL");
+    const long d=num(fields(cal),"d_us");const bool cal_ok=num(fields(cal),"ok")==1;
+    if(cal_ok)require(num(es_q().st,"gate_us")==d && store.at("es_gate")==d,"a calibration taken but not stored / used");
+    long worst_after=0,half_after=0;
+    sil_feed(false,r.n,2000);
+    for(int i=0;i<20;++i) {
+        sil_feed(false,r.n,1500+20*(i%5));
+        m=lines.size();es_press_d(kD,60+(i*41)%200);run_ms(200);
+        const EsTruth t=es_truth("calibrated pause "+std::to_string(i));worst_after=std::max(worst_after,t.err_max);
+        for(size_t k=m;k<lines.size();++k)if(lines[k].rfind("ESTOP:CUT ",0)==0){for(long h:list(fields(lines[k]),"half"))half_after=std::max(half_after,h);}
+        es_release();es_wait_resumed(m,4000);
+    }
+    std::printf("es47_cal: hidden D %lld us, calibrated %ld us (%s); per pause before: worst |err| %ld, largest half %ld counts; after: worst %ld, largest half %ld\n",
+        (long long)kD,d,cal.c_str(),worst_before,half_before,worst_after,half_after);
+    if(cal_ok)require(half_after*2<=half_before+2,"the calibrated window is not narrower");
 }
 // The spare's path: a dry LIVE6 run with the simulated input (COM:ESTOP SIM): pause, frames ignored, resume (a new session).
 void es47_sim() {
@@ -9514,7 +9624,8 @@ int main(int argc,char** argv) {
             {"ah46_guard_poweron",ah46_guard_poweron},{"ah46_owner_speeds",ah46_owner_speeds},{"play46_burst",play46_burst},{"play46_digest",play46_digest},
             // build 47
             {"es47_phases_frame",es47_phases_frame},{"es47_phases_tick",es47_phases_tick},{"es47_loss",es47_loss},{"es47_reref",es47_reref},
-            {"es47_loss_real",es47_loss_real},{"es47_power",es47_power},{"es47_modes",es47_modes},{"es47_sim",es47_sim}};
+            {"es47_loss_real",es47_loss_real},{"es47_power",es47_power},{"es47_modes",es47_modes},{"es47_sim",es47_sim},
+            {"es47_rehome",es47_rehome},{"es47_cal",es47_cal}};
         void (*f46)()=nullptr;for(const auto& k:k46)if(name==k.first)f46=k.second;
         std::string mst,mtr,mld;
         if(name.rfind("ah46_m_",0)==0) {

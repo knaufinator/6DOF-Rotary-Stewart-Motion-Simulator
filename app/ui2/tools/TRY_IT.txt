@@ -1,0 +1,26 @@
+TRY THE RIG SOFTWARE AND THE NEW APP ON A SIMULATED RIG CONTROLLER (nothing here opens a serial port or moves a real rig)
+
+Prepare (Windows, Python 3 on PATH or in the PY environment variable):
+  1. Build the app tree: app\ui2\tools\build.ps1 (or cmake -S app -B app\build, cmake --build app\build --config Release).
+  2. Collect the programs into app\ui2\bin: app\ui2\tools\make_bin.ps1.
+  3. Start: double-click app\ui2\tools\TRY_IT.cmd. It starts the rig software (stewart-engine.exe, its own test port and data
+     folder under app\ui2\run) with a simulated build-47c rig controller, a recorded-game feed and the new app (stewart-app.exe).
+
+Use the app window with the mouse. The console window has the "hands at the rig" keys:
+  P game pause / resume      M motor power off / on       A motor 3 driver alarm      B Pause (E-stop) button press / release
+  K close the app            O open the app again         E stop the rig software     R reset to the first-run state
+  Q quit and close everything
+
+The simulated controller behaves like the build-47c firmware: the rig setup and "home by itself" are stored on it and read back,
+it homes by its own rules (it may ask whether the arms are below or above home), it walks to the middle when the game stops sending,
+and the Pause button pauses a run and re-references all six after the release.
+
+Things to try:
+  - First run: choose what is on the arms (platform mounted), answer the auto-home question, home the rig; with automatic follow
+    on it eases in to the game by itself.
+  - Pause the game (P) and resume: the rig holds, walks to the middle after the silence time, and eases back in.
+  - Press and release the Pause button (B): shown as a pause, never as a fault; the rig re-references and ramps back in.
+  - A motor driver alarm (A), fixed by a motor power cycle (M): the controller homes by itself, then waits for Start once.
+  - STOP, then Start again; the live graph per motion; Settings (silence time, after-the-Pause-button choice: between runs only).
+  - Close and reopen the app (K / O); stop the rig software (E) and start it again from the app.
+Test hook without a console: python -I try_it.py --script "P,P,M,A,B,B,K,O,E,R,Q" [--step-wait 6]

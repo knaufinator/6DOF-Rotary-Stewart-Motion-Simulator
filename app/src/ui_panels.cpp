@@ -9,6 +9,23 @@
 #include "imgui_internal.h"
 #include "implot.h"
 #include "implot_internal.h"
+#include "imgui_impl_opengl3_loader.h"   // the spectrogram's lane textures (ImGui's own GL loader)
+#ifndef GL_NEAREST
+#define GL_NEAREST 0x2600
+#endif
+#ifndef GL_UNPACK_ALIGNMENT
+#define GL_UNPACK_ALIGNMENT 0x0CF5
+#endif
+#ifndef GL_UNPACK_ROW_LENGTH
+#define GL_UNPACK_ROW_LENGTH 0x0CF2
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+#ifndef GL_TEXTURE_WRAP_S
+#define GL_TEXTURE_WRAP_S 0x2802
+#define GL_TEXTURE_WRAP_T 0x2803
+#endif
 #include <cstdio>
 #include <cmath>
 #include <ctime>
@@ -19,6 +36,8 @@
 #include <filesystem>
 #include <mutex>
 #include <map>
+#include <cstdarg>
+#include "r14_pcb.h"   // APP39 PCB status
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -30,152 +49,6 @@ namespace fs = std::filesystem;
 
 static ImVec4 ColorFromFloat4(const float c[4]) {
     return ImVec4(c[0], c[1], c[2], c[3]);
-}
-
-// ── Network HIL bridge panel (source selector + demo files) ─────────
-// Rendered inside the HIL device card for Network connections only. Drives the
-// bridge line-JSON TCP control plane (set_source / play / list_files / mem /
-// select_demo / upload_file / delete_file). See bridge/PROTOCOL.md.
-static void DrawHilBridgePanel(Entity& e) {
-    UdpTransport* ut = (e.serial && e.serial->kind() == ITransport::Kind::Network)
-                       ? static_cast<UdpTransport*>(e.serial.get()) : nullptr;
-    if (!ut) return;
-
-    ImGui::Separator();
-    ImGui::Text("Bridge Control");
-    bool ctrl = ut->controlConnected();
-    if (ctrl) ImGui::TextColored(ImVec4(0.2f, 0.83f, 0.6f, 1.0f), "Control link: connected");
-    else      ImGui::TextColored(ImVec4(0.98f, 0.6f, 0.2f, 1.0f), "Control link: offline (motion UDP still streams)");
-
-    // Helper: send a verb+field JSON line over the control plane.
-    auto send_verb = [&](const char* verb, const char* field, const char* val) {
-        cJSON* r = cJSON_CreateObject();
-        cJSON_AddStringToObject(r, "verb", verb);
-        if (field && val) cJSON_AddStringToObject(r, field, val);
-        char* s = cJSON_PrintUnformatted(r);
-        if (s) { ut->controlSend(s); cJSON_free(s); }
-        cJSON_Delete(r);
-    };
-
-    // ── Source selector: OFF / DEMO / LIVE ──
-    std::string src = ut->source();
-    ImGui::Spacing();
-    ImGui::Text("Source:");
-    ImGui::SameLine();
-    struct SrcBtn { const char* label; const char* val; ImVec4 col; };
-    const SrcBtn btns[3] = {
-        { "OFF",  "OFF",  ImVec4(0.75f, 0.25f, 0.25f, 1.0f) },
-        { "DEMO", "DEMO", ImVec4(0.25f, 0.45f, 0.75f, 1.0f) },
-        { "LIVE", "LIVE", ImVec4(0.20f, 0.65f, 0.40f, 1.0f) },
-    };
-    for (int i = 0; i < 3; i++) {
-        bool active = (src == btns[i].val);
-        if (active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, btns[i].col);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, btns[i].col);
-        }
-        if (ImGui::Button(btns[i].label, ImVec2(70, 30))) {
-            send_verb("set_source", "source", btns[i].val);
-        }
-        if (active) ImGui::PopStyleColor(2);
-        if (i < 2) ImGui::SameLine();
-    }
-    ImGui::TextDisabled("Current: %s   Play: %s",
-        src.empty() ? "?" : src.c_str(),
-        ut->playState().empty() ? "?" : ut->playState().c_str());
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("OFF homes the platform (kill motion). DEMO plays the\n"
-            "selected on-device .m6p. LIVE opens the UDP motion gate.");
-
-    // Play transport (DEMO)
-    if (ImGui::SmallButton("Play")) send_verb("play", "action", "start");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Stop")) send_verb("play", "action", "stop");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Loop")) send_verb("play", "action", "loop");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Refresh##bridgestatus")) send_verb("status", nullptr, nullptr);
-
-    // ── Demo file panel ──
-    ImGui::Spacing();
-    ImGui::Text("Device Demos");
-    if (ImGui::SmallButton("List##files")) send_verb("list_files", nullptr, nullptr);
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Mem##files")) send_verb("mem", nullptr, nullptr);
-    long used = ut->memUsed(), freeb = ut->memFree();
-    if (used >= 0 || freeb >= 0) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("used=%ld  free=%ld", used, freeb);
-    }
-
-    std::string sel = ut->selectedDemo();
-    std::vector<std::string> files = ut->deviceFiles();
-    if (files.empty()) {
-        ImGui::TextDisabled("(no files listed — press List; Phase-3 firmware returns them)");
-    } else {
-        if (ImGui::BeginListBox("##demofiles", ImVec2(-1, 96))) {
-            for (const auto& f : files) {
-                bool is_sel = (f == sel);
-                if (ImGui::Selectable(f.c_str(), is_sel))
-                    send_verb("select_demo", "name", f.c_str());
-                if (is_sel) {
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.2f, 0.83f, 0.6f, 1.0f), "(selected)");
-                }
-            }
-            ImGui::EndListBox();
-        }
-    }
-
-    // Burn (upload) + delete. Upload is the chunked-handshake shape; the bridge
-    // upload_file is a STUB today (real erase+stream+CRC is Phase-3 firmware).
-    static char s_burn_path[260] = "sequence.m6p";
-    ImGui::SetNextItemWidth(-90);
-    ImGui::InputText("##burnpath", s_burn_path, sizeof(s_burn_path));
-    ImGui::SameLine();
-    if (ImGui::Button("Burn", ImVec2(80, 0))) {
-        // Read the local .m6p and send as a single-chunk upload_file (base64).
-        FILE* f = fopen(s_burn_path, "rb");
-        if (f) {
-            fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-            std::vector<unsigned char> buf((size_t)(sz > 0 ? sz : 0));
-            size_t rd = (sz > 0) ? fread(buf.data(), 1, (size_t)sz, f) : 0;
-            fclose(f);
-            static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            std::string b64;
-            for (size_t i = 0; i < rd; i += 3) {
-                unsigned n = buf[i] << 16;
-                if (i + 1 < rd) n |= buf[i + 1] << 8;
-                if (i + 2 < rd) n |= buf[i + 2];
-                b64.push_back(B64[(n >> 18) & 63]);
-                b64.push_back(B64[(n >> 12) & 63]);
-                b64.push_back((i + 1 < rd) ? B64[(n >> 6) & 63] : '=');
-                b64.push_back((i + 2 < rd) ? B64[n & 63] : '=');
-            }
-            const char* base = strrchr(s_burn_path, '/');
-            const char* base2 = strrchr(s_burn_path, '\\');
-            const char* name = base2 ? base2 + 1 : (base ? base + 1 : s_burn_path);
-            cJSON* r = cJSON_CreateObject();
-            cJSON_AddStringToObject(r, "verb", "upload_file");
-            cJSON_AddStringToObject(r, "name", name);
-            cJSON_AddNumberToObject(r, "chunk_index", 0);
-            cJSON_AddNumberToObject(r, "total_chunks", 1);
-            cJSON_AddStringToObject(r, "data", b64.c_str());
-            char* s = cJSON_PrintUnformatted(r);
-            if (s) { ut->controlSend(s); cJSON_free(s); }
-            cJSON_Delete(r);
-            g_app.log(e.id, "hil", "Burn: uploading %s (%ld bytes) to bridge", name, sz);
-        } else {
-            g_app.log(e.id, "hil", "Burn failed: cannot open %s", s_burn_path);
-        }
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Upload a local .m6p to the device via the bridge.\n"
-            "Export one first with the control API 'export_sequence'.");
-    if (!sel.empty()) {
-        ImGui::SameLine();
-        if (ImGui::Button("Delete selected")) send_verb("delete_file", "name", sel.c_str());
-    }
 }
 
 // ── Workspace Save / Load ───────────────────────────────────────────
@@ -314,7 +187,11 @@ static const char* UI_LAYOUTS[] = {"overview", "entity", "geometry", "dynamics",
 static const char* UI_ENTITY_TABS[] = {"Overview", "Dynamics", "Settings", "Platform", "Test Harness", "I/O"};
 static const char* UI_PLATFORM_TABS[] = {"Geometry", "Drive Train", "Actuator Layout", "Measure"};
 static const char* UI_DATA_TABS[] = {"Recording", "Snapshot", "Time-Series", "Spectrogram"};
-static const char* UI_PANEL_NAMES[] = {"input", "console", "data", "dynamics", "harness", "entities"};
+static const char* UI_PANEL_NAMES[] = {"input", "console", "data", "dynamics", "harness", "entities", "pcb"};
+// APP39b: the PCB Status panel, docked in the main window (BuildDefaultLayout). Shown always in a normal launch; in documentation mode
+// only after ui_set panels {pcb: true} (the documentation captures stay as they were).
+static const char* kPcbWindow = "PCB Status###pcb_status_main";
+static int s_show_pcb = -1;   // -1: not decided yet (IsDocumentationMode() is read at the first frame)
 static const char* UI_MEASURE_STEPS[] = {"Base Radius (RD)", "Platform Radius (PD)", "Servo Arm Length (L1)", "Connecting Rod Length (L2)", "Home Height", "Base Pair Angle (Theta R)", "Platform Pair Angle (Theta P)"};
 static std::map<int, int> s_ui_measure_steps;
 static std::map<int, std::string> s_ui_entity_tabs, s_ui_platform_tabs;
@@ -379,6 +256,7 @@ cJSON* UIAutomationState() {
     cJSON_AddBoolToObject(panels, "data", s_show_data_streams);
     cJSON_AddBoolToObject(panels, "dynamics", s_show_dynamics);
     cJSON_AddBoolToObject(panels, "harness", GetTestHarnessState().show_panel);
+    cJSON_AddBoolToObject(panels, "pcb", s_show_pcb > 0);
     cJSON* ents = cJSON_AddArrayToObject(r, "entities");
     for (const auto& e : g_app.entities) {
         cJSON* ej = cJSON_CreateObject();
@@ -404,7 +282,7 @@ cJSON* UIAutomationState() {
     };
     names("layouts", UI_LAYOUTS, 7); names("entity_tabs", UI_ENTITY_TABS, 6);
     names("platform_tabs", UI_PLATFORM_TABS, 4); names("data_tabs", UI_DATA_TABS, 4);
-    names("panels", UI_PANEL_NAMES, 6);
+    names("panels", UI_PANEL_NAMES, 7);
     names("measure_steps", UI_MEASURE_STEPS, 7);
     cJSON* actions = cJSON_AddArrayToObject(supported, "actions");
     cJSON_AddItemToArray(actions, cJSON_CreateString("dynamics_reload"));
@@ -431,6 +309,7 @@ cJSON* UIAutomationState() {
         window("console", "Console"); window("data", "Data Streams");
         window("dynamics", "Dynamics###dynamics_global"); window("harness", "Test Harness");
         window("input", "##InputStrip"); window("input", "##InputStripBar");
+        window("pcb", kPcbWindow);
         for (const auto& e : g_app.entities) {
             std::string key = "entity:" + std::to_string(e.id);
             window(key.c_str(), UIEntityWindowName(e).c_str());
@@ -547,6 +426,11 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
         if (p.first == "dynamics") s_show_dynamics = p.second;
         if (p.first == "harness") GetTestHarnessState().show_panel = p.second;
         if (p.first == "entities") for (auto& e : g_app.entities) e.show_card = p.second;
+        if (p.first == "pcb") {   // APP39b: shown again in the default layout (docked as a first launch has it)
+            const bool was = s_show_pcb > 0;
+            s_show_pcb = p.second ? 1 : 0;
+            if (p.second && !was) { s_reset_layout = true; s_ui_pending_layout.clear(); }
+        }
     }
     if (get("entity_tab")) { selected->show_card = true; s_ui_pending_entity_tabs[entity] = get("entity_tab")->valuestring; }
     if (get("platform_tab")) {
@@ -582,6 +466,21 @@ cJSON* UIAutomationConfigure(const cJSON* args, std::string& error) {
 }
 
 // ── Toolbar / Menu Bar ──────────────────────────────────────────────
+
+// Tuning wizard (tune/tune_panel.cpp)
+void DrawTuneWizard();
+void TuneWizardShow();
+// Admin > Equipment (equipment_panel.cpp, APP37): the homing seek and the home calibration of the six motors (build 37)
+void DrawEquipmentWindow();
+void DrawGameProfilePanel();                          // build 43 (game_profile_panel.cpp)
+void DrawProfileStateLine(const R14LinkStatus& st);   // build 43: the profile handshake in one line
+void EquipmentShow();
+void EquipmentAskHomeAll();                         // APP39 needs-home
+bool HomingRequiredBanner(const R14LinkStatus& st);
+std::string HomeGuardText(const R14LinkStatus& st);   // APP42 (equipment_panel.cpp): "" against homing 39 / 40 / 41
+// Help > Motion guide (tune/help_panel.cpp): the embedded docs/motion-guide.md
+void DrawHelpWindow();
+void HelpShow(const char* anchor);
 
 static void DrawMainMenuBar() {
     if (ImGui::BeginMainMenuBar()) {
@@ -669,6 +568,9 @@ static void DrawMainMenuBar() {
             ImGui::MenuItem("Data Streams", nullptr, &s_show_data_streams);
             ImGui::MenuItem("Dynamics",     nullptr, &s_show_dynamics);
             ImGui::MenuItem("Test Harness", nullptr, &GetTestHarnessState().show_panel);
+            if (ImGui::MenuItem("Tuning Wizard")) TuneWizardShow();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Record or load a lap, replay it through the board's own chain (SIMULATION),\nsee which axis, band and maneuver clip which arm, and get per-axis gain / low-pass settings.");
             ImGui::Separator();
             // Per-entity windows
             for (auto& e : g_app.entities) {
@@ -694,9 +596,40 @@ static void DrawMainMenuBar() {
                     e.show_card = true;
                 }
             }
+            ImGui::Separator();
+            // Draw on demand (main.cpp): redraw rate while the window is visible but not in front and nothing happens.
+            ImGui::SetNextItemWidth(120);
+            if (ImGui::SliderInt("Background redraw (fps)", &g_app.ui_background_fps, 1, 60)) {}
+            if (ImGui::IsItemDeactivatedAfterEdit()) g_app.saveSettings();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Redraw rate while this window is visible but not focused and there is no input.\n"
+                                  "Focused or in use: full rate. Minimized: no drawing. Motion and the control API\n"
+                                  "keep running at 60 Hz in every case.");
             ImGui::EndMenu();
         }
 
+        if (ImGui::BeginMenu("Admin")) {
+            // APP37: the equipment's admin window; nothing in it runs on its own.
+            if (ImGui::MenuItem("Equipment (homing)...")) EquipmentShow();
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Homing of the six motors to their Hall sensors (build 37: COM:SEEK, COM:HOMECAL):\nmeasure each edge, choose home (at the sensor or 3 / 6 o'clock), store and save it on the ESP,\nreference from the sensor. Every action is an explicit click.");
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Help")) {
+            // how a game frame becomes arm motion, each wizard setting, and what you see and why.
+            if (ImGui::MenuItem("Motion guide")) HelpShow("top");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("docs/motion-guide.md, built into the app: the chain from game frame to arm,\nthe pose governor, tilt coordination, the drive's lag, every wizard setting.");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Game frame to arm motion (the chain)")) HelpShow("chain");
+            if (ImGui::MenuItem("Tilt coordination")) HelpShow("tilt");
+            if (ImGui::MenuItem("Pose governor (fall-off)")) HelpShow("governor");
+            if (ImGui::MenuItem("Lane rules at 500k and divergence")) HelpShow("lanes");
+            if (ImGui::MenuItem("The drive: S-curve and position-loop lag")) HelpShow("drive");
+            if (ImGui::MenuItem("The tuning wizard, page by page")) HelpShow("wizard");
+            if (ImGui::MenuItem("What you see on the rig, and why")) HelpShow("what-you-see");
+            ImGui::EndMenu();
+        }
         if (IsDocumentationMode()) {
             ImGui::SameLine(0, 24);
             ImGui::TextColored(ImVec4(0.98f, 0.74f, 0.18f, 1.0f), "DOCUMENTATION / Hardware disabled");
@@ -829,6 +762,7 @@ static void DrawToolbar() {
                 // Switching input always requires an explicit START.
                 auto forceStopAndSwitch = [&]() {
                     g_app.motion_started = false;
+                    g_app.r14.bumpStop();
                     g_app.source_switch_active = false;
                     g_app.start_ramp_active = false;
                     if (g_app.capture_playing) g_app.stopCapturePlayback();
@@ -945,6 +879,7 @@ static void DrawToolbar() {
             if (ImGui::Button("STOP", ImVec2(46, 26))) {
                 if (running) {
                     g_app.motion_started = false;
+                    g_app.r14.bumpStop();
                     if (g_app.plugin_mgr.activeIndex() >= 0)
                         g_app.plugin_mgr.deactivateActive();
                     // Zero all entities
@@ -966,6 +901,8 @@ static void DrawToolbar() {
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 0.0f, 0.0f, 1.0f));
             if (ImGui::Button("E-STOP", ImVec2(56, 26))) {
                 g_app.motion_started = false;
+                g_app.r14.bumpStop();
+                g_app.r14.estop();
                 if (g_app.capture_playing) g_app.stopCapturePlayback();
                 if (g_app.plugin_mgr.activeIndex() >= 0)
                     g_app.plugin_mgr.deactivateActive();
@@ -1240,6 +1177,25 @@ static float* PluginParamPtr(PluginInstance& plug, int pidx);
 // Forward declarations for helpers used in capture card list
 static void GetCaptureSourceBadge(const char* source, const char** icon, const char** label, ImVec4* color);
 static void FormatDateTime(double unix_time, char* buf, int buf_sz);
+
+// Data range (min / max over all six axes) of a recording's samples, computed once per recording instead of a
+// scan of every sample every frame. Keyed on the vector's storage, length and its first / last samples, so a
+// recording that grows, is cleared or replaced is scanned again. Empty: 0 / 0.
+static void RecordingRange(const std::vector<RecordSample>& v, float& mn, float& mx) {
+    struct Entry { size_t n; RecordSample first, last; float mn, mx; };
+    static std::map<const void*, Entry> s_cache;
+    if (v.empty()) { mn = mx = 0.0f; return; }
+    auto same = [](const RecordSample& a, const RecordSample& b) { return !memcmp(&a, &b, sizeof(RecordSample)); };
+    auto it = s_cache.find(v.data());
+    if (it != s_cache.end() && it->second.n == v.size() && same(it->second.first, v.front()) && same(it->second.last, v.back())) {
+        mn = it->second.mn; mx = it->second.mx; return;
+    }
+    mn = 1e9f; mx = -1e9f;
+    for (const RecordSample& s : v)
+        for (int a = 0; a < 6; a++) { if (s.input[a] < mn) mn = s.input[a]; if (s.input[a] > mx) mx = s.input[a]; }
+    if (s_cache.size() > 256) s_cache.clear();
+    s_cache[v.data()] = Entry{v.size(), v.front(), v.back(), mn, mx};
+}
 static void DrawBadge(ImDrawList* dl, ImVec2 pos, const char* text, ImVec4 color, float h);
 
 // ── Input Strip (fixed horizontal band below toolbar) ────────────────
@@ -1603,14 +1559,8 @@ static void DrawInputStrip() {
                             FormatDateTime(sr.created_time, dt_buf, sizeof(dt_buf));
 
                             // Compute data range
-                            float gmin = 1e9f, gmax = -1e9f;
-                            for (size_t si = 0; si < sr.samples.size(); si++) {
-                                for (int a = 0; a < 6; a++) {
-                                    if (sr.samples[si].input[a] < gmin) gmin = sr.samples[si].input[a];
-                                    if (sr.samples[si].input[a] > gmax) gmax = sr.samples[si].input[a];
-                                }
-                            }
-                            if (sr.samples.empty()) { gmin = 0; gmax = 0; }
+                            float gmin, gmax;
+                            RecordingRange(sr.samples, gmin, gmax);   // cached per recording
                             bool flat = (fabsf(gmax - gmin) < 0.01f);
 
                             ImGui::PushID(i);
@@ -3007,7 +2957,7 @@ static void DrawEntitySettingsContent(Entity& e) {
             // ── Transport kind selector (locked while connected) ──
             if (!connected) {
                 int kind_idx = e.hil_network ? 1 : 0;
-                const char* kinds[] = { "Serial (USB)", "Network (Voron bridge)" };
+                const char* kinds[] = { "Serial (USB)", "Network (Ethernet)" };
                 ImGui::SetNextItemWidth(220);
                 if (ImGui::Combo("Transport##hilkind", &kind_idx, kinds, 2)) {
                     e.hil_network = (kind_idx == 1);
@@ -3015,8 +2965,8 @@ static void DrawEntitySettingsContent(Entity& e) {
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Serial: direct USB COBS to the ESP32.\n"
-                        "Network: UDP motion + line-JSON TCP control to the\n"
-                        "Voron HIL bridge, which relays to the mini over USB.");
+                        "Network: COBS frames over UDP straight to the controller's\n"
+                        "own Ethernet, with the same FINGERPRINT handshake as USB.");
                 }
             }
 
@@ -3055,14 +3005,13 @@ static void DrawEntitySettingsContent(Entity& e) {
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.30f, 0.30f, 1.0f));
                 if (ImGui::Button("Disconnect", ImVec2(-1, 28))) {
                     g_app.log(e.id, "hil", "Disconnecting from %s", e.serial->portName());
-                    e.serial->close();
-                    e.serial.reset();
+                    { std::lock_guard<std::mutex> hg(g_hil_entities_lock); e.serial->close(); e.serial.reset(); }
                     e.transport.usb_connected = false;
                     e.transport.udp_connected = false;
                     e.hil_auto_connect = false;  // manual disconnect disables auto-reconnect
                     if (is_net) {
-                        // Network handshake is app-forced; clear it so motion re-gates
-                        // until the next Connect.
+                        // Clear the network handshake so motion re-gates until the
+                        // next Connect.
                         e.hil_handshake_ok = false;
                         e.hil_handshake_phase = HandshakePhase::Idle;
                     }
@@ -3101,46 +3050,40 @@ static void DrawEntitySettingsContent(Entity& e) {
                     if (ImGui::SmallButton("BITS?")) { e.serial->sendCommand("BITS?"); }
                     ImGui::SameLine();
                     if (ImGui::SmallButton("FINGERPRINT?")) { e.serial->sendCommand("FINGERPRINT?"); }
-                } else {
-                    // ── Network source selector + demo panel (bridge TCP-JSON) ──
-                    DrawHilBridgePanel(e);
                 }
             } else if (e.hil_network) {
-                // ── Disconnected: Network bridge connect UI ──
+                // ── Disconnected: Network connect UI ──
                 ImGui::TextDisabled("Not connected (network)");
-                ImGui::TextWrapped("Connect to the Voron HIL bridge. Motion streams over "
-                    "UDP; source / demo control uses the line-JSON TCP port.");
+                ImGui::TextWrapped("Connect to the controller's own Ethernet. Commands, motion and "
+                    "replies travel as COBS frames over UDP, with the normal FINGERPRINT handshake.");
 
                 ImGui::SetNextItemWidth(200);
-                if (ImGui::InputText("Bridge host##nethost", e.hil_host, sizeof(e.hil_host)))
+                if (ImGui::InputTextWithHint("Host##nethost", "IP or hostname", e.hil_host, sizeof(e.hil_host)))
                     g_app.settings_dirty = true;
+                const bool host_set = e.hil_host[0] != '\0';
+                if (!host_set)
+                    ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.2f, 1.0f), "Set the controller's host to connect (there is no default).");
                 ImGui::SetNextItemWidth(110);
                 if (ImGui::InputInt("UDP port##netudp", &e.hil_udp_port, 0)) {
                     if (e.hil_udp_port < 1) e.hil_udp_port = 1;
                     if (e.hil_udp_port > 65535) e.hil_udp_port = 65535;
                     g_app.settings_dirty = true;
                 }
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(110);
-                if (ImGui::InputInt("TCP port##nettcp", &e.hil_tcp_port, 0)) {
-                    if (e.hil_tcp_port < 1) e.hil_tcp_port = 1;
-                    if (e.hil_tcp_port > 65535) e.hil_tcp_port = 65535;
-                    g_app.settings_dirty = true;
-                }
 
                 ImGui::SliderInt("TX Rate (Hz)##nc", &e.hil_tx_hz, 10, 1000);
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Motion datagram rate to the bridge.");
+                    ImGui::SetTooltip("Motion datagram rate to the controller.");
 
                 ImGui::Spacing();
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.45f, 0.7f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.2f, 0.55f, 0.85f, 1.0f));
-                if (ImGui::Button("Connect (Network)", ImVec2(-1, 28))) {
-                    auto up = std::make_shared<UdpTransport>(e.hil_host, e.hil_udp_port, e.hil_tcp_port);
-                    // Bridge reachable -> raw-HIL bridge mode; otherwise direct ESP32 mode
-                    // with the normal FINGERPRINT handshake carried over UDP.
+                if (!host_set) ImGui::BeginDisabled();
+                if (ImGui::Button("Connect (Network)", ImVec2(-1, 28)) && host_set) {
+                    auto up = std::make_shared<UdpTransport>(e.hil_host, e.hil_udp_port);
+                    // Direct ESP32 mode: the normal FINGERPRINT handshake carried over UDP.
                     g_app.beginNetworkHil(e, up);
                 }
+                if (!host_set) ImGui::EndDisabled();
                 ImGui::PopStyleColor(2);
             } else {
                 // ── Disconnected state — COM port selector ──
@@ -3155,8 +3098,10 @@ static void DrawEntitySettingsContent(Entity& e) {
 
                 // Enumerate COM ports (cached, refresh on button)
                 static std::vector<ComPortInfo> s_ports;
-                static double s_last_enum = 0.0;
-                if (s_ports.empty() || ImGui::SmallButton("Refresh##ports")) {
+                static double s_last_enum = -1e9;
+                // No ports found: look again at most every 3 s (was every frame, 1-5 ms each).
+                const bool refresh = ImGui::SmallButton("Refresh##ports");
+                if (refresh || (s_ports.empty() && g_app.frame_time - s_last_enum >= 3.0)) {
                     s_ports = SerialPort::enumerate();
                     s_last_enum = g_app.frame_time;
                 }
@@ -3239,7 +3184,7 @@ static void DrawEntitySettingsContent(Entity& e) {
                         auto sp = std::make_shared<SerialPort>();
                         if (sp->open(e.hil_port, e.hil_baud)) {
                             sp->setCobsMode(true);
-                            e.serial = sp;
+                            { std::lock_guard<std::mutex> hg(g_hil_entities_lock); e.serial = sp; }
                             e.transport.usb_connected = true;
                             snprintf(e.transport.usb_port, sizeof(e.transport.usb_port), "%s", e.hil_port);
                             e.hil_tel_seq = 0;
@@ -4531,7 +4476,22 @@ static void DrawEntityDynamicsContent(Entity& e) {
 
                     static double if_freq[IF_PTS];
                     static double if_db[6][IF_PTS];
-                    for (int axis = 0; axis < 6; axis++) {
+                    // Recomputed only when a parameter of the curves changes (was every frame).
+                    float if_key[3 + 6 * 6];
+                    {
+                        int n = 0;
+                        if_key[n++] = sr; if_key[n++] = f_min_if; if_key[n++] = f_max_if;
+                        for (int i = 0; i < 6; i++) {
+                            const InputAxisFilter& ax = iflt.axes[i];
+                            if_key[n++] = (float)ax.lp_enabled; if_key[n++] = ax.lp.fc; if_key[n++] = ax.lp.Q;
+                            if_key[n++] = (float)ax.notch_enabled; if_key[n++] = ax.notch.fc; if_key[n++] = ax.notch.Q;
+                        }
+                    }
+                    static float s_if_key[3 + 6 * 6];
+                    static bool s_if_valid = false;
+                    const bool if_recompute = !s_if_valid || memcmp(if_key, s_if_key, sizeof(if_key)) != 0;
+                    if (if_recompute) { memcpy(s_if_key, if_key, sizeof(if_key)); s_if_valid = true; }
+                    for (int axis = 0; axis < 6 && if_recompute; axis++) {
                         InputAxisFilter& ax = iflt.axes[axis];
                         BiquadFilter lp_tmp = {}, notch_tmp = {};
                         if (ax.lp_enabled && ax.lp.fc > 0)
@@ -4805,7 +4765,22 @@ static void DrawEntityDynamicsContent(Entity& e) {
             // Compute frequency response curves
             static double eq_freq[EQ_POINTS];
             static double eq_db[6][EQ_POINTS];
-            for (int axis = 0; axis < 6; axis++) {
+            // Recomputed only when a parameter of the curves changes (was 6 x 256 points every frame).
+            float eq_key[3 + 6 * 7];
+            {
+                int n = 0;
+                eq_key[n++] = sr; eq_key[n++] = f_min; eq_key[n++] = f_max;
+                for (int i = 0; i < 6; i++) {
+                    const AxisChannelFilter& ch = stg.mca.channels[i];
+                    eq_key[n++] = (float)ch.hp_enabled; eq_key[n++] = ch.hp.fc; eq_key[n++] = ch.hp.Q;
+                    eq_key[n++] = (float)ch.lp_enabled; eq_key[n++] = ch.lp.fc; eq_key[n++] = ch.lp.Q; eq_key[n++] = ch.gain;
+                }
+            }
+            static float s_eq_key[3 + 6 * 7];
+            static bool s_eq_valid = false;
+            const bool eq_recompute = !s_eq_valid || memcmp(eq_key, s_eq_key, sizeof(eq_key)) != 0;
+            if (eq_recompute) { memcpy(s_eq_key, eq_key, sizeof(eq_key)); s_eq_valid = true; }
+            for (int axis = 0; axis < 6 && eq_recompute; axis++) {
                 const AxisChannelFilter& ch = stg.mca.channels[axis];
                 BiquadFilter hp_tmp = {}, lp_tmp = {};
                 if (ch.hp_enabled && ch.hp.fc > 0)
@@ -4856,6 +4831,7 @@ static void DrawEntityDynamicsContent(Entity& e) {
                 static bool s_all_vis = true;
 
                 // ── Live input spectrum overlay (shaded, behind filter curves) ──
+                g_app.markInputSpectrumRead();   // update() computes the spectrum only while read
                 float spec_fmax = g_app.input_spectrum_freq_max;
                 if (spec_fmax > 0.5f) {
                     static const int SPEC_PTS = 128;
@@ -5321,7 +5297,13 @@ static void DrawEntityDynamicsContent(Entity& e) {
                     biquadSetHighpass(&hp_tmp, tilt_hp_fc, sr, tilt_hp_Q);
 
                 static double tilt_db_combined[TILT_PTS];
-                for (int k = 0; k < TILT_PTS; k++) {
+                // Recomputed only when a parameter of the curves changes (was every frame).
+                const float tilt_key[8] = {sr, f_min, f_max, tilt_fc, tilt_Q, tilt_hp_on ? 1.0f : 0.0f, tilt_hp_fc, tilt_hp_Q};
+                static float s_tilt_key[8];
+                static bool s_tilt_valid = false;
+                const bool tilt_recompute = !s_tilt_valid || memcmp(tilt_key, s_tilt_key, sizeof(tilt_key)) != 0;
+                if (tilt_recompute) { memcpy(s_tilt_key, tilt_key, sizeof(tilt_key)); s_tilt_valid = true; }
+                for (int k = 0; k < TILT_PTS && tilt_recompute; k++) {
                     double freq = f_min * pow((double)f_max / f_min, (double)k / (TILT_PTS - 1));
                     tilt_freq[k] = freq;
                     double w = 2.0 * M_PI * freq / (double)sr;
@@ -5356,6 +5338,7 @@ static void DrawEntityDynamicsContent(Entity& e) {
                     ImPlot::PopStyleColor();
 
                     // Real-time spectrum overlay for surge (axis 0) and sway (axis 1)
+                    g_app.markInputSpectrumRead();
                     float spec_fmax_t = g_app.input_spectrum_freq_max;
                     if (spec_fmax_t > 0.5f) {
                         static const int TSPEC_PTS = 128;
@@ -5898,6 +5881,12 @@ static void DrawPluginParamsLayout(PluginInstance& plug) {
         int type;          // StewartParamType
     };
 
+    // The grouping below (string matching on every parameter name) is built once per plugin (its info / parameter
+    // table), not every frame; the widgets are still drawn every frame from the cached layout.
+    struct Layout { const void* info = nullptr; const StewartParamDef* params = nullptr; int n = -1;
+                    std::vector<AxGrp> groups; std::vector<int> globals; };
+    static Layout s_layout;
+    if (s_layout.info != (const void*)plug.info || s_layout.params != P || s_layout.n != N) {
     std::vector<AxGrp> groups;
     std::vector<bool> used(N, false);
 
@@ -5969,6 +5958,11 @@ static void DrawPluginParamsLayout(PluginInstance& plug) {
     // Collect global params (not in any axis group)
     std::vector<int> globals;
     for (int p = 0; p < N; p++) if (!used[p]) globals.push_back(p);
+    s_layout.info = plug.info; s_layout.params = P; s_layout.n = N;
+    s_layout.groups = std::move(groups); s_layout.globals = std::move(globals);
+    }
+    const std::vector<AxGrp>& groups = s_layout.groups;
+    const std::vector<int>& globals = s_layout.globals;
 
     // ═══ RENDER GLOBAL PARAMS ═══
     if (!globals.empty()) {
@@ -6388,13 +6382,9 @@ static void DrawInputPanel() {
                     FormatDateTime(sr.created_time, dt_buf, sizeof(dt_buf));
 
                     // Compute data range
-                    float gmin = 1e9f, gmax = -1e9f;
-                    for (auto& s : sr.samples) {
-                        for (int a = 0; a < 6; a++) {
-                            if (s.input[a] < gmin) gmin = s.input[a];
-                            if (s.input[a] > gmax) gmax = s.input[a];
-                        }
-                    }
+                    float gmin, gmax;
+                    RecordingRange(sr.samples, gmin, gmax);   // cached per recording
+                    if (sr.samples.empty()) { gmin = 1e9f; gmax = -1e9f; }   // as before: no samples, no range
                     bool flat = (fabsf(gmax - gmin) < 0.01f);
 
                     ImGui::PushID(i);
@@ -6535,6 +6525,306 @@ static void DrawInputPanel() {
     ImGui::End();
 }
 
+// ── R14 Board Panel (build 30/31: the drive gear and the arm travel limit) ──────
+// Shown while the R14 output is open (r14_open). The rig settings over the link: the drive
+// gear as set at the drives (Pn098/Pn102; COM:GEAR n stored on the board, COM:GEAR CONFIRM n for this boot) and
+// the arm travel limit in degrees from home (COM:LIMIT <deg>, 1..60, stored on the board). Taken between runs only;
+// the board takes them only disarmed with every count 0. What the board answers is shown as it says it.
+// APP39: the PCB STATUS in the main window: link, power / safety, homing, the six sensor lines, the
+// active warnings (r14_pcb.h, one table with r14_pcb_status) and the newest errors. Read-only; R14:STATUS is polled by the link at
+// 2 Hz between runs (none while streaming or homing: the seek's own hall= then).
+// APP39b (prominent in the main window; everything through the app): the panel is
+// docked in the main window (its own column, BuildDefaultLayout) and always there, also with the link closed: Open / Close of the R14
+// link with sensible defaults (a status / homing open: the board's token, the default builds), the HOMING REQUIRED banner with
+// "Home all six..." (Admin > Equipment's confirmation), the sensor (field) supply ON / OFF (OFF confirmed: the board drops homed),
+// then power / safety, homing, the six sensor lines (3 x 2 grids), the warnings and the event log; every line wraps.
+static void PcbText(const ImVec4& c, const std::string& s) {
+    ImGui::PushStyleColor(ImGuiCol_Text, c);
+    ImGui::TextWrapped("%s", s.c_str());
+    ImGui::PopStyleColor();
+}
+static std::string PcbFmt(const char* fmt, ...) {
+    char b[1024];
+    va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
+    return b;
+}
+const R14LinkStatus& R14StatusFrame() {
+    static R14LinkStatus s_status;
+    static int s_frame = -1;
+    const int frame = ImGui::GetFrameCount();
+    if (frame != s_frame) { s_status = g_app.r14.status(); s_frame = frame; }   // assignment reuses the strings' storage
+    return s_status;
+}
+
+static void DrawR14PcbPanel() {
+    if (s_show_pcb < 0) s_show_pcb = IsDocumentationMode() ? 0 : 1;
+    if (!s_show_pcb) return;
+    if (!ImGui::Begin(kPcbWindow)) { ImGui::End(); return; }
+    static int s_port = 0;            // 0 COM10, 1 the simulated board
+    static std::string s_msg;
+    const bool docs = IsDocumentationMode();
+    if (docs) s_port = 1;             // documentation mode: no port is ever opened
+    const bool open = g_app.r14.isOpen();
+    const R14LinkStatus& st = R14StatusFrame();
+    const double now = R14Link::qpcSeconds();
+    const ImVec4 red(0.95f, 0.35f, 0.3f, 1), amber(1.0f, 0.72f, 0.25f, 1), green(0.35f, 0.85f, 0.45f, 1), grey(0.6f, 0.6f, 0.6f, 1), white(0.92f, 0.92f, 0.92f, 1);
+
+    // ── The link ──
+    ImGui::SeparatorText("R14 link");
+    if (!open) PcbText(amber, "Closed: no board status. Open reads the board (build, power, homing, sensors); it moves nothing.");
+    else {
+        const double age = st.status_qpc > 0 ? now - st.status_qpc : -1;
+        PcbText(st.state == "FAULT" ? red : st.state == "READY" || st.state == "STREAMING" ? green : amber,
+                PcbFmt("%s %s%s   build %lld homing=%s   gear %d%s   LIMIT %.1f deg   status %.1f s ago", st.port.c_str(), st.state.c_str(),
+                       st.simulated ? " (SIMULATED board)" : "", st.board_build, st.homing_tag.empty() ? "-" : st.homing_tag.c_str(), st.gear,
+                       st.gear_confirmed ? " (confirmed)" : "", st.limit_md / 1000.0, age));
+    }
+    {
+        static const char* ports[] = {"COM10 (the R14 board)", "Simulated board (no hardware)"};
+        if (open || docs) ImGui::BeginDisabled();
+        ImGui::SetNextItemWidth(250);
+        ImGui::Combo("##pcb_port", &s_port, ports, 2);
+        if (open || docs) ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (open) ImGui::BeginDisabled();
+        if (ImGui::Button("Open")) {
+            // A status / homing open: the board's own token (token_auto; it never streams), the default builds (R14LinkConfig), a log.
+            R14LinkConfig c;
+            c.token_auto = true;
+            if (s_port == 1) { c.port = "capture:r14-panel-sim.log"; c.sim_build = 37; c.sim_homing = "39"; }
+            else { c.port = "COM10"; c.log_path = "r14-panel.log"; }
+            std::string err;
+            s_msg = g_app.r14.open(c, err) ? "opened " + c.port + " (status / homing; expects build 25, 26 or 37)" : "open refused: " + err;
+        }
+        if (open) ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool active = st.state == "STREAMING" || st.state == "HOLDING" || st.state == "HOMING" || st.state == "SETUP" || st.state == "ARMING" ||
+                            st.state == "STARTING" || st.state == "STOPPING";
+        if (!open || active) ImGui::BeginDisabled();
+        if (ImGui::Button("Close")) { g_app.r14.close(); s_msg = "closed"; }
+        if (!open || active) ImGui::EndDisabled();
+        if (active && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("not while a run or a homing is in hand (stop it first)");
+        if (!s_msg.empty()) PcbText(grey, s_msg);
+        if (open && st.token_auto) { PcbText(grey, PcbFmt("status / homing open (token %u)", st.token));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The token is the board's own (else 11). This open never starts a game run:\ngame runs open the link with their session token."); }
+    }
+    if (!open) { ImGui::End(); return; }
+    if (st.why == "BOARD_BUILD_NOT_EXPECTED")
+        PcbText(red, "Board build not expected: " + (st.build_why.empty() ? st.build_line : st.build_why) + ". Homing and the sensor power stay off until the link is opened for that build.");
+
+    // ── Homing required ──
+    const r14wire::HallStatus& h = st.hall;
+    const bool field_on = h.ok && h.field_good == 1;
+    const bool between = st.state == "READY" || st.state == "ENDED";
+    if (HomingRequiredBanner(st)) {
+        const bool can = between && st.home_op != "busy" && st.field_op != "busy";
+        if (!can) ImGui::BeginDisabled();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.45f, 0.2f, 1));
+        if (ImGui::Button("Home all six...", ImVec2(200, 34))) EquipmentAskHomeAll();
+        ImGui::PopStyleColor();
+        if (!can) ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Opens Admin > Equipment with its confirmation (nothing moves before you confirm there).");
+        if (h.ok && !field_on) PcbText(amber, "Switch the sensor power ON first: homing is refused while it is off.");
+    }
+    {   // APP42 (homing=42 boards): the homing start guard: the newest confirmation source, a guard refusal, the hints, the loaded-rig rule.
+        const std::string gt = HomeGuardText(st);
+        if (!gt.empty()) PcbText(st.guard_reason.empty() ? grey : amber, gt);
+    }
+
+    // ── Sensor power (field) ──
+    ImGui::SeparatorText("Sensor power (field)");
+    {
+        static bool s_ask_off = false;
+        if (!h.ok) PcbText(grey, "not read yet");
+        else PcbText(field_on ? green : amber, field_on ? "ON: the six Hall sensors are powered" : "OFF: the Hall sensors are unpowered (read 0x00); homing is refused");
+        const bool can = st.home_caps && (between || st.state == "FAULT") && st.home_op != "busy" && st.field_op != "busy";
+        if (!can) ImGui::BeginDisabled();
+        if (ImGui::Button("Sensor power ON")) { std::string err; s_msg = g_app.r14.setField(true, err) ? "sensor power ON requested (R14:FIELD=1)" : err; }
+        ImGui::SameLine();
+        if (ImGui::Button("Sensor power OFF...")) s_ask_off = true;
+        if (!can) ImGui::EndDisabled();
+        if (s_ask_off) { ImGui::OpenPopup("Sensor power OFF?##pcb"); s_ask_off = false; }
+        ImGui::SetNextWindowSize(ImVec2(460, 0), ImGuiCond_Appearing);
+        if (ImGui::BeginPopupModal("Sensor power OFF?##pcb", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::PushTextWrapPos(440);
+            ImGui::TextUnformatted("Turn the sensor power (field) OFF?");
+            ImGui::TextColored(amber, "The six Hall sensors lose power, and the board drops \"homed\" on all six (lost FIELD_OR_POWER_LOST). "
+                                      "Every motion is refused until the power is back ON and all six are homed again.");
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button("Turn sensor power OFF")) { std::string err; s_msg = g_app.r14.setField(false, err) ? "sensor power OFF requested (R14:FIELD=0)" : err; ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        if (!st.field_op.empty() && st.field_op != "ok")
+            PcbText(st.field_op == "ok" ? green : st.field_op == "busy" ? amber : red, "switch: " + st.field_op + (st.field_op_msg.empty() ? "" : ": " + st.field_op_msg));
+        if (!st.home_caps) PcbText(grey, "(a build 37+ board expected at the open only)");
+    }
+
+    // ── Sensor lines ──
+    ImGui::SeparatorText("Sensor lines");
+    {
+        PcbText(grey, PcbFmt("closed = no magnet, OPEN = magnet (or an open line); %s", st.state == "HOMING" ? "from the seek's hall=" : "R14:STATUS 2 Hz"));
+        bool fg = false; const int hall = r14pcb::hall_now(st, &fg);
+        if (ImGui::BeginTable("pcb_lines", 3, ImGuiTableFlags_SizingStretchSame)) {
+            for (int i = 0; i < 6; ++i) {
+                ImGui::TableNextColumn();
+                const bool known = hall >= 0 && fg;
+                ImGui::TextColored(!known ? grey : (hall >> i) & 1 ? white : green, "M%d %s", i, !known ? "?" : (hall >> i) & 1 ? "closed" : "OPEN");
+            }
+            ImGui::EndTable();
+        }
+        if (h.ok && !fg) PcbText(grey, "(no reading: the sensor power is off)");
+    }
+
+    // ── Power / safety ──
+    ImGui::SeparatorText("Power / safety");
+    {
+        const long long estop = r14wire::field_num(st.last_status, "raw_estop", -1);
+        auto led = [&](int ok, bool known, const char* label) {
+            ImGui::TextColored(!known ? grey : ok ? green : red, "%s %s", !known ? "[ ?]" : ok ? "[ok]" : "[!!]", label);
+        };
+        // Pulse enable / torque: ON only while the board drives the motors; OFF is the normal idle state (neutral).
+        auto drive = [&](int on, int expected, const char* label) {
+            if (!h.ok || on < 0) ImGui::TextColored(grey, "[ ?] %s", label);
+            else if (on == 1) ImGui::TextColored(green, "[on] %s", label);
+            else if (expected == 1) ImGui::TextColored(red, "[!!] %s OFF", label);
+            else ImGui::TextColored(grey, "[off] %s", label);
+        };
+        if (ImGui::BeginTable("pcb_power", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn(); led(estop == 0, estop >= 0, "E-stop closed");
+            ImGui::TableNextColumn(); led(h.iox == 1 && h.adc == 1 && h.fresh == 1, h.ok, "IO / ADC fresh");
+            ImGui::TableNextColumn(); drive(h.pulse_enable, r14pcb::pulse_expected(st.board_state), "pulse enable");
+            ImGui::TableNextColumn(); drive(h.torque_q_all, r14pcb::torque_expected(st.board_state), "torque all");
+            ImGui::TableNextColumn();
+            if (!h.ok) ImGui::TextColored(grey, "[ ?] 5V");
+            else ImGui::TextColored(h.vcc5_mv >= 4750 && h.vcc5_mv <= 5250 ? green : amber, "%s 5V %d mV", h.vcc5_mv >= 4750 && h.vcc5_mv <= 5250 ? "[ok]" : "[!!]", h.vcc5_mv);
+            ImGui::TableNextColumn();
+            // The board's field fault flag reads 1 whenever the field is off: it means something only with the field on.
+            if (!h.ok) ImGui::TextColored(grey, "[ ?] field fault");
+            else if (!field_on) ImGui::TextColored(grey, "[--] field fault (field off)");
+            else led(h.field_fault == 0, true, "no field fault");
+            ImGui::EndTable();
+        }
+        if (h.ok && (r14pcb::pulse_expected(st.board_state) != 1 || r14pcb::torque_expected(st.board_state) != 1) && (h.pulse_enable == 0 || h.torque_q_all == 0))
+            { ImGui::TextDisabled("(off: normal while nothing is armed)"); }
+        ImGui::Text("drive alarms:");
+        for (int i = 0; i < 6; ++i) { ImGui::SameLine(); ImGui::TextColored(!h.ok ? grey : (h.alarms >> i) & 1 ? red : green, "M%d", i); }
+        std::string reason; r14wire::field(st.last_status, "reason", reason);
+        PcbText(white, PcbFmt("board phase %lld %s", st.board_state, reason.c_str()));
+    }
+
+    // ── Homing ──
+    ImGui::SeparatorText("Homing");
+    if (st.home6_caps && st.home_state.ok) {
+        if (st.needs_home()) PcbText(red, "NEEDS HOME (per motor in the banner above)");
+        else PcbText(green, PcbFmt("homed: all six   (power events %lld)", st.home_state.power_events));
+    } else PcbText(grey, st.home6_caps ? "COM:HOME? not read yet" : "no homing=39 or later on this board (or not the build expected)");
+    if (!st.home_op.empty() && st.home_op != "ok")
+        PcbText(st.home_op == "busy" ? amber : red, st.home_op_what + ": " + st.home_op + (st.home_op_msg.empty() ? "" : ": " + st.home_op_msg));
+
+    // ── Warnings ──
+    ImGui::SeparatorText("Warnings");
+    {
+        const std::vector<r14pcb::Warning> w = r14pcb::warnings(st, now);
+        int n = 0;
+        for (const r14pcb::Warning& x : w) {
+            if (x.code == "LINK_CLOSED") continue;
+            ++n;
+            PcbText(x.sev == r14pcb::ERR ? red : x.sev == r14pcb::WARN ? amber : grey,
+                    (x.axis >= 0 ? "M" + std::to_string(x.axis) + " " : std::string()) + x.meaning + (x.detail.empty() ? "" : ": " + x.detail));
+            PcbText(grey, std::string("   -> ") + x.action + "  [" + x.code + "]");
+        }
+        if (!n) PcbText(green, "no warnings");
+    }
+    if (ImGui::CollapsingHeader("Event log (newest last)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        for (const auto& e : st.events) {
+            const r14pcb::Reason& r = r14pcb::lookup(e.code);
+            PcbText(r.sev == r14pcb::ERR ? red : r.sev == r14pcb::WARN ? amber : grey, PcbFmt("-%.0fs %s: %s", now - e.t, e.code.c_str(), r.meaning));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\naction: %s", e.line.c_str(), r.action);
+        }
+        if (st.events.empty()) ImGui::TextDisabled("none");
+    }
+    ImGui::End();
+}
+
+static void DrawR14BoardPanel() {
+    if (!g_app.r14.isOpen()) return;
+    const R14LinkStatus& st = R14StatusFrame();   // the frame's shared copy (one per frame for all panels)
+    if (st.board_build < 30) return;
+    static int s_gear = 2;
+    static float s_limit_deg = 60.0f;
+    static std::string s_msg;
+    if (ImGui::Begin("R14 Board")) {
+        // APP39 needs-home: the board refuses every motion but homing until all six are homed (after a drive power-off, at boot).
+        if (HomingRequiredBanner(st)) {
+            const bool can = (st.state == "READY" || st.state == "ENDED") && st.home_op != "busy";
+            if (!can) ImGui::BeginDisabled();
+            if (ImGui::Button("Home all six...")) EquipmentAskHomeAll();
+            if (!can) ImGui::EndDisabled();
+            ImGui::SameLine(); ImGui::TextDisabled("(opens Admin > Equipment with its confirmation)");
+        }
+        ImGui::Text("board build %lld  link %s", st.board_build, st.state.c_str());
+        DrawProfileStateLine(st);   // build 43: the game profile and its handshake (verified / mismatch / not verifiable)
+        if (st.gear_known)
+            ImGui::Text("gear %d (%.3f pulses/deg)  confirmed %d  arm %s (%s)", st.gear, st.ppd_milli / 1000.0, st.gear_confirmed,
+                        st.gear_arm_ok ? "ok" : "refused", st.gear_why.c_str());
+        else ImGui::TextDisabled("gear: not read yet");
+        if (st.limit_known)
+            ImGui::Text("travel limit %.3f deg from home = %lld pulses at gear %d%s", st.limit_md / 1000.0, st.limit_counts, st.gear,
+                        st.limit_stored == 1 ? " (stored)" : " (default)");
+        else if (st.board_build >= 31) ImGui::TextDisabled("travel limit: not read yet");
+        ImGui::Text("run bounds: limit <= %d  win <= %d  div <= %d", st.limit_max, st.win_max, st.div_cap);
+        const bool between = st.state == "READY" || st.state == "ENDED";
+        if (!between) ImGui::BeginDisabled();
+        ImGui::Separator();
+        ImGui::RadioButton("gear 1 (Pn098=1)", &s_gear, 1); ImGui::SameLine(); ImGui::RadioButton("gear 2 (Pn098=2)", &s_gear, 2);
+        if (ImGui::Button("Store gear")) { std::string err; s_msg = g_app.r14.setGear(s_gear, false, err) ? "COM:GEAR " + std::to_string(s_gear) + " sent" : err; }
+        ImGui::SameLine();
+        if (ImGui::Button("Confirm gear (this boot)")) { std::string err; s_msg = g_app.r14.setGear(s_gear, true, err) ? "COM:GEAR CONFIRM " + std::to_string(s_gear) + " sent" : err; }
+        if (st.board_build >= 31) {
+            ImGui::SetNextItemWidth(120);
+            ImGui::InputFloat("deg##r14limit", &s_limit_deg, 1.0f, 5.0f, "%.3f");
+            if (s_limit_deg < 1.0f) s_limit_deg = 1.0f;
+            if (s_limit_deg > 60.0f) s_limit_deg = 60.0f;
+            ImGui::SameLine();
+            if (ImGui::Button("Set travel limit")) { std::string err; s_msg = g_app.r14.setLimit(s_limit_deg, err) ? "COM:LIMIT sent" : err; }
+        }
+        if (!between) { ImGui::EndDisabled(); ImGui::TextDisabled("settings: between runs only"); }
+        if (!s_msg.empty()) ImGui::TextWrapped("%s", s_msg.c_str());
+        if (!st.last_gear.empty()) ImGui::TextWrapped("%s", st.last_gear.c_str());
+        if (!st.last_limit.empty()) ImGui::TextWrapped("%s", st.last_limit.c_str());
+        if (!st.gear_refused.empty()) ImGui::TextWrapped("%s", st.gear_refused.c_str());
+    }
+    ImGui::End();
+}
+
+// ── R14 Six-axis Panel (build 31css: the coherent speed scale) ─────────────
+// Shown while the R14 output is open in the live6 mode. all six arms share one speed scale, so the
+// shape is kept and only timing stretches (COM:LIVE6CFG css 1). Sent before the next arm; between runs only.
+static void DrawR14CssPanel() {
+    if (!g_app.r14.isOpen()) return;
+    const R14LinkStatus& st = R14StatusFrame();
+    if (!st.live6) return;
+    static std::string s_msg;
+    if (ImGui::Begin("R14 Six-axis")) {
+        int choice = st.css_next;   // -1 board's own, 0 off, 1 on
+        const bool between = st.state == "READY" || st.state == "ENDED" || st.state == "FAULT";
+        if (!between) ImGui::BeginDisabled();
+        ImGui::TextUnformatted("Shared speed scale (all six arms slow together):");
+        bool changed = false;
+        changed |= ImGui::RadioButton("on##css", &choice, 1); ImGui::SameLine();
+        changed |= ImGui::RadioButton("off (per arm)##css", &choice, 0); ImGui::SameLine();
+        changed |= ImGui::RadioButton("board's setting##css", &choice, -1);
+        if (changed) { std::string err; s_msg = g_app.r14.setCss(choice, err) ? "for the next arm" : err; }
+        if (!between) { ImGui::EndDisabled(); ImGui::TextDisabled("between runs only"); }
+        ImGui::Text("board says css=%d  last run css=%d", st.css_board, st.css_run);
+        if (!st.css_figures.empty()) ImGui::TextWrapped("last run: on,blocks,scaled,held,forced,min-permille = %s", st.css_figures.c_str());
+        if (!s_msg.empty()) ImGui::TextWrapped("%s", s_msg.c_str());
+    }
+    ImGui::End();
+}
+
 // ── Console Panel ───────────────────────────────────────────────────
 
 static void DrawConsolePanel() {
@@ -6618,8 +6908,19 @@ static void DrawConsolePanel() {
         const auto& log_src = g_app.console_paused ? g_app.console_log_frozen : g_app.console_log;
         ImGui::BeginChild("log_scroll", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
         UIApplyScroll("console");
-        for (auto& entry : log_src) {
-            if (g_app.console_filter >= 0 && entry.entity_id != g_app.console_filter) continue;
+        // Only the visible lines are formatted (ImGuiListClipper); with an entity filter, an index of the matching lines.
+        static std::vector<int> s_rows;
+        const bool filtered = g_app.console_filter >= 0;
+        if (filtered) {
+            s_rows.clear();
+            for (int i = 0; i < (int)log_src.size(); i++)
+                if (log_src[i].entity_id == g_app.console_filter) s_rows.push_back(i);
+        }
+        ImGuiListClipper clipper;
+        clipper.Begin(filtered ? (int)s_rows.size() : (int)log_src.size());
+        while (clipper.Step())
+        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
+            const LogEntry& entry = log_src[filtered ? s_rows[row] : row];
 
             bool is_global = (entry.entity_id < 0);
             Entity* ent = is_global ? nullptr : g_app.findEntity(entry.entity_id);
@@ -6636,6 +6937,7 @@ static void DrawConsolePanel() {
             ImGui::SameLine();
             ImGui::TextUnformatted(entry.message);
         }
+        clipper.End();
         if (!g_app.console_paused && g_app.console_auto_scroll && ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
             ImGui::SetScrollHereY(1.0f);
         ImGui::EndChild();
@@ -6724,13 +7026,8 @@ static void DrawDataStreamsPanel() {
 
                         // Data range indicator
                         {
-                            float rmin = 1e9f, rmax = -1e9f;
-                            for (auto& s : g_app.recording.samples) {
-                                for (int a = 0; a < 6; a++) {
-                                    if (s.input[a] < rmin) rmin = s.input[a];
-                                    if (s.input[a] > rmax) rmax = s.input[a];
-                                }
-                            }
+                            float rmin, rmax;
+                            RecordingRange(g_app.recording.samples, rmin, rmax);   // cached (this block shows only when not empty)
                             bool flat = (fabsf(rmax - rmin) < 0.01f);
                             if (flat)
                                 ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.2f, 1.0f),
@@ -7014,6 +7311,7 @@ static void DrawDataStreamsPanel() {
 
             // ── Tab: Spectrogram ──
             if (UIBeginTab("Spectrogram", s_ui_data_tab, s_ui_pending_data_tab)) {
+                g_app.markInputSpectrumRead();   // update() computes the input spectrum only while read
                 static const char* axis_short[] = {"Surge","Sway","Heave","Roll","Pitch","Yaw"};
 
                 // ── Rolling waterfall state (reads from global input_spectrum) ──
@@ -7024,6 +7322,7 @@ static void DrawDataStreamsPanel() {
                     float buf[SGRAM_COLS][SPECTRUM_BINS]; // rolling data
                     int  head;
                     int  count;
+                    unsigned gen;   // bumped on every push / reset (the lane texture's cache key)
                 };
                 static SgramLane lanes[6] = {};
                 static bool s_sgram_inited = false;
@@ -7054,6 +7353,7 @@ static void DrawDataStreamsPanel() {
                                 global_peak = lanes[a].buf[col][b];
                         }
                         lanes[a].head = (lanes[a].head + 1) % SGRAM_COLS;
+                        lanes[a].gen++;
                         if (lanes[a].count < SGRAM_COLS) lanes[a].count++;
                     }
                     if (s_auto_scale && global_peak > 0.001f)
@@ -7073,6 +7373,7 @@ static void DrawDataStreamsPanel() {
                             // Reset lane on enable
                             lanes[a].head = 0;
                             lanes[a].count = 0;
+                            lanes[a].gen++;
                             memset(lanes[a].buf, 0, sizeof(lanes[a].buf));
                         }
                     }
@@ -7136,32 +7437,47 @@ static void DrawDataStreamsPanel() {
                         // Reserve space
                         ImGui::Dummy(ImVec2(w, h));
 
-                        // Draw heatmap cells
+                        // Draw heatmap cells: one texture per lane (SGRAM_COLS x SPECTRUM_BINS texels, nearest
+                        // filtering: the same cells as before), rebuilt only when a column was pushed or the colour
+                        // scale moved; one quad per lane instead of 25,600 rectangles per frame.
                         int cols = lanes[a].count;
                         if (cols < 1) continue;
                         if (cols > SGRAM_COLS) cols = SGRAM_COLS;
-
-                        float cell_w = w / (float)SGRAM_COLS;
-                        float cell_h = h / (float)SPECTRUM_BINS;
                         float cmax = s_color_max;
 
                         dl->PushClipRect(cpos, ImVec2(cpos.x + w, cpos.y + h), true);
-
-                        for (int c = 0; c < cols; c++) {
-                            // newest on right, oldest on left
-                            int buf_col = (lanes[a].head - 1 - c + SGRAM_COLS) % SGRAM_COLS;
-                            float x = cpos.x + w - (c + 1) * cell_w;
-
-                            for (int b = 0; b < SPECTRUM_BINS; b++) {
-                                float mag = lanes[a].buf[buf_col][b];
-                                float t = mag / cmax;
-                                // Y: low freq at bottom, high freq at top
-                                float y = cpos.y + h - (b + 1) * cell_h;
-                                dl->AddRectFilled(
-                                    ImVec2(x, y),
-                                    ImVec2(x + cell_w + 0.5f, y + cell_h + 0.5f),
-                                    viridis(t));
+                        {
+                            struct LaneTex { unsigned int tex = 0; unsigned gen = ~0u; int count = -1; float cmax = -1.0f; };
+                            static LaneTex s_tex[6];
+                            static ImU32 s_px[SPECTRUM_BINS * SGRAM_COLS];
+                            LaneTex& lt = s_tex[a];
+                            if (!lt.tex || lt.gen != lanes[a].gen || lt.count != cols || lt.cmax != cmax) {
+                                // Texel (x, y): x = SGRAM_COLS - 1 - age (newest on the right), y = SPECTRUM_BINS - 1 - bin
+                                // (low frequencies at the bottom). Columns not filled yet stay transparent.
+                                for (int c = 0; c < SGRAM_COLS; c++) {
+                                    const int x = SGRAM_COLS - 1 - c;
+                                    const int buf_col = (lanes[a].head - 1 - c + SGRAM_COLS) % SGRAM_COLS;
+                                    for (int b = 0; b < SPECTRUM_BINS; b++)
+                                        s_px[(SPECTRUM_BINS - 1 - b) * SGRAM_COLS + x] =
+                                            c < cols ? viridis(lanes[a].buf[buf_col][b] / cmax) : 0u;
+                                }
+                                GLint prev = 0;
+                                glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+                                if (!lt.tex) {
+                                    glGenTextures(1, &lt.tex);
+                                    glBindTexture(GL_TEXTURE_2D, lt.tex);
+                                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                                } else glBindTexture(GL_TEXTURE_2D, lt.tex);
+                                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                                glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SGRAM_COLS, SPECTRUM_BINS, 0, GL_RGBA, GL_UNSIGNED_BYTE, s_px);
+                                glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+                                lt.gen = lanes[a].gen; lt.count = cols; lt.cmax = cmax;
                             }
+                            dl->AddImage((ImTextureID)(intptr_t)lt.tex, cpos, ImVec2(cpos.x + w, cpos.y + h));
                         }
 
                         // Border
@@ -7206,9 +7522,17 @@ static void BuildDefaultLayout(ImGuiID dockspace_id) {
     ImGuiID left_id, rest_id;
     ImGui::DockBuilderSplitNode(dockspace_id, ImGuiDir_Left, 0.22f, &left_id, &rest_id);
 
+    // APP39b: the PCB Status column on the right, full height.
+    // About 500 px wide at 1600 x 900; at least 480 px where the window allows it.
+    ImGuiID pcb_id, main_id;
+    const float rest_w = vp->WorkSize.x * 0.78f;
+    const float pcb_frac = rest_w > 0 ? fminf(0.55f, fmaxf(0.40f, 480.0f / rest_w)) : 0.40f;
+    ImGui::DockBuilderSplitNode(rest_id, ImGuiDir_Right, pcb_frac, &pcb_id, &main_id);
+    ImGui::DockBuilderDockWindow(kPcbWindow, pcb_id);
+
     // Bottom strip from the remaining area
     ImGuiID center_id, bottom_id;
-    ImGui::DockBuilderSplitNode(rest_id, ImGuiDir_Down, 0.45f, &bottom_id, &center_id);
+    ImGui::DockBuilderSplitNode(main_id, ImGuiDir_Down, 0.45f, &bottom_id, &center_id);
 
     // Console on the left (Input is now the fixed strip below toolbar)
     ImGui::DockBuilderDockWindow("Console", left_id);
@@ -7231,6 +7555,11 @@ static void BuildAutomationLayout(ImGuiID dockspace_id, const ImVec2& pos, const
     ImGui::DockBuilderSetNodePos(dockspace_id, pos);
     ImGui::DockBuilderSetNodeSize(dockspace_id, size);
     ImGuiID center = dockspace_id;
+    if (s_show_pcb > 0) {   // APP39b: the PCB Status panel keeps its own column on the right in every layout
+        ImGuiID pcb;
+        ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, fminf(0.45f, fmaxf(0.28f, 480.0f / fmaxf(size.x, 1.0f))), &pcb, &center);
+        ImGui::DockBuilderDockWindow(kPcbWindow, pcb);
+    }
     auto dock_entity = [&](int id, ImGuiID node) {
         Entity* e = g_app.findEntity(id);
         if (e && e->show_card) ImGui::DockBuilderDockWindow(UIEntityWindowName(*e).c_str(), node);
@@ -7329,7 +7658,12 @@ void DrawUI() {
     if (first_frame) {
         first_frame = false;
         ImGuiDockNode* node = ImGui::DockBuilderGetNode(dockspace_id);
-        if (!node || node->IsEmpty()) {
+        // APP39b: a saved layout from before the docked PCB Status panel (no settings of that window): the default layout once, at the
+        // app's start (not on a workspace load), so the panel opens docked in its column instead of floating over the other windows.
+        static bool s_pcb_checked = false;
+        const bool pcb_unplaced = !s_pcb_checked && !IsDocumentationMode() && !ImGui::FindWindowSettingsByID(ImHashStr(kPcbWindow));
+        s_pcb_checked = true;
+        if (!node || node->IsEmpty() || pcb_unplaced) {
             BuildDefaultLayout(dockspace_id);
         }
     }
@@ -7343,9 +7677,16 @@ void DrawUI() {
 
     // Global panels (docked by default layout)
     DrawConsolePanel();
+    DrawR14BoardPanel();   // build 30/31: gear and travel limit of the R14 board (only while the R14 output is open)
+    DrawR14PcbPanel();     // APP39: the PCB status (link, power, homing, sensor lines, warnings, events)
+    DrawR14CssPanel();     // build 31css: the shared speed scale of the six-axis LIVE run (only while live6 is open)
     DrawDataStreamsPanel();
     DrawDynamicsPanel();
     DrawTestHarnessPanel();
+    DrawTuneWizard();      // tuning wizard (tune/tune_panel.cpp)
+    DrawEquipmentWindow(); // Admin > Equipment: homing (equipment_panel.cpp, APP37; only while opened from the menu)
+    DrawGameProfilePanel(); // build 43: the active game's profile, its washout per axis, the handshake (game_profile_panel.cpp)
+    DrawHelpWindow();      // Help > Motion guide (tune/help_panel.cpp)
 
     // Per-entity panels — float as undocked windows
     // Copy IDs first since DrawEntityCard can remove entities

@@ -1,0 +1,497 @@
+r"""app48_tests.py: the engine on the simulated BUILD-47 board (APP48: every rig fact from the board; no MOCK left).
+
+  a48_homing      every homing start state through the engine's verbs, with the plain-word reason (no hint, in the magnet, below
+                  with a hint, above needing the confirmation, a stale hint, platform mounted: torque-drop phases, bare arms)
+  a48_autohome    first run on a blank board (setup, the auto-home question, home, profile handshake, follow), the board homing BY
+                  ITSELF on a simulated power-on (the engine only observes: no REF / ARM / SEEK6 from the PC), drive alarm -> power
+                  cycle -> auto-home -> waits for Start once, day two (the board keeps its setup over a reboot)
+  a48_silence     the board's silence phases with its own timing (HOLD -> WALKING_HOME -> WAITING_HOME -> resume)
+  a48_pause       the Pause (E-stop) button in each es_mode (rehome / ramp / wait / stop) and motor power lost in a pause
+  a48_rates       fixed-tick AC at the plugin's rate and iRacing 360/s (bursts of 6 per 60 Hz row) through the engine: zero lost frames
+  a48_lap         the recorded lap through engine + the default AC profile equals the pre-profile reference per axis (r14_lap46_unit's
+                  check, on the engine path)
+  a48_old_board   a build-41 board: reduced, truthful (status only, every motion verb refused with the reason in words)
+  a48_port_loss   the port lost and back: "not connected", reopened for status, never re-armed by itself
+  a48_identity    the board by USB identity: never a COM number, never an unapproved device, BOARD_NOT_PRESENT without opening
+Never a COM port: the simulated board only (the identity test lists USB devices read-only and opens nothing).
+"""
+import json, math, os, subprocess, sys, threading, time
+
+import engine_client as E
+import m1_tests as M
+from ui2_tests import phase, wait_phase, contradictions
+
+# Homing values for the tests (the owner's are 6 / 0.5 deg/s: slow in real time); the decisions are the same.
+FAST = {"home_speed_dps": 20.0, "home_approach_dps": 2.0, "home_travel_deg": 110.0, "home_reps": 1, "home_timeout_s": 120, "home_far": True}
+NO_MOTION_TX = ("COM:REF ", "COM:ARM ", "COM:SEEK6 ", "COM:SEEK ", "COM:STREAM LIVE", "R14:FIELD")
+
+
+def eng48(name, feed=None, settings=None, extra=(), env=None, board=True):
+    en = {"STEWART_EXPORT_DIR": os.path.join(M.A.work, name + "_exports")}
+    if feed: en["STEWART_AC_SHM_PREFIX"] = feed.prefix
+    if env: en.update(env)
+    e = M.eng(name, env=en, extra=list(extra))
+    for f in ("simulated_board_flash.txt", "ui2_rig.json"):   # a fresh simulated controller and rig model for every test engine
+        try: os.remove(os.path.join(e.home, f))
+        except OSError: pass
+    st = {"format": "stewart-engine-settings", "version": 1}; st.update(FAST); st.update(settings or {})
+    with open(os.path.join(e.home, "engine_settings.json"), "w") as f: json.dump(st, f)
+    e.start()
+    if board: M.wait_board(e)
+    return e
+
+
+def sc(e, **kw):
+    return e.ok("debug_scenario", kw, tok=True)
+
+
+def link(e):
+    return e.ok("r14_status")
+
+
+def board_log(e):
+    return link(e)["port"][8:]   # capture:<log>
+
+
+def tx_since(path, mark):
+    e_lines = []
+    with open(path, errors="replace") as f:
+        for i, l in enumerate(f):
+            if i < mark: continue
+            k = l.find(" TX ")
+            if k >= 0:
+                rest = l[k + 4:].rstrip("\r\n"); c = rest.find(" ")
+                e_lines.append(rest[c + 1:] if c >= 0 else "")
+    return e_lines
+
+
+def log_len(e):
+    e.ok("debug_flush_board_log", tok=True)
+    with open(board_log(e), errors="replace") as f: return sum(1 for _ in f)
+
+
+def wait_homed(e, secs=90):
+    t0 = time.time(); r = {}
+    seen_homing = False
+    while time.time() - t0 < secs:
+        r = phase(e)
+        if r["home"]["homing"]: seen_homing = True
+        if r["home"]["homed_mask"] == 63 and not r["home"]["homing"]: return r
+        if not r["home"]["homing"] and r["home"]["result_code"] not in ("", "OK") and (seen_homing or time.time() - t0 > 3):
+            raise AssertionError("homing ended without all six: %s (%s) | %s" % (r["home"]["result_code"], r["home"]["result"], r["home"]["result_raw"]))
+        time.sleep(0.1)
+    raise AssertionError("not homed in %d s: %s %s" % (secs, r.get("phase"), r.get("home")))
+
+
+def no_code_on_top(r):
+    """No raw reason code in the top-level words (headline, detail, fix, short)."""
+    import re
+    for k in ("headline", "detail", "fix", "short"):
+        if re.search(r"\b[A-Z]{3,}_[A-Z0-9_]{3,}\b", r[k]): return False
+    return True
+
+
+def setup_answer(e, load, offer="later"):
+    r = wait_phase(e, ("choose_load",), 20)
+    x = e.ok("rig_load_set", {"load": load}, tok=True)
+    M.check(x["on_board"] and x["rig_load"] == load and ("rig_load=" + load) in link(e)["autohome_line"], "rig setup %s stored ON THE BOARD and read back (COM:AUTOHOME?)" % load)
+    r = wait_phase(e, ("autohome_question",), 10)
+    M.check(set(r["actions"]) >= {"autohome_yes", "autohome_later"} and "turn on" in r["detail"], "first-run step: \"%s\"" % r["detail"])
+    e.ok("autohome_offer", {"answer": offer}, tok=True)
+    return wait_phase(e, ("needs_home", "homing"), 10)
+
+
+# ── homing start states ─────────────────────────────────────────────
+def t_homing():
+    check = M.check
+    e = eng48("a48_homing")
+    r = phase(e)
+    check(r["api"] == 5 and r["mock"] == [] and r["board"]["level"] == 47, "build-47 board: rig_state api 5, mock list EMPTY: %s" % r["mock"])
+    x = e.call("home", tok=True)
+    check(not x["ok"] and "rig setup" in x["error"] and "[code: RIG_LOAD_UNSET]" in x["error"], "home before the setup: refused in words (%s)" % x["error"][:90])
+    setup_answer(e, "unloaded")
+    # (1) bare arms, no hint: the arms at 0 deg read CLOSED and the fresh board has no saved position
+    x = e.call("home", tok=True)
+    check(not x["ok"] and "no saved position" in x["error"] and "[code: CLOSED_NO_HINT]" in x["error"], "no hint: CLOSED_NO_HINT refused, nothing moved (%s)" % x["error"][:120])
+    r = wait_phase(e, ("needs_home",), 5)
+    check("home_below" in r["actions"] and "home_above" in r["actions"] and "no saved position" in r["detail"] and no_code_on_top(r),
+          "needs_home names the reason in words and offers the two confirmations (raw code only under details: %s)" % r["home"]["result_code"])
+    check(r["home"]["result_code"] == "CLOSED_NO_HINT", "the code kept for Technical details")
+    e.ok("home", {"confirm": "below"}, tok=True)
+    r = wait_homed(e); r = wait_phase(e, ("stopped",), 10)
+    check(r["stop_reason"] == "bench" and link(e)["below_source"] == "owner", "confirmed below: homed; bare arms wait for Start (bench)")
+    # (2) in the magnets (home is the sensor edge): the plain start M, capped
+    e.ok("home", tok=True); wait_homed(e)
+    s = link(e); check(s["home_op"] == "ok" and s["below_source"] == "none", "in the magnet: plain homing (capped plan), %s" % s["seek6_end_line"][:60])
+    # (3) below home with a usable hint (moved 3 deg down by hand between runs): the plain upward start
+    sc(e, move_deg=-3.0); time.sleep(1.5)
+    e.ok("home", tok=True); wait_homed(e)
+    check(link(e)["home_op"] == "ok", "below with a hint: plain upward start, homed")
+    # (4) above home by 20 deg (a hint above): refused ABOVE_NEEDS_CONFIRM in words, then the confirmation homes
+    sc(e, move_deg=20.0); time.sleep(1.5)
+    x = e.call("home", tok=True)
+    check(not x["ok"] and "above its home" in x["error"] and "[code: ABOVE_NEEDS_CONFIRM]" in x["error"], "above: refused until confirmed (%s)" % x["error"][:100])
+    r = wait_phase(e, ("needs_home",), 5); check("home_above" in r["actions"] and no_code_on_top(r), "needs_home offers \"The arms are above home\"")
+    e.ok("home", {"confirm": "above"}, tok=True); wait_homed(e)
+    check(link(e)["below_source"] == "owner", "confirmed above: homed")
+    check(e.stop() == 0, "quit 0")
+    # platform mounted: a fresh engine (a blank board), the loaded plant (arms fall when the torque is off)
+    e = eng48("a48_homing_loaded")
+    sc(e, plant=1)
+    setup_answer(e, "loaded")
+    time.sleep(3.5)   # torque off since the boot >= 3 s: the arms fell
+    e.ok("home", tok=True); wait_homed(e)
+    s = link(e); check(s["below_source"].startswith("rig_load=loaded (fell"), "mounted, fallen: BELOW chosen from the board's own torque-off time (%s)" % s["below_source"])
+    e.call("stop"); wait_phase(e, ("stopped", "needs_home"), 15); time.sleep(1.0)
+    # paused high (torque latched on) -> the torque-drop homing, its phases shown
+    sc(e, move_deg=20.0); time.sleep(1.5)
+    e.ok("home", tok=True)
+    phases = set(); texts = set(); t0 = time.time()
+    while time.time() - t0 < 60:
+        r = phase(e)
+        if r["home"]["drop_phase"]: phases.add(r["home"]["drop_phase"])
+        if r["phase"] == "homing": texts.add(r["detail"])
+        if r["home"]["homed_mask"] == 63 and not r["home"]["homing"]: break
+        time.sleep(0.05)
+    s = link(e)
+    check(s["drop_phases"] == "DROP,DWELL,CHECK,ENERGISE,SETTLE,SEEK" and s["home_op"] == "ok", "torque-drop homing: %s, homed" % s["drop_phases"])
+    check(any("motors let go" in t for t in texts), "the homing card says the motors let go first (%d texts)" % len(texts))
+    # stale: the board restarts right after the drop (no rest save): every hint STALE; bare-arms rules refuse it in words
+    e.call("stop"); time.sleep(0.5)
+    sc(e, reboot=True); M.wait_board(e)
+    r = wait_phase(e, ("needs_home",), 15)
+    check(r["rig_load"] == "loaded", "the rig setup survives the board's reboot (stored on the board)")
+    e.ok("rig_load_set", {"load": "unloaded"}, tok=True)
+    x = e.call("home", tok=True)
+    check(not x["ok"] and "out of date" in x["error"] and "[code: CLOSED_HINT_STALE]" in x["error"], "stale hint: refused in words (%s)" % x["error"][:100])
+    e.ok("rig_load_set", {"load": "loaded"}, tok=True)
+    e.ok("home", tok=True); wait_homed(e)
+    check(link(e)["below_source"].startswith("rig_load=loaded"), "stale + mounted: homes (%s)" % link(e)["below_source"])
+    check(e.stop() == 0, "quit 0")
+
+
+# ── auto-home by the board, first run, day two, alarm ───────────────
+def t_autohome():
+    check = M.check
+    f = M.Feed("a48ah"); f.hz(0)
+    e = eng48("a48_autohome", feed=f)
+    sc(e, plant=1)
+    r = wait_phase(e, ("choose_load",), 20)
+    check(not r["settings"]["auto_home_power"] and r["settings"]["board_known"], "blank board: homing by itself OFF on the board (never moves by itself)")
+    e.ok("rig_load_set", {"load": "loaded"}, tok=True)
+    r = wait_phase(e, ("autohome_question",), 10)
+    x = e.ok("autohome_offer", {"answer": "yes"}, tok=True)
+    s = link(e)["autohome_line"]
+    check(x["auto_home_power"] and "on_power=1" in s and "params=1" in s, "the first-run answer is stored on the board: %s" % s[:90])
+    check(phase(e)["settings"]["auto_home_power"], "rig_state reads it back from the board")
+    # first run: Home the rig (the driver) -> auto-follow -> the profile handshake -> following
+    time.sleep(3.5)
+    e.ok("home", tok=True); wait_homed(e)
+    f.hz(100)
+    r = wait_phase(e, ("following", "easing_in"), 30)
+    s = link(e)
+    check(s["profile_state"] == "VERIFIED" and s["profile_digest_app"] == s["profile_digest_board"] == "afda4597", "first run: following, AC settings checked by the board (afda4597 both sides)")
+    e.call("stop"); wait_phase(e, ("stopped",), 20); f.hz(0)
+    # power off -> "Motor power off" as its own state
+    sc(e, motors_on=False); r = wait_phase(e, ("motors_off",), 8)
+    check(r["headline"] == "Motor power off" and not r["drives"]["power"] and r["drives"]["power_label"] == "Motor power off", "power off: its own state, \"Motor power off\"")
+    check("homes by itself" in r["next"]["now"], "next: it homes by itself when the power comes on (%s)" % r["next"]["now"])
+    mark = log_len(e)
+    time.sleep(2.0); sc(e, motors_on=True)
+    r = wait_phase(e, ("homing",), 15)
+    check(r["home"]["by"] == "rig controller" and "by itself" in r["detail"], "the BOARD homes by itself (%s)" % r["detail"][:80])
+    wait_homed(e, 90)
+    # automatic follow is on: after the board's own homing the engine follows the game (armed; it ramps in when data arrives)
+    r = wait_phase(e, ("waiting_game", "following", "easing_in"), 15)
+    check(r["phase"] in ("waiting_game", "following", "easing_in") and r["motion"]["want_follow"] and r["stop_reason"] != "board_home",
+          "after the board's own homing with automatic follow on, the engine follows the game (%s)" % r["phase"])
+    tx = tx_since(board_log(e), mark) if log_len(e) else []
+    seeks = [c for c in tx if c.startswith(("COM:SEEK6 ", "COM:SEEK "))]
+    check(not seeks, "the board homed by itself: no SEEK from the PC (%d TX lines; the run's arming after the homing is the follow)" % len(tx))
+    f.hz(100); r = wait_phase(e, ("following", "easing_in"), 20)
+    check(r["phase"] in ("following", "easing_in"), "game data arrives: it eases in and follows (%s)" % r["phase"])
+    # a drive alarm -> power cycle -> the board homes -> waits for Start once
+    sc(e, alarm_drive=3); r = wait_phase(e, ("fault",), 8)
+    check(r["headline"].startswith("Motor 3") and "power_cycle_wait" in r["actions"], "drive alarm on motor 3: the run stopped, waits for the power cycle")
+    sc(e, motors_on=False); r = wait_phase(e, ("motors_off",), 8)
+    check("switch it back on" in r["headline"], "after the alarm: \"%s\"" % r["headline"])
+    time.sleep(2.0); sc(e, motors_on=True); wait_phase(e, ("homing",), 15); wait_homed(e, 90)
+    r = wait_phase(e, ("stopped",), 15); time.sleep(4.0); r = phase(e)
+    check(r["phase"] == "stopped" and r["stop_reason"] == "alarm" and r["drives"]["alarm_drive"] == -1, "alarm -> power cycle -> board homed -> waits for Start once")
+    # day two: the board restarts with the motor power off (no auto-home at boot), keeps its setup; power on -> it homes by itself
+    sc(e, motors_on=False); time.sleep(1.0)
+    sc(e, reboot=True); M.wait_board(e)
+    r = wait_phase(e, ("motors_off",), 15)
+    check(r["rig_load"] == "loaded" and r["settings"]["auto_home_power"], "day two: the board kept its setup and its auto-home switch")
+    time.sleep(2.0); sc(e, motors_on=True); wait_phase(e, ("homing",), 15); wait_homed(e, 90)
+    r = wait_phase(e, ("following", "easing_in"), 20)
+    check(r["phase"] in ("following", "easing_in") and link(e)["profile_state"] == "VERIFIED", "day two: power on -> homed by itself -> follows the game by itself (%s)" % r["phase"])
+    # every state seen agrees with the one rule
+    for _ in range(3): check(not contradictions(phase(e)), "texts agree (%s)" % phase(e)["phase"]); time.sleep(0.3)
+    e.call("stop"); f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── silence with the board's timing ───────────────────────────
+def follow_ready(e, f, load="loaded", settings=None):
+    sc(e, plant=1)
+    setup_answer(e, load)
+    if settings: e.ok("rig_settings_set", settings, tok=True)
+    time.sleep(3.5)
+    e.ok("home", tok=True); wait_homed(e)
+    f.hz(100)
+    if load == "unloaded": e.ok("follow", tok=True)
+    return wait_phase(e, ("following", "easing_in"), 30)
+
+
+def t_silence():
+    check = M.check
+    f = M.Feed("a48sil"); f.hz(0)
+    e = eng48("a48_silence", feed=f)
+    sc(e, plant=1); setup_answer(e, "loaded")
+    x = e.ok("rig_settings_set", {"silence_s": 2}, tok=True)
+    check(x["settings"]["silence_s"] == 2 and "home_after_ms=2000" in link(e)["silence_line"], "silence time 2 s stored ON THE BOARD and read back (COM:SILENCE?)")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e); f.hz(100)
+    wait_phase(e, ("following",), 30); time.sleep(2)
+    x = e.call("rig_settings_set", {"silence_s": 5}, tok=True)
+    check(not x["ok"] and "STOP" in x["error"], "a board setting while following: refused (taken between runs)")
+    t_stop = time.time(); f.hz(0)
+    seen = {}
+    while time.time() - t_stop < 20:
+        r = phase(e); p = r["phase"]
+        if p not in seen: seen[p] = time.time() - t_stop
+        if p == "waiting_home": break
+        time.sleep(0.05)
+    print("  phases after the game stopped (s):", {k: round(v, 2) for k, v in seen.items()})
+    check(list(k for k in seen if k in ("holding", "walking_home", "waiting_home")) == ["holding", "walking_home", "waiting_home"], "HOLD -> WALKING_HOME -> WAITING_HOME from the board: %s" % list(seen))
+    check(1.5 <= seen["walking_home"] <= 3.6, "the walk starts at the board's 2 s (+ its 1 s poll): %.2f s" % seen["walking_home"])
+    r = phase(e)
+    check(link(e)["silence_phase"] == "WAITING_HOME" and "after 2 s" in r["detail"], "waiting in the middle, the board's own words: %s" % r["detail"][:80])
+    time.sleep(3); check(phase(e)["phase"] == "waiting_home", "still waiting 3 s later (no time limit)")
+    f.hz(100); r = wait_phase(e, ("following", "easing_in"), 10)
+    check(r["attached"] and link(e)["state"] in ("STREAMING", "HOLDING"), "game back: eases in, the same run (no re-arm)")
+    e.call("stop"); f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── the Pause (E-stop) button, build 47 ─────────────────────────────
+def t_pause():
+    check = M.check
+    f = M.Feed("a48pz"); f.hz(0)
+    e = eng48("a48_pause", feed=f)
+    follow_ready(e, f)
+    # build 47c: the simulated board reports estop_fastref=1; the fast re-reference is the default way, read back from the board
+    t0 = time.time(); r = phase(e)
+    while time.time() - t0 < 10 and r["settings"].get("pause_way") != "fast": time.sleep(0.25); r = phase(e)
+    check(r["pause"]["fast_caps"] and r["settings"]["pause_way"] == "fast", "build 47c board: estop_fastref=1, way fast (the default) read back")
+    for way, mode in (("fast", "rehome"), ("full", "rehome"), ("fast", "ramp"), ("fast", "wait"), ("fast", "stop")):
+        e.call("stop"); wait_phase(e, ("stopped",), 20)
+        x = e.ok("rig_settings_set", {"pause_mode": mode, "pause_way": way}, tok=True)
+        check(x["settings"]["pause_mode"] == mode and x["settings"]["pause_way"] == way, "pause mode %s, way %s stored on the board, read back" % (mode, way))
+        e.ok("follow", tok=True); wait_phase(e, ("following",), 20); time.sleep(1.0)
+        sc(e, estop=True)
+        if mode == "stop":
+            r = wait_phase(e, ("fault", "needs_home"), 10)
+            check("ended the run" in r["detail"] or r["home"]["homed_mask"] != 63, "mode stop: the run ends (the chosen mode), in words: %s" % r["detail"][:90])
+            sc(e, estop=False); time.sleep(1.5)
+            continue
+        r = wait_phase(e, ("paused",), 8)
+        check(r["level"] == "info" and r["pause"]["paused"] and "fault" not in r["headline"].lower() and no_code_on_top(r), "mode %s: PAUSED, a state not a fault (%s)" % (mode, r["headline"]))
+        sc(e, estop=False)
+        seen = set(); t0 = time.time(); levels = set(); heads = set(); t_follow = None
+        while time.time() - t0 < 40:
+            r = phase(e); seen.add(r["phase"]); levels.add(r["level"]); heads.add(r["headline"])
+            if mode == "wait" and r["phase"] == "paused" and "pause_resume" in r["actions"] and "resume_pressed" not in seen:
+                e.ok("pause_resume", tok=True); seen.add("resume_pressed")
+            if r["phase"] in ("following", "easing_in") and time.time() - t0 > 1.0: t_follow = time.time() - t0; break
+            time.sleep(0.05)
+        print("  mode %s way %s after the release: %s (following again after %s s)" % (mode, way, sorted(seen), None if t_follow is None else round(t_follow, 1)))
+        check(r["phase"] in ("following", "easing_in") and "error" not in levels, "mode %s: back to following, never shown as an error (%s)" % (mode, sorted(seen)))
+        if mode == "rehome": check("re_referencing" in seen, "rehome: \"Re-finding home after the pause\" shown")
+        if mode == "rehome" and way == "fast": check(any("(fast)" in h for h in heads), "rehome, fast way: the fast re-reference shown (%s)" % sorted(h for h in heads if "home" in h.lower()))
+        if mode == "rehome" and way == "full": check(not any("(fast)" in h for h in heads), "rehome, full way: the build-47 re-homing, not the fast path")
+        if mode == "wait": check("resume_pressed" in seen, "wait: Resume needed and given")
+    # motor power lost in a pause = a real loss of position (a fault), and "Motor power off"
+    e.call("stop"); wait_phase(e, ("stopped", "needs_home", "fault"), 20)
+    e.ok("rig_settings_set", {"pause_mode": "rehome"}, tok=True)
+    if phase(e)["home"]["homed_mask"] != 63: e.ok("home", tok=True); wait_homed(e)
+    e.ok("follow", tok=True); wait_phase(e, ("following",), 20); time.sleep(1)
+    sc(e, estop=True); wait_phase(e, ("paused",), 8)
+    sc(e, motors_on=False); r = wait_phase(e, ("motors_off",), 10)
+    check(r["home"]["homed_mask"] != 63 and r["headline"] == "Motor power off", "motor power off in a pause: position lost, \"Motor power off\"")
+    sc(e, estop=False); time.sleep(2.0); sc(e, motors_on=True)
+    e.call("stop"); f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── rates: fixed tick at the plugin's rate, iRacing 360/s ───────────
+def t_rates():
+    check = M.check
+    f = M.Feed("a48rt"); f.hz(0)
+    e = eng48("a48_rates", feed=f)
+    sc(e, plant=1); setup_answer(e, "loaded")
+    x = e.ok("profile_set", {"key": "assetto_corsa", "cue_mode": "fixed_tick", "tick_hz": 500}, tok=True)
+    check(x["digest"] == "b55d1416", "AC fixed tick 500: digest b55d1416")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e)
+    e.ok("debug_sim_cued", {"clear": True}, tok=True)
+    f.hz(333); wait_phase(e, ("following", "easing_in"), 30); time.sleep(2)
+    s0 = link(e); t0 = time.perf_counter(); time.sleep(8); s1 = link(e); dt = time.perf_counter() - t0
+    rate = (s1["tick_tx"] - s0["tick_tx"]) / dt
+    print("  AC fixed tick: COM:RAWT %.1f /s (feed 333 /s), capped %d, order errors %d" % (rate, s1["tick_capped"], s1["tick_order_err"]))
+    check(s1["tick_run"] and s1["profile_state"] == "VERIFIED" and 300 <= rate <= 345, "AC fixed tick: every physics sample at the plugin's rate (%.1f /s)" % rate)
+    check(s1["tick_capped"] == 0 and s1["tick_order_err"] == 0, "no sample capped, none out of order")
+    e.call("stop"); wait_phase(e, ("stopped",), 20); f.hz(0)
+    c = e.ok("debug_sim_cued", tok=True)
+    check(c["total"] > 2000 and c["not_cued"] == 0 and c["wrong_tag"] == 0 and c["out_of_order"] == 0, "board model: %d frames, 0 lost, 0 wrong tag, 0 out of order" % c["total"])
+    # iRacing 360/s: the iRacing plugin selected (its game's profile, fixed tick with play-out), a 360/s source in bursts of 6 per
+    # 60 Hz row (test seam: the samples enter the link as the stream thread hands them over; the plugin's own 360/s output is
+    # proven by iracing_plugin_fake)
+    e.ok("plugin", {"action": "activate", "name": "iRacing"}, tok=True)
+    x = e.ok("profile_set", {"key": "iracing", "cue_mode": "fixed_tick", "tick_hz": 500, "playout": True}, tok=True)
+    e.ok("debug_sim_cued", {"clear": True}, tok=True)
+    e.ok("follow", tok=True)
+    t0 = time.time()
+    while time.time() - t0 < 20 and link(e)["state"] != "STREAMING": time.sleep(0.1)
+    time.sleep(1.5)   # the AC plugin's fade-out samples (timeout 250 + fade 500 ms) are over: one sample source at a time
+    e.ok("debug_feed", {"game": 2, "rows_hz": 60, "per_row": 6, "secs": 10}, tok=True)
+    time.sleep(1.0); s0 = link(e); time.sleep(8); s1 = link(e)
+    rate = (s1["tick_tx"] - s0["tick_tx"]) / 8.0
+    print("  iRacing play-out: COM:RAWT %.1f /s, capped %d, order errors %d, profile %s" % (rate, s1["tick_capped"], s1["tick_order_err"], s1["profile_state"]))
+    check(s1["profile_state"] == "VERIFIED" and 340 <= rate <= 380, "iRacing: all 360 samples a second reach the board (%.1f /s)" % rate)
+    time.sleep(2.5); e.call("stop"); wait_phase(e, ("stopped",), 20)
+    c = e.ok("debug_sim_cued", tok=True)
+    check(c["total"] >= 3000 and c["not_cued"] == 0 and c["wrong_tag"] == 0 and c["out_of_order"] == 0, "board model: %d iRacing frames, 0 lost, 0 wrong tag, 0 out of order" % c["total"])
+    check(s1["tick_capped"] - s0["tick_capped"] == 0 and s1["tick_order_err"] == 0, "none capped while streaming (8 s window: %d; %d at the run's start), none out of order at the link" % (s1["tick_capped"] - s0["tick_capped"], s0["tick_capped"]))
+    check(e.stop() == 0, "quit 0")
+
+
+# ── the recorded lap on the engine path ─────────────────────────────
+# The recorded lap lives outside the repository: STEWART_TEST_DATA names the folder (skipped without it).
+DATA = os.environ.get("STEWART_TEST_DATA", "")
+LAP = os.path.join(DATA, "ac", "caps", "AC-20261125-1238.acraw") if DATA else ""
+STUDY = os.path.join(DATA, "cue1k", "in", "fr_lap_100_clean.txt") if DATA else ""
+
+
+def t_lap():
+    check = M.check
+    if not (LAP and os.path.exists(LAP) and os.path.exists(STUDY)): print("SKIP: lap data not on this PC (STEWART_TEST_DATA)"); raise SystemExit(77)
+    feed_py = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "ui2", "tools", "ui2lapfeed.py"))
+    prefix = "Local\\stewart_a48lap_%d_" % os.getpid()
+    fp = subprocess.Popen([sys.executable, "-I", feed_py, LAP, "--prefix", prefix, "--hz", "0"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    M.CLIENTS.append(fp)
+    ready = json.loads(fp.stdout.readline()); span = ready["span_s"]
+    e = eng48("a48_lap", env={"STEWART_AC_SHM_PREFIX": prefix})
+    sc(e, plant=1); setup_answer(e, "loaded"); time.sleep(3.5)
+    e.ok("home", tok=True); wait_homed(e)
+    mark = log_len(e)
+    fp.stdin.write("hz 333\n"); fp.stdin.flush()
+    wait_phase(e, ("following", "easing_in"), 30)
+    time.sleep(span + 2)
+    fp.stdin.write("hz 0\n"); fp.stdin.flush(); time.sleep(1.0)   # the feed pauses first: every sample received was also sent
+    e.call("stop"); wait_phase(e, ("stopped",), 30)
+    fp.stdin.write("quit\n"); fp.stdin.flush()
+    raws = [c.split() for c in tx_since(board_log(e), mark) if c.startswith("COM:RAW ")]
+    vals = [[int(w[5 + i]) / 1000.0 for i in range(6)] for w in raws if len(w) >= 11]
+    rms = [math.sqrt(sum(v[i] ** 2 for v in vals) / max(1, len(vals))) for i in range(6)]
+    # What the engine actually received: every stream sample of this run (the plugin's output, debug_cue_trace: seq, t_us, game x6,
+    # preview x6). The lap is REPLAYED in real time (ui2lapfeed.py writes the newest recorded sample at 333 /s; the plugin's 10 ms
+    # clock picks from that), so the samples differ a little from run to run; the comparison that must hold exactly is between
+    # what the engine received and what it sent to the board.
+    tr = e.ok("debug_cue_trace", tok=True, timeout=60)
+    # Only the samples received while the link was STREAMING go to the board (a run the simulated board ends, e.g. LIVE_DIVERGENCE
+    # on the plant, is re-armed by the engine; the samples of that gap are received but not sent). The link log and the stream use
+    # the same QPC clock: keep the received samples inside the link's STREAMING windows.
+    wins, t_on = [], None
+    with open(board_log(e), errors="replace") as fl:
+        for i, l in enumerate(fl):
+            if i < mark or " EV state " not in l: continue
+            ts = float(l.split()[0])
+            if l.rstrip().split(" -> ")[-1].startswith("STREAMING") and t_on is None: t_on = ts
+            elif "STREAMING -> " in l and t_on is not None: wins.append((t_on, ts)); t_on = None
+    if t_on is not None: wins.append((t_on, float("inf")))
+    rows = [r for r in tr["rows"] if any(a <= r[1] / 1e6 <= b for a, b in wins)]
+    print("  link STREAMING windows: %d; received samples in them: %d of %d" % (len(wins), len(rows), len(tr["rows"])))
+    got = [r[2:8] for r in rows]
+    grms = [math.sqrt(sum(v[i] ** 2 for v in got) / max(1, len(got))) for i in range(6)]
+    st = [l.split() for l in open(STUDY) if not l.startswith("#") and l.strip()]
+    srms = [math.sqrt(sum(float(w[3 + i]) ** 2 for w in st) / len(st)) for i in range(6)]
+    print("  COM:RAW %d frames, %d samples received; RMS per axis sent / received / offline study: %s" % (
+        len(vals), len(got), "  ".join("%.2f/%.2f/%.2f" % (a, g, b) for a, g, b in zip(rms, grms, srms))))
+    check(len(vals) >= 0.9 * span * 100, "every 10 ms frame of the lap went to the board (%d over %.0f s)" % (len(vals), span))
+    check(abs(len(vals) - len(got)) <= max(10, 0.01 * len(got)), "one COM:RAW frame per sample received while streaming (%d frames, %d samples)" % (len(vals), len(got)))
+    check(rms[0] > 5.0, "accelerate/brake (surge) is not zero: RMS %.2f %%" % rms[0])
+    dev = [abs(a - g) / g if g > 1e-6 else abs(a) for a, g in zip(rms, grms)]
+    check(all(d <= 0.01 for d in dev), "the board got what the engine received, per axis (RMS within 1 %%; worst %.2f %%)" % (100 * max(dev)))
+    # The offline study (r14_lap46_unit compares it within 2 %% to the plugin's own decimation) stays a coarse channel check: an axis
+    # read from the wrong channel (the builds 43-46 surge bug) is off by far more than the real-time replay's spread (measured <= 5.1 %%).
+    sdev = [abs(g - b) / b for g, b in zip(grms, srms)]
+    check(all(d <= 0.15 for d in sdev), "received lap = the recorded lap per axis (RMS within 15 %% of the offline study; worst %.1f %%)" % (100 * max(sdev)))
+    with open(os.path.join(M.A.work, "a48_lap_rms.json"), "w") as f: json.dump({"frames": len(vals), "samples": len(got), "rms_sent": rms, "rms_received": grms, "rms_study": srms}, f, indent=1)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── a build-41 board ────────────────────────────────────────────────
+def t_old_board():
+    check = M.check
+    e = eng48("a48_old", extra=["--sim-level", "41"])
+    r = wait_phase(e, ("firmware_old",), 15)
+    check(r["board"]["level"] == 41 and "build 41" in r["detail"] and "status" in r["detail"] and r["mock"] == ["firmware older than build 47: status only"],
+          "build 41: reduced and truthful: \"%s\"" % r["detail"][:120])
+    for v, a in (("home", {}), ("follow", {}), ("rig_load_set", {"load": "loaded"}), ("rig_settings_set", {"silence_s": 3})):
+        x = e.call(v, a, tok=True)
+        check(not x["ok"] and ("build 47" in x["error"] or "older than build 47" in x["error"]), "%s refused: %s" % (v, x["error"][:80]))
+    check(r["board"]["connected"] and r["drives"]["known"], "the status still shows (connected, the drives' lines)")
+    check(e.stop() == 0, "quit 0")
+
+
+# ── port loss and return ────────────────────────────────────────────
+def t_port_loss():
+    check = M.check
+    f = M.Feed("a48pl"); f.hz(0)
+    e = eng48("a48_port_loss", feed=f)
+    follow_ready(e, f)
+    sc(e, port_fail=True)
+    r = wait_phase(e, ("no_board",), 10)
+    check("lost" in r["headline"].lower() and not r["attached"], "port lost: \"%s\", the run is not attached" % r["headline"])
+    time.sleep(3); check(phase(e)["phase"] == "no_board", "stays not connected while the port is gone")
+    sc(e, port_fail=False)
+    r = wait_phase(e, ("stopped", "needs_home"), 20)
+    s = link(e)
+    check(s["open"] and not s["gate"] and s["state"] in ("READY", "ENDED", "FAULT"), "the board is back: opened again for status, gate closed")
+    time.sleep(6); r = phase(e)
+    check(not r["attached"] and not r["motion"]["want_follow"] and r["phase"] in ("stopped", "needs_home"), "never re-armed by itself (%s, %s)" % (r["phase"], r["stop_reason"]))
+    check(e.ok("engine_state")["state"] != "streaming", "engine state not streaming")
+    f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── the board by USB identity ───────────────────────────────────────
+def t_identity():
+    check = M.check
+    # usb mode, nothing approved: the engine opens no port and asks for the approval; the present R14s are LISTED (read-only)
+    e = eng48("a48_id_none", settings={"board_mode": "usb", "boards": []}, board=False)
+    r = wait_phase(e, ("choose_board",), 10)
+    check("approve_board" in r["actions"] and not link(e)["open"], "usb mode, no approved identity: nothing opened, approve_board asked")
+    b = e.ok("boards_list")
+    check(all(set(d) >= {"vid", "pid", "serial"} for d in b["present"]), "present R14s by identity (%d), never a COM name" % len(b["present"]))
+    check(all("com" not in d for d in b["present"]), "no COM number in the list")
+    check(e.stop() == 0, "quit 0")
+    # an approved identity that is not present (a made-up serial): BOARD_NOT_PRESENT, nothing opened (real port allowed)
+    fake = {"name": "rig", "vid": "303A", "pid": "1001", "serial": "00:00:00:00:00:01"}
+    e = eng48("a48_id_absent", settings={"board_mode": "usb", "boards": [fake]}, extra=["--allow-real-port"], board=False)
+    time.sleep(4); r = phase(e); s = link(e)
+    check(not s["open"] and r["phase"] == "no_board", "approved but absent: not connected, nothing opened")
+    x = e.call("r14_open", {"port": "COM10", "token": 11}, tok=True)
+    check(not x["ok"] and "BOARD_NOT_APPROVED" in x["error"], "a COM number is refused even with --allow-real-port: %s" % x["error"][:70])
+    x = e.call("board_approve", {"serial": "00:00:00:00:00:02", "name": "rig"}, tok=True)
+    check(not x["ok"] and "not plugged in" in x["error"], "approving a device that is not present: refused in words")
+    check(e.stop() == 0, "quit 0")
+    # without --allow-real-port an approved identity is never opened
+    e = eng48("a48_id_noreal", settings={"board_mode": "usb", "boards": [fake]}, board=False)
+    time.sleep(3)
+    check(not link(e)["open"], "usb mode without --allow-real-port: nothing opened")
+    check(e.stop() == 0, "quit 0")
+
+
+TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
+         "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity}

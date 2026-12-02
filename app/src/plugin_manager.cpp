@@ -1,5 +1,6 @@
 #include "plugin_manager.h"
 #include "automation.h"
+#include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <filesystem>
@@ -132,6 +133,18 @@ bool PluginManager::loadPlugin(const std::string& path) {
     p.fn_set_param = (StewartPluginSetParamFn)plugin_sym(p.handle, STEWART_SYM_SET_PARAM);
     p.fn_get_toolbar = (StewartPluginGetToolbarFn)plugin_sym(p.handle, STEWART_SYM_GET_TOOLBAR);
     p.fn_toolbar_action = (StewartPluginToolbarActionFn)plugin_sym(p.handle, STEWART_SYM_TOOLBAR_ACTION);
+    // Optional (plugin_stream.h): stream of every sample, named counters.
+    p.fn_stream_read = (StewartPluginStreamReadFn)plugin_sym(p.handle, STEWART_SYM_STREAM_READ);
+    p.fn_get_stats = (StewartPluginGetStatsFn)plugin_sym(p.handle, STEWART_SYM_GET_STATS);
+    p.fn_stream_notify = p.fn_stream_read ? (StewartPluginStreamNotifyFn)plugin_sym(p.handle, STEWART_SYM_STREAM_NOTIFY) : nullptr;
+    // Build 43 (plugin_game.h): the game identity; a bad id (0, or a struct too short) is no game.
+    p.game_id = 0;
+    if (auto fg = (StewartPluginGameFn)plugin_sym(p.handle, STEWART_SYM_GAME)) {
+        const StewartGameInfo* gi = fg();
+        if (gi && gi->struct_size >= sizeof(StewartGameInfo) && gi->game_id >= 1 && gi->key && gi->key[0]) {
+            p.game_id = gi->game_id; p.game_key = gi->key; p.game_name = gi->name ? gi->name : gi->key;
+        }
+    }
 
     if (!p.fn_info || !p.fn_init || !p.fn_process || !p.fn_shutdown) {
         fprintf(stderr, "[PluginManager] '%s' missing required symbols (need: %s, %s, %s, %s)\n",
@@ -199,6 +212,8 @@ void PluginManager::unloadPlugin(PluginInstance& p) {
 }
 
 void PluginManager::unloadAll() {
+    std::lock_guard<std::mutex> lock(m_stream_mutex);
+    m_stream_fn.store(nullptr);
     for (auto& p : m_plugins) {
         unloadPlugin(p);
     }
@@ -206,12 +221,21 @@ void PluginManager::unloadAll() {
     m_active_index = -1;
 }
 
+double PluginManager::steadySeconds() {
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 bool PluginManager::activatePlugin(int index, float sample_rate) {
     if (IsDocumentationMode()) return false;
     if (index < 0 || index >= (int)m_plugins.size()) return false;
 
+    // One lock for the whole switch: the stream thread sees either the old
+    // plugin, no plugin, or the new plugin after its init has returned.
+    std::lock_guard<std::mutex> lock(m_stream_mutex);
+
     // Deactivate current
-    deactivateActive();
+    deactivateActiveLocked();
 
     auto& p = m_plugins[index];
     if (!p.valid || !p.fn_init) return false;
@@ -223,6 +247,8 @@ bool PluginManager::activatePlugin(int index, float sample_rate) {
         return false;
     }
 
+    // Build 43: the game's profile restores the parameters (the hook fills param_values) before they are pushed.
+    if (m_on_activate) m_on_activate(p);
     // Push current parameter values to the plugin
     if (p.fn_set_param) {
         for (auto& pv : p.param_values) {
@@ -232,16 +258,36 @@ bool PluginManager::activatePlugin(int index, float sample_rate) {
 
     p.active = true;
     m_active_index = index;
+    p.process_calls = p.process_fail = p.process_changed = 0;
+    p.first_process_s = p.last_process_s = 0.0;
+    memset(p.last_output, 0, sizeof(p.last_output));
+    m_stream_epoch.fetch_add(1);
+    m_stream_game.store(p.game_id);   // build 43: before the stream function: a read sees the fn only with its game
+    m_stream_fn.store(p.fn_stream_read);
+    // perf41: the stream thread waits for this plugin's samples instead of polling every 1 ms (plugin_stream.h).
+    if (p.fn_stream_read && p.fn_stream_notify && m_notify_ev) { p.fn_stream_notify(m_notify_ev); m_notify_armed.store(true); }
 
-    printf("[PluginManager] Activated '%s'\n",
-           p.info ? p.info->name : p.filename.c_str());
+    printf("[PluginManager] Activated '%s'%s\n",
+           p.info ? p.info->name : p.filename.c_str(),
+           p.fn_stream_read ? " (stream export present)" : "");
     return true;
 }
 
 void PluginManager::deactivateActive() {
+    std::lock_guard<std::mutex> lock(m_stream_mutex);
+    deactivateActiveLocked();
+}
+
+void PluginManager::deactivateActiveLocked() {
+    // No stream read can start after this line; none is running (lock held).
+    m_stream_fn.store(nullptr);
+    m_stream_game.store(0);
     if (m_active_index < 0 || m_active_index >= (int)m_plugins.size()) return;
 
     auto& p = m_plugins[m_active_index];
+    // perf41: the stream thread goes back to its 1 ms poll / 20 ms nap before the plugin lets go of the event.
+    m_notify_armed.store(false);
+    if (p.active && p.fn_stream_notify) p.fn_stream_notify(nullptr);
     if (p.active && p.fn_shutdown) {
         p.fn_shutdown();
         printf("[PluginManager] Deactivated '%s'\n",
@@ -267,7 +313,12 @@ bool PluginManager::processActive(double timestamp, double dt, int frame_number,
     memset(ctx.raw_input, 0, sizeof(ctx.raw_input));
 
     int result = p.fn_process(&ctx);
-    if (result != 0) return false;
+    p.process_calls++;
+    p.last_process_s = steadySeconds();
+    if (p.first_process_s == 0.0) p.first_process_s = p.last_process_s;
+    if (result != 0) { p.process_fail++; return false; }
+    if (memcmp(p.last_output, ctx.output, sizeof(ctx.output)) != 0) p.process_changed++;
+    memcpy(p.last_output, ctx.output, sizeof(ctx.output));
 
     memcpy(output, ctx.output, sizeof(ctx.output));
     memcpy(p.last_raw_input, ctx.raw_input, sizeof(p.last_raw_input));
@@ -291,6 +342,7 @@ void PluginManager::setParam(const char* name, float value) {
     if (p.fn_set_param) {
         p.fn_set_param(name, value);
     }
+    if (m_on_param) m_on_param(p, name, value);   // build 43: kept in the game's profile
 }
 
 const char* PluginManager::pluginName(int index) const {
@@ -298,4 +350,28 @@ const char* PluginManager::pluginName(int index) const {
     auto& p = m_plugins[index];
     if (p.info && p.info->name) return p.info->name;
     return p.filename.c_str();
+}
+
+int PluginManager::streamRead(StewartStreamSample* out, int max, StewartStreamInfo* info,
+                              uint32_t* epoch) {
+    return streamRead(out, max, info, epoch, nullptr);
+}
+
+int PluginManager::streamRead(StewartStreamSample* out, int max, StewartStreamInfo* info,
+                              uint32_t* epoch, uint32_t* game) {
+    if (game) *game = 0;
+    // Fast path without the lock: nothing to read from.
+    if (m_stream_fn.load() == nullptr) return STREAM_NONE;
+    std::unique_lock<std::mutex> lock(m_stream_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return STREAM_BUSY;
+    // Read the pointer again under the lock: the plugin can have been shut
+    // down between the two lines above. m_plugins is not touched here.
+    StewartPluginStreamReadFn fn = m_stream_fn.load();
+    if (!fn) return STREAM_NONE;
+    if (epoch) *epoch = m_stream_epoch.load();
+    if (game) *game = m_stream_game.load();   // build 43: the tag of these samples, under the lock that keeps the plugin
+    if (info) memset(info, 0, sizeof(*info));
+    int n = fn(out, max, (int)sizeof(StewartStreamSample), info, info ? (int)sizeof(*info) : 0);
+    if (n < 0 || n > max) return STREAM_ERROR;
+    return n;
 }

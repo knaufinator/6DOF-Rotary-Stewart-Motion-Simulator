@@ -10,6 +10,13 @@ Run: python app/tools/stewart_mcp.py  (stdio MCP, not a shell command console)
 Environment: STEWART_APP_EXE, STEWART_APP_DIR (normal-mode CWD only),
 STEWART_CTRL_PORT, STEWART_SESSION_DIR (parent of unique empty docs sessions),
 STEWART_SHOT_DIR. Existing personal app data is never copied into docs sessions.
+
+APP36 (build 36, AI live tuning): stewart_r14_metrics, stewart_r14_live_get, stewart_r14_live_set (a reason is required;
+returns the board's values before and after) and stewart_r14_stop. None of them arms, opens, writes the envelope, saves or
+changes LIMIT: the ESP refuses any live change outside the envelope it holds, and the app checks it first. Every call of
+stewart_r14_live_set is appended to STEWART_MCP_LIVE_LOG (default <temp>/live_tune_mcp.jsonl); the app logs the same change
+in its own live_tune.jsonl, so the two can be checked against each other. STEWART_MCP_NO_RAW=1 (recommended for tuning
+sessions): stewart_raw is not served, so the MCP cannot reach r14_open / r14_arm / r14_env or any other verb.
 """
 from __future__ import annotations
 
@@ -34,6 +41,8 @@ EXE = Path(os.environ.get("STEWART_APP_EXE", str(APP_DIR / "build/Release/stewar
 SESSION_DIR = Path(os.environ.get("STEWART_SESSION_DIR", str(Path(tempfile.gettempdir()) / "stewart-docs-sessions"))).resolve()
 SHOT_DIR = Path(os.environ.get("STEWART_SHOT_DIR", tempfile.gettempdir())).resolve()
 MAX_RESPONSE = 8 * 1024 * 1024
+NO_RAW = os.environ.get("STEWART_MCP_NO_RAW", "") == "1"
+LIVE_LOG = Path(os.environ.get("STEWART_MCP_LIVE_LOG", str(Path(tempfile.gettempdir()) / "live_tune_mcp.jsonl"))).resolve()
 mcp = FastMCP("stewart-platform")
 
 
@@ -379,13 +388,148 @@ def stewart_quit() -> dict:
     return _call("quit")
 
 
-@mcp.tool()
 def stewart_raw(cmd: str, args: dict | None = None) -> dict:
     """Call a command listed in capabilities; app safety-mode guards still apply.
 
     Normal-mode hardware commands require the user's explicit authorization.
     """
     return _call(cmd, args)
+
+
+if not NO_RAW:   # APP36: STEWART_MCP_NO_RAW=1 removes it (a tuning session then reaches the live verbs only)
+    stewart_raw = mcp.tool()(stewart_raw)
+
+
+# ---- APP36: AI live tuning (build 36) ---------------------------------------------------------
+_AXES = ("surge", "sway", "heave", "roll", "pitch", "yaw")
+
+
+def _live_log(entry: dict) -> None:
+    LIVE_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LIVE_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, allow_nan=False) + "\n")
+
+
+def _summary(get: dict) -> dict:
+    """The board's live values in short (now / target / arm) from r14_live_get."""
+    lv = get.get("live") or {}
+    ax = get.get("axes") or {}
+    return {"run": lv.get("run"), "live_run": lv.get("live_run"), "slewing": lv.get("slewing"), "gain_milli": lv.get("gain_milli"),
+            "lim_mpct": lv.get("lim_mpct"), "in_lp_mhz": lv.get("in_lp_mhz"), "tilt_k_milli": lv.get("tilt_k_milli"),
+            "axes": {k: ax.get(k) for k in ("gain_now", "gain_target", "lp_now_mhz", "lp_target_mhz", "follow")} if ax else None,
+            "board_line": get.get("cuelive_board")}
+
+
+def _env_refusal(env: dict | None, want: dict, follow: list | None) -> str | None:
+    """The app's envelope rules (r14_cuelive.h live_tune_env_refusal), checked before anything is sent. None: inside."""
+    if not env or not env.get("set"):
+        return None if (set(want) == {"revert"}) else "NO_ENVELOPE"
+    if "gain_milli" in want and not env["gain"][0] <= want["gain_milli"] <= env["gain"][1]:
+        return "ENV_GAIN"
+    if "lim_mpct" in want and (env["lim"][1] == 0 or not env["lim"][0] <= want["lim_mpct"] <= env["lim"][1]):
+        return "ENV_LIM"
+    if "in_lp_mhz" in want and follow:
+        for i, f in enumerate(follow):
+            if f and (env["ax_lp_max"][i] == 0 or not env["ax_lp_min"][i] <= want["in_lp_mhz"] <= env["ax_lp_max"][i]):
+                return "ENV_AX_LP"
+    for name, (g, lp) in (want.get("ax") or {}).items():
+        i = _AXES.index(name)
+        if g > env["ax_gain_max"][i]:
+            return "ENV_AX_GAIN"
+        if lp != -1 and (env["ax_lp_max"][i] == 0 or not env["ax_lp_min"][i] <= lp <= env["ax_lp_max"][i]):
+            return "ENV_AX_LP"
+    return None
+
+
+@mcp.tool()
+def stewart_r14_metrics(since_seq: int = 0, max_n: int = 100) -> dict:
+    """The ESP's live metrics windows (COM:LIVEM?, ~10 Hz while a run streams): per-arm lag in degrees (generator lag,
+    err_max), divergence as % of the ceiling, peaks, n500, clip / soft / held / stale, frames per second, the board's
+    timings, the live gain and whether a value is still gliding. since_seq: the app's sample number to continue from."""
+    if not 0 <= since_seq or not 1 <= max_n <= 600:
+        raise ValueError("since_seq >= 0, max_n 1..600")
+    return _call("r14_metrics", {"since_seq": since_seq, "max_n": max_n})
+
+
+@mcp.tool()
+def stewart_r14_live_get(read: bool = True, n: int = 20) -> dict:
+    """The ESP's live cue values (now / target / arm), its stored envelope, the newest request and the last n entries of
+    the app's live tune log. read: ask the board (COM:CUELIVE?) again first."""
+    if read:
+        _call("r14_live_get", {"read": True, "n": 0})
+        time.sleep(0.15)
+    return _call("r14_live_get", {"n": max(0, min(200, n))})
+
+
+@mcp.tool()
+def stewart_r14_live_set(reason: str, gain_milli: int | None = None, lim_mpct: int | None = None, in_lp_mhz: int | None = None,
+                         axis: str | None = None, axis_gain_milli: int | None = None, axis_lp_mhz: int | None = None,
+                         tilt_level: int | None = None, revert: bool = False, settle_s: float = 3.0) -> dict:
+    """Ask the ESP for new live cue targets while a run streams (build 36). The ESP glides to them and refuses anything
+    outside its stored envelope; LIMIT, the window, divergence, STOP and the clamps are not reachable. reason is required
+    (it goes into both logs). axis (surge..yaw) needs axis_gain_milli; axis_lp_mhz -1 keeps its corner. Returns the
+    board's values before and after (after the glide settles, at most settle_s), the board's replies and the outcome."""
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 400:
+        raise ValueError("reason: 1..400 characters (why this change)")
+    if not math.isfinite(settle_s) or not 0 <= settle_s <= 30:
+        raise ValueError("settle_s 0..30")
+    want: dict = {}
+    if revert:
+        want["revert"] = True
+    if gain_milli is not None:
+        want["gain_milli"] = int(gain_milli)
+    if lim_mpct is not None:
+        want["lim_mpct"] = int(lim_mpct)
+    if in_lp_mhz is not None:
+        want["in_lp_mhz"] = int(in_lp_mhz)
+    if axis is not None:
+        if axis not in _AXES or axis_gain_milli is None:
+            raise ValueError("axis: one of %s, with axis_gain_milli" % (_AXES,))
+        want["ax"] = {axis: [int(axis_gain_milli), int(-1 if axis_lp_mhz is None else axis_lp_mhz)]}
+    if tilt_level is not None:
+        want["tilt_level"] = int(tilt_level)
+    if not want:
+        raise ValueError("nothing asked")
+    t0 = time.time()
+    before = stewart_r14_live_get(read=True, n=0)
+    entry = {"t": t0, "reason": reason, "want": want, "before": _summary(before), "envelope": before.get("envelope")}
+    why = _env_refusal(before.get("envelope"), want, (before.get("axes") or {}).get("follow"))
+    if why:
+        entry.update(outcome="refused_mcp", why=why)
+        _live_log(entry)
+        return {"outcome": "refused_mcp", "why": why, "before": entry["before"], "envelope": entry["envelope"], "sent": False}
+    try:
+        r = _call("r14_live_tune", dict(want, src="mcp", note=reason))
+    except RuntimeError as exc:
+        entry.update(outcome="refused_app", why=str(exc))
+        _live_log(entry)
+        return {"outcome": "refused_app", "why": str(exc), "before": entry["before"], "sent": False}
+    rid = r.get("id")
+    op = {}
+    for _ in range(60):
+        op = _call("r14_live_get", {"n": 0})
+        if op.get("cuelive_op_id") == rid and op.get("cuelive_op") not in ("busy", ""):
+            break
+        time.sleep(0.05)
+    t_end = time.time() + settle_s
+    after = stewart_r14_live_get(read=True, n=0)
+    while (after.get("live") or {}).get("slewing") and time.time() < t_end:
+        time.sleep(0.25)
+        after = stewart_r14_live_get(read=True, n=0)
+    log = [x for x in (_call("r14_live_get", {"n": 20}).get("log") or []) if isinstance(x, dict) and x.get("id") == rid]
+    entry.update(id=rid, lines=r.get("lines"), outcome=op.get("cuelive_op"), msg=op.get("cuelive_op_msg"), after=_summary(after),
+                 replies=(log[-1].get("replies") if log else None), latency_s=round(time.time() - t0, 3))
+    _live_log(entry)
+    return {"outcome": entry["outcome"], "msg": entry["msg"], "id": rid, "lines": entry["lines"], "replies": entry["replies"],
+            "before": entry["before"], "after": entry["after"], "sent": True}
+
+
+@mcp.tool()
+def stewart_r14_stop() -> dict:
+    """An ordered stop of the run in hand (COM:STREAM STOP: the ESP walks every arm home). The AI may always stop."""
+    r = _call("r14_stop")
+    _live_log({"t": time.time(), "stop": True, "reply": r})
+    return r
 
 
 if __name__ == "__main__":

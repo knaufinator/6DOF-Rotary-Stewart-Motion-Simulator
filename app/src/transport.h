@@ -4,13 +4,13 @@
  *
  * A HIL "device" (Entity::serial) is reached over one of two transports:
  *   - SerialPort  : direct USB COBS to the ESP32 (kind() == Serial)
- *   - UdpTransport: UDP motion + line-JSON TCP control to the Voron bridge (kind() == Network)
+ *   - UdpTransport: COBS frames in UDP datagrams to the controller's Ethernet (kind() == Network)
  *
  * This is intentionally a SUPERSET interface (not a 5-method sketch): the HIL
  * device card in ui_panels.cpp reads SerialPort-specific stats (byte counts,
  * COBS decode counters, telemetry rate/seq/rejected), so every stat the UI
  * touches is part of the contract. Both transports implement all of it; the
- * network transport surfaces bridge-relayed equivalents.
+ * network transport surfaces the equivalents for its UDP frames.
  *
  * The wire format (COBS frames) is identical for both transports — only the
  * carrier differs (WriteFile vs sendto()).

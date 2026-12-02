@@ -1,0 +1,37 @@
+{
+  "format": "stewart-engine-session",
+  "version": 1,
+  "name": "Assetto Corsa default session (ENGINE M1)",
+  "source": "the bench runner bench_app_ac36.py defaults (no rung, no envelope): its r14_open at lines 780-790 and its plugin activation at line 757",
+  "notes": [
+    "The board-relevant cue values (MCA preset, COM:CUE, COM:TUNE, tilt, cueax, washout) come from the game's profile on a profile=1 board (docs/GAME_PROFILES.md); the setup lines below are the runner's and are what a board without the profile rule receives.",
+    "The engine replaces port (capture:<file> of the simulated board), dry, sim_build / sim_homing / sim_profile and expect_build with its own settings in M1: the simulated homing=41 profile board, dry.",
+    "Not carried from the runner: cueax verify / cueenv verify / metrics_hz (build 35 / 36 options of the bench sessions; the build-43 profile carries the cue set); the axis signs of ac_axes.json are the AC profile's plugin parameters (sway_inv 1, roll_inv 1)."
+  ],
+  "plugin": "AC Raw SHM",
+  "plugin_rate": 100,
+  "r14_open": {
+    "token": 11,
+    "live6": true,
+    "livecfg_w20": 10000,
+    "livecfg_acc": 5000,
+    "livecfg_w100": 50000,
+    "div_max": -1,
+    "padsel": 1,
+    "tilt_level": 0,
+    "live_win": 8000,
+    "window_cap": 10500,
+    "css": 0,
+    "limit": 8000,
+    "vmax": 500000,
+    "w20": 10000,
+    "acc": 5000,
+    "w100": 50000,
+    "stale_ms": 50,
+    "max_s": 200,
+    "setup": ["MCA:preset:moderate", "COM:CUE 450 100000 0 100", "COM:TUNE 20000 10500 40000 707 1 8 0 0 0 0 3000 3000 100 50000 500000"],
+    "hold_after_ms": 100,
+    "stop_after_ms": 1500,
+    "expect_gear": 1
+  }
+}

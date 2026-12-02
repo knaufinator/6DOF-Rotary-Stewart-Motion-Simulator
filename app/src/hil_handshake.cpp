@@ -41,50 +41,38 @@ bool parseBits(const char* line,int& bits,float& max_raw) {
 
 void App::beginNetworkHil(Entity& e, std::shared_ptr<UdpTransport> up) {
     e.hil_cmd_queue.clear();
+    if(!e.hil_host[0]) {failHandshake(*this,e,"No host set (there is no default)");return;}
     if(!up || !up->isOpen()) {failHandshake(*this,e,"Transport is closed");return;}
     up->setCobsMode(true);
-    e.serial = up;
+    { std::lock_guard<std::mutex> hg(g_hil_entities_lock); e.serial = up; }
     e.hil_network = true;
     e.enabled = true;
     e.transport.udp_connected = true;
     snprintf(e.transport.udp_ip, sizeof(e.transport.udp_ip), "%s", e.hil_host);
     e.hil_tel_seq = 0;
     e.hil_last_error[0] = '\0';
-    if (up->controlConnected()) {
-        // Bridge mode (Voron relay): the bridge/mini own identity + cueing. Raw-HIL path,
-        // FINGERPRINT handshake bypassed, source driven over the TCP control plane.
-        e.hil_cap_raw = true;
-        e.hil_raw_mode = true;
-        e.hil_handshake_ok = true;
-        e.hil_handshake_pending = false;
-        e.hil_handshake_phase = HandshakePhase::Ready;
-        snprintf(e.hil_handshake_msg, sizeof(e.hil_handshake_msg), "Bridge connected");
-        log(e.id, "hil", "Network HIL (bridge): UDP %s:%d, control %s:%d",
-            e.hil_host, e.hil_udp_port, e.hil_host, e.hil_tcp_port);
-    } else {
-        // Direct mode: the peer is the controller's own Ethernet. Same handshake as USB,
-        // carried as COBS frames in UDP datagrams; motion is baked DATA18_SEQ.
-        e.hil_cap_raw = false;
-        e.hil_raw_mode = false;
-        e.hil_handshake_ok = false;
-        e.cue_sync_valid = false;
-        e.hil_handshake_pending = true;
-        e.hil_handshake_phase = HandshakePhase::WaitFingerprint;
-        e.hil_device_params.clear();
-        e.hil_handshake_start = frame_time;
-        e.hil_hs_attempts = 1;
-        e.hil_hs_last_send = frame_time;
-        snprintf(e.hil_handshake_msg, sizeof(e.hil_handshake_msg), "Requesting fingerprint (direct)...");
-        log(e.id, "hil", "Network HIL (direct ESP32): UDP %s:%d — handshaking...", e.hil_host, e.hil_udp_port);
-        up->write((const uint8_t*)"\0\0\0\0", 4);
-        if (!up->localMac().empty()) {
-            // Let the board answer us without ARP (Wi-Fi hosts frequently ignore the W5500's ARP).
-            std::string pm = "PEERMAC:" + up->localMac();
-            up->sendCommand(pm.c_str());
-            log(e.id, "hil", "Sent %s", pm.c_str());
-        }
-        up->sendCommand("FINGERPRINT?");
+    // Direct mode: the peer is the controller's own Ethernet. Same handshake as USB,
+    // carried as COBS frames in UDP datagrams; motion is baked DATA18_SEQ.
+    e.hil_cap_raw = false;
+    e.hil_raw_mode = false;
+    e.hil_handshake_ok = false;
+    e.cue_sync_valid = false;
+    e.hil_handshake_pending = true;
+    e.hil_handshake_phase = HandshakePhase::WaitFingerprint;
+    e.hil_device_params.clear();
+    e.hil_handshake_start = frame_time;
+    e.hil_hs_attempts = 1;
+    e.hil_hs_last_send = frame_time;
+    snprintf(e.hil_handshake_msg, sizeof(e.hil_handshake_msg), "Requesting fingerprint (direct)...");
+    log(e.id, "hil", "Network HIL (direct ESP32): UDP %s:%d — handshaking...", e.hil_host, e.hil_udp_port);
+    up->write((const uint8_t*)"\0\0\0\0", 4);
+    if (!up->localMac().empty()) {
+        // Let the board answer us without ARP (Wi-Fi hosts frequently ignore the W5500's ARP).
+        std::string pm = "PEERMAC:" + up->localMac();
+        up->sendCommand(pm.c_str());
+        log(e.id, "hil", "Sent %s", pm.c_str());
     }
+    up->sendCommand("FINGERPRINT?");
     settings_dirty = true;
 }
 
@@ -423,6 +411,7 @@ void App::handleHilLine(int entity_id, const char* line) {
                 e->hil_fingerprint, mac);
             log(e->id, "hil", "Clear fingerprint in Settings to pair a new device");
             if (e->serial) {
+                std::lock_guard<std::mutex> hg(g_hil_entities_lock);
                 e->serial->close();
                 e->serial.reset();
             }
@@ -551,10 +540,6 @@ void App::handleHilLine(int entity_id, const char* line) {
 
 void App::pollHilHandshake(Entity& e) {
     bool disconnected=!e.serial || !e.serial->isOpen();
-    if(!disconnected && e.hil_network) {
-        auto* network=dynamic_cast<UdpTransport*>(e.serial.get());
-        if(network && !network->direct() && !network->controlConnected())disconnected=true;
-    }
     if(disconnected) {
         e.hil_handshake_ok=false;e.hil_handshake_pending=false;
         e.hil_handshake_phase=HandshakePhase::Idle;e.cue_sync_valid=false;

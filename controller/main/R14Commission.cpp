@@ -2294,11 +2294,13 @@ void r14_commission_tick() {
                 for(const auto& s:pad_slot)if(s.unit && ((r.mask>>s.axis)&1) && pcnt_unit_clear_count(s.unit)!=ESP_OK)limits=false;
                 pad_rec=PadRec{};
                 if(limits && pcnt_unit_clear_count(counter)==ESP_OK)accepted=true;
+                else {model.fault("REFERENCE_SETUP_FAILED");halt();}
                 // Build 47: the counters of the masked axes (and axis 0's) are zeroed: nothing is held back any more; a new
                 // reference clears the bound of those axes (and the count of pauses when it is all six).
-                pad_shift[0]=0;for(int i=0;i<6;++i)if((r.mask>>i)&1){pad_shift[i]=0;es_books.acc[i]=0;es_books.est_sum[i]=0;}
-                if((r.mask&0x3f)==0x3f)es_books.pauses_ref=0;
-                else {model.fault("REFERENCE_SETUP_FAILED");halt();}
+                if(accepted) {
+                    pad_shift[0]=0;for(int i=0;i<6;++i)if((r.mask>>i)&1){pad_shift[i]=0;es_books.acc[i]=0;es_books.est_sum[i]=0;}
+                    if((r.mask&0x3f)==0x3f)es_books.pauses_ref=0;
+                }
                 // A new reference is the only thing that clears the count uncertainty.
                 for(int i=0;i<6;++i){stop_pos[i]=p->position(i);unc[i]=0;}
                 snaps=0;doubt_ticks=0;

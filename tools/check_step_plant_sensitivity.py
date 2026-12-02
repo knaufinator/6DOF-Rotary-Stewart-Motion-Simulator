@@ -18,11 +18,16 @@ def main():
     production = ROOT / 'controller/include/SharedMcpwmStepEngine.h'
     original = production.read_bytes()
     source = original.decode('utf8').replace('\r\n', '\n')
+    # Each case: one defect in the ISR's decisions, and the plant scenario that must catch it.
+    #  skip_direction: DIR is never changed; steps go out on the old DIR while the engine books them the other way.
+    #  ignore_stop: new steps are released while a stop is draining (the stop's quiescence term of the release
+    #    rule taken out; the separate phase-frame lock term stays, so only the stop defect is injected).
+    #  disable_latch_comp: pulses the latch caught late (an interrupt gap) are not booked.
     cases = [
-        ('skip_direction', 'if (physDir != s.lastDir) {', 'if (false && physDir != s.lastDir) {',
+        ('skip_direction', 'if (physDir != lastDir) {', 'if (false && physDir != lastDir) {',
          'vectors', 'independent pin count disagrees with engine'),
-        ('ignore_stop', 'const bool permitSteps = self->_quiescence.allow_new_steps();',
-         'const bool permitSteps = true;', 'stop_resume', 'stop failed to drain within its software budget'),
+        ('ignore_stop', 'const bool permit = self->_refLocked && self->_quiescence.allow_new_steps();',
+         'const bool permit = self->_refLocked;', 'stop_resume', 'stop failed to drain within its software budget'),
         ('disable_latch_comp', '_applyLatchComp = true', '_applyLatchComp = false',
          'irq_gap', 'independent pin count disagrees with engine'),
     ]
@@ -34,7 +39,7 @@ def main():
             raise ValueError('Review changed mutation anchor: ' + before)
         directory = out / name
         directory.mkdir(exist_ok=True)
-        (directory / production.name).write_text(source.replace(before, after), encoding='utf8', newline='\n')
+        (directory / production.name).write_bytes(source.replace(before, after).encode('utf8'))
         lines += [f'add_executable({name} "{fixture.as_posix()}/plant_scenarios.cpp" "{fixture.as_posix()}/plant_model.cpp")',
                   f'target_include_directories({name} PRIVATE "{directory.as_posix()}" "{fixture.as_posix()}/sdk" "{ROOT.as_posix()}/controller/include")']
     (out / 'CMakeLists.txt').write_text('\n'.join(lines) + '\n', encoding='utf8')

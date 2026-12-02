@@ -369,9 +369,13 @@ inline DownVerdict judge(const Down& d) {
 // would read a copy being written: each copy has a sequence count, odd while it is written,
 // and the reader takes a copy only if the count was even and the same before and after.
 // The writer is one context at a time (the caller's lock); the reader never waits.
+// Before the first publication both counts are 0 (even) and a read takes copy 0 as whole: the
+// copies are value-initialised (all zero), so that read is defined and the same for every
+// instance (the board's one is a global, zero before its constructor runs; one on a stack would
+// otherwise hand out what the stack held: a PC test did, in Release builds only).
 constexpr int kPublishTries=4;
 template<class B> struct Published {
-    B copy[2];
+    B copy[2]{};
     std::atomic<uint32_t> seq[2];std::atomic<uint32_t> at;
     Published(){seq[0].store(0);seq[1].store(0);at.store(0);}
     B& open(){const uint32_t i=1u-at.load();seq[i].store(seq[i].load()+1u);return copy[i];}

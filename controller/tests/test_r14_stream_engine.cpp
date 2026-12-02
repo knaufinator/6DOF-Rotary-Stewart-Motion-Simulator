@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -435,11 +436,22 @@ static void published_books() {
      publish();publish();
      for(int k=32;k<64;++k)o.v[k]=c.v[k];
      require(!whole(o),"control: the copy without the count was not torn");}
-    // Two threads: every read that says whole is whole.
+    // Before the first publication: a read gives the value-initialised copy (all zero), whatever the
+    // memory held before the books were made there (here: bytes that are not one 32-bit word repeated).
+    {alignas(e::Published<B>) unsigned char raw[sizeof(e::Published<B>)];
+     for(size_t i=0;i<sizeof raw;++i)raw[i]=uint8_t(i*7u+1u);
+     e::Published<B>* f=new(raw) e::Published<B>();
+     B o;for(uint32_t& x:o.v)x=~0u;
+     require(f->read(o) && whole(o) && o.v[0]==0,"a read before the first publication is not the zero copy");
+     f->~Published();}
+    // Two threads: every read that says whole is whole. The reads start before the writer's first
+    // publication. A failed check stops the writer before it is reported (not std::terminate).
     {e::Published<B> q;std::atomic<bool> go{true};
      std::thread w([&]{uint32_t m=0;while(go.load()){B& b=q.open();++m;for(uint32_t& x:b.v)x=m;q.close();}});
      unsigned long good=0,torn=0;
-     for(int i=0;i<200000;++i){B o;if(q.read(o)){require(whole(o),"a torn copy given as whole (two threads)");++good;}else ++torn;}
+     try {
+         for(int i=0;i<200000;++i){B o;if(q.read(o)){require(whole(o),"a torn copy given as whole (two threads)");++good;}else ++torn;}
+     } catch(...) {go.store(false);w.join();throw;}
      go.store(false);w.join();
      std::printf("  published books: %lu whole reads, %lu refused, none torn (writer in another thread)\n",good,torn);}
     e::Down d=good_down();d.torn=1;

@@ -176,6 +176,16 @@ static void off_is_build31() {
 }
 
 // ---- 2. pre + chain + post == step ----
+// Every member, by name. Not memcmp of the whole struct: LiveShaper has padding (after b, before the
+// int64 last_P, and after the int8 dir) that reset() does not write, so two shapers with every member
+// equal may differ there (a Release build leaves the stack as it was; a Debug build fills it with one
+// byte, which hid it).
+static bool same_lane(const r14m0::LiveShaper& a, const r14m0::LiveShaper& b) {
+    return !std::memcmp(a.ring, b.ring, sizeof(a.ring)) && !std::memcmp(a.s40, b.s40, sizeof(a.s40)) &&
+           a.win40 == b.win40 && a.win200 == b.win200 && a.b == b.b && a.last_P == b.last_P && a.last_s == b.last_s && a.dir == b.dir &&
+           a.peak_hi == b.peak_hi && a.peak_lo == b.peak_lo && a.err_max == b.err_max && a.n500 == b.n500 && a.nfast == b.nfast &&
+           a.hit_rate == b.hit_rate && a.hit_acc == b.hit_acc && a.hit_win == b.hit_win && a.hit_w100 == b.hit_w100 && a.hit_clamp == b.hit_clamp;
+}
 static void parts_are_step() {
     std::mt19937 rng(7);
     std::uniform_real_distribution<double> u(0, 1);
@@ -193,7 +203,7 @@ static void parts_are_step() {
             {const int64_t e = goal - P, m = e < 0 ? -e : e; if (m > b.err_max) b.err_max = int32_t(m);}
             const int32_t sb = b.chain(p, stale, goal - P, P);
             b.post(sb, P);
-            same = sa == sb && !std::memcmp(&a, &b, sizeof(a));
+            same = sa == sb && same_lane(a, b);
             P += sa; ++n;
         }
         check(same, "pre+chain+post differs from step", run);

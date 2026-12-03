@@ -155,6 +155,13 @@ struct Main {
         auto inside = [&](double x, double y) { return x >= 0 && y >= 0 && x < W && y < H; };
         if (cmd == "size") return "{\"ok\":true,\"width\":" + std::to_string(W) + ",\"height\":" + std::to_string(H) + "}";
         if (cmd == "truth") return "{\"ok\":true,\"app\":" + app.truthJson() + ",\"frames\":" + std::to_string(g_frames) + "}";
+        if (cmd == "resize") {   // the layout check: the same page at another window size (client area; the window's minimum applies)
+            RECT wr = {0, 0, (LONG)num("width", W), (LONG)num("height", H)}; AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+            SetWindowPos(hwnd, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            MSG m; while (PeekMessageW(&m, hwnd, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            frames(3); GetClientRect(hwnd, &rc);
+            return "{\"ok\":true,\"width\":" + std::to_string(rc.right - rc.left) + ",\"height\":" + std::to_string(rc.bottom - rc.top) + "}";
+        }
         if (cmd == "quit") { PostMessageW(hwnd, WM_CLOSE, 0, 0); return "{\"ok\":true}"; }
         if (cmd == "screenshot") {
             const std::string p = str("path");
@@ -210,7 +217,7 @@ struct Main {
             frames(2);
             return "{\"ok\":true}";
         }
-        return "{\"ok\":false,\"error\":\"unknown command (screenshot click move drag scroll type key size)\"}";
+        return "{\"ok\":false,\"error\":\"unknown command (screenshot click move drag scroll type key size resize)\"}";
     }
 };
 

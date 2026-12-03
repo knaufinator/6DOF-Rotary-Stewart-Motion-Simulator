@@ -6,7 +6,9 @@ Part 2 (round 5): on Feel, Adjust and the game page no control moves when anothe
 copy confirm row): the controls are recorded before and after the change and compared. Feel must fit the window (the Turning row
 fully visible). Part 3 (round 5): the return-to-the-middle time shown on the Adjust page and in the graph's explanation are the
 same number, and equal the rig software's profile_get.return_s (one definition, ui2_return.h).
-  python -I layout_check.py
+Part 5: on Drive and Rig in every steady phase, and on Rig with a rig controller waiting for approval (a made-up
+one through the test seam) at 1100, 1000 and 900 px wide, no button covers another and none runs past its card's edge.
+  python -I layout_check.py [--rig-only]
 """
 import json, os, subprocess, sys, time
 
@@ -43,10 +45,53 @@ def same(a, b, keys):
     return [(k, a.get(k), b.get(k)) for k in keys if a.get(k) is None or b.get(k) is None or max(abs(x - y) for x, y in zip(a[k], b[k])) > 1]
 
 
-def part1(res, bad):
+def overlaps(where, t, bad):
+    """Part 5: on the page as drawn, no button covers another and none runs past the edge of the card (window)
+    it sits in. Until then only named controls were compared between states, never against each other, and the Rig page was
+    never visited with a controller waiting for approval (the Approve button sat under "Technical details >")."""
+    b = t.get("buttons") or []
+    for x in b:
+        if x[3] > x[6] + 1 or x[1] < x[5] - 1: bad.append((where, "button past its card's edge: %r" % x[0], x[1:5], x[5:7]))
+    for i in range(len(b)):
+        for j in range(i + 1, len(b)):
+            p, q = b[i], b[j]
+            if min(p[3], q[3]) - max(p[1], q[1]) > 1 and min(p[4], q[4]) - max(p[2], q[2]) > 1:
+                bad.append((where, "buttons overlap: %r and %r" % (p[0], q[0]), p[1:5], q[1:5]))
+    return len(b)
+
+
+def button(t, label):
+    for x in t.get("buttons") or []:
+        if x[0] == label: return x
+    return None
+
+
+def to_page(st, label, wait=2.0):
+    b = button(truth(st), label)
+    if b: click((b[1] + b[3]) / 2, (b[2] + b[4]) / 2, wait)
+    return b is not None
+
+
+# A made-up rig controller (never opened; listed through the test seam): the first-connection line with its Approve button.
+FAKE_BOARD = [{"serial": "LAYOUTCHECK00001"}]
+
+
+def rig_page(st, where, bad, info):
+    U.scen(st, usb_present=FAKE_BOARD)
+    if not to_page(st, "Rig", 4.0): bad.append((where, "no Rig button in the navigation", None, None)); return
+    t = truth(st)
+    if not button(t, "Approve as the rig") or not button(t, "Technical details >"):
+        bad.append((where, "Rig page without the Approve and Technical details buttons", None, None))
+    info.setdefault("buttons_checked", {})[where] = overlaps(where, t, bad)
+    return t
+
+
+def part1(res, bad, info):
     for sc in STEADY + FAULT:
         U.cmd_start(sc); st = U.load(); time.sleep(1.5)
-        shot(st, sc); res[sc] = truth(st)["rects"]
+        shot(st, sc); t = truth(st); res[sc] = t["rects"]
+        info.setdefault("buttons_checked", {})["drive " + sc] = overlaps("drive " + sc, t, bad)
+        rig_page(st, "rig " + sc, bad, info); shot(st, "rig_" + sc)
     ref = res[STEADY[0]]
     keys = [k for k in ("auto_change", "stop", "tgame", "tmotion", "trig") if k in ref]   # the strength slider is one line in a fault (by design)
     for sc in STEADY:
@@ -121,15 +166,33 @@ def part2_3(bad, info):
     U.cmd_stop(quiet=True)
 
 
+def part5(bad, info):
+    """The Rig page with a controller waiting for approval at the app's own size and at the narrowest window Windows allows."""
+    U.cmd_start("ready"); st = U.load(); time.sleep(1.5)
+    rig_page(st, "rig 1100", bad, info); shot(st, "rig_found_1100")
+    for w in (1000, 900):
+        r = U.auto(st["auto_port"], {"cmd": "resize", "width": w, "height": 780}); time.sleep(1.0)
+        if not r.get("ok"): bad.append(("rig %d" % w, "resize: %r" % r, None, None)); continue
+        t = truth(st); where = "rig %d" % r["width"]
+        info.setdefault("buttons_checked", {})[where] = overlaps(where, t, bad); shot(st, "rig_found_%d" % w)
+        if not button(t, "Approve as the rig") or not button(t, "Technical details >"): bad.append((where, "Approve or Technical details missing", None, None))
+    U.cmd_stop(quiet=True)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     res, bad, info = {}, [], {}
-    n = part1(res, bad)
-    part2_3(bad, info)
+    only5 = "--rig-only" in sys.argv
+    n = 0
+    if not only5:
+        n = part1(res, bad, info)
+        part2_3(bad, info)
+    part5(bad, info)
     U.cmd_stop(quiet=True)
     print(json.dumps({"differences": bad, "info": info}, indent=1, default=str))
     with open(os.path.join(OUT, "layout_check.json"), "w") as f: json.dump({"drive": res, "info": info, "differences": bad}, f, indent=1, default=str)
-    print("LAYOUT %s: Drive %d controls x %d steady phases; Feel / Adjust / Games before-after; return time one number%s"
+    print("LAYOUT %s: Drive %d controls x %d steady phases; Feel / Adjust / Games before-after; return time one number; "
+          "no button over another or past its card (Drive and Rig in every steady phase, Rig with a controller to approve at 1100/1000/900 px)%s"
           % ("PASS" if not bad else "FAIL", n, len(STEADY), "" if not bad else (", %d differences" % len(bad))))
     return 0 if not bad else 1
 

@@ -151,6 +151,8 @@ private:
     EngineLog& m_log;
     EngineOptions m_opt;
     R14Link m_link;
+    std::mutex m_test_usb_lock;
+    std::vector<R14UsbPort> m_test_usb;     // TEST ONLY (--test-seams, debug_scenario usb_present): extra R14s listed by boards_list, never opened
     PluginManager m_plugins;
     gp::ProfileStore m_profiles;
     InputStreamStage m_stream;

@@ -300,7 +300,7 @@ come from `COM:ESTOP?` (`rig_state.pause`):
 
 | Phase | When | Headline | `next.now` |
 |---|---|---|---|
-| `paused` | button pressed | "Paused (Pause button)" | by pause mode: rehome: "After the release it re-finds its home by itself, the fast way (about 5 s; nobody in the seat), then eases back in to the game." (fast) or "... (about 20 s; nobody in the seat) ..." (full); ramp: "After the release it eases back in to the game by itself."; wait: "After the release it waits for Resume."; stop: "This pause setting ends the run: then press \"Home the rig\"." |
+| `paused` | button pressed | "Paused (Pause button)" | by pause mode: rehome: "After the release it re-finds its home by itself, the fast way (about 5 s; nobody in the seat), then eases back in to the game." (fast) or "..., the full way (about 21 s; nobody in the seat) ..." (full, build 47c) or "..., a full re-homing (about 20 s on this rig controller; ...) ..." (boards before 47c); ramp: "After the release it eases back in to the game by itself."; wait: "After the release it waits for Resume."; stop: "This pause setting ends the run: then press \"Home the rig\"." |
 | `paused` (state WAIT) | released, mode wait | "Paused (Pause button): press Resume" | "It waits for Resume, then eases back in." (action `pause_resume`) |
 | `resuming` | released, motion switching back on | "Resuming after the pause..." | "It eases back in to the game." |
 | `re_referencing` (state FASTREF, build 47c) | fast re-reference after the release | "Re-finding home after the pause (fast)..." | "Then it eases back in to the game (about 5 s from the release)." |
@@ -317,7 +317,7 @@ Settings (stored on the rig controller, between runs only):
 
 - "After the Pause button is released": Re-find home, then ease in (`rehome`, default) | Ease in at once (`ramp`) | Wait for
   Resume (`wait`) | End the run (`stop`).
-- Build 47c only: "Re-finding home after a pause": **Fast (about 5 s)** (default) | **Full re-homing (about 20 s)**
+- Build 47c only: "Re-finding home after a pause": **Fast (about 5 s)** (default) | **Full re-homing (about 21 s)** (measured on build 47c: about 4.6 s fast, about 21 s full)
   (`pause_way` fast / full). Fast: each arm moves to just below its home sensor, then slowly up across the sensor's lower edge,
   where its count is set again; any arm not where it should be falls back to the full re-homing.
 
@@ -344,9 +344,9 @@ The rig stays homed throughout; no time limit applies while the game is silent. 
 
 `stewart-app.exe --automation-port N` (test only) opens a local JSON-lines channel. Commands: `size`, `truth` (the app's page,
 recorded control rects and state, for judges only), `screenshot {path}`, `move` / `click` (`button`, `double` / `count`) /
-`down` / `up` / `scroll` at `x, y` (window client pixels), `type`, `key`, `quit`. In this mode the window title is "6DOF Rig
+`down` / `up` / `scroll` at `x, y` (window client pixels), `type`, `key`, `resize {width, height}` (client size; the window's minimum of 900 x 620 applies), `quit`. In this mode the window title is "6DOF Rig
 (test mode)", synthetic input wins over the real mouse and Explorer is never opened. Every important control records its rect
-(`App::rect`), so scripts can click by name instead of by pixel.
+(`App::rect`), so scripts can click by name instead of by pixel. `truth.buttons` lists every button of the last whole frame that is on screen, with its rect and the x range of the window (card) it sits in: `[label, x0, y0, x1, y1, window x0, window x1]`.
 
 ### 8.2 Tools in `app/ui2/tools/`
 
@@ -356,7 +356,7 @@ recorded control rects and state, for judges only), `screenshot {path}`, `move` 
 | `ui2drive.py` | Operates the app from outside like a user: `size`, `screenshot`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `wait`. Reads the automation port from the state file. |
 | `tasks.json` | 36 tasks: scenario, the user's words, an objective check on `truth` (`t`, and `t0` at the scenario start), an answer key, a click budget. |
 | `designer_walk.py <out-name> [task ids]` | Scripted regression walk of the tasks: clicks per task, a screenshot per step, the judge's verdict; writes `shots/<name>/walk.txt`. |
-| `layout_check.py` | Part 1: STOP, the Settings link, the three tiles and the strength slider at the same pixels in every steady phase (15 scenarios). Part 2: no control moves on Feel, Adjust and the game page when Undo or a confirm row appears; a double click does not confirm. Part 3: the return time on Adjust and in the graph box equal `profile_get.return_s`. Part 4: the before/after caption equals the graph marker; the sign line of an inverted axis. |
+| `layout_check.py` | Part 1: STOP, the Settings link, the three tiles and the strength slider at the same pixels in every steady phase (15 scenarios). Part 2: no control moves on Feel, Adjust and the game page when Undo or a confirm row appears; a double click does not confirm. Part 3: the return time on Adjust and in the graph box equal `profile_get.return_s`. Part 4: the before/after caption equals the graph marker; the sign line of an inverted axis. Part 5 (`truth.buttons`): on Drive and Rig in every steady phase, and on Rig with a rig controller waiting for approval at 1100, 1000 and 900 px wide, no button covers another and none runs past its card's edge (the waiting controller is a made-up one, `debug_scenario {usb_present: [{serial}]}`, listed only). `--rig-only` runs Part 5's window sizes alone. |
 | `measure_ui2.py --out DIR [--secs 30 --windows 3]` | CPU / GPU / wakes / memory of both app builds and the engine (section 9). Imports `measure_engine.py` from the folder named by `STEWART_ENGINE_TOOLS`. |
 | `resilience_ui2.py` | Kills the app while following and the engine while the app is open; checks the run continues and the app recovers. |
 | `ui2feed.py`, `ui2lapfeed.py` | Synthetic AC feed; a recorded AC lap replayed under a test prefix (from `STEWART_TEST_DATA`). |

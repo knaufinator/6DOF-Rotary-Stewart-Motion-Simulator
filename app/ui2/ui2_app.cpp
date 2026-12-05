@@ -51,7 +51,21 @@ ImVec4 level_col(const std::string& l) { return l == "ok" ? C_OK : l == "warn" ?
 ImVec4 mix(ImVec4 a, ImVec4 b, float t) { return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1); }
 
 enum Kind { K_NORMAL, K_PRIMARY, K_DANGER, K_SELECTED, K_GHOST };
-bool Btn(const char* label, ImVec2 sz, Kind k = K_NORMAL, bool enabled = true) {
+// Judge only (truth "buttons"): every button of the frame being drawn and of the last whole frame, with the x range of the window
+// it sits in, so the layout check can find two buttons on top of each other or a button past its card's edge on any page.
+struct BtnRect { std::string label; float x0, y0, x1, y1, wx0, wx1; };
+std::vector<BtnRect> g_btns, g_btns_last;
+bool Btn(const char* label, ImVec2 sz, Kind k = K_NORMAL, bool enabled = true);
+// Before a button that goes on the same line as the last item: on that line when it fits, else at the start of the next one.
+void SameLineIfFits(float w) {
+    ImGui::SameLine();
+    if (ImGui::GetContentRegionAvail().x < w) ImGui::NewLine();
+}
+float BtnWidth(const char* label) {
+    const char* end = strstr(label, "##");
+    return ImGui::CalcTextSize(label, end).x + ImGui::GetStyle().FramePadding.x * 2;
+}
+bool Btn(const char* label, ImVec2 sz, Kind k, bool enabled) {
     ImVec4 c = k == K_PRIMARY ? C_INFO : k == K_DANGER ? C_ERR : k == K_SELECTED ? mix(C_INFO, C_PANEL2, 0.35f) : k == K_GHOST ? C_PANEL : C_PANEL2;
     if (!enabled) c = mix(c, C_BG, 0.55f);
     ImGui::PushStyleColor(ImGuiCol_Button, c);
@@ -61,6 +75,10 @@ bool Btn(const char* label, ImVec2 sz, Kind k = K_NORMAL, bool enabled = true) {
     if (!enabled) ImGui::PushStyleColor(ImGuiCol_Text, C_DIM);
     ImGui::BeginDisabled(!enabled);
     const bool r = ImGui::Button(label, sz);
+    if (ImGui::IsItemVisible()) {   // scrolled out of sight: not on screen, not judged
+        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax(), wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        const char* end = strstr(label, "##");
+        g_btns.push_back({std::string(label, end ? size_t(end - label) : strlen(label)), a.x, a.y, b.x, b.y, wp.x, wp.x + ws.x}); }
     ImGui::EndDisabled();
     ImGui::PopStyleColor(enabled ? 3 : 4);
     return r && enabled;
@@ -450,6 +468,12 @@ std::string App::truthJson() const {
     for (auto& kv : m_shown) cJSON_AddNumberToObject(sh, kv.first.c_str(), kv.second);
     cJSON* rc = cJSON_AddObjectToObject(o, "rects");   // round 4, judge only: where the persistent controls were drawn last
     for (auto& kv : m_rects) { cJSON* a = cJSON_CreateArray(); for (float f : kv.second) cJSON_AddItemToArray(a, cJSON_CreateNumber(std::round(f))); cJSON_AddItemToObject(rc, kv.first.c_str(), a); }
+    cJSON* bt = cJSON_AddArrayToObject(o, "buttons");   // judge only: every button of the last whole frame [label, x0, y0, x1, y1, window x0, window x1]
+    for (const auto& b : g_btns_last) {
+        cJSON* a = cJSON_CreateArray(); cJSON_AddItemToArray(a, cJSON_CreateString(b.label.c_str()));
+        for (float f : {b.x0, b.y0, b.x1, b.y1, b.wx0, b.wx1}) cJSON_AddItemToArray(a, cJSON_CreateNumber(std::round(f)));
+        cJSON_AddItemToArray(bt, a);
+    }
     char* t = cJSON_PrintUnformatted(o); std::string s = t ? t : "{}"; if (t) cJSON_free(t); cJSON_Delete(o);
     return s;
 }
@@ -457,6 +481,7 @@ std::string App::truthJson() const {
 // ── the window ──────────────────────────────────────────────────────
 void App::frame() {
     ImGuiIO& io = ImGui::GetIO();
+    g_btns.clear();
     ImGui::SetNextWindowPos(ImVec2(0, 0)); ImGui::SetNextWindowSize(io.DisplaySize);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::Begin("##root", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
@@ -468,6 +493,7 @@ void App::frame() {
     content();
     toast();
     ImGui::End();
+    g_btns_last = g_btns;
 }
 
 void App::topBar(float w) {
@@ -1208,7 +1234,7 @@ void App::pageRig() {
         ImGui::TextUnformatted("Rig setup: what is on the six arms?");
         SmallDim("Saved on the rig controller; it decides how the rig homes.");
         if (Btn("Save: platform mounted on the arms##rs", ImVec2(360, 46), load == "loaded" ? K_SELECTED : K_NORMAL, !busy("rig_load_set") && !attached)) send("rig_load_set", "{\"load\":\"loaded\"}", true, "save the rig setup");
-        ImGui::SameLine();
+        SameLineIfFits(320);   // the narrowest window: on the next line, not past the card's edge
         if (Btn("Save: arms bare (bench test)##rs", ImVec2(320, 46), load == "unloaded" ? K_SELECTED : K_NORMAL, !busy("rig_load_set") && !attached)) send("rig_load_set", "{\"load\":\"unloaded\"}", true, "save the rig setup");
         if (load.empty()) ImGui::TextColored(C_WARN, "Not chosen yet.");
         else ImGui::Text("Saved: %s.%s", load_words(load).c_str(), attached ? " (Press STOP before changing it.)" : "");
@@ -1259,7 +1285,9 @@ void App::pageRig() {
         ImGui::TextColored(con ? C_OK : C_ERR, "Rig controller: %s%s%s", con ? "connected" : "not connected", jb(m_rig, "board.simulated") ? " (simulated)" : "",
                            jb(m_rig, "board.dry") ? " (dry test: no motion)" : "");
         boardsCard();
-        ImGui::SameLine(); ImGui::SetCursorPosX(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 240);
+        // At the right end of the last line (the connection line, or the found controller's Approve button) when it fits there,
+        // else right-aligned on a line of its own: never over another control.
+        SameLineIfFits(240); ImGui::SetCursorPosX(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 240);
         if (Btn("Technical details >", ImVec2(240, 40))) go(Rig, RigDetails);
         // Round 4: the Mini line above the fold, with the place the rig software knows for the previous app.
         const std::string pa = js(m_rig, "previous_app.path");
@@ -1308,7 +1336,8 @@ void App::boardsCard() {
     if (cJSON_IsArray(pr)) for (cJSON* x = pr->child; x; x = x->next) {
         if (jb(x, "approved")) continue;
         const std::string ser = js(x, "serial");
-        ImGui::AlignTextToFramePadding(); ImGui::Text("Found a rig controller, USB serial %s, not approved.", ser.c_str()); ImGui::SameLine();
+        ImGui::AlignTextToFramePadding(); ImGui::Text("Found a rig controller, USB serial %s, not approved.", ser.c_str());
+        SameLineIfFits(BtnWidth("Approve as the rig"));   // a narrow window: the button on its own line, never past the card's edge
         if (Btn(("Approve as the rig##ar" + ser).c_str(), ImVec2(0, 36), K_NORMAL, !busy("board_approve"))) send("board_approve", "{\"serial\":\"" + esc(ser) + "\",\"name\":\"rig\"}", true, "approve the rig controller");
     }
 }
@@ -1503,10 +1532,11 @@ void App::pageSettings() {
             ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Re-finding home after a pause");
             if (Btn("Fast (about 5 s)##pwfast", ImVec2(0, 40), pw == "fast" ? K_SELECTED : K_NORMAL, ok && !moving && !pw.empty())) send("rig_settings_set", "{\"pause_way\":\"fast\"}", true, "re-find home after a pause: fast");
             ImGui::SameLine();
-            if (Btn("Full re-homing (about 20 s)##pwfull", ImVec2(0, 40), pw == "full" ? K_SELECTED : K_NORMAL, ok && !moving && !pw.empty())) send("rig_settings_set", "{\"pause_way\":\"full\"}", true, "re-find home after a pause: full");
+            if (Btn("Full re-homing (about 21 s)##pwfull", ImVec2(0, 40), pw == "full" ? K_SELECTED : K_NORMAL, ok && !moving && !pw.empty())) send("rig_settings_set", "{\"pause_way\":\"full\"}", true, "re-find home after a pause: full");
             SmallDim("Fast (the default): each arm moves to just below its home sensor, then slowly up across the sensor's lower edge, where its count is set again; "
                      "any arm not where it should be falls back to the full re-homing. The pause itself is never a fault.");
-        } else SmallDim("Re-find home (the default) keeps the position exact: about 20 s, nobody in the seat. The pause itself is never a fault.");
+        } else SmallDim("Re-find home (the default) keeps the position exact: a full re-homing, nobody in the seat (about 20 s on this rig controller; "
+                        "build 47c and later also have a fast way, about 5 s). The pause itself is never a fault.");
     }
     CardEnd();
     if (CardBegin("##help")) {

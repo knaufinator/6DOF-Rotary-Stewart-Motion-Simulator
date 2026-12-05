@@ -124,7 +124,7 @@ inline const VerbDef* verb_table(int* n) {
         {"debug_sleep", VerbClass::Test, "{ms}: the core thread is busy this long (a long command)"},
         {"debug_crash", VerbClass::Test, "an access violation on the core thread (the crash handler's last gasp)"},
         {"debug_flush_board_log", VerbClass::Test, "the board link's log written out now (before a test kills the engine)"},
-        {"debug_scenario", VerbClass::Test, "UI2: the SIMULATED BOARD's hardware {motors_on, alarm_drive, estop, field, move_deg, start_deg, plant, mismatch, reboot, nvs_clear, mute, want_follow, settings}"},
+        {"debug_scenario", VerbClass::Test, "UI2: the SIMULATED BOARD's hardware {motors_on, alarm_drive, estop, field, move_deg, start_deg, plant, mismatch, reboot, nvs_clear, mute, want_follow, settings, usb_present}"},
         {"cue_compare", VerbClass::Read, "UI2 r6: {key, axis, secs}: the newest settings change of a game, before and after, on the same stored game samples (the motion code run twice)"},
         {"debug_feed", VerbClass::Test, "APP48: {game, rows_hz, per_row, secs}: a synthetic game source (rate tests: iRacing 60 rows x 6 = 360/s)"},
         {"debug_cue_trace", VerbClass::Test, "UI2 r4: the samples since the newest cue-preview restart (seq, t_us, game, preview) and its profile"},

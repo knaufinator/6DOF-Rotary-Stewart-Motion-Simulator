@@ -623,7 +623,8 @@ cJSON* EngineCore::rigStateJson() const {
         if (bv.paused && bv.es_state == "WAIT") { phase = "paused"; head = "Paused (Pause button): press Resume"; shrt = "Paused"; detail = "The Pause (E-stop) button stopped the motion; it is released now. The rig holds where it stopped."; fix = "Press Resume when you are ready (or STOP)."; actions.insert(actions.begin(), "pause_resume"); now_next = "It waits for Resume, then eases back in."; }
         else if (bv.paused) { phase = "paused"; head = "Paused (Pause button)"; shrt = "Paused"; detail = "The Pause (E-stop) button stopped the motion at once. The rig holds where it stopped; the run and its settings stay."; fix = "Release the Pause button.";
             now_next = bv.es_mode == "rehome" ? (bv.es_fast_caps && bv.es_way != "full" ? std::string("After the release it re-finds its home by itself, the fast way (about 5 s; nobody in the seat), then eases back in to the game.")
-                                                                                       : std::string("After the release it re-finds its home by itself (about 20 s; nobody in the seat), then eases back in to the game."))
+                                                                                       : bv.es_fast_caps ? std::string("After the release it re-finds its home by itself, the full way (about 21 s; nobody in the seat), then eases back in to the game.")
+                                                                                       : std::string("After the release it re-finds its home by itself, a full re-homing (about 20 s on this rig controller; nobody in the seat), then eases back in to the game."))
                      : bv.es_mode == "wait" ? std::string("After the release it waits for Resume.") : bv.es_mode == "stop" ? std::string("This pause setting ends the run: then press \"Home the rig\".") : std::string("After the release it eases back in to the game by itself."); }
         else if (bv.resuming) { phase = "resuming"; head = "Resuming after the pause..."; shrt = "Resuming"; detail = "The Pause button is released; the rig controller is switching the motion back on."; fix = "Nothing to do."; now_next = "It eases back in to the game."; }
         else if (bv.reref && bv.es_state == "FASTREF") {
@@ -881,13 +882,15 @@ bool EngineCore::rigRead(const std::string& cmd, cJSON* a, Reply& r) {
                                                       cJSON_AddStringToObject(y, "pid", x.pid.c_str()); cJSON_AddStringToObject(y, "serial", x.serial.c_str()); cJSON_AddBoolToObject(y, "in_use", x.name == m_opt.settings.board_use);
                                                       cJSON_AddItemToArray(ap, y); }
         cJSON* pr = cJSON_AddArrayToObject(o, "present");
-        if (jbool(a, "scan", true))
-            for (const auto& d : r14_usb_list()) {
-                if (_stricmp(d.vid.c_str(), "303A") != 0) continue;   // ESP32-S3 USB-Serial-JTAG only (the R14); other serial devices are not listed
-                cJSON* y = cJSON_CreateObject(); cJSON_AddStringToObject(y, "vid", d.vid.c_str()); cJSON_AddStringToObject(y, "pid", d.pid.c_str());
-                cJSON_AddStringToObject(y, "serial", d.serial.c_str()); bool appr = false; for (const auto& x : m_opt.settings.boards) if (_stricmp(x.serial.c_str(), d.serial.c_str()) == 0) appr = true;
-                cJSON_AddBoolToObject(y, "approved", appr); cJSON_AddItemToArray(pr, y);
-            }
+        std::vector<R14UsbPort> listed;
+        if (jbool(a, "scan", true)) listed = r14_usb_list();
+        { std::lock_guard<std::mutex> g(m_test_usb_lock); listed.insert(listed.end(), m_test_usb.begin(), m_test_usb.end()); }   // empty without test seams
+        for (const auto& d : listed) {
+            if (_stricmp(d.vid.c_str(), "303A") != 0) continue;   // ESP32-S3 USB-Serial-JTAG only (the R14); other serial devices are not listed
+            cJSON* y = cJSON_CreateObject(); cJSON_AddStringToObject(y, "vid", d.vid.c_str()); cJSON_AddStringToObject(y, "pid", d.pid.c_str());
+            cJSON_AddStringToObject(y, "serial", d.serial.c_str()); bool appr = false; for (const auto& x : m_opt.settings.boards) if (_stricmp(x.serial.c_str(), d.serial.c_str()) == 0) appr = true;
+            cJSON_AddBoolToObject(y, "approved", appr); cJSON_AddItemToArray(pr, y);
+        }
         cJSON_AddStringToObject(o, "mode", m_opt.settings.board_mode.c_str()); cJSON_AddStringToObject(o, "use", m_opt.settings.board_use.c_str());
         r = rok(o); return true;
     }
@@ -1367,6 +1370,13 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
             static const double kEdges[6] = {53, 60, 67, 74, 81, 88};
             const double rel = v->valuedouble; const bool from_edge = jbool(a, "from_edge", true);
             for (int i = 0; i < 6; ++i) { R14SimHall h; h.center_deg = kEdges[i] + 5; h.width_deg = 10; h.start_deg = from_edge ? kEdges[i] + rel : rel; r14_sim_hall_set(i, h); }
+        }
+        if (cJSON* v = cJSON_GetObjectItem(a, "usb_present")) {   // UI2 layout check: made-up R14s in the boards_list (listed only, never opened)
+            std::lock_guard<std::mutex> g(m_test_usb_lock); m_test_usb.clear();
+            if (cJSON_IsArray(v)) for (cJSON* x = v->child; x; x = x->next) {
+                R14UsbPort p; p.vid = "303A"; p.pid = jstr(x, "pid", "1001"); p.serial = jstr(x, "serial", "");
+                if (!p.serial.empty()) m_test_usb.push_back(p);
+            }
         }
         if (jbool(a, "nvs_clear", false)) r14_sim_nvs_clear();
         if (cJSON* v = cJSON_GetObjectItem(a, "home_walk_ms")) r14_sim_home_walk_ms(v->valueint);

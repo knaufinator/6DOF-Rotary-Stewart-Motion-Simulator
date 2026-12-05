@@ -565,7 +565,9 @@ cJSON* EngineCore::rigStateJson() const {
         if (!dry && !load_set) block("choose_load", bv.ah_known ? "The rig controller has no rig setup stored yet (a new or reset controller), so it does not know what is on the arms."
                                                                 : "The rig setup is being read from the rig controller...",
                                      std::string(kLoadChoice) + ". It is stored on the rig controller and asked only once.");
-        if (!dry && bv.gear_known && bv.gear_confirmed == 0) block("gear_unconfirmed", reason_text("GEAR_NEVER_CONFIRMED"), std::string("Rig page: confirm the drive gear (") + std::to_string(bv.gear) + ").");
+        // Also on a dry board: the link refuses every arm for an unconfirmed gear (ARM_REFUSED_GEAR_UNCONFIRMED), dry or not, so
+        // without this blocker Start loops in "Starting..." with no reason (seen on the rig board, 2026-12-05).
+        if (bv.gear_known && bv.gear_confirmed == 0) block("gear_unconfirmed", reason_text("GEAR_NEVER_CONFIRMED"), std::string("Rig page: confirm the drive gear (") + std::to_string(bv.gear) + ").");
         if (!dry && load_set && bv.ah_known && !bv.ah_power && R.offer.empty() && !moving && !homing)
             block("autohome_question", "Home by itself when the motor power is switched on: turn on?",
                   "Yes: the rig controller homes all six by itself each time you switch the motor power on (it works without the PC). Not now: you press \"Home the rig\" each time; you can switch it on later in Settings.");

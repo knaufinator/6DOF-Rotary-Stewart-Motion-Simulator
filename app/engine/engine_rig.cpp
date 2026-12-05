@@ -137,7 +137,10 @@ static BoardView view_of(const R14LinkStatus& s) {
     if (!s.autohomea_line.empty()) {
         v.ah_state = fieldv(s.autohomea_line, "state"); v.ah_trig = fieldv(s.autohomea_line, "trig");
         v.ah_action = fieldv(s.autohomea_line, "action"); v.ah_result = fieldv(s.autohomea_line, "result");
-        v.homing_board = !v.ah_state.empty() && v.ah_state != "IDLE";
+        // The real board keeps its last attempt's end state (DONE / FAIL) until the next trigger; only FIELD / ARMING / SEEK
+        // are an attempt under way (the simulated board says SEEKING). Seen on the rig board 2026-12-05: FAIL result=SETTING_OFF
+        // after a power-on read as "the rig is homing" for ever.
+        v.homing_board = v.ah_state == "FIELD" || v.ah_state == "ARMING" || v.ah_state == "SEEK" || v.ah_state == "SEEKING";
     }
     if (v.homing_board || v.homing_pc) v.seek_done = s.seek6.ok ? (s.seek6.done & 63) : 0;
     v.drop_state = s.drop.ok ? s.drop.state : std::string();

@@ -48,6 +48,7 @@ flowchart LR
 |---|---|---|---|
 | Board port (the R14 by USB identity, or the simulated board) | engine only (`EngineCore` -> `R14Link`) | in the engine process | [M0] simulated board, status-only open; [M1] dry game streams; **[APP48] one open for the engine's life (homing and runs on the same open), the R14 found by its USB identity, port loss -> reopen for status** |
 | Game plugins (DLLs) | engine (`PluginManager`) | `<exe_dir>\plugins` | [M0] scanned at start; [M1] activated, streamed |
+| Game plugin packages (`*.simgame`) | engine (`games::Catalog`, `engine_games.cpp`) | `<exe_dir>\plugins` (shipped), `%LOCALAPPDATA%\stewart-engine\plugins` (user), extracted to `...\plugin-cache` | read at start: one file per game ([GAME_PLUGIN_FORMAT.md](GAME_PLUGIN_FORMAT.md), [ADDING_A_GAME.md](ADDING_A_GAME.md)); `game_list`, `game_activate` |
 | Game profiles | engine (`gp::ProfileStore`) | `%LOCALAPPDATA%\stewart-engine\profiles` (`STEWART_PROFILE_DIR` overrides) | [M0] made / loaded; [M1] selected by the active plugin, handshake; [spec M4] edited from the UI (`profile_set`) |
 | Engine settings | engine | `%LOCALAPPDATA%\stewart-engine\engine_settings.json` (own format; the app's `stewart_settings.json` is not touched) | [M0] |
 | Per-user token | engine writes it once | `%LOCALAPPDATA%\stewart-engine\token` (64 hex) | [M0] |
@@ -182,9 +183,9 @@ E-STOP line in its body, an OPTIONS preflight and plain text].
 
 | Class | Token | Runs on | Verbs |
 |---|---|---|---|
-| read | no | the connection's thread, from thread-safe snapshots (never waits for the core thread) | `hello`, `ping`, `capabilities`, `engine_state`, `status`, `r14_status`, `log_tail`, `perf`, `plugin_list`, `profile_list`, `profile_get`, `profile_state`, `settings_get`, `autostart_get`, `session_get`, `stream_stats`, `subscribe`, `unsubscribe` |
+| read | no | the connection's thread, from thread-safe snapshots (never waits for the core thread) | `hello`, `ping`, `capabilities`, `engine_state`, `status`, `r14_status`, `log_tail`, `perf`, `plugin_list`, `game_list`, `profile_list`, `profile_get`, `profile_state`, `settings_get`, `autostart_get`, `session_get`, `stream_stats`, `subscribe`, `unsubscribe` |
 | stop | no (stopping is always allowed) | the connection's thread, through `stopAll` | `stop`, `estop`, `r14_stop`, `r14_estop`, `motion {on:false}` |
-| state | yes | the core thread | `r14_open`, `r14_close`, `board_status_open`, `plugin`, `plugin_param_set`, `ui_launch`, `autostart_set`, `quit` |
+| state | yes | the core thread | `r14_open`, `r14_close`, `board_status_open`, `plugin`, `game_activate`, `plugin_param_set`, `ui_launch`, `autostart_set`, `quit` |
 | motion | yes | the core thread | `motion {on:true}`, `r14_arm`, `session_arm` [M1] |
 | ui_only | - | refused `UI_ONLY` | screenshots, windows, plots, recordings, entities, MCA / geometry / HIL pages (the app's UI verbs) |
 | later | - | refused `NOT_IN_ENGINE` | homing, gear, limit, tilt, css, cueax, live tune, PCB status, profile edits ([spec M3 / M4]) |

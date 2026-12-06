@@ -1114,7 +1114,10 @@ void ah_trigger(int trig,uint64_t now,const Model::Inputs& in,const r14::BoardIn
     const uint32_t seq=ah.seq+1;ah=AutoRun{};ah.seq=seq;ah.trig=trig;ah.t0=ah.t1=now;ah.dry=ah_dry;
     r14auto::Pre q;q.trigger=trig;q.orig=trig==r14auto::T_RETRY?ah_es_orig:trig;q.s=ah_set;q.guard=trig==r14auto::T_BOOT?ah_guard:nullptr;q.gear=r14gear::now();q.gear_cf=r14gear::confirmed().load();
     q.estop=in.estop;q.alarms=board.alarm_mask;q.homed=homed;
-    q.idle=(model.phase==Model::OFF || model.phase==Model::FAULT) && ah_rest(p) && !pad_set;
+    // 48-gov-b (rig, 2026-12-06): a selected pad set is not "busy". Every game run selects one (COM:PADSEL, the pulse count check)
+    // and nothing clears it, so after the first run since boot every power-on trigger ended BOARD_BUSY. The seek and the drop do
+    // not use the pad counters (the app's COM:SEEK6 runs with a set selected); only the probes do (COM:PRB ENTER refuses).
+    q.idle=(model.phase==Model::OFF || model.phase==Model::FAULT) && ah_rest(p);
     // The trigger's switch off (a blank board, and every board that never set it): recorded quietly (COM:AUTOHOME? result
     // SETTING_OFF, skipped), nothing printed, nothing switched on, nothing stored.
     {const char* w=r14auto::pre_refusal(q);if(w && !std::strcmp(w,"SETTING_OFF")){ah.result="SETTING_OFF";ah.state=AH_FAIL;++ah_skipped;return;}}

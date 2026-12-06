@@ -250,4 +250,103 @@ def t_legacy_only():
     check(e.stop() == 0, "quit 0")
 
 
-TESTS = {"games_shipped": t_shipped, "games_legacy_only": t_legacy_only, "games_dropin": t_dropin, "games_bad_packages": t_bad_packages}
+# ── choosing the game from the tray (no desktop: the menu as data, the seams for process detection and the foreground) ──
+def menu_games(m):
+    """the Game submenu's game entries: [(key, text, checked)]"""
+    return [(i["key"], i["text"], i["checked"]) for i in m["menu"] if i["level"] == 1 and i["key"]]
+
+
+def menu_id(m, key):
+    return [i["id"] for i in m["menu"] if i["key"] == key][0]
+
+
+def settings_game(h):
+    with open(os.path.join(h, "engine_settings.json")) as f: return json.load(f).get("game")
+
+
+def t_tray_choice():
+    h = home("games_tray")
+    # the AC plugin reads a test page, never the real game's (Assetto Corsa may run on this PC)
+    env = {"STEWART_AC_SHM_PREFIX": "Local\\stewart_engtest_%d_tray_" % os.getpid()}
+    e = eng("games_tray", home=h, env=env).start(); wait_board(e)
+    e.ok("debug_games", {"processes": [], "foreground": "free"}, tok=True)   # no game runs, nothing in front (the seams)
+    gl = e.ok("game_list"); g = games_by_key(gl)
+    ir_proc = g["iracing"]["processes"][0]; ac_proc = g["assetto_corsa"]["processes"][0]
+    m = e.ok("debug_tray", {"chooser": True}, tok=True)
+    print("  menu:", [(i["level"], i["text"], i["checked"]) for i in m["menu"] if not i["separator"]])
+    mg = menu_games(m)
+    check([k for k, _, _ in mg] == ["assetto_corsa", "iracing"], "the Game submenu lists the real games only (no test / input plugins): %s" % [t for _, t, _ in mg])
+    check([k for k, _, c in mg if c] == ["assetto_corsa"] and m["menu"][0]["submenu"] and m["menu"][0]["text"] == "Game: Assetto Corsa",
+          "a check mark on the game the rig is set to (the session recipe's, nothing chosen yet); the submenu says it")
+    check(not any("running" in t for _, t, _ in mg), "no game marked running (none runs)")
+    check(any(i["text"] == "Choose game..." and i["level"] == 1 for i in m["menu"]) and [i["text"] for i in m["menu"] if i["level"] == 0 and not i["separator"]][-1] == "Quit rig software",
+          "\"Choose game...\" in the submenu; the menu of before follows")
+    check(gl["chosen_game"] == "" and m["chooser_at_start"], "never chosen: the chooser would open by itself at a start (%s)" % m["chooser_why"])
+    check("Assetto Corsa" in m["tooltip"], "the tooltip names the game: %s" % m["tooltip"])
+    e.ok("debug_games", {"foreground": "busy"}, tok=True)
+    m = e.ok("debug_tray", {"chooser": True}, tok=True)
+    check(not m["chooser_at_start"] and "in front" in m["chooser_why"], "a game in front: the chooser never opens by itself (%s)" % m["chooser_why"])
+    e.ok("debug_games", {"foreground": "free"}, tok=True)
+    # another game runs: marked, ONE quiet note, never a switch
+    r = e.ok("debug_games", {"processes": [ir_proc], "watch": True}, tok=True)
+    r = e.ok("debug_games", {"watch": True}, tok=True)
+    time.sleep(3.5)   # the engine's own watch runs too (every 3 s)
+    r = e.ok("debug_games", {"watch": True}, tok=True)
+    print("  notes:", r["notes"])
+    check(r["notes"] == ["iRacing is running; the rig is set to Assetto Corsa. Right-click the rig icon to change."], "one quiet note, given once")
+    m = e.ok("debug_tray", {}, tok=True); mg = menu_games(m)
+    check(("iracing", "iRacing   (running now)", False) in mg and [k for k, _, c in mg if c] == ["assetto_corsa"], "iRacing marked \"running now\"; the rig stays on Assetto Corsa")
+    gl = e.ok("game_list")
+    check(gl["selected_game"] == "assetto_corsa" and gl["chosen_game"] == "" and e.ok("plugin_list")["active"] == -1 and settings_game(h) == "",
+          "no automatic switch: nothing activated, nothing stored")
+    # the choice through the menu's own path (game_activate)
+    c = e.ok("debug_tray", {"command": menu_id(m, "iracing")}, tok=True)
+    check(c["activated"] and c["key"] == "iracing" and c["words"] == "The rig is set to iRacing.", "Game > iRacing: %s" % c["words"])
+    gl = e.ok("game_list"); g = games_by_key(gl)
+    check(g["iracing"]["active"] and gl["selected_game"] == "iracing" and gl["chosen_game"] == "iracing" and e.ok("plugin_list")["active_game"] == 2,
+          "iRacing's plugin active (as game_activate), the choice kept")
+    check(settings_game(h) == "iracing", "the choice is stored in engine_settings.json (\"game\": \"iracing\")")
+    m = e.ok("debug_tray", {"chooser": True}, tok=True)
+    check([k for k, _, c in menu_games(m) if c] == ["iracing"] and m["menu"][0]["text"] == "Game: iRacing" and "iRacing" in m["tooltip"] and not m["chooser_at_start"],
+          "the check mark moved, the tooltip names iRacing, the chooser no longer opens by itself (%s)" % m["chooser_why"])
+    # never while the rig follows
+    log = os.path.join(h, "logs", "session-tray.log")
+    M.session(e, log, extra={"game": "iracing"})
+    c = e.ok("debug_tray", {"command": menu_id(m, "assetto_corsa")}, tok=True)
+    check(not c["activated"] and "press STOP first" in c["words"], "while following: refused in plain words (%s)" % c["words"])
+    r = e.call("game_activate", {"key": "assetto_corsa"}, tok=True)
+    check(not r["ok"] and r["code"] == "REFUSED" and "STOP" in r["error"], "game_activate refuses the same way")
+    check(e.ok("game_list")["selected_game"] == "iracing" and settings_game(h) == "iracing" and M.link(e)["state"] == "STREAMING", "the run goes on, the choice unchanged")
+    e.call("stop"); M.wait_link(e, ("ENDED", "READY"), 15)
+    t0 = time.time()
+    while e.ok("engine_state")["state"] in ("streaming", "holding") and time.time() - t0 < 10: time.sleep(0.1)
+    c = e.ok("debug_tray", {"command": menu_id(m, "assetto_corsa")}, tok=True)
+    check(c["activated"] and settings_game(h) == "assetto_corsa", "after STOP the choice is taken: %s" % c["words"])
+    c = e.ok("debug_tray", {"command": menu_id(m, "iracing")}, tok=True)
+    check(c["activated"] and settings_game(h) == "iracing", "and back to iRacing")
+    r = e.call("debug_tray", {"command": 3}, tok=True)
+    check(not r["ok"] and r["code"] == "BAD_ARGS", "a menu command that is not a game entry is not a game choice")
+    check(e.stop() == 0, "quit 0")
+    # the next start: the same choice; another game running is noted once and never switched to
+    e2 = eng("games_tray_2", home=h, env=env).start(); wait_board(e2)
+    e2.ok("debug_games", {"processes": [], "foreground": "free"}, tok=True)
+    gl = e2.ok("game_list"); m = e2.ok("debug_tray", {"chooser": True}, tok=True)
+    check(gl["chosen_game"] == "iracing" and gl["default_game"] == "iracing" and gl["selected_game"] == "iracing" and m["menu"][0]["text"] == "Game: iRacing",
+          "after a restart the rig is set to iRacing again (the stored choice)")
+    check(not m["chooser_at_start"], "the chooser does not open by itself after a restart (%s)" % m["chooser_why"])
+    check(e2.ok("rig_state")["game"]["key"] == "iracing", "rig_state names the chosen game (the game of the next Start)")
+    e2.ok("debug_games", {"processes": [ac_proc], "watch": True}, tok=True)
+    time.sleep(3.5)
+    r = e2.ok("debug_games", {"watch": True}, tok=True)
+    check(r["notes"] == ["Assetto Corsa is running; the rig is set to iRacing. Right-click the rig icon to change."], "Assetto Corsa starts: one note: %s" % r["notes"])
+    gl = e2.ok("game_list")
+    check(gl["selected_game"] == "iracing" and e2.ok("plugin_list")["active"] == -1 and settings_game(h) == "iracing", "never switched to it")
+    e2.ok("debug_games", {"processes": [ac_proc, ir_proc], "watch": True}, tok=True)
+    e2.ok("debug_games", {"processes": [], "watch": True}, tok=True)
+    r = e2.ok("debug_games", {"processes": [ac_proc], "watch": True}, tok=True)
+    check(len(r["notes"]) == 2, "noted again only after that game ended and started again (%d notes)" % len(r["notes"]))
+    check(e2.stop() == 0, "quit 0")
+
+
+TESTS = {"games_shipped": t_shipped, "games_legacy_only": t_legacy_only, "games_dropin": t_dropin, "games_bad_packages": t_bad_packages,
+         "games_tray": t_tray_choice}

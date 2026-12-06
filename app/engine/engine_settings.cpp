@@ -59,6 +59,7 @@ Settings load_settings(const std::string& path, std::string& note) {
     num("tick_hz", s.tick_hz, 50, 1000);
     dbl("run_window_deg", s.run_window_deg, kRunWindowDegMin, kRunWindowDegMax);
     str("motion_preset", s.motion_preset); bol("motion_preset_bench", s.motion_preset_bench);
+    str("game", s.game);
     if (const cJSON* ln = cJSON_GetObjectItem(r, "lane"); cJSON_IsObject(ln)) {   // the preset's lane rules (checked again at every arm)
         const cJSON* v = cJSON_GetObjectItem(ln, "vmax"); const cJSON* a = cJSON_GetObjectItem(ln, "w20"); const cJSON* b = cJSON_GetObjectItem(ln, "w100");
         if (cJSON_IsNumber(v) && cJSON_IsNumber(a) && cJSON_IsNumber(b) && v->valueint >= 0 && v->valueint <= 500000 && a->valueint >= 0 && b->valueint >= 0) {
@@ -100,6 +101,7 @@ bool save_settings(const std::string& path, const Settings& s, std::string& err)
     cJSON_AddNumberToObject(r, "run_window_deg", s.run_window_deg);
     cJSON_AddStringToObject(r, "motion_preset", s.motion_preset.c_str());
     cJSON_AddBoolToObject(r, "motion_preset_bench", s.motion_preset_bench);
+    cJSON_AddStringToObject(r, "game", s.game.c_str());
     { cJSON* ln = cJSON_AddObjectToObject(r, "lane"); cJSON_AddNumberToObject(ln, "vmax", s.lane_vmax); cJSON_AddNumberToObject(ln, "w20", s.lane_w20); cJSON_AddNumberToObject(ln, "w100", s.lane_w100); }
     char* t = cJSON_Print(r); cJSON_Delete(r);
     if (!t) { err = "print failed"; return false; }

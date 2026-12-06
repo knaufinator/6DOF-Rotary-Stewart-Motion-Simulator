@@ -54,6 +54,9 @@ struct Settings {
     std::string motion_preset;
     bool motion_preset_bench = false;
     int lane_vmax = 0, lane_w20 = 0, lane_w100 = 0;
+    // The game the driver chose (tray "Game" menu, the game chooser, game_activate): its package key ("" = never chosen; the
+    // session recipe's game is then the default and the chooser is offered once at start). Never switched automatically.
+    std::string game;
 };
 constexpr double kRunWindowDegMin = 1.0, kRunWindowDegMax = 60.0;
 constexpr long kRunWindowMaxCounts = 41000;   // the link's LIVE ceiling (firmware kLiveLimitMax)

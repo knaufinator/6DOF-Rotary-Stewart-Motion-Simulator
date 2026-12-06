@@ -174,7 +174,7 @@ void EngineCore::coreLoop() {
             delete j;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now >= next_hk) { housekeeping(); rigHousekeeping(); next_hk = now + std::chrono::milliseconds(1000); }   // UI2: rig model
+        if (now >= next_hk) { housekeeping(); rigHousekeeping(); gameWatch(false); next_hk = now + std::chrono::milliseconds(1000); }   // UI2: rig model
     }
     // Answer whatever is left.
     std::deque<Job*> left;
@@ -366,7 +366,8 @@ std::string EngineCore::tooltip() const {
         case TrayState::Fault: words = "FAULT"; break;
     }
     std::string sim = m_link.isOpen() && m_link.status().simulated ? " [simulated rig controller]" : "";
-    return std::string("6DOF rig software: ") + words + sim;
+    const std::string game = selectedGameName();   // the game the rig is set to (the tray's Game menu)
+    return std::string("6DOF rig software: ") + words + (game.empty() ? std::string(" | no game chosen") : " | " + game) + sim;
 }
 
 cJSON* EngineCore::statusPushJson() const {
@@ -690,13 +691,10 @@ Reply EngineCore::handle(const std::string& cmd, cJSON* a) {
     if (cmd == "game_activate") {
         const char* key = strarg(a, "key", nullptr);
         if (!key) return err_of("BAD_ARGS", "game_activate {key}");
-        std::string err; int idx = -1;
-        if (!activateGame(key, err, &idx)) return err_of("REFUSED", err);
-        cJSON* o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "key", key); cJSON_AddNumberToObject(o, "plugin", idx);
-        cJSON_AddNumberToObject(o, "game", m_plugins.activeGame());
-        return ok_of(o);
+        // the one path of the API, the tray's Game menu and the chooser: refused while following, the choice stored
+        return chooseGame(key, strarg(a, "source", "api"));
     }
+    if (cmd == "debug_games" || cmd == "debug_tray") return gameSeams(cmd, a);
     if (cmd == "plugin_param_set") {
         const int idx = m_plugins.activeIndex();
         if (idx < 0) return err_of("REFUSED", "no active plugin");

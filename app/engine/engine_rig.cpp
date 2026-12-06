@@ -372,7 +372,8 @@ bool EngineCore::presetProfile(cJSON* a, gp::GameProfile& p) const {
     if (key && *key) return m_profiles.getByKey(key, p);
     uint32_t game; { std::lock_guard<std::mutex> g(m_info_lock); game = m_active_game; }
     if (game && m_profiles.get(uint16_t(game), p)) return true;
-    std::string last; { RigModel& R = const_cast<RigModel&>(m_rig); std::lock_guard<std::mutex> g(R.lock); last = R.last_game; }
+    std::string last = chosenGameKey();   // the driver's choice (the game of the next Start)
+    if (last.empty()) { RigModel& R = const_cast<RigModel&>(m_rig); std::lock_guard<std::mutex> g(R.lock); last = R.last_game; }
     return m_profiles.getByKey(last.empty() ? std::string("assetto_corsa") : last, p);
 }
 // One preset for clients: its words, its values in the driver's units, the offline figures, and whether it can be chosen now.
@@ -431,7 +432,8 @@ Reply EngineCore::rigArm() {
         // Game plugin packages: the default game (the session recipe's "game", engine_games.cpp); an older recipe without one
         // names its plugin and rate.
         int idx = -1; std::string why;
-        if (!m_default_game.empty()) { if (!activateGame(m_default_game, err, &idx)) why = err; }
+        const std::string dg = defaultGameKey();   // the driver's choice (tray / chooser), else the session recipe's game
+        if (!dg.empty()) { if (!activateGame(dg, err, &idx)) why = err; }
         else {
             fs::path sp(widen(m_opt.settings.session_file));
             if (sp.is_relative()) sp = fs::path(widen(m_opt.paths.exe_dir)) / sp;
@@ -668,7 +670,8 @@ cJSON* EngineCore::rigStateJson() const {
     observe(R, bv, s, const_cast<EngineLog&>(m_log));
     gp::GameProfile prof; bool have_prof = game && m_profiles.get(uint16_t(game), prof);
     const bool game_active = have_prof;
-    if (!have_prof) have_prof = m_profiles.getByKey(R.last_game.empty() ? m_default_game : R.last_game, prof);
+    // no game active: the game the next Start activates (the driver's choice), else the newest one followed, else the default
+    if (!have_prof) { const std::string ch = chosenGameKey(); have_prof = m_profiles.getByKey(!ch.empty() ? ch : R.last_game.empty() ? defaultGameKey() : R.last_game, prof); }
     const std::string gname = have_prof ? prof.name : std::string("the game");
 
     const bool moving = (t == TrayState::Streaming || t == TrayState::Holding);

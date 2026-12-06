@@ -6,6 +6,7 @@ add_executable(stewart-engine WIN32
     ${ENGINE_DIR}/engine_core.cpp
     ${ENGINE_DIR}/engine_server.cpp
     ${ENGINE_DIR}/engine_tray.cpp
+    ${ENGINE_DIR}/engine_chooser.cpp
     ${ENGINE_DIR}/engine_paths.cpp
     ${ENGINE_DIR}/engine_settings.cpp
     ${ENGINE_DIR}/engine_log.cpp
@@ -63,7 +64,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     endforeach()
     # M1: streams on the simulated board (the AC plugin fed by a test shared-memory page under its own prefix)
     foreach(t m1_tick m1_stream m1_stop_latency m1_plugin_switch m1_kill m1_client_kill m1_session_lines ui2_rig ui2_consistency ui2_graph
-              games_shipped games_legacy_only games_dropin games_bad_packages)
+              games_shipped games_legacy_only games_dropin games_bad_packages games_tray)
         add_test(NAME engine_${t} COMMAND ${Python3_EXECUTABLE} -I ${ENGINE_TEST_PY} ${t} ${ENGINE_TEST_ARGS})
         set_tests_properties(engine_${t} PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()

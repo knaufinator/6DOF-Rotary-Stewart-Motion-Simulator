@@ -2,19 +2,21 @@
 /*
  * ENGINE M0: the tray icon with no GUI toolkit: a hidden top-level window (it receives TaskbarCreated and the end-of-session
  * broadcasts), Shell_NotifyIconW (NOTIFYICON_VERSION_4), the icon redrawn per state (a coloured disc made at run time, no
- * resource file), the tooltip, and the menu: Open full UI, Status, STOP, E-STOP, Quit. Main thread only.
+ * resource file), the tooltip, and the menu (engine_traymenu.h: the Game submenu, Open full UI, Status, STOP, E-STOP, Quit).
+ * A left click opens the game chooser (engine_chooser.h). Main thread only.
  */
 #include "engine_core.h"   // first: the r14 headers' enum names (LP ...) before the Windows typedefs
+#include "engine_traymenu.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace eng {
 
-enum TrayCmd { TRAY_OPEN_UI = 1, TRAY_STATUS = 2, TRAY_STOP = 3, TRAY_ESTOP = 4, TRAY_QUIT = 9 };
 constexpr UINT WM_ENGINE_TRAY = WM_APP + 1;    // the icon's callback
 constexpr UINT WM_ENGINE_STATE = WM_APP + 2;   // posted by the core thread: the state changed
 constexpr UINT WM_ENGINE_BALLOON = WM_APP + 3; // posted: show a balloon (the text in pending())
@@ -30,7 +32,10 @@ public:
     bool added() const { return m_added; }
     unsigned adds() const { return m_adds; }
     unsigned readds() const { return m_readds; }
-    std::function<void(int)> onCommand;       // a menu command
+    std::function<void(int)> onCommand;       // a menu command (not a game entry)
+    std::function<std::vector<GameEntry>()> gameEntries;   // the games for the Game submenu (asked when the menu opens)
+    std::function<void(const std::string&)> onGame;        // a game entry of the Game submenu was chosen (its key)
+    std::function<void()> onLeftClick;        // a left click / Enter on the icon (the game chooser)
     std::function<void()> onStateMessage;     // WM_ENGINE_STATE arrived (main thread re-reads the state)
     std::function<void()> onEndSession;       // the user logs off / the PC shuts down
 private:

@@ -109,7 +109,17 @@ def t_homing():
     check(r["api"] == 5 and r["mock"] == [] and r["board"]["level"] == 47, "build-47 board: rig_state api 5, mock list EMPTY: %s" % r["mock"])
     x = e.call("home", tok=True)
     check(not x["ok"] and "rig setup" in x["error"] and "[code: RIG_LOAD_UNSET]" in x["error"], "home before the setup: refused in words (%s)" % x["error"][:90])
-    setup_answer(e, "unloaded")
+    setup_answer(e, "unloaded", offer="yes")
+    # (0) the board's OWN attempt at power-on is refused by its start guard (no saved position): the card says so in two plain
+    # sentences and offers the two confirmations at once (before: a plain "Home the rig" first, refused again by the same guard)
+    sc(e, motors_on=False); wait_phase(e, ("motors_off",), 8); time.sleep(1.0)
+    sc(e, motors_on=True)
+    t0 = time.time(); r = phase(e)
+    while time.time() - t0 < 20 and not (r["phase"] == "needs_home" and "when the motor power came on" in r["detail"]): time.sleep(0.3); r = phase(e)
+    check(r["phase"] == "needs_home" and "did not home by itself when the motor power came on. " in r["detail"] and "no saved position" in r["detail"],
+          "power-on attempt refused: why in words (%s)" % r["detail"])
+    check("home_below" in r["actions"] and "home_above" in r["actions"] and "below home" in r["fix"] and no_code_on_top(r) and not contradictions(r),
+          "power-on attempt refused: the two confirmations offered at once (%s | %s)" % (r["actions"], r["fix"]))
     # (1) bare arms, no hint: the arms at 0 deg read CLOSED and the fresh board has no saved position
     x = e.call("home", tok=True)
     check(not x["ok"] and "no saved position" in x["error"] and "[code: CLOSED_NO_HINT]" in x["error"], "no hint: CLOSED_NO_HINT refused, nothing moved (%s)" % x["error"][:120])

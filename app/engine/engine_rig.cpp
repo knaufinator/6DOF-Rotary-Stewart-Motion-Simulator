@@ -536,6 +536,10 @@ static std::string profile_summary(const std::string& json) {
     if (r) cJSON_Delete(r);
     return "strength " + std::to_string(g) + " %, seat tilt " + (t ? std::to_string(t) : std::string("off"));
 }
+// The start guard's refusals that ask the driver to look at the arms (above or below home): the card offers the two confirmations.
+static bool ask_arms(const std::string& c) {
+    return c == "CLOSED_NO_HINT" || c == "CLOSED_HINT_STALE" || c == "CLOSED_HINT_GEAR" || c == "HINT_LEFT_MAGNET" || c == "ABOVE_NEEDS_CONFIRM";
+}
 static const char* level_words(int level) {
     switch (level) { case 47: return "build 47"; case 46: return "build 46"; case 45: return "build 45"; case 44: return "build 44"; case 43: return "build 43";
                      case 42: return "build 42"; case 41: return "build 41"; default: return "an older build"; }
@@ -590,6 +594,7 @@ cJSON* EngineCore::rigStateJson() const {
         cJSON_AddStringToObject(b, "fix", f.c_str()); cJSON_AddItemToArray(blockers, b);
     };
     const NextUp nx = next_up(R, bv, s.profile_state == "MISMATCH" || s.profile_state == "REFUSED");
+    std::string ah_code;   // the board's own homing attempt that did not home, when it is the reason on the card
     const std::string seat = bv.rig_load == "loaded" ? " Keep out of the seat while it homes: the platform first settles to the bottom, then lifts." : "";
     const int al = bv.alarm_axis;
     const std::string mname = al >= 0 ? motor(al) + " (" + R.motors[al].name + ")" : "";
@@ -633,11 +638,16 @@ cJSON* EngineCore::rigStateJson() const {
         } else if (!dry && !bv.homed_all && bv.home_ok) {
             std::string why = "The rig has not been homed since the motor power came on.", f = std::string("Press \"Home the rig\": all six arms move slowly to their sensors. ") + nx.after_home + seat;
             if (!R.home_code.empty() && R.home_code != "OK") { why = reason_text(R.home_code); f = reason_todo(R.home_code) + " " + nx.after_home; }
-            else if (bv.ah_power && !bv.ah_result.empty() && bv.ah_result != "NONE" && bv.ah_result != "HOMED" && bv.ah_result != "ALREADY_HOMED")
+            else if (bv.ah_power && !bv.ah_result.empty() && bv.ah_result != "NONE" && bv.ah_result != "HOMED" && bv.ah_result != "ALREADY_HOMED") {
                 // Two sentences: what did not happen and when, then the board's reason in its own words (before: "...did not home by
                 // itself: The rig controller was busy, so it did not home by itself." - the same clause twice, seen on the rig).
-                why = std::string("The rig controller did not home by itself ") + (bv.ah_trig == "BOOT" ? "when it started. " : "when the motor power came on. ") +
-                      reason_text(bv.ah_trig == "BOOT" && bv.ah_result == "SETTING_OFF" ? std::string("BOOT_SETTING_OFF") : bv.ah_result);
+                ah_code = bv.ah_trig == "BOOT" && bv.ah_result == "SETTING_OFF" ? std::string("BOOT_SETTING_OFF") : bv.ah_result;
+                why = std::string("The rig controller did not home by itself ") + (bv.ah_trig == "BOOT" ? "when it started. " : "when the motor power came on. ") + reason_text(ah_code);
+                // The board's start guard did not know where an arm is: the driver's look at the arms is the next step (the same
+                // words and the same two confirmations as after a refused "Home the rig"; before, a plain "Home the rig" was offered
+                // first and was refused by the same guard, and only then did the two choices appear).
+                if (ask_arms(ah_code)) f = reason_todo(ah_code) + " " + nx.after_home + seat;
+            }
             else if (R.alarm_episode) why = "The rig needs homing after the motor alarm.";
             else if (!bv.home_lost.empty() && bv.home_lost != "BOOT" && bv.home_lost != "NONE") { why = "The rig needs homing: " + reason_text(bv.home_lost); }
             block("needs_home", why, f);
@@ -663,8 +673,10 @@ cJSON* EngineCore::rigStateJson() const {
     else if (first == "homing") { phase = "homing"; level = "info"; head = bv.homing_board && !bv.homing_pc ? "Homing by itself..." : "Homing..."; shrt = "Homing..."; actions.push_back("stop"); now_next = nx.after_home; }
     else if (first == "needs_home") {
         phase = "needs_home"; level = "warn"; head = "The rig needs homing"; shrt = "Needs homing"; actions.push_back("home");
-        if (R.home_code == "CLOSED_NO_HINT" || R.home_code == "CLOSED_HINT_STALE" || R.home_code == "CLOSED_HINT_GEAR" || R.home_code == "HINT_LEFT_MAGNET") { actions.push_back("home_below"); if (bv.full) actions.push_back("home_above"); }
-        if (R.home_code == "ABOVE_NEEDS_CONFIRM" || R.home_code == "SEEK_DOWN_CAP") actions.push_back("home_above");
+        // the newest refusal: the driver's own homing, else the board's own attempt (shown in the card's text above)
+        const std::string& hc = (!R.home_code.empty() && R.home_code != "OK") ? R.home_code : ah_code;
+        if (hc == "CLOSED_NO_HINT" || hc == "CLOSED_HINT_STALE" || hc == "CLOSED_HINT_GEAR" || hc == "HINT_LEFT_MAGNET") { actions.push_back("home_below"); if (bv.full) actions.push_back("home_above"); }
+        if (hc == "ABOVE_NEEDS_CONFIRM" || hc == "SEEK_DOWN_CAP") actions.push_back("home_above");
         now_next = "Nothing moves until you press \"Home the rig\". " + nx.after_home;
     }
     else if (first == "settings_not_accepted") { phase = "settings_not_accepted"; level = "error"; head = "Game settings refused"; shrt = "Settings refused"; actions.push_back("profile_resend"); now_next = "After \"Send settings again\" it eases in to the game right away."; }

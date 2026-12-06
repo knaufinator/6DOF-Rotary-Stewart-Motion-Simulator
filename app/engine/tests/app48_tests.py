@@ -639,6 +639,37 @@ def t_run_end():
     check(e.stop() == 0, "quit 0")
 
 
+# ── Start (follow) refuses while a blocker stands ───────────────────
+def t_follow_blocked():
+    """Seen on the rig board: the gear not confirmed -> follow answered ok and the rig looped in 'Starting...'. Now follow is refused
+    with the blocker's own sentence and fix, nothing is wanted, nothing is armed."""
+    check = M.check
+    f = M.Feed("a48fb"); f.hz(0)
+    e = eng48("a48_follow_blocked", feed=f)
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "loaded")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e)
+    wait_phase(e, ("stopped",), 10)
+    sc(e, gear_unconfirm=True)
+    r = wait_phase(e, ("gear_unconfirmed",), 10)
+    check(r["blockers"][0]["code"] == "gear_unconfirmed" and r["home"]["homed_mask"] == 63, "homed, gear not confirmed: the gear blocker stands")
+    runs0 = link(e)["runs"]
+    x = e.call("follow", tok=True)
+    check(not x["ok"] and x["code"] == "REFUSED" and "drive gear" in x["error"] and "confirm the drive gear" in x["error"] and "[code: gear_unconfirmed]" in x["error"],
+          "follow refused with the blocker's sentence and fix: %s" % x.get("error"))
+    r = phase(e)
+    check(not r["motion"]["want_follow"] and r["phase"] == "gear_unconfirmed", "nothing wanted after the refusal (phase %s)" % r["phase"])
+    time.sleep(5.0); r = phase(e)
+    check(r["phase"] == "gear_unconfirmed" and link(e)["runs"] == runs0 and not r["attached"], "no 'Starting...' loop, no arm for 5 s (phase %s)" % r["phase"])
+    e.ok("gear_confirm", {"gear": int(r["board"]["gear"])}, tok=True)
+    wait_phase(e, ("stopped",), 10)
+    e.ok("follow", tok=True)
+    r = wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    check(r["motion"]["want_follow"] and r["attached"], "gear confirmed: Start follows (%s)" % r["phase"])
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
-         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end}
+         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked}

@@ -1064,6 +1064,21 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         else if (!bv.dry && !bv.homed_all) code = "NEEDS_HOME";
         if (!code.empty()) { r = refuse_code(code); return true; }
         if (!why.empty()) { r = refuse(why, fix); return true; }
+        if (!moving) {
+            // A blocker the arm would be refused for (seen on the rig board: gear not confirmed -> Start looped in "Starting..."):
+            // refused now with the blocker's own words, and nothing is wanted. Not refused, as before: board_fault (Start is its
+            // designed way out: the arm clears the link's fault first), settings_not_accepted (Start re-sends the settings like
+            // "Send settings again"), autohome_question (a question; the arm does not depend on the answer).
+            cJSON* st = rigStateJson(); cJSON* bl = cJSON_GetObjectItem(st, "blockers");
+            std::string bc, bt, bf;
+            for (cJSON* x = bl ? bl->child : nullptr; x; x = x->next) {
+                const std::string c = jstr(x, "code", "");
+                if (c == "board_fault" || c == "settings_not_accepted" || c == "autohome_question") continue;
+                bc = c; bt = jstr(x, "text", ""); bf = jstr(x, "fix", ""); break;
+            }
+            cJSON_Delete(st);
+            if (!bc.empty()) { r = rerr("REFUSED", bt + (bf.empty() ? "" : " " + bf) + " [code: " + bc + "]"); return true; }
+        }
         if (moving) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; cJSON* o = cJSON_CreateObject(); cJSON_AddBoolToObject(o, "following", true); add_next(o); r = rok(o); return true; }
         // Start also clears the count of runs the rig controller ended by itself (the driver decided to try again).
         { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; m_rig.last_stop_source.clear(); m_rig.stop_reason.clear(); m_rig.board_end_t.clear(); ++m_rig.change; }
@@ -1426,6 +1441,10 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         if (cJSON* v = cJSON_GetObjectItem(a, "field")) r14_sim_field(cJSON_IsTrue(v));
         if (cJSON* v = cJSON_GetObjectItem(a, "plant")) r14_sim_plant(v->valueint);
         if (cJSON* v = cJSON_GetObjectItem(a, "mute")) r14_sim_mute(cJSON_IsTrue(v));
+        if (jbool(a, "gear_unconfirm", false)) {   // the simulated board's gear confirmation cleared (COM:GEAR n: as a new or re-geared board)
+            std::string e; if (!m_link.setGear(s0.gear == 2 ? 2 : 1, false, e)) { r = rerr("REFUSED", "gear_unconfirm: " + e); return true; }
+            for (int i = 0; i < 300 && m_link.status().gear_confirmed != 0; ++i) Sleep(10);
+        }
         if (const char* re = jstr(a, "run_end", nullptr)) {   // the run in hand (or the next) ends by the board: CUE_CLIP | LIVE_DIVERGENCE
             if (!r14_sim_run_end(re)) { r = rerr("BAD_ARGS", "run_end: CUE_CLIP or LIVE_DIVERGENCE"); return true; }
         }

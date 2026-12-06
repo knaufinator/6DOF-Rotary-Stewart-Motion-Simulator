@@ -148,7 +148,7 @@ Verbs used by the app (class in brackets; state and motion verbs need the per-us
 
 | Verb | What |
 |---|---|
-| `follow` (motion) | Start: arm on the open board (profile handshake on a profile=1 board) |
+| `follow` (motion) | Start: arm on the open board (profile handshake on a profile=1 board). Refused `REFUSED` with the first standing blocker's text and fix (`[code: <blocker>]` for details) and nothing wanted, except for `board_fault` (Start clears it), `settings_not_accepted` (Start re-sends the settings) and `autohome_question` (test `a48_follow_blocked`) |
 | `stop`, `home_stop` (stop) | ordered stop; stop a homing now |
 | `home {confirm: below\|above, stop_first}` (motion) | home all six through the board's 42b rules; `stop_first` = stop following, then home |
 | `pause_resume` (motion) | resume a paused run in pause mode "wait" |

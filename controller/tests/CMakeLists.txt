@@ -551,6 +551,15 @@ foreach(scenario es47_phases_frame es47_phases_tick es47_loss es47_reref es47_lo
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
 endforeach()
+# Build 49: SimTools mode (R14SimTools.h) through the unchanged main/R14Commission.cpp: the whole life with no PC (power-on homes,
+# SimTools data opens a run from the stored recipe, follows inside the lane limit, silence walks home and ends the run, data again),
+# the gates (drives off, not homed, E-stop, no recipe: zero motion), garbage / partial / binary / out-of-range frames, the app back
+# in (queries do not count, a command ends the run in order, COM:MODE native / simtools), the E-stop pause, the lock after two
+# board-ended runs, the setup stored and a reboot that runs alone, native mode ignoring SimTools bytes.
+foreach(scenario st49_run st49_gate st49_garbage st49_native st49_estop st49_lock st49_persist st49_native_default)
+    add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
+    set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
+endforeach()
 # Build 49 (pure logic): the SimTools parser, the value map, the recipe rules, the settings, the runner's life, and the console's
 # byte demultiplexing against a COBS reader with the board's rules (cobs.h).
 add_executable(r14-simtools-unit test_r14_simtools.cpp)

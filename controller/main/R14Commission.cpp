@@ -71,7 +71,8 @@ struct Request { int kind=0; uint32_t token=0,id=0; int count=0; uint32_t mask=1
     bool internal=false;   // build 42b: queued by the torque-drop homing itself (taken while it runs; every other request is refused then)
     uint32_t tag=0;     // build 43: COM:RAW's game tag (0 = none given); COM:PROFILE's digest rides in interval, its game in n
     uint32_t iv_us=0;     // build 44: COM:RAWT's dt_us (the source's time since its previous sample); 0 for COM:RAW
-    bool live_q=false; };  // build 44b: queued by raw_fast (counted in tick_queued until the poll task takes it)
+    bool live_q=false;     // build 44b: queued by raw_fast (counted in tick_queued until the poll task takes it)
+    r14::GovTune gt; int32_t gov_edge_md=0; };   // governor build: COM:GOV (kind 29 op 2)
 std::atomic<const R14CommissionOps*> ops{nullptr};
 // Burst booking. The engine has no call that sets a count, so the pulses of a counted burst
 // (they left STEP0 from the burst source, not from the engine) are booked here: book0 is
@@ -216,6 +217,8 @@ bool pose_live=false;
 // Build 28: the LIVE run in hand drives more than axis 0: the pose stage's six counts of one
 // evaluation go to the stream as one set (r14_stream_live6_put). Under track_lock, with pose_live.
 bool pose_live6=false;
+// Build 34b: the LIVE run's acc (LiveParams::acc) for the governor's accel budget, set with pose_live; 0: no LIVE run.
+int32_t pose_live_acc=0;
 // In a LIVE run the stream engine's service runs in the esp_timer task every 250 us (runner_tick), the
 // task that also runs track_tick. The pose stage's filters and IK must not run there: on the spare the
 // esp_timer task then held core 0 for 336 ms after the open (no reply, no poll pass; HOST_SILENT). In a
@@ -401,6 +404,43 @@ void livecfg_reply() {
         (long)c.w20,(long)c.acc,(long)c.w100,(long)d.w20,(long)d.acc,(long)d.w100,
         (long)r14m0::kLiveW20Hard,(long)r14m0::kLiveAccHard,(long)r14m0::kLiveW100Hard,c.is_default()?1:0,r14_stream_m0_state()!=0?1:0);
 }
+// Governor build (owner msgs 111/113/115): the pose governor (R14PoseGovernor.h) between the pose stage's
+// led pose and the IK. COM:GOV sets it (RAM only, off at every boot, so the stage is build 33's until it is
+// sent), taken only with no stream open; the pose task arms it when a run's stage starts (fresh), from
+// the setting then in force: travel = the stage window - edge, geometry and pulses per degree of the gear in
+// force (R14CommissionOps::geometry). gov_tune / gov_edge_md are written under track_lock by the commission
+// task and copied under it by the pose task; the governor itself is the pose task's alone.
+r14::PoseGovernor gov;
+// Build 34 (GOV-2): the evaluation period the governor plans to, us (GovTune::per). Default: the MEASURED
+// period with the governor on (sGOVa + sGATE, 4,714 windows of ~250 ms: median 6.01 ms, 5th percentile 5.58,
+// 1st 5.40), rounded down to 5.5 ms; 0 = the nominal div x 500 us (the governor build as it was).
+constexpr int32_t kGovPerDefaultUs=5500,kGovPerMinUs=4000,kGovPerMaxUs=8000;
+// Build 34b (GATE_FEAT D1): the share of the LIVE run's acc the governor plans to, per mille (GovTune::acc_use).
+// 950 (SIMULATION, FIX34B.md: at 1000 the lanes still clip on the accel rule a few hundred times a lap, float
+// against whole pulses; at 950 none, on 12 laps at gains 0.45-1.5, acc 5000 and 10000); 0 = off (build 34).
+constexpr int32_t kGovAccUseDefaultPm=950,kGovAccUseMinPm=100;
+r14::GovTune gov_default(){r14::GovTune t;t.per=float(kGovPerDefaultUs)*1e-6f;t.acc_use=float(kGovAccUseDefaultPm)*1e-3f;return t;}
+r14::GovTune gov_tune=gov_default();
+int32_t gov_edge_md=500;
+constexpr int32_t kGovEdgeMaxMd=5000;
+std::atomic<int> gov_armed{0};
+void wide_printf(const char* format,...);   // below (replies longer than serial_printf carries)
+void gov_reply() {
+    portENTER_CRITICAL(&track_lock);const r14::GovTune t=gov_tune;const int32_t edge=gov_edge_md;portEXIT_CRITICAL(&track_lock);
+    const r14::PoseGovernor& g=gov;
+    const uint32_t ev=g.evals;
+    // Build 34b: ause_pm (the setting), acc (the LIVE acc the last run's governor planned to; 0: not applied), acc_bind
+    // (evaluations the accel budget narrowed), acc_inf (leg-evaluations with no step inside it). At most 442 characters.
+    wide_printf("GOV:on=%d use_pm=%ld rise=%ld tau_ms=%ld groups=%d%d%d%d%d%d edge_md=%ld vmax=%ld per_us=%ld ause_pm=%ld dt_us=%ld armed=%d travel=%ld evals=%lu cut=%lu,%lu,%lu held=%lu edge_n=%lu"
+                " s_min_pm=%ld,%ld,%ld us_last=%lu us_max=%lu us_mean=%lu iv_min=%lu iv_max=%lu iv_short=%lu iv_n=%lu acc=%ld acc_bind=%lu acc_inf=%lu open=%d\r\n",
+        t.on?1:0,lroundf(t.use*1000.0f),lroundf(t.rise),lroundf(t.ret_tau*1000.0f),t.group[0],t.group[1],t.group[2],t.group[3],t.group[4],t.group[5],
+        (long)edge,lroundf(t.vmax),lroundf(t.per*1e6f),lroundf(t.acc_use*1000.0f),lroundf(g.dt_used*1e6f),gov_armed.load(),(long)g.t.travel,(unsigned long)ev,(unsigned long)g.cut[0],(unsigned long)g.cut[1],(unsigned long)g.cut[2],
+        (unsigned long)g.held,(unsigned long)g.edge,lroundf(g.s_min[0]*1000.0f),lroundf(g.s_min[1]*1000.0f),lroundf(g.s_min[2]*1000.0f),
+        (unsigned long)g.us_last,(unsigned long)g.us_max,(unsigned long)(ev?g.us_sum/ev:0),
+        (unsigned long)g.iv_min,(unsigned long)g.iv_max,(unsigned long)g.iv_short,(unsigned long)g.iv_n,
+        lroundf(g.t.acc_on()?g.t.acc:0.0f),(unsigned long)g.acc_bind,(unsigned long)g.acc_inf,r14_stream_m0_state()!=0?1:0);
+}
+int64_t gov_clock(){return esp_timer_get_time();}
 bool limit_stored=false;
 void limit_reply() {
     const int32_t md=r14limit::milli();char deg[12];r14limit::text(md,deg);
@@ -524,6 +564,7 @@ void pose_tick(const R14CommissionOps* p) {
     static int64_t ik_sum=0;
     portENTER_CRITICAL(&track_lock);
     const bool on=pose_on,fresh=pose_reset,live=pose_live;pose_reset=false;
+    r14::GovTune gt;int32_t gedge=0,gacc=0;if(fresh){gt=gov_tune;gedge=gov_edge_md;gacc=pose_live_acc;}   // governor build (34b: + the LIVE acc)
     const r14::PoseInput in=pose_in;const r14::PoseTune t=pose_tune;const uint8_t mask=pose_mask;
     int32_t base[6]={};if(fresh)std::memcpy(base,pose_base,sizeof(base));
     portEXIT_CRITICAL(&track_lock);
@@ -533,7 +574,17 @@ void pose_tick(const R14CommissionOps* p) {
     int32_t sb[6];for(int i=0;i<6;++i)sb[i]=es_sb(i);
     // A run starts at the counts the axes hold: the reference, or the counts of a held stop.
     if(fresh){stage.start(t,base,mask);n=evals=0;ik_max=0;ik_sum=0;prev=now-int64_t(kTrackTickUs);cap_prev=now;
-              if(es_pose_hold.exchange(false))stage.hold_here(now);}   // build 47: a resumed session starts held
+        // Governor build: armed from the setting in force at the start of the run (off: the stage as build 33).
+        stage.gov=nullptr;gov_armed.store(0);
+        const StewartConfig* geo=gt.on && p->geometry?p->geometry():nullptr;
+        if(geo) {
+            gov.init(geo,geo->steps_per_degree);
+            gt.travel=t.window-int32_t(lroundf(float(gedge)*1e-3f*geo->steps_per_degree));
+            if(gt.travel<1)gt.travel=1;
+            gt.acc=float(gacc);   // build 34b: the accel budget plans to this run's LIVE acc (0: no LIVE run, not applied)
+            gov.clock=gov_clock;gov.start(gt);stage.gov=&gov;gov_armed.store(1);
+        }
+        if(es_pose_hold.exchange(false))stage.hold_here(now);}   // build 47: a resumed session starts held
     stage.live=live;   // build 31css2: LIVE books want as issued (rejoin from the counts given, review R2)
     stage.home_after_ms=home_after_a.load(std::memory_order_relaxed);   // build 46: walk home on silence (0 = hold forever)
     int32_t cost=-1;
@@ -615,7 +666,7 @@ void track_tick(void*) {
     portEXIT_CRITICAL(&track_lock);
 }
 void track_off() {
-    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;pose_live6=false;portEXIT_CRITICAL(&track_lock);
+    portENTER_CRITICAL(&track_lock);seg.on=false;pose_on=false;pose_live=false;pose_live6=false;pose_live_acc=0;portEXIT_CRITICAL(&track_lock);
     pose_live_a.store(false);
     tick_stop();   // build 44: a TICK run's two timers end with the stage
 }
@@ -2281,6 +2332,12 @@ void r14_commission_tick() {
             accepted=model.phase!=Model::STREAM && r14_stream_m0_state()==0 && !r14m0::live_caps_refusal(c);
             if(accepted)accepted=r14m0::live_caps_set(c);
             livecfg_reply();
+        } else if(r.kind==29 && r.op==2) {
+            // Governor build, COM:GOV (kind 29 op 2, no new kind on the way to COM:KEEP): the pose governor's
+            // setting, the same rule as COM:LIVECFG (no stream open). The next run's stage takes it at its start.
+            accepted=model.phase!=Model::STREAM && r14_stream_m0_state()==0 && r.gt.valid() && r.gov_edge_md>=0 && r.gov_edge_md<=kGovEdgeMaxMd;
+            if(accepted){portENTER_CRITICAL(&track_lock);gov_tune=r.gt;gov_edge_md=r.gov_edge_md;portEXIT_CRITICAL(&track_lock);}
+            gov_reply();
         } else if(r.kind==29) {
             // Build 31css, COM:LIVE6CFG css 0|1: only with no stream open (while one is in hand the filter
             // above refuses every other request already). The next run of all six takes it at its open.
@@ -2370,7 +2427,7 @@ void r14_commission_tick() {
                         portENTER_CRITICAL(&track_lock);tick_ring.clear();tick_play.start();tick_play_on=ctn.mode==r14::CueTune::kModePlay;tick_pub=TickPub{};tick_pub.run=live_run.load();tick_pub.tick_hz=ctn.tick_hz;tick_setup.run=0;portEXIT_CRITICAL(&track_lock);
                         portENTER_CRITICAL(&track_lock);tick_poll_have=false;tick_poll_last_n=0;tick_poll_last_rx=0;tick_in=TickIntake{};portEXIT_CRITICAL(&track_lock);tick_fed_applied=0;tick_queued.store(0);tick_first_wait.store(false);   // 44b: under the lock (the console reads them)
                     }
-                    portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;portEXIT_CRITICAL(&track_lock);
+                    portENTER_CRITICAL(&track_lock);pose_live=r.lp.src==1;pose_live6=r.lp.src==1 && six;pose_live_acc=r.lp.src==1?r.lp.acc:0;portEXIT_CRITICAL(&track_lock);
                     pose_live_a.store(r.lp.src==1 && pose_task_h!=nullptr);
                     if(tick && !tick_start(ctn.tick_hz))up=false;
                 }
@@ -3040,6 +3097,62 @@ bool r14_commission_command(const char* command,int source) {
         if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
         return true;
     }
+    if(!std::strcmp(command,"COM:GOV?")) {
+        // Governor build, read-only, any phase: the setting in force and what the governor of the last
+        // (or current) run did: evaluations, cuts per group, all-held evaluations, evaluations near the
+        // travel edge, the smallest fraction per group (per mille) and the time of one run() in us.
+        gov_reply();
+        return true;
+    }
+    if(!std::strncmp(command,"COM:GOV on ",11)) {
+        // Governor build. COM:GOV on <0|1> use <100..1000 per mille> rise <1..1000 /s> tau <20..10000 ms>
+        // groups <six digits 0..2: give-up order of x y z roll pitch yaw, 0 first> edge <0..5000 milli-deg>
+        // vmax <2000..500000 pulses/s> [per <0 | 4000..8000 us>] [ause <0 | 100..1000 per mille>]: all fields, in this
+        // order; per may be left off (build 34: then the measured default kGovPerDefaultUs; 0 = the nominal div x 500
+        // us); ause may be left off (build 34b: then kGovAccUseDefaultPm; 0 = no accel budget, build 34). A request
+        // (kind 29 op 2), taken only with no stream open; RAM only (boot: off). Answered GOV:... and
+        // COM:ACCEPT / COM:REJECT.
+        const char* q=command+11;int32_t on=0,use=0,rise=0,tau=0,edge=0,vmax=0,per=kGovPerDefaultUs,ause=kGovAccUseDefaultPm;r14::GovTune gt;
+        bool ok=signed_value(q,on,0,1);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"use ",4);if(ok)q+=4;
+        ok=ok && signed_value(q,use,100,1000);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"rise ",5);if(ok)q+=5;
+        ok=ok && signed_value(q,rise,1,1000);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"tau ",4);if(ok)q+=4;
+        ok=ok && signed_value(q,tau,20,10000);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"groups ",7);if(ok)q+=7;
+        for(int i=0;ok && i<6;++i){if(q[i]<'0' || q[i]>'2')ok=false; else gt.group[i]=uint8_t(q[i]-'0');}
+        if(ok)q+=6;
+        ok=ok && *q==' ';
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"edge ",5);if(ok)q+=5;
+        ok=ok && signed_value(q,edge,0,kGovEdgeMaxMd);
+        while(ok && *q==' ')++q;
+        ok=ok && !std::strncmp(q,"vmax ",5);if(ok)q+=5;
+        ok=ok && signed_value(q,vmax,2000,r14m0::kRateMax);
+        if(ok && !ending(q)) {
+            const char* p0=q;while(*p0==' ')++p0;
+            if(!std::strncmp(p0,"per ",4)) {
+                q=p0+4;
+                ok=signed_value(q,per,0,kGovPerMaxUs) && (per==0 || per>=kGovPerMinUs);
+            }
+        }
+        if(ok && !ending(q)) {   // build 34b
+            while(*q==' ')++q;
+            ok=!std::strncmp(q,"ause ",5);if(ok)q+=5;
+            ok=ok && signed_value(q,ause,0,1000) && (ause==0 || ause>=kGovAccUseMinPm);
+        }
+        ok=ok && ending(q);
+        if(ok){gt.on=on!=0;gt.use=float(use)*1e-3f;gt.rise=float(rise);gt.ret_tau=float(tau)*1e-3f;gt.vmax=float(vmax);gt.per=float(per)*1e-6f;gt.acc_use=float(ause)*1e-3f;ok=gt.valid();}
+        if(!ok){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
+        Request c;c.kind=29;c.op=2;c.gt=gt;c.gov_edge_md=edge;
+        if(xQueueSend(requests,&c,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
+        return true;
+    }
     if(!std::strcmp(command,"COM:LIVECFG?")) {
         // Build 33, read-only, any phase: the LIVE ceilings in force, the build 32 defaults, the hard maxima.
         livecfg_reply();
@@ -3084,8 +3197,8 @@ bool r14_commission_command(const char* command,int source) {
     if(!std::strcmp(command,"COM:BUILD?")) {
         // COM_CONFIG has no room left for a build key (FixtureConfig.h).
         // commit: the git commit the image was built from, "-dirty" if the sources were not as committed (r14_git_commit.cmake).
-        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s%s%s%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
-            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag,kR14FixTickTag,r14auto::kR14Build46Tag,r14pause::kR14Build47Tag,r14fast::kTag);   // build 45: " run_cap=0" (no LIVE run time limit); build 44: " fixtick=1"; build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
+        serial_printf("BUILD:rev=11 build=%d commit=%s mark=%s gear=%d limit_md=%ld net=%d%s%s%s%s%s%s%s%s%s\r\n",kR14CommissionBuild,R14_GIT_COMMIT,kR14CommissionMark,
+            r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag,kR14FixTickTag,r14auto::kR14Build46Tag,r14pause::kR14Build47Tag,r14fast::kTag,kR14GovTag);   // 48-gov: " gov=1" (the pose governor, COM:GOV), last   // build 45: " run_cap=0" (no LIVE run time limit); build 44: " fixtick=1"; build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
         return true;
     }
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {

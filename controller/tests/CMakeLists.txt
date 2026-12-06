@@ -176,7 +176,7 @@ foreach(scenario start_ramp gap_rejoin host_lost_park held_rearm_park park_from_
         seek6_all seek6_measure seek6_start_open seek6_down seek6_max_steps seek6_fault_0 seek6_fault_1 seek6_fault_2 seek6_fault_3 seek6_fault_4 seek6_fault_5
         seek6_refusals seek6_far home_gate_0 home_gate_1 home_gate_2
         hint42_noh hint42_magnet hint42_above hint42_reboot hint42_moving hint42_fell hint42_left hint42_mixed hint42_torque
-        drop42_high drop42_magnet drop42_stale drop42_unloaded drop42_hold drop42_hazard drop42_faults)
+        drop42_high drop42_magnet drop42_stale drop42_unloaded drop42_hold drop42_hazard drop42_faults gov_cfg)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
@@ -292,6 +292,13 @@ add_executable(r14-pose-stage test_r14_pose_stage.cpp)
 target_include_directories(r14-pose-stage PRIVATE ../include)
 target_link_libraries(r14-pose-stage PRIVATE stewart_math)
 add_test(NAME commission_pose_stage COMMAND r14-pose-stage)
+# Governor build: the pose governor (R14PoseGovernor.h) and its hook in the pose stage: the closed-form Jacobian against
+# the IK, off/null = the stage as it was, never the wrong way, the lane budget, travel, the fade, the give-up order,
+# the travel edge (a portion of the sway at the top of heave) and exact following within the budget.
+add_executable(r14-pose-governor test_r14_pose_governor.cpp)
+target_include_directories(r14-pose-governor PRIVATE ../include)
+target_link_libraries(r14-pose-governor PRIVATE stewart_math)
+add_test(NAME commission_pose_governor COMMAND r14-pose-governor)
 
 # Working maximum of the pose rate (COM:RATEMAX): bounds, store keys, boot load, presets.
 add_executable(r14-rate-limit test_r14_rate_limit.cpp)

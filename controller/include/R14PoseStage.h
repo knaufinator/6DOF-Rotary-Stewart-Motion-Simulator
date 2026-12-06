@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include "MotionCueing.h"
+#include "R14PoseGovernor.h"
 namespace r14 {
 // Finite by the bit pattern: the firmware is compiled with -ffast-math, under which the compiler
 // may take std::isfinite to be always true and remove the check. Integer tests are kept.
@@ -140,9 +141,14 @@ public:
     // Before, B was 0 there and the counts stepped home in one evaluation (review R2, L2 lap).
     // Set by the owner after start(); start() and reset() leave it as it is. false: as before.
     bool live=false;
+    // Governor build (owner msgs 111/115): the pose-coherent speed and travel governor (R14PoseGovernor.h)
+    // between the led pose l and the IK, when set and on. Set by the owner after start() and before the
+    // first evaluate(); the owner starts it (PoseGovernor::start) with the stage. Null or off: the IK
+    // takes l, bit for bit the stage as it was.
+    PoseGovernor* gov=nullptr;
     // Start at the given counts of the driven axes: PARKED, holding them (b = 1) unless all are 0.
     void start(const PoseTune& t,const int32_t pos[6],uint8_t mask) {
-        tune=t;limited=0;clamped=saturated=0;
+        tune=t;limited=0;clamped=saturated=0;rebased=false;
         std::memset(u,0,sizeof(u));std::memset(f,0,sizeof(f));std::memset(s,0,sizeof(s));
         std::memset(v,0,sizeof(v));std::memset(l,0,sizeof(l));
         std::memset(share,0,sizeof(share));
@@ -257,7 +263,16 @@ public:
             }
         }
         gp=g.x;
-        int32_t c[6]={};limited=ik(l,c);
+        int32_t c[6]={};
+        // Governor: at a re-base it restarts on the request (the pose jumps to g * s, g = 0, and held counts
+        // b * B take its place: counts stay continuous); while held counts are eased in it is given them, so
+        // their change comes out of each leg's budget and travel is judged on IK + held.
+        if(gov && gov->t.on) {
+            if(rebased){gov->follow();rebased=false;}
+            int32_t hb[6]={};
+            if(b.x>0)for(int i=0;i<6;++i)if((mask>>i)&1)hb[i]=int32_t(lroundf(b.x*float(B[i])));
+            float o[6];gov->run(l,dt,o,hb);limited=ik(o,c);gov->commit(c);
+        } else limited=ik(l,c);
         bool hit=false;
         for(int i=0;i<6;++i) {
             if((mask>>i)&1) {
@@ -305,10 +320,11 @@ private:
             B[i]=((mask>>i)&1)?last[i]:0;if(B[i])away=true;
             s[i]=u[i];v[i]=0;
         }
-        g.set(0);b.set(away?1.0f:0.0f);gp=0;frozen=false;
+        g.set(0);b.set(away?1.0f:0.0f);gp=0;frozen=false;rebased=true;
         resetInputFilter(&filter);
     }
     InputFilterConfig filter;
+    bool rebased=false;             // governor build: set by rebase(), taken by the next IK step
     float gp=0;                     // g of the previous period
     uint32_t seen_seq=0;
     int64_t prev_rx=0;

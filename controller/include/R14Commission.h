@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include "InverseKinematics.h"   // StewartConfig (governor build: R14CommissionOps::geometry)
 struct R14CommissionOps {
     bool (*ready)();
     bool (*resume)();
@@ -56,6 +57,9 @@ struct R14CommissionOps {
     // steps_per_degree, NVS drv_gear) and r14gear::slot(); engine stopped only. false: refused or not
     // stored (nothing changed). Null: COM:GEAR is refused.
     bool (*set_gear)(int gear);
+    // Governor build: the stewart-core config the IK runs with (geometry and steps_per_degree), for the
+    // pose governor's Jacobian (R14PoseGovernor.h). Null: COM:GOV is taken but never armed.
+    const StewartConfig* (*geometry)();
 };
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
 // Build 28: LIVE6, six-axis LIVE on engine 1 (r14m0::LiveGen6; COM:STREAM LIVE ... axes).
@@ -73,7 +77,16 @@ struct R14CommissionOps {
 // and the per-axis home calibration and max steps in NVS (COM:HOMECAL). Nothing of it runs unless asked.
 // Build 36: build 35 (063aab6) + live cue tuning while a LIVE run streams (COM:CUELIVE, glided, inside the
 // stored envelope COM:CUEENV) and the live metrics window (COM:LIVEM?). No live change = build 35 bit for bit.
+// Build 34: build 33b (4b38d28) + the pose governor (973735c, COM:GOV, off at boot) with its budget sized
+// from the measured pose evaluation period (COM:GOV per, default 5500 us; GOV REVIEW F1).
+// Build 34b (GATE_FEAT D1): build 34 + the governor's budget of the lanes' accel rule (COM:GOV ause, per mille of
+// the LIVE run's acc, default 950, 0 = off). The build number stays 34 (the COM:BUILD? commit names it); a 34b
+// board's GOV: reply carries ause_pm= and acc=, a 34 board's does not and refuses an ause field.
+// Build 48-gov (2026-12-05): build 47c (e63b870) + the pose governor of build 34b merged in (COM:GOV, off at boot). The
+// build number stays 37; COM:BUILD? carries gov=1.
 constexpr int kR14CommissionBuild=37;
+// 48-gov: COM:BUILD? ends with this (the app sends COM:GOV only to a board that names it).
+constexpr const char* kR14GovTag=" gov=1";
 // Build 29b (gate item G7): build 29 with the PCNT interrupt of axis 0's counter made on core 0 (the
 // COM:PADSEL units already were). COM:BUILD? names it with the token mark=b after the commit; builds 30
 // and 31 contain 29b and keep mark=b.

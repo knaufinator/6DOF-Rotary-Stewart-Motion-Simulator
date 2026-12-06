@@ -48,6 +48,12 @@ struct Settings {
     // window cap (counts at the board's gear, COM:GEAR? ppd_milli; never above the board's LIMIT counts or kRunWindowMaxCounts).
     // 5.76 deg = 8000 counts at gear 1, the session recipe's bench value (nothing changes unless the driver raises it).
     double run_window_deg = 5.76;
+    // Motion presets (engine_presets.h): the name of the preset applied last ("" none), whether it was bench-only (Start is then
+    // refused unless the board's rig setup is "arms bare"), and its lane rules (COM:STREAM LIVE vmax / w20 / w100; vmax 0: the
+    // session recipe's). Taken at every arm; the link checks them against the recipe's bounds again.
+    std::string motion_preset;
+    bool motion_preset_bench = false;
+    int lane_vmax = 0, lane_w20 = 0, lane_w100 = 0;
 };
 constexpr double kRunWindowDegMin = 1.0, kRunWindowDegMax = 60.0;
 constexpr long kRunWindowMaxCounts = 41000;   // the link's LIVE ceiling (firmware kLiveLimitMax)

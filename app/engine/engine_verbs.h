@@ -88,9 +88,12 @@ inline const VerbDef* verb_table(int* n) {
         {"gear_confirm", VerbClass::State, "APP48: {gear: 1|2} confirm the drive gear on the board (stored by build 46+)"},
         {"pause_resume", VerbClass::Motion, "APP48 (build 47): resume a run paused by the Pause (E-stop) button in mode wait"},
         {"pause_calibrate", VerbClass::State, "APP48 (build 47b): COM:ESTOP CAL (the next reset re-references and measures the gate delay)"},
-        {"profile_set", VerbClass::State, "UI2: {game|key, gain_milli, tilt_level, verified, copy_from, axis + axis_gain_milli|axis_lp_mhz|axis_wash_hp_mhz|axis_reset, cue_mode, tick_hz, playout, send_cap, plugin_param:{name,value}}"},
+        {"profile_set", VerbClass::State, "UI2: {game|key, gain_milli, tilt_level, tilt_rate_mdps 500..6000, tilt_k_surge_milli / tilt_k_sway_milli 0..150, tilt_lp_mhz 100..5000, verified, copy_from, axis + axis_gain_milli|axis_lp_mhz|axis_wash_hp_mhz|axis_reset, cue_mode, tick_hz, playout, send_cap, plugin_param:{name,value}}"},
         {"profile_reset", VerbClass::State, "UI2: {game|key} back to the shipped defaults (plugin parameters kept)"},
         {"profile_undo", VerbClass::State, "UI2 r2: {game|key} back to the version before the newest profile_set / profile_reset (one level)"},
+        {"motion_presets", VerbClass::Read, "presets: the motion presets (shipped + the user's file), each with its words, speed cap, travel, strength, pose filter, offline figures, bench only, allowed now; the one in force"},
+        {"motion_preset_apply", VerbClass::State, "presets: {name, key?} take a motion preset at the next Start (refused while following; bench-only presets only with arms bare)"},
+        {"motion_preset_clear", VerbClass::State, "presets: back to the session recipe's lane speed rules (strength, pose filter, arm travel stay)"},
         {"logs_export", VerbClass::State, "UI2: copy the newest logs, profiles, settings and the state into <data>\\exports\\support-<time>"},
         {"board_command", VerbClass::State, "UI2: a raw board line (refused NOT_IN_ENGINE until M4: nothing is sent)"},
         // later (core verbs of the app that the engine does not carry yet)

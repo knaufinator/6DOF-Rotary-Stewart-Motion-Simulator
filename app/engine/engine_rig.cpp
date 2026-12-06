@@ -19,6 +19,7 @@
 #include "engine_rig.h"
 #include "engine_reasons.h"
 #include "ui2_return_cue.h"   // round 5: one definition of the return-to-the-middle time
+#include "r14_config_json.h"  // motion presets: the session recipe's lane rules
 #include "R14CueStage.h"
 #include "cJSON.h"
 #ifndef WIN32_LEAN_AND_MEAN
@@ -326,6 +327,74 @@ void EngineCore::rigStart() {
     m_rig.load(m_opt.paths.data_dir + "\\ui2_rig.json");
     { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.stop_reason = "restart"; }   // never moves by itself after a restart
     m_rig.save();
+    // Motion presets: the lane rules of the preset in force (engine_settings.json "lane"; vmax 0: the session recipe's)
+    const Settings& st = m_opt.settings;
+    m_link.setLaneRates(st.lane_vmax, st.lane_w20, st.lane_w100);
+    if (!st.motion_preset.empty() || st.lane_vmax)
+        m_log.write("rig", "motion preset in force: %s (lane vmax %d w20 %d w100 %d%s)", st.motion_preset.empty() ? "(none)" : st.motion_preset.c_str(),
+                    st.lane_vmax, st.lane_w20, st.lane_w100, st.motion_preset_bench ? "; bench only" : "");
+}
+
+// ── motion presets (engine_presets.h) ───────────────────────────────
+LaneBounds EngineCore::sessionLaneBounds() const {
+    LaneBounds b;
+    fs::path sp(widen(m_opt.settings.session_file));
+    if (sp.is_relative()) sp = fs::path(widen(m_opt.paths.exe_dir)) / sp;
+    std::ifstream f(sp, std::ios::binary); if (!f) return b;
+    std::stringstream ss; ss << f.rdbuf();
+    cJSON* r = cJSON_Parse(ss.str().c_str()); if (!r) return b;
+    cJSON* ro = cJSON_GetObjectItem(r, "r14_open");
+    R14LinkConfig c; std::string err;
+    if (cJSON_IsObject(ro) && r14_config_from_json(ro, c, err)) { b.ok = true; b.live = c.live; b.livecfg = c.livecfg; }
+    cJSON_Delete(r);
+    return b;
+}
+PresetSet EngineCore::loadPresets() const {
+    return load_presets(narrow((fs::path(widen(m_opt.paths.exe_dir)) / L"config" / L"motion_presets.json").wstring()),
+                        m_opt.paths.data_dir + "\\motion_presets.json", sessionLaneBounds());
+}
+// The bench-only preset rule at Start: "" allowed, else the refusal in words. Caller: no lock needed (settings + board view).
+static std::string bench_preset_refusal(const Settings& st, const BoardView& b) {
+    if (!st.motion_preset_bench || b.rig_load == "unloaded") return std::string();
+    return "The motion preset in force (\"" + st.motion_preset + "\") is for bare arms on the bench only, and the rig setup is " +
+           (b.rig_load == "loaded" ? std::string("\"platform mounted\"") : std::string("not \"arms bare (bench test)\"")) + ".";
+}
+// The game profile a preset goes to: {key}, else the active game's, else the last game's, else Assetto Corsa's (as rig_state).
+bool EngineCore::presetProfile(cJSON* a, gp::GameProfile& p) const {
+    const char* key = jstr(a, "key", nullptr);
+    if (key && *key) return m_profiles.getByKey(key, p);
+    uint32_t game; { std::lock_guard<std::mutex> g(m_info_lock); game = m_active_game; }
+    if (game && m_profiles.get(uint16_t(game), p)) return true;
+    std::string last; { RigModel& R = const_cast<RigModel&>(m_rig); std::lock_guard<std::mutex> g(R.lock); last = R.last_game; }
+    return m_profiles.getByKey(last.empty() ? std::string("assetto_corsa") : last, p);
+}
+// One preset for clients: its words, its values in the driver's units, the offline figures, and whether it can be chosen now.
+static cJSON* presetJson(const MotionPreset& p, const R14LinkStatus& s, const BoardView& bv, bool moving) {
+    const bool gear_known = s.ppd_milli == 1388889 || s.ppd_milli == 694444;
+    const double ppd = gear_known ? double(s.ppd_milli) / 1000.0 : 1388.889;   // pulses per degree (gear 1 until read)
+    const RunWindow w = run_window(s, p.run_window_deg);
+    cJSON* x = cJSON_CreateObject();
+    cJSON_AddStringToObject(x, "name", p.name.c_str()); cJSON_AddStringToObject(x, "title", p.title.c_str());
+    cJSON_AddStringToObject(x, "description", p.description.c_str()); cJSON_AddStringToObject(x, "source", p.source.c_str());
+    cJSON_AddBoolToObject(x, "bench_only", p.bench_only); cJSON_AddStringToObject(x, "bench_why", p.bench_why.c_str());
+    cJSON_AddNumberToObject(x, "speed_cap_dps", std::round(double(p.vmax) / ppd * 10.0) / 10.0);
+    cJSON_AddNumberToObject(x, "vmax", p.vmax); cJSON_AddNumberToObject(x, "w20", p.w20); cJSON_AddNumberToObject(x, "w100", p.w100);
+    cJSON_AddNumberToObject(x, "pose_lp_mhz", p.pose_lp_mhz); cJSON_AddNumberToObject(x, "pose_filter_hz", p.pose_lp_mhz / 1000.0);
+    cJSON_AddNumberToObject(x, "run_window_deg", p.run_window_deg);
+    cJSON_AddNumberToObject(x, "gain_milli", p.gain_milli); cJSON_AddNumberToObject(x, "strength_pct", p.gain_milli / 10.0);
+    if (p.peak_dps >= 0 || p.peak_g >= 0 || p.travel_used_pct >= 0) {
+        cJSON* of = cJSON_AddObjectToObject(x, "offline");
+        if (p.peak_dps >= 0) cJSON_AddNumberToObject(of, "peak_dps", p.peak_dps);
+        if (p.peak_g >= 0) cJSON_AddNumberToObject(of, "peak_g", p.peak_g);
+        if (p.travel_used_pct >= 0) cJSON_AddNumberToObject(of, "travel_used_pct", p.travel_used_pct);
+        cJSON_AddStringToObject(of, "note", p.offline_note.empty() ? "simulated board, recorded 206 s lap (Elise, Magione), no layering" : p.offline_note.c_str());
+    } else cJSON_AddNullToObject(x, "offline");
+    std::string why;
+    if (moving) why = "The rig is following the game: press STOP first.";
+    else if (p.bench_only && bv.rig_load != "unloaded") why = "Bench only: needs the rig setup \"arms bare (bench test)\".";
+    else if (w.known && p.run_window_deg > w.max_deg) { char b[120]; snprintf(b, sizeof(b), "Its arm travel (%g deg) is over the rig controller's limit (%g deg).", p.run_window_deg, w.max_deg); why = b; }
+    cJSON_AddBoolToObject(x, "allowed_now", why.empty()); cJSON_AddStringToObject(x, "why_not", why.c_str());
+    return x;
 }
 
 void EngineCore::rigNoteStop(const char* source) {
@@ -342,6 +411,15 @@ void EngineCore::rigNoteStop(const char* source) {
 // one, else the session's (AC). The profile handshake runs inside the link's arm on a profile=1 board.
 Reply EngineCore::rigArm() {
     std::string err;
+    {   // motion presets: a bench-only preset in force never arms unless the board's rig setup is "arms bare (bench test)"
+        const std::string why = bench_preset_refusal(m_opt.settings, view_of(m_link.status()));
+        if (!why.empty()) {
+            Reply x = rerr("REFUSED", why + " Choose a preset made for the mounted platform on the Feel page, then press Start. [code: BENCH_PRESET_ON_LOADED_RIG]");
+            std::lock_guard<std::mutex> g(m_rig.lock); m_rig.follow_error = x.error; m_rig.last_arm_try = qpc_seconds(); m_rig.want_follow = false; ++m_rig.change;
+            m_log.write("rig", "arm refused: bench-only motion preset %s on rig setup %s", m_opt.settings.motion_preset.c_str(), view_of(m_link.status()).rig_load.c_str());
+            return x;
+        }
+    }
     if (m_plugins.activeIndex() < 0) {
         fs::path sp(widen(m_opt.settings.session_file));
         if (sp.is_relative()) sp = fs::path(widen(m_opt.paths.exe_dir)) / sp;
@@ -508,6 +586,15 @@ static std::vector<ProfChange> profile_changes(const gp::GameProfile& a, const g
     auto tl = [](int t) { return t ? std::to_string(t) : std::string("off"); };
     if (a.gain_milli != b.gain_milli) v.push_back({"Motion strength", pct(a.gain_milli), pct(b.gain_milli)});
     if (a.tilt_level != b.tilt_level) v.push_back({"Seat tilt", tl(a.tilt_level), tl(b.tilt_level)});
+    {   // the seat tilt's own settings (profile_set tilt_*)
+        auto dps = [](int m) { char x[32]; snprintf(x, sizeof(x), "%g deg/s", m / 1000.0); return std::string(x); };
+        auto hz = [](int m) { char x[32]; snprintf(x, sizeof(x), "%g Hz", m / 1000.0); return std::string(x); };
+        auto sh = [](int k) { return std::to_string(k) + " milli"; };
+        if (a.tilt_rate_mdps != b.tilt_rate_mdps) v.push_back({"Tilt speed", dps(a.tilt_rate_mdps), dps(b.tilt_rate_mdps)});
+        if (a.tilt_k_surge != b.tilt_k_surge) v.push_back({"Tilt share of braking", sh(a.tilt_k_surge), sh(b.tilt_k_surge)});
+        if (a.tilt_k_sway != b.tilt_k_sway) v.push_back({"Tilt share of corners", sh(a.tilt_k_sway), sh(b.tilt_k_sway)});
+        if (a.tilt_lp_mhz != b.tilt_lp_mhz) v.push_back({"Tilt: what counts as sustained", hz(a.tilt_lp_mhz), hz(b.tilt_lp_mhz)});
+    }
     const r14::CueWash wa = gp::wash_in_force(a), wb = gp::wash_in_force(b);
     for (int i = 0; i < 6; ++i) {
         if (a.cueax_gain[i] != b.cueax_gain[i]) v.push_back({std::string(kAxShort[i]) + " strength", pct(a.cueax_gain[i]), pct(b.cueax_gain[i])});
@@ -642,6 +729,11 @@ cJSON* EngineCore::rigStateJson() const {
         if (mismatch) block("settings_not_accepted", "The rig controller checked the motion settings for " + gname + " and refused them: " +
                                                      (s.profile_why.empty() ? std::string("they differ from what the rig software sent") : s.profile_why) + ". It will not move for this game until they match.",
                             "Press \"Send settings again\": the rig then eases in to the game right away. If it repeats, reset this game's settings in Games.");
+        // Motion presets: a bench-only preset in force on a rig that is not "arms bare" (Start is refused in rigArm too)
+        if (load_set && !moving) {
+            const std::string bw = bench_preset_refusal(m_opt.settings, bv);
+            if (!bw.empty()) block("bench_preset", bw, "Feel page: choose a motion preset made for the mounted platform, then press Start.");
+        }
     }
 
     const int nb = cJSON_GetArraySize(blockers);
@@ -664,6 +756,7 @@ cJSON* EngineCore::rigStateJson() const {
         if (R.home_code == "ABOVE_NEEDS_CONFIRM" || R.home_code == "SEEK_DOWN_CAP") actions.push_back("home_above");
         now_next = "Nothing moves until you press \"Home the rig\". " + nx.after_home;
     }
+    else if (first == "bench_preset") { phase = "bench_preset"; level = "error"; head = "Bench-only motion preset on this rig"; shrt = "Bench preset"; actions.push_back("open_feel"); now_next = "Nothing moves until a motion preset for the mounted platform is chosen."; }
     else if (first == "settings_not_accepted") { phase = "settings_not_accepted"; level = "error"; head = "Game settings refused"; shrt = "Settings refused"; actions.push_back("profile_resend"); now_next = "After \"Send settings again\" it eases in to the game right away."; }
     const bool easing = moving && R.arm_ok_t > 0 && now - R.arm_ok_t < 3.5 && flowing;   // timed: the board reports no ramp state
     const std::string bench = bv.rig_load == "unloaded" ? " (bench test)" : dry ? " (dry test)" : "";
@@ -893,6 +986,11 @@ cJSON* EngineCore::rigStateJson() const {
         cJSON_AddNumberToObject(st, "run_window_deg", m_opt.settings.run_window_deg);
         cJSON_AddNumberToObject(st, "run_window_max_deg", w.max_deg);
         cJSON_AddNumberToObject(st, "run_window_counts", w.known ? double(w.counts) : -1.0);
+        // motion presets: the one in force (the name applied last; its lane rules; bench only); motion_presets has the details
+        const Settings& es = m_opt.settings;
+        cJSON_AddStringToObject(st, "motion_preset", es.motion_preset.c_str());
+        cJSON_AddBoolToObject(st, "motion_preset_bench", es.motion_preset_bench);
+        cJSON_AddNumberToObject(st, "lane_vmax", es.lane_vmax);
     }
     cJSON* undo = cJSON_AddArrayToObject(o, "undo");
     for (auto& kv : R.undo) { cJSON* u = cJSON_CreateObject(); cJSON_AddStringToObject(u, "key", kv.first.c_str()); cJSON_AddStringToObject(u, "what", R.undo_what[kv.first].c_str());
@@ -957,6 +1055,45 @@ bool EngineCore::rigRead(const std::string& cmd, cJSON* a, Reply& r) {
         cJSON_AddNumberToObject(o, "axis", ax); cJSON_AddStringToObject(o, "change", label.c_str());
         cJSON_AddItemToObject(o, "t", cJSON_Parse(("[" + tt + "]").c_str())); cJSON_AddItemToObject(o, "game", cJSON_Parse(("[" + gg + "]").c_str()));
         cJSON_AddItemToObject(o, "before", cJSON_Parse(("[" + bb + "]").c_str())); cJSON_AddItemToObject(o, "after", cJSON_Parse(("[" + aa + "]").c_str()));
+        r = rok(o); return true;
+    }
+    if (cmd == "motion_presets") {
+        const PresetSet ps = loadPresets();
+        const R14LinkStatus s = m_link.status(); const BoardView bv = view_of(s);
+        const TrayState t = tray_state_of(s); const bool moving = (t == TrayState::Streaming || t == TrayState::Holding);
+        gp::GameProfile prof; const bool hp = presetProfile(a, prof);
+        const Settings& st = m_opt.settings;
+        cJSON* o = cJSON_CreateObject();
+        cJSON* l = cJSON_AddArrayToObject(o, "presets");
+        const MotionPreset* act = find_preset(ps, st.motion_preset);
+        for (const auto& p : ps.list) {
+            cJSON* x = presetJson(p, s, bv, moving);
+            cJSON_AddBoolToObject(x, "active", act == &p);
+            cJSON_AddItemToArray(l, x);
+        }
+        cJSON* ac = cJSON_AddObjectToObject(o, "active");
+        cJSON_AddStringToObject(ac, "name", st.motion_preset.c_str());
+        cJSON_AddStringToObject(ac, "title", act ? act->title.c_str() : st.motion_preset.c_str());
+        cJSON_AddBoolToObject(ac, "bench_only", st.motion_preset_bench);
+        cJSON_AddBoolToObject(ac, "known", act != nullptr);
+        {   // still as the preset left them? (a later change of strength, travel or the pose filter: "changed since")
+            cJSON* d = cJSON_AddArrayToObject(ac, "changed_since");
+            if (act) {
+                char b[160];
+                if (hp && prof.gain_milli != act->gain_milli) { snprintf(b, sizeof(b), "Motion strength %g %% (preset %g %%)", prof.gain_milli / 10.0, act->gain_milli / 10.0); cJSON_AddItemToArray(d, cJSON_CreateString(b)); }
+                if (hp && prof.tune[2] != act->pose_lp_mhz) { snprintf(b, sizeof(b), "Pose filter %g Hz (preset %g Hz)", prof.tune[2] / 1000.0, act->pose_lp_mhz / 1000.0); cJSON_AddItemToArray(d, cJSON_CreateString(b)); }
+                if (std::fabs(st.run_window_deg - act->run_window_deg) > 0.005) { snprintf(b, sizeof(b), "Arm travel %g deg (preset %g deg)", st.run_window_deg, act->run_window_deg); cJSON_AddItemToArray(d, cJSON_CreateString(b)); }
+                if (st.lane_vmax != act->vmax || st.lane_w20 != act->w20 || st.lane_w100 != act->w100) cJSON_AddItemToArray(d, cJSON_CreateString("Speed cap (the preset file changed since it was applied)"));
+            }
+            cJSON_AddBoolToObject(ac, "matches", act && cJSON_GetArraySize(d) == 0);
+        }
+        cJSON_AddNumberToObject(ac, "lane_vmax", st.lane_vmax); cJSON_AddNumberToObject(ac, "lane_w20", st.lane_w20); cJSON_AddNumberToObject(ac, "lane_w100", st.lane_w100);
+        cJSON_AddStringToObject(o, "profile_key", hp ? prof.key.c_str() : "");
+        cJSON_AddStringToObject(o, "rig_load", bv.rig_load.c_str());
+        cJSON_AddBoolToObject(o, "moving", moving);
+        cJSON* pr = cJSON_AddArrayToObject(o, "problems"); for (const auto& x : ps.problems) cJSON_AddItemToArray(pr, cJSON_CreateString(x.c_str()));
+        cJSON_AddStringToObject(o, "user_file", (m_opt.paths.data_dir + "\\motion_presets.json").c_str());
+        cJSON_AddStringToObject(o, "note", "A preset is taken at the next Start: speed cap, pose filter, arm travel and motion strength of the game's settings.");
         r = rok(o); return true;
     }
     if (cmd == "boards_list") {
@@ -1292,6 +1429,83 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         m_log.write("rig", "settings changed (%d)", n);
         r = rok(rigStateJson()); return true;
     }
+    if (cmd == "motion_preset_apply" || cmd == "motion_preset_clear") {
+        // A motion preset (engine_presets.h): taken at the next Start, never while following; no restart of the rig software. The
+        // values go through the checks they get one by one today: the lane rules through the session recipe's LIVE bounds (and again
+        // in the link at every arm), the arm travel through the board's travel limit (as rig_settings_set), the strength and pose
+        // filter through the game profile's check (gp::refusal, as profile_set) and the profile digest handshake at the next arm.
+        if (moving || m_rig.arming) { r = refuse("The rig is following the game.", "Press STOP first: a motion preset is taken at the next Start."); return true; }
+        Settings& st = const_cast<Settings&>(m_opt.settings);
+        if (cmd == "motion_preset_clear") {
+            const Settings old = st;
+            st.motion_preset.clear(); st.motion_preset_bench = false; st.lane_vmax = st.lane_w20 = st.lane_w100 = 0;
+            std::string e; if (!save_settings(m_opt.paths.settings_file, st, e)) { st = old; r = rerr("INTERNAL", "settings: " + e); return true; }
+            m_link.setLaneRates(0, 0, 0);
+            m_log.write("rig", "motion preset cleared (was %s): the session recipe's lane rules at the next Start; strength, pose filter and arm travel stay as they are",
+                        old.motion_preset.empty() ? "(none)" : old.motion_preset.c_str());
+            { std::lock_guard<std::mutex> g(m_rig.lock); ++m_rig.change; }
+            cJSON* o = cJSON_CreateObject(); cJSON_AddStringToObject(o, "cleared", old.motion_preset.c_str()); r = rok(o); return true;
+        }
+        const std::string name = jstr(a, "name", "");
+        const PresetSet ps = loadPresets();
+        const MotionPreset* pp = find_preset(ps, name);
+        if (!pp) { r = rerr("BAD_ARGS", "no motion preset named \"" + name + "\" (motion_presets lists them)"); return true; }
+        const MotionPreset p = *pp;
+        if (p.bench_only && bv.rig_load != "unloaded") {
+            r = refuse("\"" + p.title + "\" is for bare arms on the bench only (" + p.bench_why + "), and the rig setup is " +
+                       (bv.rig_load == "loaded" ? std::string("\"platform mounted\"") : std::string("not known as \"arms bare (bench test)\"")) + ".",
+                       "It can be chosen only while the rig setup is \"arms bare (bench test)\" (Rig page).");
+            return true;
+        }
+        const RunWindow w = run_window(s0, p.run_window_deg);
+        if (p.run_window_deg > w.max_deg) { char b[200]; snprintf(b, sizeof(b), "Its arm travel (%g degrees) is over the rig controller's travel limit at its gear (%g degrees).", p.run_window_deg, w.max_deg); r = refuse(b, "Choose another preset."); return true; }
+        {   // the session recipe's lane bounds again (the file may have changed since the list was read)
+            std::string why; MotionPreset q = p; q.bench_only = false;
+            if (preset_check(q, sessionLaneBounds(), why)) { r = refuse("The preset's values are outside today's bounds: " + why + ".", ""); return true; }
+        }
+        gp::GameProfile prof;
+        if (!presetProfile(a, prof)) { r = rerr("BAD_ARGS", "no such game profile ({key}; none active)"); return true; }
+        gp::GameProfile q = prof; q.gain_milli = p.gain_milli; q.tune[2] = p.pose_lp_mhz;
+        { std::string d; if (const char* no = gp::refusal(q, &d)) { r = refuse(std::string("The rig controller would not take these values (") + no + ": " + d + ").", "Choose another preset."); return true; } }
+        const std::string before = gp::to_json(prof);
+        std::string err;
+        if (!m_profiles.put(q, err)) { r = rerr("REFUSED", "the rig controller would not take these values: " + err); return true; }
+        const Settings old = st;
+        st.run_window_deg = p.run_window_deg; st.motion_preset = p.name; st.motion_preset_bench = p.bench_only;
+        st.lane_vmax = p.vmax; st.lane_w20 = p.w20; st.lane_w100 = p.w100;
+        if (!save_settings(m_opt.paths.settings_file, st, err)) {   // nothing half-applied: the profile back as it was
+            st = old; std::string e2; m_profiles.put(prof, e2);
+            r = rerr("INTERNAL", "settings: " + err); return true;
+        }
+        if (!m_profiles.save(q.game_id, err)) m_log.write("profile", "save %s: %s", q.key.c_str(), err.c_str());
+        m_link.setLaneRates(p.vmax, p.w20, p.w100);
+        // the words of what changed (as the Feel page names them)
+        const LaneBounds lb = sessionLaneBounds();
+        const bool gk = s0.ppd_milli == 1388889 || s0.ppd_milli == 694444; const double ppd = gk ? double(s0.ppd_milli) / 1000.0 : 1388.889;
+        const int old_vmax = old.lane_vmax ? old.lane_vmax : (lb.ok ? lb.live.vmax : 0);
+        std::vector<std::string> chg; char b[160];
+        if (old_vmax != p.vmax) { snprintf(b, sizeof(b), "Speed cap %.0f -> %.0f deg/s", old_vmax / ppd, p.vmax / ppd); chg.push_back(b); }
+        if (prof.tune[2] != p.pose_lp_mhz) { snprintf(b, sizeof(b), "Pose filter %g -> %g Hz", prof.tune[2] / 1000.0, p.pose_lp_mhz / 1000.0); chg.push_back(b); }
+        if (std::fabs(old.run_window_deg - p.run_window_deg) > 0.005) { snprintf(b, sizeof(b), "Arm travel %g -> %g deg", old.run_window_deg, p.run_window_deg); chg.push_back(b); }
+        if (prof.gain_milli != p.gain_milli) { snprintf(b, sizeof(b), "Motion strength %g -> %g %%", prof.gain_milli / 10.0, p.gain_milli / 10.0); chg.push_back(b); }
+        {   // the profile part is a step of the game's undo (strength, pose filter); the speed cap and arm travel come with the next preset
+            std::lock_guard<std::mutex> gg(m_rig.lock);
+            m_rig.undoPush(q.key, before, "Undo the motion preset " + p.title + ": put back the strength and pose filter (" + profile_summary(before) + ")", "preset");
+            ++m_rig.change;
+        }
+        uint32_t ag; { std::lock_guard<std::mutex> gg(m_info_lock); ag = m_active_game; }
+        if (ag == q.game_id) { syncPluginTiming(q.game_id); m_link.setProfile(profileArm(q.game_id)); }   // the digest handshake at the next arm
+        std::string cl; for (auto& c : chg) cl += (cl.empty() ? "" : "; ") + c;
+        m_log.write("rig", "motion preset %s applied to %s (taken at the next Start): lane vmax %d w20 %d w100 %d, pose filter %d mHz, arm travel %.2f deg, strength %d per mille%s | %s",
+                    p.name.c_str(), q.key.c_str(), p.vmax, p.w20, p.w100, p.pose_lp_mhz, p.run_window_deg, p.gain_milli, p.bench_only ? " (BENCH ONLY)" : "", cl.empty() ? "nothing changed" : cl.c_str());
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddItemToObject(o, "preset", presetJson(p, m_link.status(), view_of(m_link.status()), false));
+        cJSON_AddStringToObject(o, "profile_key", q.key.c_str());
+        cJSON_AddStringToObject(o, "digest", r14wire::hex8(gp::digest(q)).c_str());
+        cJSON* ca = cJSON_AddArrayToObject(o, "changes"); for (auto& c : chg) cJSON_AddItemToArray(ca, cJSON_CreateString(c.c_str()));
+        cJSON_AddStringToObject(o, "next", "Taken at the next Start.");
+        r = rok(o); return true;
+    }
     if (cmd == "profile_set" || cmd == "profile_reset" || cmd == "profile_undo") {
         gp::GameProfile p; bool found = false;
         cJSON* g = a ? cJSON_GetObjectItem(a, "game") : nullptr; const char* key = jstr(a, "key", nullptr);
@@ -1325,6 +1539,19 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
             }
             if (cJSON* v = cJSON_GetObjectItem(a, "gain_milli")) { if (!cJSON_IsNumber(v)) { r = rerr("BAD_ARGS", "gain_milli: number"); return true; } p.gain_milli = (int32_t)std::lround(v->valuedouble); }
             if (cJSON* v = cJSON_GetObjectItem(a, "tilt_level")) { if (!cJSON_IsNumber(v)) { r = rerr("BAD_ARGS", "tilt_level: number"); return true; } p.tilt_level = v->valueint; }
+            // Seat tilt (tilt coordination, COM:TILT; reports/tilt-coordination-20261206.md): its speed, its share of braking / cornering
+            // and the split, within the app's tilt caps (r14wire SixBounds: k <= 150, rate <= 6000 mdeg/s; the firmware allows more).
+            {
+                struct T { const char* k; int32_t* v; int lo, hi; const char* words; } ts[] = {
+                    {"tilt_rate_mdps", &p.tilt_rate_mdps, 500, 6000, "tilt_rate_mdps: 500..6000 (milli-degrees a second)"},
+                    {"tilt_k_surge_milli", &p.tilt_k_surge, 0, 150, "tilt_k_surge_milli: 0..150 (share of braking / accelerating)"},
+                    {"tilt_k_sway_milli", &p.tilt_k_sway, 0, 150, "tilt_k_sway_milli: 0..150 (share of cornering)"},
+                    {"tilt_lp_mhz", &p.tilt_lp_mhz, 100, 5000, "tilt_lp_mhz: 100..5000 (what counts as sustained)"}};
+                for (auto& t2 : ts) if (cJSON* v = cJSON_GetObjectItem(a, t2.k)) {
+                    if (!cJSON_IsNumber(v) || v->valuedouble != std::floor(v->valuedouble) || v->valueint < t2.lo || v->valueint > t2.hi) { r = rerr("BAD_ARGS", t2.words); return true; }
+                    *t2.v = v->valueint;
+                }
+            }
             if (cJSON* v = cJSON_GetObjectItem(a, "verified")) { if (!cJSON_IsBool(v)) { r = rerr("BAD_ARGS", "verified: bool"); return true; } p.verified = cJSON_IsTrue(v); }
             // APP48 (builds 44 / 46): the per-profile timing: per game frame or a fixed tick (250 / 500 per second), play-out, send cap.
             if (cJSON* v = cJSON_GetObjectItem(a, "cue_mode")) {

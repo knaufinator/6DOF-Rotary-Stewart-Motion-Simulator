@@ -773,7 +773,129 @@ def t_start_refused():
     check(e.stop() == 0, "quit 0")
 
 
+# ── motion presets: each preset applied and then seen in the arm's lines on the simulated board (no restart of the engine) ──
+def arm_lines(e, mark):
+    """The arm's lane rules (COM:STREAM LIVE vmax / w20 / w100 / limit), the governor's vmax (COM:GOV) and the pose filter (COM:TUNE
+    field 3) as the simulated board received them since the mark."""
+    e.ok("debug_flush_board_log", tok=True)
+    tx = tx_since(board_log(e), mark)
+    live = [c for c in tx if c.startswith("COM:STREAM LIVE ") and not c.startswith("COM:STREAM LIVE DRY ")]
+    gov = [c for c in tx if c.startswith("COM:GOV on ")]
+    tune = [c for c in tx if c.startswith("COM:TUNE ")]
+    if not live or not gov or not tune: raise AssertionError("arm lines missing since the mark: live %d gov %d tune %d" % (len(live), len(gov), len(tune)))
+    w = live[-1].split(); g = gov[-1].split()
+    return {"limit": int(w[5]), "vmax": int(w[6]), "w20": int(w[7]), "w100": int(w[9]), "gov_on": int(g[2]), "gov_vmax": int(g[g.index("vmax") + 1]),
+            "pose_lp": int(tune[-1].split()[3]), "line": live[-1]}
+
+
+def t_motion_presets():
+    check = M.check
+    # the session recipe with the governor on (as installed: "gov": {"on": 1, "use": 800}) and the simulated board naming gov=1
+    exe_dir = os.path.dirname(os.path.abspath(M.A.exe))
+    with open(os.path.join(exe_dir, "config", "game_session_ac.json"), encoding="utf-8-sig") as f: sess = json.load(f)
+    sess["r14_open"]["gov"] = {"on": 1, "use": 800}
+    sdir = os.path.join(M.A.work, "a48_presets_session"); os.makedirs(sdir, exist_ok=True)
+    spath = os.path.join(sdir, "game_session_ac.json")
+    with open(spath, "w") as f: json.dump(sess, f, indent=1)
+    recipe = sess["r14_open"]
+    e = eng48("a48_presets", settings={"session_file": spath}, env={"STEWART_SIM_GOV": "1"})
+    # a user preset file: one good, one with a speed cap the board takes only in whole steps of 2000 pps, one repeating a shipped name
+    user = {"format": "stewart-motion-presets", "version": 1, "presets": [
+        {"name": "my-calm", "title": "My calm", "description": "test", "lane": {"vmax": 60000, "w20": 1200, "w100": 6000}, "pose_lp_mhz": 1500, "run_window_deg": 12, "gain_milli": 150},
+        {"name": "odd-cap", "lane": {"vmax": 129000, "w20": 2580, "w100": 12900}, "pose_lp_mhz": 1000, "run_window_deg": 15, "gain_milli": 200},
+        {"name": "gentle", "lane": {"vmax": 86000, "w20": 1720, "w100": 8600}, "pose_lp_mhz": 2000, "run_window_deg": 15, "gain_milli": 200},
+        {"name": "too-fast", "lane": {"vmax": 502000, "w20": 1000, "w100": 1000}, "pose_lp_mhz": 2000, "run_window_deg": 15, "gain_milli": 200}]}
+    with open(os.path.join(e.home, "motion_presets.json"), "w") as f: json.dump(user, f)
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "unloaded")
+    time.sleep(3.5); e.ok("home", {"confirm": "below"}, tok=True); wait_homed(e); wait_phase(e, ("stopped",), 10)   # bare arms, no hint: the driver confirms
+    L = e.ok("motion_presets")
+    names = [p["name"] for p in L["presets"]]
+    check(names == ["soft", "gentle", "big-slow", "big-moderate", "moderate", "lively", "bare", "my-calm"], "the shipped six + bare + the user's good one: %s" % names)
+    check(len(L["problems"]) == 3 and any("odd-cap" in x and "2000" in x for x in L["problems"]) and any("\"gentle\"" in x and "already used" in x for x in L["problems"])
+          and any("too-fast" in x for x in L["problems"]), "three user presets left out, in words: %s" % L["problems"])
+    P = {p["name"]: p for p in L["presets"]}
+    check(P["bare"]["bench_only"] and "bench" in P["bare"]["bench_why"] and not any(P[n]["bench_only"] for n in names if n != "bare"), "only bare is bench-only")
+    check(abs(P["gentle"]["speed_cap_dps"] - 61.9) < 0.1 and abs(P["lively"]["speed_cap_dps"] - 93.6) < 0.1 and P["gentle"]["pose_filter_hz"] == 2 and P["gentle"]["strength_pct"] == 20
+          and P["gentle"]["offline"]["peak_g"] == 0.47 and P["my-calm"]["offline"] is None, "figures in the driver's units: %s" % {k: P["gentle"][k] for k in ("speed_cap_dps", "pose_filter_hz", "strength_pct", "offline")})
+    check(all(P[n]["allowed_now"] for n in names), "all allowed now (arms bare, stopped)")
+    x = e.call("motion_preset_apply", {"name": "nope"}, tok=True); check(not x["ok"] and x["code"] == "BAD_ARGS", "unknown name: BAD_ARGS")
+    pid = e.proc.pid
+    for n in names:
+        p = P[n]
+        a = e.ok("motion_preset_apply", {"name": n}, tok=True)
+        check(a["preset"]["name"] == n and a["next"].startswith("Taken at the next Start"), "%s applied (%s)" % (n, "; ".join(a["changes"]) or "nothing changed"))
+        mark = log_len(e)
+        e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+        got = arm_lines(e, mark)
+        want_lim = int(round(p["run_window_deg"] * 1388.889))
+        check(got["vmax"] == p["vmax"] and got["w20"] == p["w20"] and got["w100"] == p["w100"], "%s: the board got lane vmax %d w20 %d w100 %d (%s)" % (n, got["vmax"], got["w20"], got["w100"], got["line"]))
+        check(got["gov_on"] == 1 and got["gov_vmax"] == p["vmax"], "%s: COM:GOV on, vmax %d" % (n, got["gov_vmax"]))
+        check(got["pose_lp"] == p["pose_lp_mhz"], "%s: COM:TUNE field 3 = %d mHz" % (n, got["pose_lp"]))
+        check(abs(got["limit"] - want_lim) <= 1, "%s: arm travel %g deg = limit %d counts" % (n, p["run_window_deg"], got["limit"]))
+        t0 = time.time(); s = link(e)
+        while time.time() - t0 < 10 and s["profile_state"] != "VERIFIED": time.sleep(0.2); s = link(e)
+        check(s["profile_state"] == "VERIFIED" and s["profile_digest_board"].lower() == a["digest"].lower(), "%s: the board confirmed the profile digest %s" % (n, s["profile_digest_board"]))
+        check(phase(e)["profile"]["strength_pct"] == p["strength_pct"], "%s: strength %g %%" % (n, p["strength_pct"]))
+        if n == "gentle":
+            x = e.call("motion_preset_apply", {"name": "lively"}, tok=True)
+            check(not x["ok"] and x["code"] == "REFUSED" and "STOP" in x["error"], "while following: refused (%s)" % x.get("error"))
+            check(not e.ok("motion_presets")["presets"][0]["allowed_now"], "the list says not now while following")
+        e.call("stop"); wait_phase(e, ("stopped",), 30)
+    check(e.proc.pid == pid and e.proc.poll() is None, "no restart of the rig software (one process, pid %d)" % pid)
+    L = e.ok("motion_presets")
+    check(L["active"]["name"] == "my-calm" and L["active"]["matches"], "the active one reported: %s" % L["active"])
+    e.ok("profile_set", {"key": "assetto_corsa", "gain_milli": 250}, tok=True)
+    L = e.ok("motion_presets")
+    check(not L["active"]["matches"] and "Motion strength" in L["active"]["changed_since"][0], "a later change is reported: %s" % L["active"]["changed_since"])
+    with open(os.path.join(e.home, "engine_settings.json")) as fp: js = json.load(fp)
+    check(js["motion_preset"] == "my-calm" and js["lane"]["vmax"] == 60000, "stored in engine_settings.json")
+    # bare, then the platform mounted: bare is refused, and a bare preset in force refuses Start
+    e.ok("motion_preset_apply", {"name": "bare"}, tok=True)
+    check(phase(e)["settings"]["motion_preset_bench"], "bare in force (bench)")
+    e.ok("rig_load_set", {"load": "loaded"}, tok=True)
+    r = phase(e)
+    check(any(b["code"] == "bench_preset" for b in r["blockers"]), "a blocker names the bench preset on the mounted rig: %s" % [b["code"] for b in r["blockers"]])
+    x = e.call("motion_preset_apply", {"name": "bare"}, tok=True)
+    check(not x["ok"] and x["code"] == "REFUSED" and "bench only" in x["error"], "bare refused on the mounted rig: %s" % x.get("error"))
+    check(not e.ok("motion_presets")["presets"][6]["allowed_now"], "the list says bare is not allowed now")
+    if not r["home"]["homed_mask"] == 63: e.ok("home", tok=True); wait_homed(e)
+    r = wait_phase(e, ("bench_preset",), 15)
+    check(r["phase"] == "bench_preset" and "bench only" in r["detail"] and no_code_on_top(r), "the card: %s | %s" % (r["headline"], r["detail"]))
+    x = e.call("follow", tok=True)
+    check(not x["ok"] and "bench" in x["error"], "Start refused: %s" % x.get("error"))
+    check(not phase(e)["attached"], "nothing armed")
+    e.ok("motion_preset_apply", {"name": "gentle"}, tok=True)
+    mark = log_len(e)
+    e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    check(arm_lines(e, mark)["vmax"] == 86000, "gentle on the mounted rig: it arms with vmax 86000")
+    e.call("stop"); wait_phase(e, ("stopped",), 30)
+    # clear: the session recipe's lane rules again at the next Start
+    e.ok("motion_preset_clear", tok=True)
+    mark = log_len(e)
+    e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    g = arm_lines(e, mark)
+    check(g["vmax"] == recipe["vmax"] and g["w20"] == recipe["w20"] and g["w100"] == recipe["w100"], "cleared: the recipe's lane rules (%s)" % g["line"])
+    e.call("stop"); wait_phase(e, ("stopped",), 30)
+    # the seat tilt's own settings (profile_set tilt_*): inside the app's tilt caps, and in the arm's COM:TILT line
+    for bad in ({"tilt_rate_mdps": 7000}, {"tilt_rate_mdps": 400}, {"tilt_k_surge_milli": 151}, {"tilt_k_sway_milli": -1}, {"tilt_lp_mhz": 50}, {"tilt_rate_mdps": 3000.5}):
+        x = e.call("profile_set", dict(bad, key="assetto_corsa"), tok=True)
+        check(not x["ok"] and x["code"] == "BAD_ARGS", "refused %s: %s" % (bad, x.get("error")))
+    x = e.ok("profile_set", {"key": "assetto_corsa", "tilt_level": 4, "tilt_rate_mdps": 4500, "tilt_k_surge_milli": 110, "tilt_k_sway_milli": 35, "tilt_lp_mhz": 1000}, tok=True)
+    check(any(c.startswith("Tilt speed 3 deg/s -> 4.5 deg/s") for c in x["changes"]) and any("Tilt share of corners" in c for c in x["changes"]), "change words: %s" % x["changes"])
+    mark = log_len(e)
+    e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    e.ok("debug_flush_board_log", tok=True)
+    tl = [c for c in tx_since(board_log(e), mark) if c.startswith("COM:TILT ")]
+    check(tl and tl[-1].split()[1:5] == ["110", "35", "1000", "4500"], "the board got COM:TILT k 110 / 35, lp 1000, rate 4500: %s" % (tl[-1] if tl else None))
+    t0 = time.time(); s = link(e)
+    while time.time() - t0 < 10 and s["profile_state"] != "VERIFIED": time.sleep(0.2); s = link(e)
+    check(s["profile_state"] == "VERIFIED", "the digest handshake took the tilt settings (%s)" % s["profile_state"])
+    e.call("stop"); wait_phase(e, ("stopped",), 30)
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
          "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window,
-         "a48_start_refused": t_start_refused}
+         "a48_start_refused": t_start_refused, "a48_motion_presets": t_motion_presets}

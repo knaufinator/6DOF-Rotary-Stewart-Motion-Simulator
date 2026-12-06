@@ -19,6 +19,7 @@
 #include "engine_paths.h"
 #include "engine_settings.h"
 #include "engine_rig.h"
+#include "engine_presets.h"
 #include "r14_link.h"
 #include "plugin_manager.h"
 #include "input_stream.h"
@@ -120,6 +121,9 @@ private:
     void rigNoteStop(const char* source);
     Reply rigArm();
     RigModel m_rig;
+    LaneBounds sessionLaneBounds() const;   // motion presets: the session recipe's lane rules (the bounds of every preset)
+    PresetSet loadPresets() const;          // the shipped + the user's presets, checked
+    bool presetProfile(cJSON* a, gp::GameProfile& p) const;   // the game profile a preset goes to ({key}, active, last, AC)
 
     struct Job { std::string cmd, args; std::promise<Reply> done; };
     void coreLoop();

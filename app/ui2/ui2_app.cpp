@@ -268,6 +268,9 @@ void App::handleReply(const Reply& r) {
         if (r.code == "TOKEN_REQUIRED" || r.code == "TOKEN_BAD") msg = "The rig software did not accept this app's key (token file). Restart the app; if it repeats, export the logs.";
         if (r.code == "ENGINE_DOWN") msg = "The rig software is not running.";
         if (r.cmd == "board_command") { m_board_reply = r.error; return; }
+        // The engine appends the board's code ("... [code: CLOSED_NO_HINT]") for support: the words go on top, the code to
+        // Technical details (docs/UI2_DESIGN.md section 6; before, the toast showed it and long refusals were cut at the third line).
+        { const size_t c = msg.find(" [code: "); if (c != std::string::npos) { m_last_refusal = (what.empty() ? r.cmd : what) + ": " + msg.substr(c + 1); msg.erase(c); } }
         setToast((what.empty() ? std::string("Could not do that") : "Could not " + what) + ": " + msg, 2);
         return;
     }
@@ -586,7 +589,12 @@ bool App::backButton() {
 void App::toast() {
     if (m_toast.empty()) return;
     ImGuiIO& io = ImGui::GetIO();
-    const float x0 = 250, x1 = io.DisplaySize.x - 220, y0 = 8, y1 = 64;
+    // Right of the "BENCH TEST: arms bare" tag when it is shown (it starts at x 140; the toast at 250 covered it, screenshot
+    // 07_stopped), so the rig's mode stays readable while a message shows.
+    float x0 = 250;
+    if (m_connected && js(m_rig, "rig_load") == "unloaded")
+        x0 = std::max(x0, 140.f + g_small->CalcTextSizeA(g_small->FontSize, 1e9f, 0, "BENCH TEST: arms bare").x + 16.f + 12.f);
+    const float x1 = io.DisplaySize.x - 220, y0 = 8, y1 = 64;
     if (x1 - x0 < 200) return;
     const ImVec4 c = m_toast_level == 2 ? C_ERR : m_toast_level == 1 ? C_WARN : C_OK;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -707,7 +715,11 @@ void App::statusCard(bool compact) {
         ImGui::TextWrapped("%s", js(m_rig, "detail").c_str());
         const std::string fix = js(m_rig, "fix"), nxt = js(m_rig, "next.now");
         const std::string ah = js(m_rig, "next.after_home"), po = js(m_rig, "next.power_on");
-        if (!fix.empty() && fix != "Nothing to do.") { ImGui::PushStyleColor(ImGuiCol_Text, C_DIM); ImGui::TextWrapped("What to do: %s", fix.c_str()); ImGui::PopStyleColor(); }
+        // A "What to do" that only names the button on this card (Start) or the red STOP above, while "Next" already says what that
+        // button does, is left out: on the rig the Stopped and Following cards said the same thing three times.
+        const bool fix_is_button = (fix == "Press Start to follow the game." && has_action(m_rig, "follow")) ||
+                                   (fix.rfind("Press STOP to stop following", 0) == 0 && nxt.find("STOP") != std::string::npos);
+        if (!fix.empty() && fix != "Nothing to do." && !fix_is_button) { ImGui::PushStyleColor(ImGuiCol_Text, C_DIM); ImGui::TextWrapped("What to do: %s", fix.c_str()); ImGui::PopStyleColor(); }
         // "Next" from the one rule, unless the fix already says the same sentence.
         const bool said = (!ah.empty() && fix.find(ah) != std::string::npos && nxt.find(ah) != std::string::npos) || (!po.empty() && fix.find(po) != std::string::npos);
         if (!nxt.empty() && !said) { ImGui::PushStyleColor(ImGuiCol_Text, C_INFO); ImGui::TextWrapped("Next: %s", nxt.c_str()); ImGui::PopStyleColor(); }
@@ -859,6 +871,9 @@ void App::pageDrive() {
     const int hz = (int)jn(m_rig, "game.data_hz"), rpeak = (int)jn(m_rig, "game.rig_peak_pct");
     std::string dval, dsub; ImVec4 dcol = C_DIM;
     if (flowing && js(m_rig, "phase") == "easing_in") { dval = "Easing in"; dsub = "gently at first; game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }   // round 5: no number the preview cannot know
+    // The peak comes rounded to 5 %: 0 means under 2.5 % (a parked car, a menu with data). "Rig moving, up to 0 %" read as a
+    // contradiction on the rig (screenshot 03_following); say what is true instead.
+    else if (flowing && following && rpeak < 5) { dval = "Following, nearly still"; dsub = "under 3 % of its range (last 2 s); game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }
     else if (flowing && following) { dval = "Rig moving, up to " + std::to_string(rpeak) + " %"; dsub = "of its range (last 2 s); game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }
     else if (flowing) { dval = "Game sending " + std::to_string(hz) + "/s"; dsub = "The rig is not following it now"; }
     else if (attached || active) { dval = "Waiting for the game"; dsub = "The game is not sending motion now"; }
@@ -1267,6 +1282,14 @@ void App::pageRig() {
             // Round 4: disabled with the reason (the real controller needs the power cycle before it can home after a driver alarm).
             Btn("Home the rig##h", ImVec2(240, 46), K_PRIMARY, false);
             ImGui::SameLine(); ImGui::AlignTextToFramePadding(); SmallDim("Not now: a motor driver alarm needs the motor power switched off and on first.");
+        } else if (jb(m_rig, "drives.known") && !power && mask != 0x3f && !jb(m_rig, "board.dry")) {
+            // The rig software refuses homing with the motor power off; say it here instead of a blue button that only answers
+            // "Could not ..." (seen on the rig page with the power off: "Needs homing." over an enabled "Home the rig").
+            Btn("Home the rig##h", ImVec2(240, 46), K_PRIMARY, false);
+            ImGui::SameLine(); ImGui::AlignTextToFramePadding();
+            ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX());
+            SmallDim("Not now: the motor power is off. %s", js(m_rig, "next.power_on").c_str());
+            ImGui::PopTextWrapPos();
         } else if (attached) {
             if (m_confirm == "home_stop") {
                 if (Btn("Click again: stop following, then home##h", ImVec2(420, 46), K_DANGER, ok && armed())) { send("home", "{\"stop_first\":true}", true, "stop and home the rig"); m_confirm.clear(); }
@@ -1389,6 +1412,7 @@ void App::pageRigDetails() {
         row("Board port", js(m_rig, "board.port") + (js(m_rig, "board.port_resolved").empty() ? std::string() : " (" + js(m_rig, "board.port_resolved") + ")"));
         row("Last homing", js(m_rig, "home.result_code") + "  " + js(m_rig, "home.result_raw"));
         row("Board's own homing", js(m_rig, "home.board_attempt"));
+        row("Last refusal (code)", m_last_refusal.empty() ? std::string("none since this app started") : m_last_refusal);
         row("Pause button", js(m_rig, "pause.state") + "  mode " + js(m_rig, "pause.mode"));
         row("Settings check (digests)", js(m_rig, "profile.digest_app") + " / board " + js(m_rig, "profile.digest_board"));
     }
@@ -1529,7 +1553,14 @@ void App::pageSettings() {
             bool v = jb(m_rig, (std::string("settings.") + it.key).c_str());
             if (Check(it.label, &v, ok && (!on_board || (board_known && !moving)))) send("rig_settings_set", std::string("{\"") + it.key + "\":" + (v ? "true" : "false") + "}", true, std::string(it.label) + (v ? ": on" : ": off"));
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 8);
-            ImGui::Indent(52); SmallDim("%s", on_board && moving ? "Change it after STOP: the rig controller takes its settings between runs." : it.help); ImGui::Unindent(52);
+            // The Windows startup entry is written only where the rig software is set up to write it (settings.auto_start_entry);
+            // elsewhere the switch is stored only, and says so instead of promising "ready without opening this app".
+            const bool start_stored_only = !strcmp(it.key, "auto_start") && !jb(m_rig, "settings.auto_start_entry", true);
+            ImGui::Indent(52);
+            SmallDim("%s", on_board && moving ? "Change it after STOP: the rig controller takes its settings between runs."
+                           : start_stored_only ? "Stored only for now: this rig software does not write the Windows startup entry yet, so start the rig software yourself after Windows starts."
+                           : it.help);
+            ImGui::Unindent(52);
             ImGui::PopID();
         }
         ImGui::Dummy(ImVec2(0, 2));

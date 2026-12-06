@@ -37,7 +37,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"SPEED_RANGE", "The homing speed setting is out of range. Nothing moved.", "Check the rig software's homing settings.", false},
         {"TRAVEL_RANGE", "The homing travel setting is out of range. Nothing moved.", "Check the rig software's homing settings.", false},
         {"BAD_REQUEST", "The rig controller did not accept the homing request. Nothing moved.", "Export the logs (Settings > Help and logs) and send them.", false},
-        {"STATE", "The rig controller was busy and did not take the request. Nothing moved.", "Wait a moment and try again.", false},
+        {"STATE", "The rig controller was in the middle of another step (homing, a run or storing a setting) and did not take the request. Nothing moved.", "Wait a moment and try again.", false},
         // ── homing that started and stopped ──
         {"SEEK_DOWN_CAP", "An arm went down the allowed 10 degrees without reaching its sensor and stopped there.", "Look at the arm: if it is above home, press \"Home the rig\" and choose \"The arms are above home\".", true},
         {"SEEK_OPEN_NOT_CLEARED", "An arm did not leave its sensor while moving down and stopped.", "Check that arm's sensor and its magnet, then home again.", true},
@@ -67,7 +67,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"DROP_SEEK_REFUSED", "After the drop the rig controller did not start the homing.", "Home again. If it repeats, export the logs.", true},
         // ── the board's own homing (build 46 auto-home): results ──
         {"SETTING_OFF", "Homing by itself is switched off on the rig controller.", "Press \"Home the rig\", or switch \"Home by itself when I switch the motor power on\" on in Settings.", false},
-        {"BOOT_SETTING_OFF", "The motor power was already on when the rig controller started, and \"Home by itself when the rig controller starts\" is off, so it did not home by itself.", "Press \"Home the rig\", or switch the motor power off and on.", false},
+        {"BOOT_SETTING_OFF", "The motor power was already on when the rig controller started, and \"Home by itself when the rig controller starts\" is off.", "Press \"Home the rig\", or switch the motor power off and on.", false},
         {"BOOT_GUARD_UNFINISHED", "The rig controller restarted in the middle of homing, so it did not home by itself again.", "Press \"Home the rig\".", false},
         {"BOOT_GUARD_RESET", "The rig controller restarted unexpectedly (not a power-on), so it did not home by itself.", "Press \"Home the rig\". If it keeps restarting, check its power supply.", false},
         {"PARAMS_UNSET", "The rig controller has no homing settings stored, so it did not home by itself.", "Switch \"Home by itself\" off and on again in Settings (that stores them), or press \"Home the rig\".", false},
@@ -78,7 +78,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"ESTOP", "The Pause (E-stop) button was pressed, so the rig controller did not home.", "Release the button; it tries once more by itself after the release.", false},
         {"DRIVES_OFF", "The motor power was off, so the rig controller did not home.", "Switch the motor power on.", false},
         {"DRIVE_ALARM", "A motor driver was in alarm, so nothing moved.", "Switch the motor power off and on.", true},
-        {"BOARD_BUSY", "The rig controller was busy, so it did not home by itself.", "Press \"Home the rig\".", false},
+        {"BOARD_BUSY", "The rig controller was still busy with an earlier step (for example the end of the last run). Nothing moved.", "Press \"Home the rig\".", false},
         {"ALREADY_HOMED", "The rig was already homed.", "Nothing to do.", false},
         {"NVS_WRITE", "The rig controller could not store a setting.", "Try again. If it repeats, export the logs.", true},
         {"FIELD_NOT_GOOD", "The sensor power did not come up, so the rig controller did not home.", "Check the 12 V sensor supply, then press \"Home the rig\".", false},
@@ -92,7 +92,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"ARM_REFUSED_AXES_NOT_AT_REST", "The arms were still settling after homing.", "Nothing: it starts again in a few seconds.", false},
         {"LIVE6_REFUSED", "The rig controller refused to start the run.", "Press Start again. If it repeats, export the logs (Settings > Help and logs).", false},
         // ── a run the rig controller ended by itself (STREAM:END end=...): it eases back to the middle and stays homed ──
-        {"CUE_CLIP", "An arm reached the edge of the allowed travel, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength or add smoothing on the Feel page, then press Start.", false},
+        {"CUE_CLIP", "An arm reached the edge of the allowed travel, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength on the Feel page, or allow more arm travel on the Rig page (\"Arm travel allowed while following\"), then press Start.", false},
         {"LIVE_DIVERGENCE", "The motion asked for was faster than the motors could follow, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength or add smoothing on the Feel page, then press Start.", false},
         {"PORT_LOST", "The connection to the rig controller was lost (cable, USB or its power).", "Check the controller's USB cable and power. The rig software reconnects by itself and then only shows the status; press Start again to move.", true},
         {"BOARD_NOT_PRESENT", "The approved rig controller is not plugged in (no USB device with its serial number).", "Plug in the rig controller's USB cable.", true},

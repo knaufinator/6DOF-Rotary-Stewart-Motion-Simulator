@@ -95,6 +95,7 @@ private:
     double m_profile_rev = -1;
     std::string m_log_text;                // log_tail (Details)
     std::string m_board_reply;             // the raw command's answer (Details)
+    std::string m_last_refusal;            // the newest refused request with its code ("[code: ...]"), for Technical details
     char m_board_line[160] = {};
     std::string m_export_folder;
     std::string m_engine_version, m_engine_api;

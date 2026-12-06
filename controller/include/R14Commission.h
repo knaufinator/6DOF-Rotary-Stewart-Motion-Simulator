@@ -60,6 +60,11 @@ struct R14CommissionOps {
     // Governor build: the stewart-core config the IK runs with (geometry and steps_per_degree), for the
     // pose governor's Jacobian (R14PoseGovernor.h). Null: COM:GOV is taken but never armed.
     const StewartConfig* (*geometry)();
+    // Build 49 (SimTools mode, R14SimTools.h): a byte string by key (NVS blob, namespace "stewart"). get: *len in = room,
+    // out = the length; false when the key is not there or it does not fit. set: a flash write, never with the engine running.
+    // Null (and every table that leaves them out): no SimTools recipe can be stored or read; native mode is unchanged.
+    bool (*blob_get)(const char* key,uint8_t* buf,uint32_t* len);
+    bool (*blob_set)(const char* key,const uint8_t* buf,uint32_t len);
 };
 // Build of the commissioning firmware within its COM_CONFIG rev (COM:BUILD?).
 // Build 28: LIVE6, six-axis LIVE on engine 1 (r14m0::LiveGen6; COM:STREAM LIVE ... axes).
@@ -118,4 +123,11 @@ bool r14_commission_busy();
 // Build 39: the needs-home gate of motion (default on); for host tests only.
 void r14_commission_home_gate(bool on);
 bool r14_commission_command(const char*,int);
+// Build 49 (owner 2026-12-06): SimTools mode (R14SimTools.h; COM:MODE, COM:SIMTOOLS). Console task only. r14_simtools_rx sees every
+// byte read from the USB console before the COBS reader does: in native mode (the default) it returns -1 at once and reads nothing;
+// in SimTools mode it parses SimTools frames and returns the index of the last byte of the last valid frame in the chunk (the COBS
+// reader restarts its frame buffer after it), -1 if none. r14_simtools_poll is the runner's pass (after every console read).
+int r14_simtools_rx(const uint8_t* bytes,int len);
+int r14_simtools_active();   // 1 in SimTools mode (CobsTransport's resync of a command behind SimTools leftovers), 0 native
+void r14_simtools_poll();
 void r14_commission_abort();

@@ -36,6 +36,7 @@
 #include "R14FixTick.h"        // build 44: the fixed-tick cue (COM:CUEMODE TICK, COM:RAWT, COM:TICK?)
 #include "R14AutoHome.h"       // build 46: auto-home as a board feature (COM:AUTOHOME), walk home on silence (COM:HOMEAFTER)
 #include "R14EStopPause.h"     // build 47: the E-stop pauses a game run and the board ramps back in after the reset (COM:ESTOP)
+#include "R14SimTools.h"       // build 49: SimTools mode (COM:MODE, COM:SIMTOOLS): SimTools drives the board with no PC app
 #include "CobsTransport.h"
 #include "debug_uart.h"
 #include "driver/gpio.h"
@@ -1239,6 +1240,34 @@ void ah_publish(const r14::BoardInputs& board) {
     q.attempts=ah_attempts;q.refusals=ah_refusals;q.homed_n=ah_homed_n;q.skipped=ah_skipped;q.ignored=ah_ignored;q.triggers=ah_pw.triggers;q.partials=ah_pw.partials;q.gear_cf=ah_gear_cf;
     portENTER_CRITICAL(&status_lock);ah_pub=q;portEXIT_CRITICAL(&status_lock);
 }
+// ---- Build 49: SimTools mode (R14SimTools.h) ----
+// st_mode: native (0, the default and every board that never stored st_mode) or simtools (1), NVS st_mode. Native: nothing below
+// runs (r14_simtools_rx returns at once, the poll task publishes nothing extra), so a native board is build 48 bit for bit.
+// st_recipe: the recipe in force (as read at boot or after COM:SIMTOOLS SAVE); st_stage: the one the app is writing.
+// The parser and the runner belong to the console task; st_pub (status_lock) is the poll task's sample the runner reads;
+// st_ans (status_lock) the answers (COM:ACCEPT / COM:REJECT) of the requests, newest last, so the runner waits for its own.
+std::atomic<int> st_mode{r14st::M_NATIVE};
+r14st::Settings st_set;int st_stored=r14st::ST_NONE;
+r14st::Recipe st_recipe,st_stage;int st_rstored=r14st::ST_NONE;
+r14st::Parser st_parser;r14st::Runner st_runner;
+bool st_injecting=false;   // the runner's own command is in hand (not the app's)
+struct StPub { int phase=0; bool active=false,ref=false,run_live=false,engine_busy=false,estop=false; uint32_t token=0,arm_id=0; const char* reason="BOOT_LOCKED"; } st_pub;
+constexpr int kStAns=16;
+r14st::Answer st_ans[kStAns];
+std::atomic<uint32_t> st_ans_seq{0};
+void st_answer(int kind,bool accepted) {
+    portENTER_CRITICAL(&status_lock);
+    const uint32_t q=st_ans_seq.load()+1;r14st::Answer& a=st_ans[q%kStAns];a.seq=q;a.kind=kind;a.accepted=accepted;st_ans_seq.store(q);
+    portEXIT_CRITICAL(&status_lock);
+}
+bool st_answer_of(int kind,uint32_t after,bool* accepted) {
+    bool found=false;
+    portENTER_CRITICAL(&status_lock);
+    const uint32_t last=st_ans_seq.load();
+    for(uint32_t q=after+1;q<=last && !found;++q){const r14st::Answer& a=st_ans[q%kStAns];if(a.seq==q && a.kind==kind){found=true;*accepted=a.accepted;}}
+    portEXIT_CRITICAL(&status_lock);
+    return found;
+}
 void publish(const Model::Inputs& in) {
     phase.store(model.phase);referenced.store(model.referenced);
     StatusPub s;
@@ -1276,6 +1305,13 @@ void publish(const Model::Inputs& in) {
         DropPub d;d.seq=drop.seq;d.state=drop.state;d.result=drop.result;d.reason=model.reason;d.dwell_ms=int32_t(drop.dwell_us/1000);
         d.off_ms=uint32_t(drop.off_us/1000);d.closed=drop.closed;d.open=drop.open;d.torque=in.torque;
         portENTER_CRITICAL(&status_lock);drop_pub=d;portEXIT_CRITICAL(&status_lock);
+    }
+    // Build 49: the SimTools runner's sample of the board (SimTools mode only).
+    if(st_mode.load()==r14st::M_SIMTOOLS) {
+        StPub q;q.phase=model.phase;q.active=model.active();q.ref=model.referenced;q.token=model.token;q.arm_id=model.arm_id;q.reason=model.reason;
+        q.run_live=model.phase==Model::STREAM && model.stream_live;q.estop=in.estop;
+        q.engine_busy=r14_stream_m0_state()!=0 || probe_hold.load() || drop_busy();
+        portENTER_CRITICAL(&status_lock);st_pub=q;portEXIT_CRITICAL(&status_lock);
     }
 }
 // Peak hold of the pad error on one sample of a run (tracking or parking).
@@ -2021,6 +2057,117 @@ bool raw_fast(const char* command) {
 }
 }
 
+namespace {
+// ---- Build 49: SimTools mode, the console side (COM:MODE, COM:SIMTOOLS; R14SimTools.h) ----
+// A pure query never means "the app took over" (an app or a tool may read the board while SimTools streams).
+bool st_is_query(const char* c){return std::strchr(c,'?')!=nullptr || !std::strcmp(c,"COM:STATUS");}
+// The stored rig setup a SimTools run needs (the app sets all of it once): nullptr = in order.
+const char* st_setup_refusal() {
+    if(!st_recipe.ok)return "NO_RECIPE";
+    if(r14gear::arm_refusal())return "GEAR_NOT_CONFIRMED";
+    if(!limit_stored)return "LIMIT_NOT_STORED";
+    if(home_stored!=r14home::OK)return "HOMECAL_NOT_STORED";
+    if(ah_set.rig_load==r14auto::RL_UNSET)return "RIG_LOAD_UNSET";
+    return nullptr;
+}
+// Switching to SimTools mode also needs the automatic homing at drive power-on (with no PC nothing else homes the rig).
+const char* st_mode_refusal() {
+    if(const char* w=st_setup_refusal())return w;
+    if(!ah_set.on_power)return "AUTOHOME_OFF";
+    if(phase.load()!=Model::OFF || r14_stream_m0_state()!=0)return "NOT_AT_REST";
+    return nullptr;
+}
+void st_mode_reply(const char* why,int stored) {
+    const char* setup=st_setup_refusal();
+    serial_printf("MODE:mode=%s st=%d why=%s stored=%d nvs=%s setup=%s autohome=%d\r\n",r14st::mode_name(st_mode.load()),r14st::kSimToolsVersion,why,stored,
+        st_stored==r14st::ST_OK?r14st::mode_name(st_set.mode):st_stored==r14st::ST_BAD?"bad":"none",setup?setup:"OK",ah_set.on_power?1:0);
+}
+// COM:MODE? | COM:MODE native | COM:MODE simtools. Native is taken in every phase (a run of the runner ends in order at its next
+// pass); simtools only at rest with the stored rig setup complete. The setting is stored before the mode changes (simtools), so a
+// board never runs SimTools mode it would not boot into; a failed store of native still leaves SimTools mode now (stored=0).
+void st_mode_cmd(const char* command) {
+    if(command[8]=='?'){if(command[9]){serial_printf("COM:ERR invalid command or bounds\r\n");return;}st_mode_reply("NONE",-1);return;}
+    const int m=r14st::mode_of(command+9);
+    if(m<0){serial_printf("COM:ERR invalid command or bounds\r\n");return;}
+    const R14CommissionOps* o=ops.load();
+    const char* why=m==r14st::M_SIMTOOLS?st_mode_refusal():nullptr;
+    int stored=0;
+    if(!why){stored=o && r14st::save_mode(o->setting_set,m)?1:0;if(!stored)why="NVS_WRITE";}
+    if(stored){st_set.mode=m;st_stored=r14st::ST_OK;}
+    if(m==r14st::M_NATIVE)st_mode.store(r14st::M_NATIVE);
+    else if(stored){st_parser.reset();st_mode.store(r14st::M_SIMTOOLS);}
+    st_mode_reply(why?why:"NONE",stored);
+}
+bool st_run_in_hand(){const int s=st_runner.state;return s>=r14st::S_SETUP && s<=r14st::S_STOP;}
+void st_status_reply() {
+    const r14st::Runner& r=st_runner;const uint64_t now=esp_timer_get_time();
+    const char* setup=st_setup_refusal();
+    const long age=r.n_frame?long((now-r.last_frame)/1000):-1;
+    wide_printf("SIMTOOLS:mode=%s state=%s why=%s setup=%s data=%d age_ms=%ld bits=%d map=%d,%d,%d,%d,%d,%d end_ms=%ld recipe=%s lines=%d sum=%08lx"
+        " frames=%lu bad=%lu clamped=%lu sent=%lu runs=%lu ends_board=%lu ends_silence=%lu ends_app=%lu fails=%lu last_end=%s natives=%lu\r\n",
+        r14st::mode_name(st_mode.load()),r14st::state_name(r.state),r.why,setup?setup:"OK",r.flowing(now)?1:0,age,st_set.bits,
+        st_set.map[0],st_set.map[1],st_set.map[2],st_set.map[3],st_set.map[4],st_set.map[5],(long)st_set.end_ms,
+        st_recipe.ok?"ok":st_rstored==r14st::ST_BAD?"bad":"none",st_recipe.ok?st_recipe.lines:0,(unsigned long)(st_recipe.ok?st_recipe.sum():0u),
+        (unsigned long)st_parser.frames,(unsigned long)st_parser.bad,(unsigned long)r.clamped,(unsigned long)r.sent,(unsigned long)r.runs,
+        (unsigned long)r.ends_board,(unsigned long)r.ends_silence,(unsigned long)r.ends_app,(unsigned long)r.fails,r.last_end,(unsigned long)r.natives);
+}
+// COM:SIMTOOLS? | CFG <bits> <m0..m5> <end_ms> | CLEAR | ADD <line> | SAVE | ERASE | LINE? <i>
+void st_simtools_cmd(const char* command) {
+    auto err=[](){serial_printf("COM:ERR invalid command or bounds\r\n");};
+    if(!std::strcmp(command,"COM:SIMTOOLS?")){st_status_reply();return;}
+    const char* q=command+13;const R14CommissionOps* o=ops.load();
+    if(!std::strncmp(q,"LINE? ",6)) {
+        const char* p=q+6;int32_t i=0;
+        if(!signed_value(p,i,0,r14st::kLinesMax-1) || !ending(p)){err();return;}
+        char l[r14st::kLineMax+1]={};const bool have=st_recipe.ok && i<st_recipe.lines;if(have)st_recipe.line(i,l);
+        wide_printf("SIMTOOLS:line=%ld of=%d text=%s\r\n",(long)i,st_recipe.ok?st_recipe.lines:0,have?l:"-");return;
+    }
+    if(st_run_in_hand()){serial_printf("SIMTOOLS:refused why=RUN_IN_HAND state=%s\r\n",r14st::state_name(st_runner.state));return;}
+    if(!std::strncmp(q,"CFG ",4)) {
+        const char* p=q+4;int32_t bits=0,m[6]={},end=0;
+        bool ok=signed_value(p,bits,r14st::kBitsMin,r14st::kBitsMax);
+        for(int j=0;j<6 && ok;++j)ok=signed_value(p,m[j],-6,6);
+        ok=ok && signed_value(p,end,0,r14st::kEndMaxMs) && ending(p);
+        if(!ok){err();return;}
+        r14st::Settings s=st_set;s.bits=int(bits);for(int j=0;j<6;++j)s.map[j]=int8_t(m[j]);s.end_ms=end;
+        if(!s.valid()){err();return;}
+        const bool stored=o && r14st::save_cfg(o->setting_set,s);
+        if(stored){st_set=s;st_stored=r14st::ST_OK;}
+        serial_printf("SIMTOOLS:cfg ok=%d bits=%d map=%d,%d,%d,%d,%d,%d end_ms=%ld why=%s\r\n",stored?1:0,st_set.bits,st_set.map[0],st_set.map[1],st_set.map[2],
+            st_set.map[3],st_set.map[4],st_set.map[5],(long)st_set.end_ms,stored?"NONE":"NVS_WRITE");
+        return;
+    }
+    if(!std::strcmp(q,"CLEAR")){st_stage.clear();serial_printf("SIMTOOLS:stage lines=0\r\n");return;}
+    if(!std::strncmp(q,"ADD ",4)) {
+        const bool ok=st_stage.add(q+4);
+        serial_printf("SIMTOOLS:stage lines=%d ok=%d kind=%d\r\n",st_stage.lines,ok?1:0,r14st::line_kind(q+4));
+        return;
+    }
+    if(!std::strcmp(q,"SAVE")) {
+        const char* why=st_stage.validate();
+        bool stored=false;
+        if(!why) {
+            stored=o && o->blob_set && o->setting_set && o->setting_set(r14st::kKeyRLen,0) &&
+                   o->blob_set(r14st::kKeyRecipe,reinterpret_cast<const uint8_t*>(st_stage.text),uint32_t(st_stage.len)) &&
+                   o->setting_set(r14st::kKeyRSum,int32_t(st_stage.sum())) && o->setting_set(r14st::kKeyRLen,st_stage.len);
+            if(!stored)why="NVS_WRITE";
+        }
+        if(stored){st_recipe=st_stage;st_rstored=r14st::ST_OK;}
+        else if(why && !std::strcmp(why,"NVS_WRITE")){st_recipe.clear();st_rstored=r14st::ST_BAD;}   // the length key went to 0 first
+        serial_printf("SIMTOOLS:saved=%d why=%s line=%d lines=%d sum=%08lx\r\n",stored?1:0,why?why:"NONE",st_stage.bad_line,st_stage.lines,
+            (unsigned long)(stored?st_recipe.sum():0u));
+        return;
+    }
+    if(!std::strcmp(q,"ERASE")) {
+        const bool stored=o && o->setting_set && o->setting_set(r14st::kKeyRLen,0);
+        if(stored){st_recipe.clear();st_rstored=r14st::ST_NONE;}
+        serial_printf("SIMTOOLS:erased=%d\r\n",stored?1:0);
+        return;
+    }
+    err();
+}
+}
+
 void r14_commission_init(const R14CommissionOps* callbacks) {
     inhibit();
     if(!callbacks || !callbacks->ready())return;
@@ -2063,6 +2210,19 @@ void r14_commission_init(const R14CommissionOps* callbacks) {
     ah_stored=r14auto::load(callbacks->setting_get,ah_set);
     es_stored=r14pause::load(callbacks->setting_get,es_set);   // build 47: the E-stop pause settings (none: ramp, 0.5 deg, 20)
     ef_stored=r14fast::load(callbacks->setting_get,ef_set);    // build 47c: the fast re-reference settings (none: fast, the defaults)
+    // Build 49: the SimTools mode and its recipe (none: native, no recipe; a cut-short or changed blob: no recipe, ST_BAD).
+    st_stored=r14st::load(callbacks->setting_get,st_set);st_mode.store(st_set.mode);
+    {
+        st_recipe.clear();st_rstored=r14st::ST_NONE;int32_t n=0,sum=0;
+        if(callbacks->setting_get && callbacks->setting_get(r14st::kKeyRLen,&n) && n>0) {
+            static char buf[r14st::kRecipeMax+1];uint32_t len=r14st::kRecipeMax;
+            const bool got=n<=r14st::kRecipeMax && callbacks->setting_get(r14st::kKeyRSum,&sum) && callbacks->blob_get &&
+                           callbacks->blob_get(r14st::kKeyRecipe,reinterpret_cast<uint8_t*>(buf),&len) && int32_t(len)==n;
+            st_rstored=r14st::ST_BAD;
+            if(got && st_recipe.set(buf,n) && st_recipe.sum()==uint32_t(sum) && !st_recipe.validate())st_rstored=r14st::ST_OK;
+            else st_recipe.clear();
+        }
+    }
     {int32_t v=0;ah_cf_stored=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyGearCf,&v);ah_gear_cf=ah_cf_stored?v:0;
      if(ah_gear_cf!=0 && ah_gear_cf==r14gear::now())r14gear::confirmed().store(ah_gear_cf);}
     {int32_t l=0,b=0;ah_live_nvs=callbacks->setting_get && callbacks->setting_get(r14auto::kKeyLive,&l) && l==1;
@@ -2852,6 +3012,7 @@ void r14_commission_tick() {
             cal_dirty=true;accepted=!why;
             serial_printf("HOMECAL:op=%s ok=%d why=%s\r\n",kOp[c.op>=0 && c.op<5?c.op:0],accepted?1:0,why?why:"NONE");
         }
+        if(st_mode.load()==r14st::M_SIMTOOLS)st_answer(r.kind,accepted);   // build 49: the SimTools runner waits for its own answers
         // Accepted stream targets are not echoed; the host reads COM:STATUS.
         if((r.kind!=5 && r.kind!=8 && r.kind!=11 && r.kind!=25 && r.kind!=26) || !accepted)
         serial_printf("COM:%s kind=%d token=%lu arm_id=%lu\r\n",accepted?"ACCEPT":"REJECT",r.kind,
@@ -3039,6 +3200,9 @@ void r14_commission_tick() {
 bool r14_commission_command(const char* command,int source) {
     const bool mca=!std::strncmp(command,"MCA",3);
     if(std::strncmp(command,"COM:",4) && !mca)return false;
+    // Build 49: in SimTools mode a command from the port that is not a pure query means the app is on the port: the runner ends a
+    // run of its own in order and starts nothing for r14st::kNativeQuietUs.
+    if(!st_injecting && st_mode.load()==r14st::M_SIMTOOLS && !st_is_query(command))st_runner.on_native(uint64_t(esp_timer_get_time()));
     // A running probe test ends as well (its pads go low; the hold stands until COM:PRB EXIT).
     if(!std::strcmp(command,"COM:STOP")) {r14_commission_abort();r14_probe_abort();serial_printf("COM:STOP requested; pulse inhibit asserted\r\n");return true;}
     if(source!=COBS_SRC_SERIAL){serial_printf("COM:ERR USB console only\r\n");return true;}
@@ -3214,6 +3378,8 @@ bool r14_commission_command(const char* command,int source) {
             r14gear::now(),(long)r14limit::milli(),kR14NetOn,kR14HomingTag,kR14OptTag,kR14ProfileTag,r14m0::kLiveRunCapTag,kR14FixTickTag,r14auto::kR14Build46Tag,r14pause::kR14Build47Tag,r14fast::kTag,kR14GovTag);   // 48-gov: " gov=1" (the pose governor, COM:GOV), last   // build 45: " run_cap=0" (no LIVE run time limit); build 44: " fixtick=1"; build 43: " profile=1"   // build 30: gear; build 31: the travel limit (milli-degrees), net 0 = WiFi/Ethernet left out; 31opt: " opt=1 ble=0"
         return true;
     }
+    if(!std::strncmp(command,"COM:MODE",8) && (command[8]=='?' || command[8]==' ') ){st_mode_cmd(command);return true;}            // build 49
+    if(!std::strncmp(command,"COM:SIMTOOLS",12) && (command[12]=='?' || command[12]==' ')){st_simtools_cmd(command);return true;}  // build 49
     if(!std::strcmp(command,"COM:LINK?") || !std::strncmp(command,"COM:LINK ",9)) {
         // Any phase, moves nothing: the console link counters from boot (CobsTransport.h) and the
         // rule by which a frame is kept off the USB console (0 = as build 10, 1 = down for 50 ms).
@@ -4484,4 +4650,46 @@ bool r14_commission_command(const char* command,int source) {
     if(!valid){serial_printf("COM:ERR invalid command or bounds\r\n");return true;}
     if(xQueueSend(requests,&r,0)!=pdTRUE)serial_printf("COM:ERR request queue full\r\n");
     return true;
+}
+
+// ---- Build 49: SimTools mode, the console task (R14SimTools.h) ----
+int r14_simtools_rx(const uint8_t* bytes,int len) {
+    if(st_mode.load()!=r14st::M_SIMTOOLS || !ready.load())return -1;
+    int cut=-1;uint32_t v[6];
+    for(int i=0;i<len;++i) {
+        if(st_parser.feed(bytes[i],v)==1) {
+            int32_t m[6];const int c=r14st::map_frame(v,st_set,m);
+            st_runner.on_frame(uint64_t(esp_timer_get_time()),m,c);cut=i;
+        }
+    }
+    return cut;
+}
+int r14_simtools_active(){return st_mode.load()==r14st::M_SIMTOOLS?1:0;}
+void r14_simtools_poll() {
+    if(!ready.load())return;
+    const int mode=st_mode.load();
+    if(mode!=r14st::M_SIMTOOLS && st_runner.state==r14st::S_OFF)return;
+    r14st::View v;v.now=uint64_t(esp_timer_get_time());
+    {
+        portENTER_CRITICAL(&status_lock);
+        const StPub q=st_pub;const int ahs=ah_pub.state;const uint8_t al=ah_pub.alarms;
+        portEXIT_CRITICAL(&status_lock);
+        v.phase=q.phase;v.active=q.active;v.referenced=q.ref;v.token=q.token;v.arm_id=q.arm_id;v.run_live=q.run_live;v.estop=q.estop;
+        v.engine_busy=q.engine_busy;v.reason=q.reason;v.alarms=al;v.ah_busy=ahs>=AH_FIELD && ahs<=AH_SEEK;
+    }
+    v.homed=homed_pub.load();
+    {
+        portENTER_CRITICAL(&track_lock);
+        v.cue_mode=cue_tune.mode;v.cue_hz=cue_tune.hz;v.prof_bound=prof_pub.bound;v.prof_game=prof_pub.game;v.sil=pose_on?pose_pub.sil:0;
+        portEXIT_CRITICAL(&track_lock);
+    }
+    v.setup=st_setup_refusal();
+    st_runner.end_ms_=st_set.end_ms;st_runner.recipe=&st_recipe;
+    st_runner.pass(mode,v,st_answer_of,st_ans_seq.load());
+    if(st_runner.line[0]) {
+        st_injecting=true;
+        r14_commission_command(st_runner.line,COBS_SRC_SERIAL);
+        st_injecting=false;
+        st_runner.line[0]=0;
+    }
 }

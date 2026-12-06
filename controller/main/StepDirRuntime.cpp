@@ -816,8 +816,24 @@ void setupMotorPins() {
                 },
                 // Governor build: the IK's config, for the pose governor (COM:GOV).
                 []()->const StewartConfig*{return &stewartConfig;},
+                // Build 49: the SimTools recipe (an NVS blob in the same namespace); the write as the i32 one: engine stopped.
+                [](const char* key,uint8_t* buf,uint32_t* len){
+                    nvs_handle_t nvs;
+                    if(!len || nvs_open("stewart",NVS_READONLY,&nvs)!=ESP_OK)return false;
+                    size_t n=*len;const bool ok=nvs_get_blob(nvs,key,buf,&n)==ESP_OK;
+                    nvs_close(nvs);if(ok)*len=uint32_t(n);return ok;
+                },
+                [](const char* key,const uint8_t* buf,uint32_t len){
+                    if(SharedMcpwmStepEngine::instance().isRunning())return false;
+                    nvs_handle_t nvs;
+                    if(nvs_open("stewart",NVS_READWRITE,&nvs)!=ESP_OK)return false;
+                    const bool ok=nvs_set_blob(nvs,key,buf,len)==ESP_OK && nvs_commit(nvs)==ESP_OK;
+                    nvs_close(nvs);return ok;
+                },
             };
             r14_commission_init(&commissionOps);
+            cobs_set_rx_tap(r14_simtools_rx);   // build 49: SimTools mode (native, the default: the tap returns at once)
+            cobs_set_rx_resync(r14_simtools_active);
         }
     }
 #endif
@@ -934,6 +950,9 @@ void InterfaceMonitorTask(void * pvParameters) {
         // COBS transport: read bytes, decode frames, dispatch to registered handlers
         // (data_handler → serial_packet_handler, cmd_handler → process_data)
         int got = cobs_read_process(5);
+#if defined(R14_AXIS0_COMMISSION)
+        r14_simtools_poll();   // build 49: the SimTools runner (native mode: returns at once)
+#endif
 
         // Debug output runs here (not in GPIOLoopTask) so fflush can't stall motors
         int64_t now = micros();

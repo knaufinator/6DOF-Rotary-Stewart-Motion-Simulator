@@ -31,6 +31,12 @@ std::vector<CueModeParam> default_cue_mode_params() {
     return {r};
 }
 
+std::vector<CueModeParam> legacy_cue_mode_params(uint16_t game_id) {
+    std::vector<CueModeParam> v = default_cue_mode_params();
+    if (game_id == 2) { CueModeParam r; r.name = "rate_mode"; r.fixed_tick = 2; r.per_frame = 0; r.has_keep_below = true; r.keep_below = 1.5f; v.push_back(r); }
+    return v;
+}
+
 // ── SHA-256 (FIPS 180-4), portable ──
 namespace {
 struct Sha256 {

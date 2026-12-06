@@ -225,4 +225,29 @@ def t_bad_packages():
     check(e.stop() == 0, "quit 0")
 
 
-TESTS = {"games_shipped": t_shipped, "games_dropin": t_dropin, "games_bad_packages": t_bad_packages}
+# ── an install without packages (only the old loose DLLs): everything as before ──
+def t_legacy_only():
+    h = home("games_legacy")
+    pd = os.path.join(A.work, "games_legacy", "old-plugins")
+    os.makedirs(pd, exist_ok=True)
+    for n in ("plugin_ac_raw.dll", "plugin_iracing.dll"): shutil.copy(dll(n), os.path.join(pd, n))
+    f = M.Feed("legacy"); f.hz(100)
+    e = eng("games_legacy", home=h, env={"STEWART_ENGINE_PLUGIN_DIR": pd, "STEWART_AC_SHM_PREFIX": f.prefix}).start(); wait_board(e)
+    gl = e.ok("game_list"); g = games_by_key(gl)
+    print("  games:", [(x["key"], x["game_id"], x["source"]) for x in gl["games"]])
+    check(g.get("assetto_corsa", {}).get("source") == "loose plugin" and g.get("iracing", {}).get("game_id") == 2 and gl["default_game"] == "assetto_corsa",
+          "no packages: AC and iRacing come from their loose DLLs' own game exports; the default game is still AC")
+    acp = e.ok("profile_get", {"key": "assetto_corsa"})
+    check(acp["digest"] == "afda4597" and acp["profile"]["plugin_params"]["sway_inv"] == 1 and acp["profile"]["verified"], "AC's profile: the defaults of before (afda4597, sway / roll inverted, tested)")
+    log = os.path.join(h, "logs", "session-legacy.log")
+    s = M.session(e, log)
+    check(s["profile_state"] == "VERIFIED" and s["profile_digest_board"] == "afda4597", "the session (recipe game assetto_corsa) runs AC from the loose DLL: VERIFIED afda4597")
+    e.call("stop"); M.wait_link(e, ("ENDED", "READY"), 15)
+    e.ok("game_activate", {"key": "iracing"}, tok=True)
+    e.ok("profile_set", {"key": "iracing", "cue_mode": "fixed_tick", "tick_hz": 500}, tok=True); time.sleep(0.3)
+    rm = e.ok("profile_get", {"key": "iracing"})["profile"]["plugin_params"]["rate_mode"]
+    check(rm == 2, "a loose iRacing DLL keeps the old rate_mode rule (fixed tick: %s)" % rm)
+    check(e.stop() == 0, "quit 0")
+
+
+TESTS = {"games_shipped": t_shipped, "games_legacy_only": t_legacy_only, "games_dropin": t_dropin, "games_bad_packages": t_bad_packages}

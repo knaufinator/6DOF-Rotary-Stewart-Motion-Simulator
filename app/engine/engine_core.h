@@ -150,6 +150,8 @@ private:
     bool gameDefaultProfile(uint16_t game, const std::string& key, const std::string& name, gp::GameProfile& out) const;
     int gamePlugin(const games::GameManifest& g) const;   // the plugin index that feeds the game (-1 none)
     bool activateGame(const std::string& key, std::string& err, int* idx_out = nullptr);
+    int gamePluginByKey(const std::string& key, float& rate) const;   // a package's game, else a loose plugin's own game
+    float m_legacy_rate = 100.0f;           // the session recipe's plugin_rate (a loose plugin's game)
     std::string defaultGameKey() const;     // the game the rig follows when none was chosen (the session recipe's "game")
     cJSON* gameListJson() const;
     games::Catalog m_games;

@@ -79,6 +79,10 @@ struct GameManifest {
 
 // The built-in rule for a game without its own list (and for a plugin game without a package).
 std::vector<CueModeParam> default_cue_mode_params();
+// LEGACY ONLY: a loose plugin that declares its game itself and has no package (an install without the packages): the rules
+// the engine had compiled in before packages (raw_emit for every plugin; rate_mode for game 2, iRacing). A package's own
+// cue_mode_params always win.
+std::vector<CueModeParam> legacy_cue_mode_params(uint16_t game_id);
 
 // Parse one manifest. dir = its folder (relative paths in it resolve there). false + err on any problem: a manifest is taken
 // whole or not at all.

@@ -64,10 +64,12 @@ void EngineCore::loadGames() {
     // The game the rig follows when none was chosen: the session recipe's "game", else (an older recipe) the game of its
     // "plugin", else the first game found.
     m_default_game.clear();
+    m_legacy_rate = 100.0f;
     if (cJSON* r = read_json(session_path(m_opt))) {
         const std::string gk = jstr_of(r, "game"), pl = jstr_of(r, "plugin");
+        if (cJSON* pr = cJSON_GetObjectItem(r, "plugin_rate")) if (cJSON_IsNumber(pr) && pr->valuedouble >= 1 && pr->valuedouble <= 1000) m_legacy_rate = float(pr->valuedouble);
         cJSON_Delete(r);
-        if (!gk.empty() && m_game_plugin.count(gk)) m_default_game = gk;
+        { float r0 = 0; if (!gk.empty() && gamePluginByKey(gk, r0) >= 0) m_default_game = gk; }
         if (m_default_game.empty() && !pl.empty())
             for (const auto& p : m_plugins.plugins()) { const char* pn = p.info ? p.info->name : nullptr; if (p.valid && p.game_id && pn && strstr(pn, pl.c_str())) { m_default_game = p.game_key; break; } }
     }
@@ -84,28 +86,41 @@ void EngineCore::loadGames() {
 
 std::vector<games::CueModeParam> EngineCore::cueModeParams(uint32_t game) const {
     const games::GameManifest* g = game ? m_games.byId(uint16_t(game)) : nullptr;
-    if (g && g->cue_mode_params_given && m_game_plugin.count(g->key)) return g->cue_mode_params;
-    return games::default_cue_mode_params();
+    if (g && m_game_plugin.count(g->key)) return g->cue_mode_params_given ? g->cue_mode_params : games::default_cue_mode_params();
+    return games::legacy_cue_mode_params(uint16_t(game));   // a loose plugin's own game (no package): the rules of before
 }
 
 bool EngineCore::gameDefaultProfile(uint16_t game, const std::string& key, const std::string& name, gp::GameProfile& out) const {
     const games::GameManifest* g = m_games.byId(game);
     std::string err;
     if (g && g->key == key && m_game_plugin.count(key) && games::default_profile(*g, out, err)) return true;
-    out = gp::defaults_generic(game, key, name);   // a plugin that declares a game but has no package
+    // A loose plugin that declares a game but has no package (an install without the packages): the defaults of before
+    // (gp::defaults_for: the compiled AC / iRacing values for ids 1 / 2, else the generic cue set), so nothing changes there.
+    out = gp::defaults_for(game, key, name);
     return true;
 }
 
 int EngineCore::gamePlugin(const games::GameManifest& g) const { auto it = m_game_plugin.find(g.key); return it == m_game_plugin.end() ? -1 : it->second; }
 
+// The plugin index and rate of a game: its package's, else a loose plugin that declares the game itself (plugin_game.h, the
+// old way: at the session recipe's plugin_rate). -1 = no such game.
+int EngineCore::gamePluginByKey(const std::string& key, float& rate) const {
+    if (const games::GameManifest* g = m_games.byKey(key)) {
+        if (!g->isGame()) return -1;
+        rate = g->plugin_rate; return gamePlugin(*g);
+    }
+    const auto& ps = m_plugins.plugins();
+    for (size_t i = 0; i < ps.size(); ++i) if (ps[i].valid && ps[i].game_id && ps[i].package.empty() && ps[i].game_key == key) { rate = m_legacy_rate; return int(i); }
+    return -1;
+}
+
 bool EngineCore::activateGame(const std::string& key, std::string& err, int* idx_out) {
-    const games::GameManifest* g = m_games.byKey(key);
-    if (!g || !g->isGame()) { err = "no game \"" + key + "\" (game_list)"; return false; }
-    const int idx = gamePlugin(*g);
-    if (idx < 0) { err = "the game " + key + " has no plugin"; return false; }
+    float rate = 100.0f;
+    const int idx = gamePluginByKey(key, rate);
+    if (idx < 0) { err = "no game \"" + key + "\" (game_list)"; return false; }
     if (idx_out) *idx_out = idx;
     if (m_plugins.activeIndex() == idx) return true;
-    return activatePlugin(idx, g->plugin_rate, err);
+    return activatePlugin(idx, rate, err);
 }
 
 std::string EngineCore::defaultGameKey() const { return m_default_game; }

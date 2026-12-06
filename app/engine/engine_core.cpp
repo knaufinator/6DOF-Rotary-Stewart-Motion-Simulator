@@ -1116,7 +1116,7 @@ Reply EngineCore::sessionArm(cJSON* a) {
     // Game plugin packages: {game} picks the game (its package's own session recipe when it has one).
     const char* want_game = strarg(a, "game", nullptr);
     const games::GameManifest* wg = want_game ? m_games.byKey(want_game) : nullptr;
-    if (want_game && (!wg || !wg->isGame() || gamePlugin(*wg) < 0)) return err_of("BAD_ARGS", std::string("no game \"") + want_game + "\" (game_list)");
+    { float r0 = 0; if (want_game && gamePluginByKey(want_game, r0) < 0) return err_of("BAD_ARGS", std::string("no game \"") + want_game + "\" (game_list)"); }
     if (wg && !wg->session.empty()) sp = fs::path(widen(wg->session));
     if (const char* f = strarg(a, "file", nullptr)) sp = fs::path(widen(f));
     bool ok = false; const std::string text = read_text(narrow(sp.wstring()), ok);

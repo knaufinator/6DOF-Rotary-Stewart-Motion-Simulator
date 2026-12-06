@@ -1,0 +1,15 @@
+{
+  "format": "stewart-game",
+  "version": 1,
+  "kind": "input",
+  "key": "sine_demo",
+  "name": "Sine Wave Demo",
+  "package_version": "1.0.0",
+  "plugin": {
+    "name": "Sine Wave Demo",
+    "file": "plugin_sine_demo.dll",
+    "sha256": "",
+    "rate_hz": 100
+  },
+  "notes": "A sine on every axis (plugin_sine_demo.c). No game of its own."
+}

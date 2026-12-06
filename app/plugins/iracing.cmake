@@ -1,6 +1,6 @@
 # iRacing telemetry plugin (plugin_iracing.dll, "iRacing SHM") and its tests.
 # Included from app/CMakeLists.txt and app/plugins/CMakeLists.txt (Windows only: iRacing memory map). docs/IRACING.md.
-#   <build>/<config>/plugins/plugin_iracing.dll
+#   <build>/<config>/plugin-dlls/plugin_iracing.dll   (shipped inside <build>/<config>/plugins/<game>.simgame: app/games/games.cmake)
 #   <build>/<config>/test_iracing(.exe)      ctest: iracing_plugin_fake   (fake iRacing map + event in the test process)
 # Optional real-data tests: configure with -DIRACING_SAMPLE_DIR=<dir> holding live_test_file.ibt (a dump of the real
 # live map) and/or valid_test_file.ibt (a real disk file), both from github.com/teamjorge/ibt .testing (Apache-2.0),
@@ -13,8 +13,8 @@ if(WIN32)
     target_include_directories(plugin_iracing PRIVATE ${IR_APP_DIR}/src ${IR_APP_DIR}/plugins)
     set_target_properties(plugin_iracing PROPERTIES
         PREFIX ""
-        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugins
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugins)
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugin-dlls
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugin-dlls)
     target_compile_definitions(plugin_iracing PRIVATE _CRT_SECURE_NO_WARNINGS)
 
     add_executable(test_iracing ${IR_APP_DIR}/tests/test_iracing.c)

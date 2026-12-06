@@ -1,0 +1,15 @@
+{
+  "format": "stewart-game",
+  "version": 1,
+  "kind": "input",
+  "key": "manual_sliders",
+  "name": "Manual Sliders",
+  "package_version": "1.0.0",
+  "plugin": {
+    "name": "Manual Sliders",
+    "file": "plugin_manual_sliders.dll",
+    "sha256": "",
+    "rate_hz": 100
+  },
+  "notes": "Six sliders in the legacy app (plugin_manual_sliders.c). No game of its own."
+}

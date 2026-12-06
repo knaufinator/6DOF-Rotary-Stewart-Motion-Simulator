@@ -65,7 +65,16 @@ PluginManager::~PluginManager() {
     unloadAll();
 }
 
-void PluginManager::scanDirectory(const std::string& dir) {
+void PluginManager::scanDirectory(const std::string& dir) { scanDirectory(dir, {}, nullptr); }
+
+int PluginManager::loadFile(const std::string& path) {
+    if (IsDocumentationMode()) return -1;
+    for (auto& p : m_plugins) if (p.filepath == path) return -1;
+    loadPlugin(path);
+    return (int)m_plugins.size() - 1;
+}
+
+void PluginManager::scanDirectory(const std::string& dir, const std::set<std::string>& skip, std::vector<std::string>* skipped) {
     if (IsDocumentationMode()) return;  // no external DLL loading in isolated captures
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
@@ -85,6 +94,11 @@ void PluginManager::scanDirectory(const std::string& dir) {
         if (ext != PLUGIN_EXT) continue;
 
         std::string path = entry.path().string();
+        {
+            std::string low = entry.path().filename().string();
+            for (auto& c : low) c = (char)tolower(c);
+            if (skip.count(low)) { if (skipped) skipped->push_back(path); continue; }
+        }
 
         // Skip if already loaded
         bool already = false;
@@ -113,12 +127,16 @@ bool PluginManager::loadPlugin(const std::string& path) {
     p.fn_set_param = nullptr;
     p.fn_get_toolbar = nullptr;
     p.fn_toolbar_action = nullptr;
+    p.game_id = 0; p.dll_game_id = 0;
 
     // Load the shared library
     p.handle = plugin_load(path.c_str());
     if (!p.handle) {
+        std::string why = plugin_error();
+        while (!why.empty() && (why.back() == '\n' || why.back() == '\r' || why.back() == ' ')) why.pop_back();
+        p.load_error = "the DLL did not load: " + why;
         fprintf(stderr, "[PluginManager] Failed to load '%s': %s\n",
-                p.filename.c_str(), plugin_error());
+                p.filename.c_str(), why.c_str());
         m_plugins.push_back(p);  // keep it in list as invalid for UI display
         return false;
     }
@@ -138,11 +156,11 @@ bool PluginManager::loadPlugin(const std::string& path) {
     p.fn_get_stats = (StewartPluginGetStatsFn)plugin_sym(p.handle, STEWART_SYM_GET_STATS);
     p.fn_stream_notify = p.fn_stream_read ? (StewartPluginStreamNotifyFn)plugin_sym(p.handle, STEWART_SYM_STREAM_NOTIFY) : nullptr;
     // Build 43 (plugin_game.h): the game identity; a bad id (0, or a struct too short) is no game.
-    p.game_id = 0;
     if (auto fg = (StewartPluginGameFn)plugin_sym(p.handle, STEWART_SYM_GAME)) {
         const StewartGameInfo* gi = fg();
         if (gi && gi->struct_size >= sizeof(StewartGameInfo) && gi->game_id >= 1 && gi->key && gi->key[0]) {
             p.game_id = gi->game_id; p.game_key = gi->key; p.game_name = gi->name ? gi->name : gi->key;
+            p.dll_game_id = p.game_id; p.dll_game_key = p.game_key;
         }
     }
 
@@ -150,6 +168,7 @@ bool PluginManager::loadPlugin(const std::string& path) {
         fprintf(stderr, "[PluginManager] '%s' missing required symbols (need: %s, %s, %s, %s)\n",
                 p.filename.c_str(),
                 STEWART_SYM_INFO, STEWART_SYM_INIT, STEWART_SYM_PROCESS, STEWART_SYM_SHUTDOWN);
+        p.load_error = "not a rig plugin (the stewart_plugin_* functions are missing)";
         plugin_unload(p.handle);
         p.handle = nullptr;
         m_plugins.push_back(p);
@@ -161,6 +180,7 @@ bool PluginManager::loadPlugin(const std::string& path) {
     if (!p.info) {
         fprintf(stderr, "[PluginManager] '%s': stewart_plugin_info() returned NULL\n",
                 p.filename.c_str());
+        p.load_error = "stewart_plugin_info() returned nothing";
         plugin_unload(p.handle);
         p.handle = nullptr;
         m_plugins.push_back(p);
@@ -171,6 +191,7 @@ bool PluginManager::loadPlugin(const std::string& path) {
     if (p.info->api_version != STEWART_PLUGIN_API_VERSION) {
         fprintf(stderr, "[PluginManager] '%s': API version mismatch (plugin=%u, host=%u)\n",
                 p.filename.c_str(), p.info->api_version, STEWART_PLUGIN_API_VERSION);
+        p.load_error = "made for plugin API " + std::to_string(p.info->api_version) + ", this rig software has API " + std::to_string(STEWART_PLUGIN_API_VERSION);
         plugin_unload(p.handle);
         p.handle = nullptr;
         m_plugins.push_back(p);

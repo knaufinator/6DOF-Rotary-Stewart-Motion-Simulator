@@ -15,6 +15,7 @@
 #include "R14Profile.h"
 #include "R14CueWash.h"
 #include <cstdint>
+#include <functional>
 #include <map>
 namespace r14 { struct CueTune; }
 #include <mutex>
@@ -68,6 +69,9 @@ GameProfile defaults_ac();
 GameProfile defaults_iracing();
 // A plugin's game without a shipped profile: the AC cue set, the plugin's own parameter defaults (filled at load), verified false.
 GameProfile defaults_for(uint16_t game_id, const std::string& key, const std::string& name);
+// Game plugin packages (game_catalog.h): the generic default of a game without a profile of its own (the AC cue set, no plugin
+// parameters: the plugin's own defaults are filled at load), verified false. Never a per-game value.
+GameProfile defaults_generic(uint16_t game_id, const std::string& key, const std::string& name);
 
 // The tilt full scales (milli-g) from the plugin's surge / sway full scales (surge_max, -surge_min, max |sway|), as the
 // firmware's COM:TILT fs fields; plugin defaults when a parameter is missing (1.0 / 1.5 / 1.5 g). Clamped to 100..5000.
@@ -103,8 +107,11 @@ public:
     std::string dir() const;
     bool get(uint16_t game, GameProfile& out) const;
     bool getByKey(const std::string& key, GameProfile& out) const;
-    // Make sure a profile exists for the game (the shipped default, or defaults_for); returns it.
+    // Make sure a profile exists for the game (the defaults provider's, else defaults_for); returns it.
     GameProfile ensure(uint16_t game, const std::string& key, const std::string& name);
+    // Game plugin packages: where a new game's default comes from (the engine: the game's package). false = defaults_for.
+    using DefaultsFn = std::function<bool(uint16_t game, const std::string& key, const std::string& name, GameProfile& out)>;
+    void setDefaults(DefaultsFn f) { std::lock_guard<std::mutex> g(m_lock); m_defaults = std::move(f); }
     bool put(const GameProfile& p, std::string& err);    // checks refusal(); rev + 1
     bool save(uint16_t game, std::string& err);          // writes <dir>/<key>.json
     bool saveAll(std::string& err);
@@ -116,6 +123,7 @@ public:
 private:
     int m_repaired = 0;
     mutable std::mutex m_lock;
+    DefaultsFn m_defaults;
     std::string m_dir;
     std::map<uint16_t, GameProfile> m_p;
     std::map<uint16_t, uint64_t> m_rev;

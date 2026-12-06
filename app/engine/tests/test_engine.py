@@ -270,8 +270,14 @@ def t_tray():
         time.sleep(0.1)
     check(n == 1, "TaskbarCreated: the icon is added again (readds %d)" % n)
     e.call("estop")
-    time.sleep(1.5)
-    check("FAULT" in e.ok("engine_state")["tooltip"] or e.ok("engine_state")["state"] == "fault", "tooltip follows the state: %s" % e.ok("engine_state")["tooltip"])
+    # The tooltip follows the state at the engine's 1 Hz housekeeping, and the same housekeeping clears the link's FAULT again
+    # (APP48): whether one fixed sample 1.5 s later still sees FAULT depends on that tick's phase. Polled for 3 s instead.
+    t0 = time.time(); seen = ""
+    while time.time() - t0 < 3.0:
+        st = e.ok("engine_state"); seen = st["tooltip"]
+        if "FAULT" in seen or st["state"] == "fault": break
+        time.sleep(0.05)
+    check("FAULT" in seen or st["state"] == "fault", "tooltip follows the state: %s" % seen)
     pid = e.proc.pid
     check(e.stop() == 0, "quit 0")
     check(engine_windows(pid) == [], "the tray window is gone after the quit")
@@ -425,6 +431,8 @@ import ui2_tests  # noqa: E402  (UI2: the rig model, api 4)
 TESTS.update(ui2_tests.TESTS)
 import app48_tests  # noqa: E402  (APP48: the engine on the simulated build-47 board, no MOCK)
 TESTS.update(app48_tests.TESTS)
+import games_tests  # noqa: E402  (game plugin packages: the shipped games, a dropped-in game, bad packages)
+TESTS.update(games_tests.TESTS)
 
 
 def main():
@@ -437,6 +445,7 @@ def main():
     d = os.path.join(A.work, A.test)
     if os.path.exists(d): shutil.rmtree(d, ignore_errors=True)
     m1_tests.setup(A, eng, check, wait_board)
+    games_tests.setup(A, eng, check, wait_board)
     print("engine test %s (%s)" % (A.test, A.exe))
     rc = 0
     try:

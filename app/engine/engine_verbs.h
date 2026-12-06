@@ -44,6 +44,7 @@ inline const VerbDef* verb_table(int* n) {
         {"log_tail", VerbClass::Read, "{n} newest engine log lines"},
         {"perf", VerbClass::Read, "process CPU, memory, handles, threads, per-thread wake counters"},
         {"plugin_list", VerbClass::Read, "plugins found in <exe_dir>\\plugins, the active one, its game"},
+        {"game_list", VerbClass::Read, "the games found at the start (game plugin packages *.simgame and loose plugins), what was skipped and why"},
         {"profile_list", VerbClass::Read, "game profiles (one per game)"},
         {"profile_get", VerbClass::Read, "{game|key} one profile"},
         {"profile_state", VerbClass::Read, "the profile handshake as the link sees it"},
@@ -63,6 +64,7 @@ inline const VerbDef* verb_table(int* n) {
         {"r14_close", VerbClass::State, "close the board link (ordered end first)"},
         {"board_status_open", VerbClass::State, "open the configured board for status only (what the engine does at start)"},
         {"plugin", VerbClass::State, "{action: list|activate|deactivate, name|index, rate} (activate selects the game's profile)"},
+        {"game_activate", VerbClass::State, "{key}: start the game's plugin at its rate (its profile becomes the next arm's)"},
         {"plugin_param_set", VerbClass::State, "{name, value} on the active plugin (kept in its game profile)"},
         {"ui_launch", VerbClass::State, "start the full UI (M0: launch hook; dry-run unless enabled in settings)"},
         {"autostart_set", VerbClass::State, "{on} the per-user startup entry (M0: dry-run record only)"},
@@ -71,7 +73,7 @@ inline const VerbDef* verb_table(int* n) {
         // motion
         {"motion", VerbClass::Motion, "{on}: the gate (on needs the token; off is a stop)"},
         {"r14_arm", VerbClass::Motion, "arm the open link (profile handshake on a profile=1 board)"},
-        {"session_arm", VerbClass::Motion, "M1: open the board with the session recipe, select the game's plugin, arm"},
+        {"session_arm", VerbClass::Motion, "M1: {game?, file?, log, dry ...} open the board with the session recipe, select the game's plugin, arm"},
         // UI2 (api 5 since APP48, engine_rig.cpp, docs/UI2_DESIGN.md section 17): the rig model for clients, from the board's own status.
         {"rig_state", VerbClass::Read, "UI2: can the rig drive, why not, what to do (phase, headline, blockers, game, profile, settings)"},
         {"boards_list", VerbClass::Read, "UI2: the boards: approved USB identities, the R14s present (by identity, not opened), Mini reserved"},

@@ -64,13 +64,17 @@ GameProfile defaults_iracing() {
     p.plugin_params["lost_ms"] = 3000;
     return p;
 }
-GameProfile defaults_for(uint16_t game, const std::string& key, const std::string& name) {
-    if (game == 1) return defaults_ac();
-    if (game == 2) return defaults_iracing();
+GameProfile defaults_generic(uint16_t game, const std::string& key, const std::string& name) {
     GameProfile p = defaults_ac();
     p.plugin_params.clear();
     p.game_id = game; p.key = key; p.name = name; p.verified = false; p.note = "no shipped profile: the AC cue set, the plugin's own parameter defaults";
     return p;
+}
+GameProfile defaults_for(uint16_t game, const std::string& key, const std::string& name) {
+    // The legacy app (app.cpp) only: the engine takes a game's default from its package (game_catalog.h).
+    if (game == 1) return defaults_ac();
+    if (game == 2) return defaults_iracing();
+    return defaults_generic(game, key, name);
 }
 
 static float param(const GameProfile& p, const char* n, float d) { auto it = p.plugin_params.find(n); return it == p.plugin_params.end() ? d : it->second; }
@@ -371,7 +375,8 @@ GameProfile ProfileStore::ensure(uint16_t game, const std::string& key, const st
     std::lock_guard<std::mutex> g(m_lock);
     auto it = m_p.find(game);
     if (it != m_p.end()) return it->second;
-    GameProfile p = defaults_for(game, key, name);
+    GameProfile p;
+    if (!(m_defaults && m_defaults(game, key, name, p))) p = defaults_for(game, key, name);
     m_p[game] = p; m_rev[game]++;
     return p;
 }

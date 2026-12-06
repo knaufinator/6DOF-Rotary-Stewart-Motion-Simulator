@@ -23,10 +23,12 @@
 #include "plugin_manager.h"
 #include "input_stream.h"
 #include "game_profile.h"
+#include "game_catalog.h"
 #include "thread_perf.h"
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -141,7 +143,21 @@ private:
     void startStreamThread();
     void stopStreamThread();
     R14ProfileArm profileArm(uint16_t game);
-    void syncPluginTiming(uint32_t game);   // APP48: raw_emit / rate_mode follow the profile's cue mode
+    void syncPluginTiming(uint32_t game);   // APP48: the game's cue-mode parameters (raw_emit, rate_mode ...) follow its profile
+    // Game plugin packages (game_catalog.h, docs/GAME_PLUGIN_FORMAT.md): found at the start, never compiled in.
+    void loadGames();                       // the packages of the plugins folders, the loose (legacy) DLLs, the bindings, the profiles
+    std::vector<games::CueModeParam> cueModeParams(uint32_t game) const;
+    bool gameDefaultProfile(uint16_t game, const std::string& key, const std::string& name, gp::GameProfile& out) const;
+    int gamePlugin(const games::GameManifest& g) const;   // the plugin index that feeds the game (-1 none)
+    bool activateGame(const std::string& key, std::string& err, int* idx_out = nullptr);
+    int gamePluginByKey(const std::string& key, float& rate) const;   // a package's game, else a loose plugin's own game
+    float m_legacy_rate = 100.0f;           // the session recipe's plugin_rate (a loose plugin's game)
+    std::string defaultGameKey() const;     // the game the rig follows when none was chosen (the session recipe's "game")
+    cJSON* gameListJson() const;
+    games::Catalog m_games;
+    std::vector<games::Problem> m_plugin_skips;   // loose DLLs a package replaces, plugins that did not load
+    std::map<std::string, int> m_game_plugin;     // game key -> plugin index
+    std::string m_default_game;
     void refreshPluginSummary();
     Reply sessionArm(cJSON* a);
     Reply autostartSet(bool on);

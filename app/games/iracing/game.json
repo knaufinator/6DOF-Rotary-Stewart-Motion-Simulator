@@ -1,0 +1,21 @@
+{
+  "format": "stewart-game",
+  "version": 1,
+  "kind": "game",
+  "key": "iracing",
+  "name": "iRacing",
+  "game_id": 2,
+  "package_version": "1.0.0",
+  "plugin": {
+    "name": "iRacing SHM",
+    "file": "plugin_iracing.dll",
+    "sha256": "",
+    "rate_hz": 100
+  },
+  "detect": { "process": ["iRacingSim64DX11.exe"] },
+  "default_profile": "profile.json",
+  "cue_mode_params": [
+    { "name": "rate_mode", "per_frame": 0, "per_frame_keep_below": 1.5, "fixed_tick": 2 }
+  ],
+  "notes": "iRacing telemetry memory map (plugin_iracing.c, docs/IRACING.md). profile.json is a PLACEHOLDER (verified false, digest 3b8ab1a4). rate_mode: fixed tick takes every 360 Hz sub-sample (2); per frame keeps 0 or 1, never 2."
+}

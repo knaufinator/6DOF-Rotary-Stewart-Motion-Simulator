@@ -8,6 +8,8 @@ set(STEWART_CORE_APP_DIR ${CMAKE_CURRENT_LIST_DIR}/..)
 add_library(stewart_core STATIC
     ${STEWART_CORE_APP_DIR}/src/r14_link.cpp
     ${STEWART_CORE_APP_DIR}/src/plugin_manager.cpp
+    ${STEWART_CORE_APP_DIR}/src/game_catalog.cpp
+    ${STEWART_CORE_APP_DIR}/src/game_loader.cpp
     ${STEWART_CORE_APP_DIR}/src/input_stream.cpp
     ${STEWART_CORE_APP_DIR}/src/automation.cpp
     ${STEWART_CORE_APP_DIR}/src/plugin_stats.cpp

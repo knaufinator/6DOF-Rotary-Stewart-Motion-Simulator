@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <set>
 #include <vector>
 #include <string>
 
@@ -56,6 +57,12 @@ struct PluginInstance {
     // Build 43 (plugin_game.h): the game this plugin feeds (0 / "" = none): the key of its profile, the tag of its samples.
     uint16_t                    game_id;
     std::string                 game_key, game_name;
+    // Game plugin packages (game_catalog.h): the game the DLL itself exports (0 = none; game_id above can be a package's
+    // binding for a plugin without its own export), the package that brought it ("" = a loose DLL), why it did not load.
+    uint16_t                    dll_game_id;
+    std::string                 dll_game_key;
+    std::string                 package;
+    std::string                 load_error;
 
     // Host-side call counters (render thread only). Reset at each activation.
     uint64_t                    process_calls;     // stewart_plugin_process calls
@@ -71,8 +78,13 @@ public:
     PluginManager();
     ~PluginManager();
 
-    // Scan a directory for plugin shared libraries and load them
+    // Scan a directory for plugin shared libraries and load them. Game plugin packages: a file whose lower-case name is in
+    // skip is not loaded (a package brings the same DLL); its path goes to *skipped.
     void scanDirectory(const std::string& dir);
+    void scanDirectory(const std::string& dir, const std::set<std::string>& skip, std::vector<std::string>* skipped);
+    // Load one plugin file (a package's DLL from its cache folder). The index of its entry (also when it did not load:
+    // valid false, load_error says why), -1 when it is already loaded from the same path.
+    int loadFile(const std::string& path);
 
     // Unload all plugins
     void unloadAll();

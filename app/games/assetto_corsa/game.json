@@ -1,0 +1,21 @@
+{
+  "format": "stewart-game",
+  "version": 1,
+  "kind": "game",
+  "key": "assetto_corsa",
+  "name": "Assetto Corsa",
+  "game_id": 1,
+  "package_version": "1.0.0",
+  "plugin": {
+    "name": "AC Raw SHM",
+    "file": "plugin_ac_raw.dll",
+    "sha256": "",
+    "rate_hz": 100
+  },
+  "detect": { "process": ["acs.exe"] },
+  "default_profile": "profile.json",
+  "cue_mode_params": [
+    { "name": "raw_emit", "per_frame": 0, "fixed_tick": 1 }
+  ],
+  "notes": "Assetto Corsa through its raw shared memory (plugin_ac_raw.c). profile.json is the build 43-46b shipped AC profile (digest afda4597; measured signs: sway and roll inverted). Proven on the rig."
+}

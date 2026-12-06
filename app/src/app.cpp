@@ -1,3 +1,5 @@
+#include "game_loader.h"
+#include <filesystem>
 #include "app.h"
 #include "automation.h"
 #include "serial_port.h"
@@ -115,8 +117,16 @@ App::App()
     // The R14 link and the stream thread use their own high-resolution timers.
 #endif
 
-    // Scan for plugins in the plugins/ directory next to the executable
-    if (!IsDocumentationMode()) plugin_mgr.scanDirectory("plugins");
+    // Scan for plugins in the plugins/ directory next to the executable: the game plugin packages (*.simgame, extracted into
+    // %TEMP%\stewart-platform-plugin-cache) and the loose DLLs (game_loader.h, docs/GAME_PLUGIN_FORMAT.md).
+    if (!IsDocumentationMode()) {
+        std::error_code ec;
+        const std::string cache = (std::filesystem::temp_directory_path(ec) / "stewart-platform-plugin-cache").string();
+        games::Catalog cat;
+        const games::LoadResult lr = games::load_into(plugin_mgr, cat, {{"plugins", "shipped"}}, cache);
+        for (const auto& pr : cat.problems()) fprintf(stderr, "[games] skipped %s: %s\n", pr.path.c_str(), pr.error.c_str());
+        for (const auto& pr : lr.skipped) fprintf(stderr, "[games] not loaded %s: %s\n", pr.path.c_str(), pr.error.c_str());
+    }
     // Build 43: the game profiles (one JSON per game), a profile for every plugin that declares a game (the shipped default,
     // or the plugin's own parameter defaults), and the hooks: the profile restores the parameters at every activation; a
     // parameter change is kept in the profile (saved) and reaches the R14 link (a bound run on the old values ends).

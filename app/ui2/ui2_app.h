@@ -90,6 +90,7 @@ private:
     uint64_t m_rig_ver = 0, m_conn_ver = 0;
     bool m_connected = false;
     cJSON* m_profiles = nullptr;           // profile_list result
+    cJSON* m_games_list = nullptr;         // game_list result (game plugin packages: what was skipped and why)
     cJSON* m_profile = nullptr;            // profile_get result of gameKey()
     std::string m_profile_key;
     double m_profile_rev = -1;

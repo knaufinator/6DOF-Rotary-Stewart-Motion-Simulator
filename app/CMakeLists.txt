@@ -277,6 +277,8 @@ endif()
 enable_testing()
 include(plugins/ac_raw.cmake)
 include(plugins/iracing.cmake)
+# Game plugin packages (*.simgame, docs/GAME_PLUGIN_FORMAT.md): every shipped game / input plugin as one file in <config>/plugins
+include(games/games.cmake)
 
 # ── Plugin stream (plugin_stream.h, input_stream.h): host-side tests ─
 # No window, no entity, no transport, no serial port, no game.
@@ -408,6 +410,12 @@ if(BUILD_TESTING)
         add_test(NAME game_profile_unit COMMAND stewart-game-profile-tests)
     endif()
     set_tests_properties(game_profile_unit PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+    # Game plugin packages (game_catalog.h): the container, the manifests, the shipped games' profiles = the compiled defaults
+    add_executable(stewart-game-catalog-tests tests/test_game_catalog.cpp)
+    target_include_directories(stewart-game-catalog-tests PRIVATE src tests)
+    target_link_libraries(stewart-game-catalog-tests PRIVATE stewart_core stewart_tune)
+    add_test(NAME game_catalog_unit COMMAND stewart-game-catalog-tests ${CMAKE_CURRENT_SOURCE_DIR}/games)
+    set_tests_properties(game_catalog_unit PROPERTIES TIMEOUT 120)
 endif()
 
 # ── stewart-engine: the tray engine (no graphics) and its tests (ENGINE M0; app/engine/engine.cmake) ─

@@ -1,0 +1,15 @@
+{
+  "format": "stewart-game",
+  "version": 1,
+  "kind": "input",
+  "key": "simtools_udp",
+  "name": "SimTools UDP",
+  "package_version": "1.0.0",
+  "plugin": {
+    "name": "SimTools UDP",
+    "file": "plugin_simtools_udp.dll",
+    "sha256": "",
+    "rate_hz": 100
+  },
+  "notes": "SimTools-compatible UDP input (plugin_simtools_udp.c). No game of its own: its samples carry no game tag, so a profile-checking board refuses them (as a loose DLL always did)."
+}

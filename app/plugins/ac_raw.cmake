@@ -1,6 +1,6 @@
 # Assetto Corsa raw shared-memory plugin (plugin_ac_raw.dll, "AC Raw SHM") and its unit test.
 # Included from app/CMakeLists.txt and app/plugins/CMakeLists.txt (Windows only: AC shared memory).
-#   <build>/<config>/plugins/plugin_ac_raw.dll
+#   <build>/<config>/plugin-dlls/plugin_ac_raw.dll   (shipped inside <build>/<config>/plugins/<game>.simgame: app/games/games.cmake)
 #   <build>/<config>/test_ac_shm(.exe)        ctest: ac_shm_unit
 if(WIN32)
     set(AC_RAW_APP_DIR ${CMAKE_CURRENT_LIST_DIR}/..)
@@ -10,8 +10,8 @@ if(WIN32)
     target_include_directories(plugin_ac_raw PRIVATE ${AC_RAW_APP_DIR}/src ${AC_RAW_APP_DIR}/plugins)
     set_target_properties(plugin_ac_raw PROPERTIES
         PREFIX ""
-        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugins
-        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugins)
+        LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugin-dlls
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/plugin-dlls)
     target_compile_definitions(plugin_ac_raw PRIVATE _CRT_SECURE_NO_WARNINGS)
 
     add_executable(test_ac_shm ${AC_RAW_APP_DIR}/tests/test_ac_shm.c)

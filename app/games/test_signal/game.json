@@ -1,0 +1,15 @@
+{
+  "format": "stewart-game",
+  "version": 1,
+  "kind": "input",
+  "key": "test_signal",
+  "name": "Test Signal Generator",
+  "package_version": "1.0.0",
+  "plugin": {
+    "name": "Test Signal Generator",
+    "file": "plugin_test_signal.dll",
+    "sha256": "",
+    "rate_hz": 100
+  },
+  "notes": "Test waveforms on all six axes (plugin_test_signal.c). No game of its own."
+}

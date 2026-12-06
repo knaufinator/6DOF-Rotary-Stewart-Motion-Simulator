@@ -268,6 +268,9 @@ void App::handleReply(const Reply& r) {
         if (r.code == "TOKEN_REQUIRED" || r.code == "TOKEN_BAD") msg = "The rig software did not accept this app's key (token file). Restart the app; if it repeats, export the logs.";
         if (r.code == "ENGINE_DOWN") msg = "The rig software is not running.";
         if (r.cmd == "board_command") { m_board_reply = r.error; return; }
+        // The engine appends the board's code ("... [code: CLOSED_NO_HINT]") for support: the words go on top, the code to
+        // Technical details (docs/UI2_DESIGN.md section 6; before, the toast showed it and long refusals were cut at the third line).
+        { const size_t c = msg.find(" [code: "); if (c != std::string::npos) { m_last_refusal = (what.empty() ? r.cmd : what) + ": " + msg.substr(c + 1); msg.erase(c); } }
         setToast((what.empty() ? std::string("Could not do that") : "Could not " + what) + ": " + msg, 2);
         return;
     }
@@ -1405,6 +1408,7 @@ void App::pageRigDetails() {
         row("Board port", js(m_rig, "board.port") + (js(m_rig, "board.port_resolved").empty() ? std::string() : " (" + js(m_rig, "board.port_resolved") + ")"));
         row("Last homing", js(m_rig, "home.result_code") + "  " + js(m_rig, "home.result_raw"));
         row("Board's own homing", js(m_rig, "home.board_attempt"));
+        row("Last refusal (code)", m_last_refusal.empty() ? std::string("none since this app started") : m_last_refusal);
         row("Pause button", js(m_rig, "pause.state") + "  mode " + js(m_rig, "pause.mode"));
         row("Settings check (digests)", js(m_rig, "profile.digest_app") + " / board " + js(m_rig, "profile.digest_board"));
     }

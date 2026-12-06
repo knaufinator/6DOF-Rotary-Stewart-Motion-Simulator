@@ -206,7 +206,8 @@ void App::init(const AppOptions& o, std::function<void()> wake) {
 void App::shutdown() {
     m_net.stop();
     if (m_rig) cJSON_Delete(m_rig); if (m_profiles) cJSON_Delete(m_profiles); if (m_profile) cJSON_Delete(m_profile); if (m_boards) cJSON_Delete(m_boards);
-    m_rig = m_profiles = m_profile = m_boards = nullptr;
+    if (m_games_list) cJSON_Delete(m_games_list);
+    m_rig = m_profiles = m_profile = m_boards = m_games_list = nullptr;
 }
 
 void App::setupStyle(float scale) {
@@ -256,14 +257,14 @@ bool App::busy(const std::string& cmd) const {
 
 void App::setToast(const std::string& text, int level) { m_toast = text; m_toast_level = level; m_toast_t = now_s(); }
 
-void App::refreshProfiles() { if (m_connected) send("profile_list", "{}", false); }
+void App::refreshProfiles() { if (m_connected) { send("profile_list", "{}", false); send("game_list", "{}", false); } }
 void App::refreshProfile(const std::string& key) { if (m_connected && !key.empty()) send("profile_get", "{\"key\":\"" + esc(key) + "\"}", false); }
 
 void App::handleReply(const Reply& r) {
     for (size_t i = 0; i < m_busy.size(); ++i) if (m_busy[i].first == r.tag) { m_busy.erase(m_busy.begin() + ptrdiff_t(i)); break; }
     const std::string what = r.tag < (int)m_tag_what.size() ? m_tag_what[size_t(r.tag)] : "";
     if (!r.ok) {
-        if (r.cmd == "profile_get" || r.cmd == "profile_list" || r.cmd == "log_tail") return;
+        if (r.cmd == "profile_get" || r.cmd == "profile_list" || r.cmd == "game_list" || r.cmd == "log_tail") return;
         std::string msg = r.error;
         if (r.code == "TOKEN_REQUIRED" || r.code == "TOKEN_BAD") msg = "The rig software did not accept this app's key (token file). Restart the app; if it repeats, export the logs.";
         if (r.code == "ENGINE_DOWN") msg = "The rig software is not running.";
@@ -273,6 +274,7 @@ void App::handleReply(const Reply& r) {
     }
     cJSON* res = cJSON_Parse(r.result.c_str());
     if (r.cmd == "profile_list") { if (m_profiles) cJSON_Delete(m_profiles); m_profiles = res; return; }
+    if (r.cmd == "game_list") { if (m_games_list) cJSON_Delete(m_games_list); m_games_list = res; return; }   // game plugin packages
     if (r.cmd == "boards_list") { if (m_boards) cJSON_Delete(m_boards); m_boards = res; return; }   // APP48
     if (r.cmd == "profile_get") {
         cJSON* p = res ? cJSON_DetachItemFromObject(res, "profile") : nullptr;
@@ -1437,6 +1439,14 @@ void App::pageGames() {
         CardEnd();
         ImGui::PopID();
     }
+    // Game plugin packages (docs/ADDING_A_GAME.md): a file in a plugins folder that could not be loaded, with the engine's reason.
+    cJSON* sk = jget(m_games_list, "skipped");
+    if (cJSON_IsArray(sk) && cJSON_GetArraySize(sk) > 0 && CardBegin("##gskip", C_WARN)) {
+        ImGui::TextUnformatted("Game plugins that were not loaded");
+        for (cJSON* x = sk->child; x; x = x->next) ImGui::TextWrapped("%s: %s", js(x, "name").c_str(), js(x, "reason").c_str());
+        SmallDim("Fix or remove the file, then restart the rig software.");
+    }
+    if (cJSON_IsArray(sk) && cJSON_GetArraySize(sk) > 0) CardEnd();
 }
 
 // Games > one game (depth 2)

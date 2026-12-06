@@ -570,6 +570,14 @@ public:
     // The arm travel of the next LIVE6 arms in counts at the board's gear (the engine's run_window_deg): the run's lane limit and
     // pose window, and the window cap raised to it when it is larger. 0: the open's values (the session recipe). Taken at the arm.
     void setRunWindow(int32_t counts) { m_run_win_req.store(counts > 0 ? counts : 0); }
+    // Motion presets (the engine's motion_preset_apply): the LIVE lane rules of the next LIVE6 arms (COM:STREAM LIVE vmax / w20 /
+    // w100; a COM:GOV with vmax 0 follows the run's vmax). vmax 0: the open's values (the session recipe). Taken at the arm, where
+    // the same bounds as the open's are checked again (r14wire::live_refusal with the open's LIVECFG ceilings): a refusal there
+    // refuses the arm (ARM_REFUSED_LANE_RATES), nothing is sent.
+    void setLaneRates(int32_t vmax, int32_t w20, int32_t w100) {
+        std::lock_guard<std::mutex> g(m_lane_lock);
+        if (vmax > 0) { m_lane_req.vmax = vmax; m_lane_req.w20 = w20; m_lane_req.w100 = w100; } else m_lane_req = LaneReq();
+    }
 
     // Tuning wizard (app/src/tune): the app-side per-axis gain and low-pass (tune::AxisShape) for the NEXT arm only, applied
     // to every plugin sample before the sign/gain normalisation, stepped on the frame index as the board's cue stage steps
@@ -800,6 +808,9 @@ private:
     std::atomic<int> m_css{-1};          // build 31css: the setting for the next arm
     std::atomic<int32_t> m_run_win_req{0};   // setRunWindow: the next arms' limit / live_win (0: the open's)
     int32_t m_open_limit = 0, m_open_win = 0, m_open_cap = 0;   // the open's limit / live_win / window_cap (setRunWindow 0 restores them)
+    struct LaneReq { int32_t vmax = 0, w20 = 0, w100 = 0; };
+    std::mutex m_lane_lock; LaneReq m_lane_req;                 // setLaneRates: the next arms' lane rules (vmax 0: the open's)
+    int32_t m_open_vmax = 0, m_open_w20 = 0, m_open_w100 = 0;  // the open's lane rules (setLaneRates 0 restores them)
     int m_css_arm = -1;                  // the setting sent in this arm (-1: none)
     int m_tilt_probe = 0;                // 0 not asked, 1 asked, 2 TILT: answered, 3 refused (COM:ERR) or no answer
     double m_t_tilt_probe = 0;

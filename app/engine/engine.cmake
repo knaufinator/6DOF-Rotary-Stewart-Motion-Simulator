@@ -12,6 +12,7 @@ add_executable(stewart-engine WIN32
     ${ENGINE_DIR}/r14_config_json.cpp
     ${ENGINE_DIR}/engine_rig.cpp
     ${ENGINE_DIR}/engine_games.cpp
+    ${ENGINE_DIR}/engine_presets.cpp
 )
 target_include_directories(stewart-engine PRIVATE ${ENGINE_DIR})
 target_link_libraries(stewart-engine PRIVATE stewart_core cjson ws2_32 shell32 user32 gdi32 dbghelp bcrypt psapi ole32)
@@ -21,7 +22,8 @@ set_target_properties(stewart-engine PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartu
 # The session recipe (M1) next to the exe.
 add_custom_command(TARGET stewart-engine POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:stewart-engine>/config
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ENGINE_DIR}/config/game_session_ac.json $<TARGET_FILE_DIR:stewart-engine>/config/game_session_ac.json)
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ENGINE_DIR}/config/game_session_ac.json $<TARGET_FILE_DIR:stewart-engine>/config/game_session_ac.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ENGINE_DIR}/config/motion_presets.json $<TARGET_FILE_DIR:stewart-engine>/config/motion_presets.json)
 # The game plugin packages (<exe_dir>\plugins\*.simgame, app/games/games.cmake) the engine loads at its start.
 if(TARGET game_packages)
     add_dependencies(stewart-engine game_packages)
@@ -71,7 +73,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     # a48_autohome_end: the board keeps its auto-home end state (DONE / FAIL) like the rig board's firmware 47c; a48_run_end: runs
     # the board ends by itself (CUE_CLIP, LIVE_DIVERGENCE): one is started again, two in a minute wait for Start
     foreach(t a48_homing a48_autohome a48_silence a48_pause a48_rates a48_lap a48_old_board a48_port_loss a48_identity
-              a48_autohome_end a48_run_end a48_follow_blocked a48_undo_stack a48_run_window a48_start_refused)
+              a48_autohome_end a48_run_end a48_follow_blocked a48_undo_stack a48_run_window a48_start_refused a48_motion_presets)
         add_test(NAME engine_${t} COMMAND ${Python3_EXECUTABLE} -I ${ENGINE_TEST_PY} ${t} ${ENGINE_TEST_ARGS})
         set_tests_properties(engine_${t} PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()

@@ -2397,6 +2397,7 @@ bool R14Link::open(const R14LinkConfig& cfg, std::string& err) {
     if (cfg.hold_after_ms < 20 || cfg.hold_after_ms > 1000 || cfg.stop_after_ms < cfg.hold_after_ms || cfg.stop_after_ms > 10000) { err = "hold/stop times out of range"; return false; }
     m_cfg = cfg;
     m_open_limit = cfg.live.limit; m_open_win = cfg.live_win; m_open_cap = cfg.window_cap;
+    m_open_vmax = cfg.live.vmax; m_open_w20 = cfg.live.w20; m_open_w100 = cfg.live.w100;
     // Build 33: motor 0 sends its setup lines as given; the board's LIVE ceilings go first when set.
     if (m_cfg.livecfg.set() && !m_cfg.live6) m_cfg.setup.insert(m_cfg.setup.begin(), r14wire::livecfg_line(m_cfg.livecfg));
     std::string logp = cfg.log_path;
@@ -4715,6 +4716,14 @@ void R14Link::pass(double now) {
                     if (rw > 0) { m_cfg.live.limit = rw; m_cfg.live_win = m_open_win > 0 ? rw : 0; m_cfg.window_cap = (std::max)(m_open_cap, rw); }
                     else { m_cfg.live.limit = m_open_limit; m_cfg.live_win = m_open_win; m_cfg.window_cap = m_open_cap; }
                     std::lock_guard<std::mutex> g(m_stat_lock); m_stat.live_win = m_cfg.live_win;
+                }
+                {   // setLaneRates (the engine's motion preset): this run's lane rules; 0: the open's. The open's bounds again.
+                    LaneReq lr; { std::lock_guard<std::mutex> g(m_lane_lock); lr = m_lane_req; }
+                    if (lr.vmax > 0) { m_cfg.live.vmax = lr.vmax; m_cfg.live.w20 = lr.w20; m_cfg.live.w100 = lr.w100; }
+                    else { m_cfg.live.vmax = m_open_vmax; m_cfg.live.w20 = m_open_w20; m_cfg.live.w100 = m_open_w100; }
+                    r14wire::LiveBounds lb = m_cfg.live; lb.limit = 1;   // the limit is checked below, from the board
+                    if (r14wire::live_refusal(lb, r14wire::kStaticLimitMax, r14wire::kStaticLimitMax, m_cfg.livecfg)) { refuse("ARM_REFUSED_LANE_RATES"); break; }
+                    if (lr.vmax > 0) log("EV lane rules from the motion preset: vmax=%ld w20=%ld w100=%ld (open's %ld %ld %ld)", (long)lr.vmax, (long)lr.w20, (long)lr.w100, (long)m_open_vmax, (long)m_open_w20, (long)m_open_w100);
                 }
                 // Build 32: the lane limit and the divergence ceiling from the board when asked (kFromBoard).
                 m_live_run = m_cfg.live; m_live_run.limit = r14wire::resolve_limit(m_cfg.live.limit, m_caps);

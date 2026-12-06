@@ -137,6 +137,11 @@ private:
     cJSON* m_boards = nullptr;             // boards_list (approve a rig controller by its USB identity)
     double m_boards_t = -10;
     void boardsCard();                     // the rig controllers present (serial numbers) and the approval
+    // Motion presets (engine motion_presets / motion_preset_apply): the picker on the Feel page
+    cJSON* m_presets = nullptr;            // motion_presets result
+    double m_presets_t = -10;              // when it was last asked (Feel page: every 3 s, and after each change)
+    bool m_presets_open = false;           // the picker unfolded (one line with the preset in force otherwise)
+    void presetsCard();
 };
 
 }  // namespace ui2

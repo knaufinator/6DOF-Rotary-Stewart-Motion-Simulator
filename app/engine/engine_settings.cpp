@@ -58,6 +58,13 @@ Settings load_settings(const std::string& path, std::string& note) {
     bol("autostart_real", s.autostart_real); str("session_file", s.session_file);
     num("tick_hz", s.tick_hz, 50, 1000);
     dbl("run_window_deg", s.run_window_deg, kRunWindowDegMin, kRunWindowDegMax);
+    str("motion_preset", s.motion_preset); bol("motion_preset_bench", s.motion_preset_bench);
+    if (const cJSON* ln = cJSON_GetObjectItem(r, "lane"); cJSON_IsObject(ln)) {   // the preset's lane rules (checked again at every arm)
+        const cJSON* v = cJSON_GetObjectItem(ln, "vmax"); const cJSON* a = cJSON_GetObjectItem(ln, "w20"); const cJSON* b = cJSON_GetObjectItem(ln, "w100");
+        if (cJSON_IsNumber(v) && cJSON_IsNumber(a) && cJSON_IsNumber(b) && v->valueint >= 0 && v->valueint <= 500000 && a->valueint >= 0 && b->valueint >= 0) {
+            s.lane_vmax = v->valueint; s.lane_w20 = a->valueint; s.lane_w100 = b->valueint;
+        }
+    }
     cJSON_Delete(r);
     if (s.board_mode != "sim" && s.board_mode != "usb") { note = "settings: board_mode must be sim or usb; sim used"; s.board_mode = "sim"; }
     if (s.sim_level != 41 && s.sim_level != 47) s.sim_level = 47;
@@ -91,6 +98,9 @@ bool save_settings(const std::string& path, const Settings& s, std::string& err)
     cJSON_AddStringToObject(r, "session_file", s.session_file.c_str());
     cJSON_AddNumberToObject(r, "tick_hz", s.tick_hz);
     cJSON_AddNumberToObject(r, "run_window_deg", s.run_window_deg);
+    cJSON_AddStringToObject(r, "motion_preset", s.motion_preset.c_str());
+    cJSON_AddBoolToObject(r, "motion_preset_bench", s.motion_preset_bench);
+    { cJSON* ln = cJSON_AddObjectToObject(r, "lane"); cJSON_AddNumberToObject(ln, "vmax", s.lane_vmax); cJSON_AddNumberToObject(ln, "w20", s.lane_w20); cJSON_AddNumberToObject(ln, "w100", s.lane_w100); }
     char* t = cJSON_Print(r); cJSON_Delete(r);
     if (!t) { err = "print failed"; return false; }
     const std::string tmp = path + ".tmp";

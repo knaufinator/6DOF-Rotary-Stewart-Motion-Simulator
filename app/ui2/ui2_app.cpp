@@ -207,7 +207,8 @@ void App::shutdown() {
     m_net.stop();
     if (m_rig) cJSON_Delete(m_rig); if (m_profiles) cJSON_Delete(m_profiles); if (m_profile) cJSON_Delete(m_profile); if (m_boards) cJSON_Delete(m_boards);
     if (m_games_list) cJSON_Delete(m_games_list);
-    m_rig = m_profiles = m_profile = m_boards = m_games_list = nullptr;
+    if (m_presets) cJSON_Delete(m_presets);
+    m_rig = m_profiles = m_profile = m_boards = m_games_list = m_presets = nullptr;
 }
 
 void App::setupStyle(float scale) {
@@ -279,6 +280,15 @@ void App::handleReply(const Reply& r) {
     if (r.cmd == "profile_list") { if (m_profiles) cJSON_Delete(m_profiles); m_profiles = res; return; }
     if (r.cmd == "game_list") { if (m_games_list) cJSON_Delete(m_games_list); m_games_list = res; return; }   // game plugin packages
     if (r.cmd == "boards_list") { if (m_boards) cJSON_Delete(m_boards); m_boards = res; return; }   // APP48
+    if (r.cmd == "motion_presets") { if (m_presets) cJSON_Delete(m_presets); m_presets = res; return; }
+    if (r.cmd == "motion_preset_apply") {   // the preset's own words and what changed; then the list and the game's settings again
+        std::string chg; cJSON* cl = jget(res, "changes"); int k = 0;
+        if (cJSON_IsArray(cl)) for (cJSON* x = cl->child; x; x = x->next, ++k) chg += std::string(k ? "; " : "") + x->valuestring;
+        setToast("Motion preset \"" + js(res, "preset.title") + "\" chosen: taken at the next Start" + (chg.empty() ? std::string(" (the values were already the same).") : " (" + chg + ")."), 0);
+        if (res) cJSON_Delete(res);
+        m_presets_t = -10; m_presets_open = false; refreshProfile(m_profile_key);
+        return;
+    }
     if (r.cmd == "profile_get") {
         cJSON* p = res ? cJSON_DetachItemFromObject(res, "profile") : nullptr;
         for (int i = 0; i < 6; ++i) m_wash_default[i] = (int)jai(res, "defaults.wash_hp_mhz", i, m_wash_default[i]);
@@ -384,6 +394,8 @@ bool App::poll() {
     }
     // APP48: the rig controllers present (USB identity) while one must be approved, or on the Rig page: every 3 s.
     if (m_connected && (js(m_rig, "phase") == "choose_board" || m_page == Rig) && now_s() - m_boards_t > 3.0 && !busy("boards_list")) { m_boards_t = now_s(); send("boards_list", "{}", false); }
+    // Motion presets: on the Feel page every 3 s (the user's file may change; "allowed now" follows the rig setup)
+    if (m_connected && m_page == Feel && m_sub == None && now_s() - m_presets_t > 3.0 && !busy("motion_presets")) { m_presets_t = now_s(); send("motion_presets", "{}", false); }
     std::vector<Reply> rs; m_net.takeReplies(rs);
     for (auto& r : rs) { handleReply(r); redraw = true; }
     const std::string k = gameKey();
@@ -920,6 +932,7 @@ void App::pageFeel() {
                        : "Changes are saved at once and used the next time the rig follows this game.");
     const bool have = m_profile && m_profile_key == key;
     const bool ok = m_connected && have && !busy("profile_set");
+    presetsCard();
     if (CardBegin("##fstr")) strengthRow("feel", false);
     CardEnd();
     if (CardBegin("##ftilt")) {
@@ -932,6 +945,31 @@ void App::pageFeel() {
         }
         ImGui::NewLine();
         SmallDim("Holds braking and long-corner pushes longer (one setting for both). Off = none, 4 = most.");
+        // The seat tilt's own settings (profile fields of COM:TILT, checked by the rig controller's digest): used at Seat tilt 1-4.
+        struct Step { const char* name; int v; };
+        struct Row { const char* label; const char* key; const char* field; const Step* steps; int n; const char* what; };
+        static const Step kSpeed[4] = {{"Slow", 1500}, {"Normal", 3000}, {"Quick", 4500}, {"Fastest", 6000}};
+        static const Step kShare[4] = {{"Low", 35}, {"Normal", 70}, {"More", 110}, {"Most", 150}};
+        static const Step kSplit[3] = {{"Long pushes", 200}, {"Normal", 500}, {"Shorter too", 1000}};
+        static const Row kRows[4] = {{"Tilt speed", "tilt_rate_mdps", "cue.tilt.rate_mdps", kSpeed, 4, "tilt speed"},
+                                     {"Tilt share: braking", "tilt_k_surge_milli", "cue.tilt.k_surge_milli", kShare, 4, "tilt share of braking"},
+                                     {"Tilt share: corners", "tilt_k_sway_milli", "cue.tilt.k_sway_milli", kShare, 4, "tilt share of corners"},
+                                     {"Counts as sustained", "tilt_lp_mhz", "cue.tilt.lp_mhz", kSplit, 3, "what counts as sustained for the tilt"}};
+        for (const Row& rw : kRows) {
+            ImGui::PushID(rw.key);
+            ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(rw.label); ImGui::SameLine(390);
+            const int cur = have ? (int)jn(m_profile, rw.field) : -1;
+            for (int k = 0; k < rw.n; ++k) {
+                if (Btn(rw.steps[k].name, ImVec2(130, 38), cur == rw.steps[k].v ? K_SELECTED : K_NORMAL, ok && lv > 0))
+                    send("profile_set", "{\"key\":\"" + esc(key) + "\",\"" + rw.key + "\":" + std::to_string(rw.steps[k].v) + "}", true, std::string(rw.what) + " " + rw.steps[k].name);
+                ImGui::SameLine();
+            }
+            bool known = false; for (int k = 0; k < rw.n; ++k) known = known || cur == rw.steps[k].v;
+            if (have && !known) { ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "custom (%d)", cur); } else ImGui::NewLine();
+            ImGui::PopID();
+        }
+        SmallDim(lv > 0 ? "Faster tilting shows more of short braking; above Normal the lean itself may be felt. A bigger share leans further (at most 4 degrees). Tilt uses arm travel, not speed."
+                        : "These apply when Seat tilt is 1-4.");
     }
     CardEnd();
     if (CardBegin("##faxes")) {
@@ -980,6 +1018,73 @@ void App::pageFeel() {
     } else if (Btn("Reset feel to defaults##rf", ImVec2(470, 46), K_NORMAL, ok)) arm("reset_feel");
     rect("feel_reset");
     ImGui::SameLine(); undoButton(key);
+}
+
+// Feel: the motion presets (engine motion_presets): named sets of speed cap, arm travel, strength and pose filter, taken at the next
+// Start. One line with the preset in force; unfolded, one row per preset with its words, its figures and "Use". Bench-only presets are
+// marked in red and need a second click; the engine refuses them unless the rig setup is "arms bare (bench test)".
+void App::presetsCard() {
+    if (!CardBegin("##fpre")) { CardEnd(); return; }
+    const std::string an = js(m_presets, "active.name"), at = js(m_presets, "active.title");
+    const bool moving = jb(m_rig, "motion.moving") || jb(m_rig, "motion.applying");
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Motion preset"); ImGui::SameLine(200);
+    if (!m_presets) ImGui::TextColored(C_DIM, "reading...");
+    else if (an.empty()) ImGui::TextColored(C_DIM, "none chosen (the rig software's own speed limits)");
+    else {
+        ImGui::TextUnformatted(at.c_str());
+        if (jb(m_presets, "active.bench_only")) { ImGui::SameLine(); ImGui::TextColored(C_ERR, "BENCH ONLY"); }
+        if (!jb(m_presets, "active.matches")) { ImGui::SameLine(); ImGui::TextColored(C_WARN, "(changed since)"); }
+    }
+    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 230);
+    if (Btn(m_presets_open ? "Hide the presets##pr" : "Choose a preset >##pr", ImVec2(230, 42))) { m_presets_open = !m_presets_open; m_presets_t = -10; }
+    rect("feel_presets");
+    if (!m_presets_open || !m_presets) {
+        SmallDim("A preset sets the speed cap, arm travel, Motion strength and smoothing together; it is used from the next Start.");
+        CardEnd(); return;
+    }
+    {   // changed since (strength, filter or travel moved after the preset was chosen)
+        cJSON* d = jget(m_presets, "active.changed_since"); std::string t;
+        if (cJSON_IsArray(d)) for (cJSON* x = d->child; x; x = x->next) t += (t.empty() ? "" : "; ") + std::string(x->valuestring);
+        if (!t.empty()) SmallDim("Changed since the preset was chosen: %s.", t.c_str());
+    }
+    SmallDim(moving ? "Press STOP first: a preset is used from the next Start." : "Used from the next Start. Figures: offline on a recorded lap (simulated rig controller), arm speed and acceleration at the arm tip.");
+    const bool ok = m_connected && !busy("motion_preset_apply") && !moving;
+    cJSON* l = jget(m_presets, "presets");
+    if (cJSON_IsArray(l)) for (cJSON* x = l->child; x; x = x->next) {
+        const std::string n = js(x, "name"), t = js(x, "title");
+        const bool bench = jb(x, "bench_only"), act = jb(x, "active"), allowed = jb(x, "allowed_now");
+        ImGui::PushID(n.c_str());
+        ImGui::Separator();
+        ImGui::PushFont(g_head); ImGui::TextUnformatted(t.c_str()); ImGui::PopFont();
+        if (bench) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_ERR, "BENCH ONLY: never with the platform on the arms"); }
+        if (js(x, "source") == "user") { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM, "(your preset)"); }
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 200);
+        const std::string cid = "preset:" + n;
+        if (act) Btn("In use##use", ImVec2(200, 40), K_SELECTED, false);
+        else if (bench && m_confirm == cid) {
+            if (Btn("Click again: bench only##use", ImVec2(200, 40), K_DANGER, ok && allowed && armed())) { send("motion_preset_apply", "{\"name\":\"" + esc(n) + "\"}", true, "choose the motion preset " + t); m_confirm.clear(); }
+        } else if (Btn("Use this preset##use", ImVec2(200, 40), bench ? K_DANGER : K_NORMAL, ok && allowed)) {
+            if (bench) arm(cid); else send("motion_preset_apply", "{\"name\":\"" + esc(n) + "\"}", true, "choose the motion preset " + t);
+        }
+        Dim("%s", js(x, "description").c_str());
+        char f[320];
+        snprintf(f, sizeof(f), "Speed cap %.0f deg/s   |   arm travel +-%g deg   |   Motion strength %g %%   |   smoothing (pose filter) %g Hz",
+                 jn(x, "speed_cap_dps"), jn(x, "run_window_deg"), jn(x, "strength_pct"), jn(x, "pose_filter_hz"));
+        ImGui::TextUnformatted(f);
+        if (cJSON_IsObject(jget(x, "offline"))) {
+            std::string o = "Offline:";
+            if (jn(x, "offline.peak_dps", -1) >= 0) { snprintf(f, sizeof(f), " peak arm speed %.0f deg/s", jn(x, "offline.peak_dps")); o += f; }
+            if (jn(x, "offline.peak_g", -1) >= 0) { snprintf(f, sizeof(f), ", peak %.2f g at the arm tip", jn(x, "offline.peak_g")); o += f; }
+            if (jn(x, "offline.travel_used_pct", -1) >= 0) { snprintf(f, sizeof(f), ", %.0f %% of the travel used", jn(x, "offline.travel_used_pct")); o += f; }
+            SmallDim("%s.", o.c_str());
+        } else SmallDim("No offline figures for this preset.");
+        if (!allowed && !act) ImGui::TextColored(C_WARN, "%s", js(x, "why_not").c_str());
+        ImGui::PopID();
+    }
+    cJSON* pr = jget(m_presets, "problems");
+    if (cJSON_IsArray(pr) && pr->child) { ImGui::Separator(); for (cJSON* x = pr->child; x; x = x->next) ImGui::TextColored(C_WARN, "%s", x->valuestring); }
+    SmallDim("Your own presets: %s (same form as the shipped file).", js(m_presets, "user_file").c_str());
+    CardEnd();
 }
 
 // Feel > one motion (depth 2)

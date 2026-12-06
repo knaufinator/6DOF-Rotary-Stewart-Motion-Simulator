@@ -1,0 +1,54 @@
+{
+  "format": "stewart-motion-presets",
+  "version": 1,
+  "notes": [
+    "Shipped motion presets (engine motion_presets / motion_preset_apply; docs/MOTION_PRESETS.md). One preset = the lane speed cap (COM:STREAM LIVE vmax / w20 / w100: w20 = vmax / 50, w100 = vmax / 10), the board's pose filter (the game profile's COM:TUNE field 3, mHz), the arm travel a run may use (run_window_deg) and the motion strength (COM:CUE gain, gain_milli).",
+    "Values from C:\\6dof\\tools\\tune_apply.py (2026-12-06). offline = the simulated board on the 206 s Elise / Magione capture (divcap_192731.acraw), pose governor use 800, no layering: peak arm speed, peak acceleration at the 184 mm arm tip, travel used. All six were run on the real board with bare motors (0 run ends); arm speed and acceleration were not measured there.",
+    "User presets: <engine data folder>\\motion_presets.json, same format; a name may not repeat a shipped one. Every value must lie inside today's bounds (the session recipe's lane rules, the board's travel limit, the profile checks); a preset outside the loaded-rig envelope counts as bench-only."
+  ],
+  "presets": [
+    {
+      "name": "soft", "title": "Soft",
+      "description": "Small, slow and heavily smoothed: the calmest set. Bumps are mostly filtered out.",
+      "lane": {"vmax": 86000, "w20": 1720, "w100": 8600}, "pose_lp_mhz": 1000, "run_window_deg": 15, "gain_milli": 200,
+      "offline": {"peak_dps": 21, "peak_g": 0.15, "travel_used_pct": 15}
+    },
+    {
+      "name": "gentle", "title": "Gentle",
+      "description": "Small and slow, a little more detail than Soft. Tested longest on the bare motors.",
+      "lane": {"vmax": 86000, "w20": 1720, "w100": 8600}, "pose_lp_mhz": 2000, "run_window_deg": 15, "gain_milli": 200,
+      "offline": {"peak_dps": 47, "peak_g": 0.47, "travel_used_pct": 15}
+    },
+    {
+      "name": "big-slow", "title": "Big and slow",
+      "description": "Large movements made slowly: strong leaning in braking and corners, smooth over bumps.",
+      "lane": {"vmax": 86000, "w20": 1720, "w100": 8600}, "pose_lp_mhz": 1000, "run_window_deg": 28.8, "gain_milli": 600,
+      "offline": {"peak_dps": 47, "peak_g": 0.42, "travel_used_pct": 50}
+    },
+    {
+      "name": "big-moderate", "title": "Big, moderate speed",
+      "description": "Large movements at a moderate speed: the most travel of the rig-ready sets, still smoothed.",
+      "lane": {"vmax": 130000, "w20": 2600, "w100": 13000}, "pose_lp_mhz": 1000, "run_window_deg": 28.8, "gain_milli": 800,
+      "offline": {"peak_dps": 71, "peak_g": 0.57, "travel_used_pct": 65}
+    },
+    {
+      "name": "moderate", "title": "Moderate",
+      "description": "Medium speed in a small travel window, with more bump detail.",
+      "lane": {"vmax": 130000, "w20": 2600, "w100": 13000}, "pose_lp_mhz": 2000, "run_window_deg": 15, "gain_milli": 300,
+      "offline": {"peak_dps": 71, "peak_g": 0.73, "travel_used_pct": 25}
+    },
+    {
+      "name": "lively", "title": "Lively",
+      "description": "The quickest of the rig-ready sets: more travel and detail than Moderate; the highest acceleration of them.",
+      "lane": {"vmax": 130000, "w20": 2600, "w100": 13000}, "pose_lp_mhz": 2000, "run_window_deg": 20, "gain_milli": 400,
+      "offline": {"peak_dps": 71, "peak_g": 1.12, "travel_used_pct": 30}
+    },
+    {
+      "name": "bare", "title": "Bare motors (bench only)",
+      "description": "The engineering ceiling for bare arms on the bench: full speed, no extra smoothing. NEVER with the platform on the arms.",
+      "bench_only": true,
+      "lane": {"vmax": 500000, "w20": 10000, "w100": 50000}, "pose_lp_mhz": 40000, "run_window_deg": 28.8, "gain_milli": 450,
+      "offline": {"peak_dps": 316, "peak_g": 5.8, "travel_used_pct": 35}
+    }
+  ]
+}

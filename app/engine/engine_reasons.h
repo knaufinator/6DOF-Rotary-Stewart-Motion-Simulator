@@ -92,7 +92,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"ARM_REFUSED_AXES_NOT_AT_REST", "The arms were still settling after homing.", "Nothing: it starts again in a few seconds.", false},
         {"LIVE6_REFUSED", "The rig controller refused to start the run.", "Press Start again. If it repeats, export the logs (Settings > Help and logs).", false},
         // ── a run the rig controller ended by itself (STREAM:END end=...): it eases back to the middle and stays homed ──
-        {"CUE_CLIP", "An arm reached the edge of the allowed travel, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength or add smoothing on the Feel page, then press Start.", false},
+        {"CUE_CLIP", "An arm reached the edge of the allowed travel, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength on the Feel page, or allow more arm travel on the Rig page (\"Arm travel allowed while following\"), then press Start.", false},
         {"LIVE_DIVERGENCE", "The motion asked for was faster than the motors could follow, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength or add smoothing on the Feel page, then press Start.", false},
         {"PORT_LOST", "The connection to the rig controller was lost (cable, USB or its power).", "Check the controller's USB cable and power. The rig software reconnects by itself and then only shows the status; press Start again to move.", true},
         {"BOARD_NOT_PRESENT", "The approved rig controller is not plugged in (no USB device with its serial number).", "Plug in the rig controller's USB cable.", true},

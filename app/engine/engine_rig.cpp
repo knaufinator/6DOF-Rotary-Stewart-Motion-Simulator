@@ -767,7 +767,10 @@ cJSON* EngineCore::rigStateJson() const {
     } else if (run_ended) {
         // The rig controller ended the run by itself twice within a minute: no blind re-arming; the driver changes the feel and
         // presses Start (which also clears the count). Homed, in the middle.
-        phase = "run_ended"; level = "warn"; head = "The rig controller ended the run twice"; shrt = "Run ended: press Start";
+        // The headline names the cause (the most read line; before: "The rig controller ended the run twice", an event only).
+        phase = "run_ended"; level = "warn"; shrt = "Run ended: press Start";
+        head = R.run_end_code == "CUE_CLIP" ? "Run ended twice: an arm reached its travel limit" : R.run_end_code == "LIVE_DIVERGENCE" ? "Run ended twice: too fast for the motors"
+                                                                                                 : "The rig controller ended the run twice";
         detail = end_text + " It happened twice within a minute, so the rig software stopped starting again by itself. The rig is in the middle and stays homed.";
         fix = end_fix; actions.push_back("follow"); actions.push_back("open_feel");
         now_next = "It waits for Start (the rig controller ended the run twice within a minute); after Start it eases in to the game.";

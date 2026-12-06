@@ -636,6 +636,7 @@ def t_run_end():
           "two board ends in a minute: phase run_ended, Start offered: \"%s\"" % r["headline"])
     check("faster than the motors could follow" in r["detail"] and "twice within a minute" in r["detail"] and "Feel page" in r["fix"] and "press Start" in r["fix"],
           "the reason and the fix in words: %s | %s" % (r["detail"], r["fix"]))
+    check(r["headline"] == "Run ended twice: too fast for the motors", "the headline names the cause: \"%s\"" % r["headline"])
     check(re2["code"] == "LIVE_DIVERGENCE" and re2["count_60s"] == 2 and re2["stopped_starting"], "rig_state.run_end: 2 in the last 60 s, stopped starting")
     check(no_code_on_top(r) and not contradictions(r) and "waits for Start" in r["next"]["now"] and "ended the run twice" in r["next"]["summary"],
           "texts agree: next %s | %s" % (r["next"]["now"], r["next"]["summary"]))

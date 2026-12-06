@@ -85,6 +85,7 @@ public:
     bool home_by_pc = false;         // the homing in hand / the newest one was started by "Home the rig" (auto-follow applies only to it)
     bool homing_seen = false;        // a homing (the engine's or the board's) was in hand at the last look
     int last_homed = 0;              // the homed mask at the last look
+    bool board_restarted = false;    // the board was homed, then reported home lost = BOOT (it restarted); cleared when homed again
     std::string home_code;           // the newest homing's end: "" (none yet), "OK", or the reason code
     std::string home_raw;            // its raw message (Technical details)
     std::string home_ask;            // the confirmation the driver gave for the homing in hand: "", "below", "above"

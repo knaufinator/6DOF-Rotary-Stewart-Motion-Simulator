@@ -286,6 +286,13 @@ static bool observe(RigModel& R, const BoardView& b, const R14LinkStatus& s, Eng
         }
         R.home_ask.clear();
     }
+    // A board restart (reset, power dip, a crash) while this engine runs: it was homed, now it reports nothing homed with the
+    // reason BOOT. Said as such on the card (before: "The rig has not been homed since the motor power came on", which is not
+    // what happened when the motor power stayed on; seen on the rig 2026-12-06).
+    if (b.home_ok && b.homed == 0 && R.last_homed == 63 && b.home_lost == "BOOT" && !R.board_restarted) {
+        R.board_restarted = true; changed = true; log.write("rig", "the rig controller restarted: it was homed, now home lost = BOOT");
+    }
+    if (b.home_ok && b.homed_all && R.board_restarted) { R.board_restarted = false; changed = true; }
     if (b.home_ok && b.homed != R.last_homed) { R.last_homed = b.homed; changed = true; }
     if (changed) ++R.change;
     return changed;
@@ -595,6 +602,7 @@ cJSON* EngineCore::rigStateJson() const {
     };
     const NextUp nx = next_up(R, bv, s.profile_state == "MISMATCH" || s.profile_state == "REFUSED");
     std::string ah_code;   // the board's own homing attempt that did not home, when it is the reason on the card
+    static const std::string kRestarted = "The rig controller restarted (a reset or a dip in its power), so it no longer knows where the arms are.";
     const std::string seat = bv.rig_load == "loaded" ? " Keep out of the seat while it homes: the platform first settles to the bottom, then lifts." : "";
     const int al = bv.alarm_axis;
     const std::string mname = al >= 0 ? motor(al) + " (" + R.motors[al].name + ")" : "";
@@ -647,7 +655,9 @@ cJSON* EngineCore::rigStateJson() const {
                 // words and the same two confirmations as after a refused "Home the rig"; before, a plain "Home the rig" was offered
                 // first and was refused by the same guard, and only then did the two choices appear).
                 if (ask_arms(ah_code)) f = reason_todo(ah_code) + " " + nx.after_home + seat;
+                if (R.board_restarted && bv.ah_trig == "BOOT") why = kRestarted + " " + why;
             }
+            else if (R.board_restarted) why = kRestarted;
             else if (R.alarm_episode) why = "The rig needs homing after the motor alarm.";
             else if (!bv.home_lost.empty() && bv.home_lost != "BOOT" && bv.home_lost != "NONE") { why = "The rig needs homing: " + reason_text(bv.home_lost); }
             block("needs_home", why, f);

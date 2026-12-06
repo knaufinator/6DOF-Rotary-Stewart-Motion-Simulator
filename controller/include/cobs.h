@@ -63,4 +63,21 @@ static inline int cobs_decode(const uint8_t *in, int in_len, uint8_t *out) {
     return wi;
 }
 
+// Build 49 (SimTools mode): a command frame (code byte, COBS_CH_CMD, text) at the end of acc[0..len) behind bytes that are not
+// part of it (leftover SimTools text, which never holds the byte COBS_CH_CMD). Tries from every COBS_CH_CMD byte at index >= 1;
+// true with the frame in out (out_len) only when it decodes to the command channel with a printable "COM:" or "MCA:" line (the
+// only commands of the app), so random bytes of a wrong SimTools setting cannot pass for one.
+static inline int cobs_rx_behind_junk(const uint8_t *acc, int len, uint8_t *out, int *out_len) {
+    for (int j = 1; j < len; j++) {
+        if (acc[j] != COBS_CH_CMD) continue;
+        int n = cobs_decode(acc + j - 1, len - j + 1, out);
+        if (n < 6 || out[0] != COBS_CH_CMD) continue;
+        if (!((out[1] == 'C' && out[2] == 'O' && out[3] == 'M' && out[4] == ':') || (out[1] == 'M' && out[2] == 'C' && out[3] == 'A' && out[4] == ':'))) continue;
+        int ok = 1;
+        for (int k = 1; k < n && ok; k++) ok = out[k] >= 0x20 && out[k] <= 0x7e;
+        if (ok) { *out_len = n; return 1; }
+    }
+    return 0;
+}
+
 #endif // COBS_H

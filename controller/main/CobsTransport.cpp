@@ -30,6 +30,8 @@ static cobs_data_cb_t s_data_handler = NULL;
 static cobs_data_cb_t s_raw_handler = NULL;
 static cobs_cmd_cb_t  s_cmd_handler  = NULL;
 static cobs_tx_sink_t s_tx_sink      = NULL;
+static cobs_rx_tap_t  s_rx_tap       = NULL;   // build 49: SimTools mode sees the console bytes first (NULL: build 48)
+static int (*s_rx_resync)(void)      = NULL;   // build 49: nonzero = SimTools mode: a frame that does not decode is looked for behind junk
 static int s_stdin_fd = -1;
 
 // motion sequence bookkeeping (DATA18_SEQ)
@@ -331,6 +333,8 @@ int cobs_read_process(int timeout_ms) {
 #endif
     if (len <= 0) return 0;
     s_cs.reads++; s_cs.bytes += (uint32_t)len;
+    // Build 49: the SimTools reader (native mode: returns -1 at once). cut: the frame buffer restarts after byte cut.
+    const int cut = s_rx_tap ? s_rx_tap(buf, len) : -1;
 
     for (int i = 0; i < len; i++) {
         if (buf[i] == 0x00) {
@@ -338,6 +342,10 @@ int cobs_read_process(int timeout_ms) {
                 uint8_t decoded[COBS_MAX_FRAME];
                 int dec_len = cobs_decode(s_rx_acc, s_rx_pos, decoded);
                 if (dec_len > 0) {
+                    s_ln_rx++;
+                    dispatch_frame(decoded, dec_len);
+                } else if (s_rx_resync && s_rx_resync() && cobs_rx_behind_junk(s_rx_acc, s_rx_pos, decoded, &dec_len)) {
+                    // Build 49, SimTools mode: the app's command frame behind leftover SimTools bytes (a cut-short frame).
                     s_ln_rx++;
                     dispatch_frame(decoded, dec_len);
                 } else {
@@ -353,6 +361,7 @@ int cobs_read_process(int timeout_ms) {
                 s_ln_rxovf++;
             }
         }
+        if (i == cut) s_rx_pos = 0;
     }
     return len;
 }
@@ -360,5 +369,7 @@ int cobs_read_process(int timeout_ms) {
 void cobs_set_data_handler(cobs_data_cb_t handler) { s_data_handler = handler; }
 void cobs_set_cmd_handler(cobs_cmd_cb_t handler)   { s_cmd_handler  = handler; }
 void cobs_set_tx_sink(cobs_tx_sink_t sink)         { s_tx_sink = sink; }
+void cobs_set_rx_tap(cobs_rx_tap_t tap)            { s_rx_tap = tap; }
+void cobs_set_rx_resync(int (*active)(void))       { s_rx_resync = active; }
 
 void cobs_set_data_raw_handler(cobs_data_cb_t handler) { s_raw_handler = handler; }

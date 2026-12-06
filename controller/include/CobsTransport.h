@@ -61,6 +61,14 @@ void cobs_set_cmd_handler(cobs_cmd_cb_t handler);
 // Mirror every outbound frame to a second carrier (e.g. the Ethernet peer). NULL disables.
 void cobs_set_tx_sink(cobs_tx_sink_t sink);
 
+// Build 49 (SimTools mode): every chunk read from the console goes to the tap first. It returns the index of a byte in the chunk
+// after which the COBS frame buffer restarts (the end of a valid SimTools frame), or -1. NULL (the default) disables.
+typedef int (*cobs_rx_tap_t)(const uint8_t *bytes, int len);
+void cobs_set_rx_tap(cobs_rx_tap_t tap);
+// Build 49: while active() is nonzero (SimTools mode), a frame that does not decode is tried again from each command channel byte
+// in it (cobs_rx_behind_junk): the app's first command behind the leftover of a cut-short SimTools frame. NULL / 0: build 48.
+void cobs_set_rx_resync(int (*active)(void));
+
 // Motion-stream bookkeeping for DATA18_SEQ frames (any source).
 typedef struct {
     uint32_t seq_frames;     // sequenced frames received

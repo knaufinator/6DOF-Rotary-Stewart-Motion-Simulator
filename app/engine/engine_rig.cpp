@@ -156,6 +156,21 @@ static BoardView view_of(const R14LinkStatus& s) {
     return v;
 }
 
+// The arm travel a run may use (setting run_window_deg) in counts at the board's gear (COM:GEAR? ppd_milli), and the largest value
+// allowed: the board's travel limit (COM:LIMIT? / COM:GEAR? live_max counts), the link's LIVE ceiling, at most 60 degrees.
+struct RunWindow { bool known = false; long counts = 0, cap_counts = 0; double max_deg = kRunWindowDegMax; };
+static RunWindow run_window(const R14LinkStatus& s, double deg) {
+    RunWindow w;
+    if (s.ppd_milli != 1388889 && s.ppd_milli != 694444) return w;
+    const long board = s.limit_counts > 0 ? long(s.limit_counts) : s.live_max > 0 ? long(s.live_max) : 0;
+    if (board <= 0) return w;
+    w.known = true;
+    w.cap_counts = std::min(board, kRunWindowMaxCounts);
+    w.max_deg = std::min(kRunWindowDegMax, std::floor(double(w.cap_counts) * 1000.0 / double(s.ppd_milli) * 100.0) / 100.0);
+    w.counts = std::min(w.cap_counts, long(std::lround(deg * double(s.ppd_milli) / 1000.0)));
+    return w;
+}
+
 // ── RigModel ────────────────────────────────────────────────────────
 void RigModel::load(const std::string& file) {
     m_file = file;
@@ -347,6 +362,13 @@ Reply EngineCore::rigArm() {
     const uint32_t ag = m_plugins.activeGame();
     if (ag) { syncPluginTiming(ag); m_link.setProfile(profileArm(uint16_t(ag))); }
     for (int i = 0; i < 300 && m_link.status().home_op == "busy"; ++i) Sleep(10);   // a board read in hand ends first (else ARM_REFUSED_HOMING_BUSY)
+    {   // the arm travel of this run (setting run_window_deg) at the board's gear; not known yet: the session recipe's values
+        const R14LinkStatus s1 = m_link.status();
+        const RunWindow w = run_window(s1, m_opt.settings.run_window_deg);
+        m_link.setRunWindow(w.known ? int32_t(w.counts) : 0);
+        m_log.write("rig", "run window: %.2f deg -> %ld counts (gear scale %lld, board limit %lld counts, cap %ld)%s", m_opt.settings.run_window_deg, w.counts,
+                    (long long)s1.ppd_milli, (long long)s1.limit_counts, w.cap_counts, w.known ? "" : ": the board's scale not read yet, the session recipe's values");
+    }
     Reply r;
     if (!m_link.arm(err)) { r = rerr("REFUSED", err); m_motion.store(false); m_link.setGate(false); housekeeping(); }
     else { r = rok(nullptr); m_log.write("rig", "armed on the open board (%s)", m_link.status().port.c_str()); }
@@ -856,6 +878,12 @@ cJSON* EngineCore::rigStateJson() const {
     cJSON_AddStringToObject(st, "pause_mode", bv.es_mode.c_str());
     cJSON_AddStringToObject(st, "pause_way", bv.es_fast_caps ? bv.es_way.c_str() : "");   // build 47c only
     cJSON_AddStringToObject(st, "autohome_offer", R.offer.c_str());
+    {   // the engine's arm travel setting for game runs, with its counts at the board's gear and the largest value allowed now
+        const RunWindow w = run_window(s, m_opt.settings.run_window_deg);
+        cJSON_AddNumberToObject(st, "run_window_deg", m_opt.settings.run_window_deg);
+        cJSON_AddNumberToObject(st, "run_window_max_deg", w.max_deg);
+        cJSON_AddNumberToObject(st, "run_window_counts", w.known ? double(w.counts) : -1.0);
+    }
     cJSON* undo = cJSON_AddArrayToObject(o, "undo");
     for (auto& kv : R.undo) { cJSON* u = cJSON_CreateObject(); cJSON_AddStringToObject(u, "key", kv.first.c_str()); cJSON_AddStringToObject(u, "what", R.undo_what[kv.first].c_str());
                               cJSON_AddStringToObject(u, "label", R.undo_what[kv.first].c_str()); cJSON_AddStringToObject(u, "kind", R.undo_kind[kv.first].c_str());
@@ -1170,15 +1198,32 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         cJSON* o = cJSON_CreateObject(); cJSON_AddStringToObject(o, "name", name.c_str()); cJSON_AddStringToObject(o, "serial", id.serial.c_str()); r = rok(o); return true;
     }
     if (cmd == "rig_settings_set") {
-        if (!a) { r = rerr("BAD_ARGS", "rig_settings_set {auto_start, auto_follow, notify, keep_awake: bool; BOARD: auto_home_power, auto_home_boot: bool, silence_s: 0 | 0.5..600, pause_way: fast|full (build 47c), pause_mode: rehome|ramp|wait|stop}"); return true; }
+        if (!a) { r = rerr("BAD_ARGS", "rig_settings_set {auto_start, auto_follow, notify, keep_awake: bool; BOARD: auto_home_power, auto_home_boot: bool, silence_s: 0 | 0.5..600, pause_way: fast|full (build 47c), pause_mode: rehome|ramp|wait|stop; ENGINE: run_window_deg: 1..the board's travel limit}"); return true; }
         bool auto_start_changed = false, as = false; int n = 0;
         std::vector<std::string> board_tails; long home_after_ms = -1; std::string pause_mode, pause_way;
+        if (cJSON* v = cJSON_GetObjectItem(a, "run_window_deg")) {
+            // The arm travel a game run may use: an engine setting (engine_settings.json), taken at the next Start, so between runs
+            // only like the board's settings.
+            if (!cJSON_IsNumber(v)) { r = rerr("BAD_ARGS", "run_window_deg: a number of degrees"); return true; }
+            if (moving) { r = refuse("The rig is following the game.", "Press STOP first: the arm travel is taken at the next Start."); return true; }
+            const RunWindow w = run_window(s0, v->valuedouble);
+            char lim[200];
+            snprintf(lim, sizeof(lim), "The arm travel allowed while following must be between 1 and %g degrees%s.", w.max_deg,
+                     w.known ? " (the rig controller's travel limit at its gear)" : "");
+            if (!(v->valuedouble >= kRunWindowDegMin && v->valuedouble <= w.max_deg)) { r = refuse(lim, "Choose a value in that range."); return true; }
+            Settings& st = const_cast<Settings&>(m_opt.settings);
+            const double old = st.run_window_deg;
+            st.run_window_deg = std::round(v->valuedouble * 100.0) / 100.0;
+            std::string e; if (!save_settings(m_opt.paths.settings_file, st, e)) { st.run_window_deg = old; r = rerr("INTERNAL", "settings: " + e); return true; }
+            m_log.write("rig", "arm travel while following: %.2f -> %.2f deg (taken at the next Start)", old, st.run_window_deg);
+            ++n;
+        }
         {
             std::lock_guard<std::mutex> g(m_rig.lock);
             RigSettings& S = m_rig.settings;
             struct K { const char* k; bool* v; } ks[] = {{"auto_start", &S.auto_start}, {"auto_follow", &S.auto_follow}, {"notify", &S.notify}, {"keep_awake", &S.keep_awake}};
             for (cJSON* it = a->child; it; it = it->next) {
-                bool known = false;
+                bool known = !strcmp(it->string, "run_window_deg");   // taken above
                 if (!strcmp(it->string, "silence_s")) {
                     known = true;
                     if (!cJSON_IsNumber(it) || !(it->valuedouble == 0 || (it->valuedouble >= 0.5 && it->valuedouble <= 600))) { r = rerr("BAD_ARGS", "silence_s: 0 (never) or 0.5..600 seconds"); return true; }

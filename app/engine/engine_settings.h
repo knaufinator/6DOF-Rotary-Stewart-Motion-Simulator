@@ -44,7 +44,13 @@ struct Settings {
     std::string session_file = "config\\game_session_ac.json";
     // The motion tick: its own low-latency background thread on a high-resolution timer, never a screen frame: 50..1000 Hz.
     int tick_hz = 250;
+    // The arm travel a game run may use, in degrees of arm travel from the middle: the run's lane limit, its pose window and the
+    // window cap (counts at the board's gear, COM:GEAR? ppd_milli; never above the board's LIMIT counts or kRunWindowMaxCounts).
+    // 5.76 deg = 8000 counts at gear 1, the session recipe's bench value (nothing changes unless the driver raises it).
+    double run_window_deg = 5.76;
 };
+constexpr double kRunWindowDegMin = 1.0, kRunWindowDegMax = 60.0;
+constexpr long kRunWindowMaxCounts = 41000;   // the link's LIVE ceiling (firmware kLiveLimitMax)
 
 // Loads the file (missing: defaults, written back). err: a note for the log (the engine still starts on defaults).
 Settings load_settings(const std::string& path, std::string& note);

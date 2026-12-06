@@ -140,7 +140,7 @@ facts on a build-47 board: `rig_state.mock` is empty there).
 | `profile {key, name, tested, board, board_raw, digest_app, digest_board, strength_pct, rev, undo, cue_mode, tick_hz, playout, dropped_other_game}` | the game's settings and their check by the board (`board`: confirmed, confirmed_kept, pending, ready, applying, not_accepted) |
 | `motion {want_follow, moving, applying, silence_phase, last_stop, follow_error, fixed_tick}` | run state |
 | `pause {state, label, paused, mode, fast_caps, way, fr_phase}` | the Pause (E-stop) button (section 7) |
-| `settings {auto_start, auto_follow, notify, keep_awake, board_known, auto_home_power, auto_home_boot, silence_s, pause_mode, pause_way, autohome_offer}` | engine settings and the board settings read back |
+| `settings {auto_start, auto_follow, notify, keep_awake, board_known, auto_home_power, auto_home_boot, silence_s, pause_mode, pause_way, autohome_offer, run_window_deg, run_window_max_deg, run_window_counts}` | engine settings and the board settings read back; `run_window_*`: the arm travel a game run may use (below) |
 | `undo[{key, label, kind, restore, depth}]`, `attached`, `previous_app {path, exists}` | undo per game, run in hand, the full app's location |
 | `mock[]`, `not_yet[]` | honest lists: `mock` only for a pre-47 board; `not_yet`: auto-start entry (written at install, M5), easing in (timed 3.5 s), the rig line (calculated, not read back) |
 
@@ -154,13 +154,22 @@ Verbs used by the app (class in brackets; state and motion verbs need the per-us
 | `pause_resume` (motion) | resume a paused run in pause mode "wait" |
 | `profile_resend` (motion) | Send settings again (a fresh arm and handshake) |
 | `rig_load_set {load}`, `autohome_offer {answer}`, `gear_confirm {gear}` (state) | board settings, written and read back |
-| `rig_settings_set {...}` (state) | engine: `auto_start`, `auto_follow`, `notify`, `keep_awake`; board: `auto_home_power`, `auto_home_boot`, `silence_s` (0 or 0.5..600), `pause_mode` (rehome / ramp / wait / stop), `pause_way` (fast / full, build 47c) |
+| `rig_settings_set {...}` (state) | engine: `auto_start`, `auto_follow`, `notify`, `keep_awake`; board: `auto_home_power`, `auto_home_boot`, `silence_s` (0 or 0.5..600), `pause_mode` (rehome / ramp / wait / stop), `pause_way` (fast / full, build 47c); engine, between runs: `run_window_deg` (see below) |
 | `drives_recheck` (state) | read the board's drive lines again (changes nothing) |
 | `profile_set`, `profile_reset`, `profile_undo` (state) | edit / reset / undo a game's profile (undo is a stack of the newest 20 changes per game, in memory: `undo[].label` names the newest one, `undo[].depth` how many can be undone in turn; test `a48_undo_stack`); while following: ordered stop and an automatic re-arm with ramp-in ("applying your change", about 2 s) |
 | `board_approve {serial, name}`, `board_forget {serial}` (state); `boards_list` (read) | the rig controller by USB identity |
 | `logs_export` (state) | one `.zip` (newest logs, profiles, settings, state) to `Documents\6DOF Rig support\` (`STEWART_EXPORT_DIR` overrides) |
 | `board_command {line}` (state) | refused `NOT_IN_ENGINE` until M4; nothing is sent |
 | `subscribe {topics:[plot]}` (read) | every plugin sample since the last push: 13 columns (`t`, six game axes, six `rig_*` axes) in % |
+
+**Arm travel while following (`run_window_deg`).** An engine setting in `engine_settings.json` (default 5.76 degrees = 8000
+counts at gear 1, the session recipe's bench value, so nothing changes until the driver raises it). At each arm `rigArm()`
+converts it with the board's `COM:GEAR? ppd_milli` and hands it to the link (`R14Link::setRunWindow`): the run's lane `limit` and
+`live_win` take the counts, `window_cap` is raised to them when they are larger (it is never lowered below the recipe's: it also
+caps the COM:TUNE window). It is never above the board's travel limit (`COM:LIMIT?` counts) or the link's LIVE ceiling (41000
+counts, `kRunWindowMaxCounts`): `rig_settings_set {run_window_deg}` refuses a value outside 1..`run_window_max_deg` in words, and
+while following ("Press STOP first"). The board's scale not read yet: the recipe's values. Rig page: "Arm travel allowed while
+following: N degrees" with -1 / +1 (+1 asks for a second click). Test `a48_run_window` (the arm line the simulated board receives).
 
 The plot's "rig" line is the rig controller's own cue code (`R14CueStage.h` via `gp::cue_tune`) run by the engine on every game
 sample, including seat tilt; it is a calculation, not a read-back from the board.

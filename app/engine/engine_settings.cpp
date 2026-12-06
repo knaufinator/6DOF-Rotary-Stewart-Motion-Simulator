@@ -57,6 +57,7 @@ Settings load_settings(const std::string& path, std::string& note) {
     str("ui_exe", s.ui_exe); bol("ui_launch_enabled", s.ui_launch_enabled); num("ui_control_port", s.ui_control_port, 1024, 65535);
     bol("autostart_real", s.autostart_real); str("session_file", s.session_file);
     num("tick_hz", s.tick_hz, 50, 1000);
+    dbl("run_window_deg", s.run_window_deg, kRunWindowDegMin, kRunWindowDegMax);
     cJSON_Delete(r);
     if (s.board_mode != "sim" && s.board_mode != "usb") { note = "settings: board_mode must be sim or usb; sim used"; s.board_mode = "sim"; }
     if (s.sim_level != 41 && s.sim_level != 47) s.sim_level = 47;
@@ -89,6 +90,7 @@ bool save_settings(const std::string& path, const Settings& s, std::string& err)
     cJSON_AddBoolToObject(r, "autostart_real", s.autostart_real);
     cJSON_AddStringToObject(r, "session_file", s.session_file.c_str());
     cJSON_AddNumberToObject(r, "tick_hz", s.tick_hz);
+    cJSON_AddNumberToObject(r, "run_window_deg", s.run_window_deg);
     char* t = cJSON_Print(r); cJSON_Delete(r);
     if (!t) { err = "print failed"; return false; }
     const std::string tmp = path + ".tmp";

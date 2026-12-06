@@ -704,6 +704,54 @@ def t_undo_stack():
     check(e.stop() == 0, "quit 0")
 
 
+# ── the arm travel of a game run as an engine setting (run_window_deg) ──
+def arm_line(e, mark):
+    e.ok("debug_flush_board_log", tok=True)
+    ls = [c for c in tx_since(board_log(e), mark) if c.startswith("COM:STREAM LIVE ") and not c.startswith("COM:STREAM LIVE DRY ")]
+    if not ls: raise AssertionError("no COM:STREAM LIVE line since the mark")
+    w = ls[-1].split()
+    return int(w[5]), int(w[-1]), ls[-1]
+
+
+def t_run_window():
+    check = M.check
+    e = eng48("a48_run_window")
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "loaded")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e); wait_phase(e, ("stopped",), 10)
+    st = phase(e)["settings"]
+    check(st["run_window_deg"] == 5.76 and st["run_window_counts"] == 8000 and abs(st["run_window_max_deg"] - 29.51) < 0.001,
+          "default 5.76 deg = 8000 counts at gear 1 (the recipe's value); at most %.2f deg (41000 counts)" % st["run_window_max_deg"])
+    mark = log_len(e)
+    e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    lim, win, ln = arm_line(e, mark)
+    check(lim == 8000 and win == 8000, "the default arm line: limit %d, window %d (%s)" % (lim, win, ln))
+    x = e.call("rig_settings_set", {"run_window_deg": 20}, tok=True)
+    check(not x["ok"] and "STOP" in x["error"], "while following: refused (%s)" % x.get("error"))
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    for bad in (0.5, 30, 61):
+        x = e.call("rig_settings_set", {"run_window_deg": bad}, tok=True)
+        check(not x["ok"] and x["code"] == "REFUSED" and "between 1 and 29.51 degrees" in x["error"], "%g deg refused in words: %s" % (bad, x.get("error")))
+    x = e.call("rig_settings_set", {"run_window_deg": "wide"}, tok=True)
+    check(not x["ok"] and x["code"] == "BAD_ARGS", "not a number: BAD_ARGS")
+    x = e.ok("rig_settings_set", {"run_window_deg": 20}, tok=True)
+    check(x["settings"]["run_window_deg"] == 20 and x["settings"]["run_window_counts"] == 27778, "20 deg = 27778 counts at gear 1")
+    with open(os.path.join(e.home, "engine_settings.json")) as fp: js = json.load(fp)
+    check(js["run_window_deg"] == 20, "stored in engine_settings.json")
+    mark = log_len(e)
+    e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    lim, win, ln = arm_line(e, mark)
+    check(lim == 27778 and win == 27778, "the next arm line carries the converted values: limit %d, window %d" % (lim, win))
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    # kept over a restart of the rig software
+    check(e.stop() == 0, "quit 0")
+    e2 = M.eng("a48_run_window2", home=e.home, env={"STEWART_EXPORT_DIR": os.path.join(M.A.work, "a48rw2_exports")}).start(); M.wait_board(e2)
+    t0 = time.time()
+    while time.time() - t0 < 10 and phase(e2)["settings"].get("run_window_deg") != 20: time.sleep(0.2)
+    check(phase(e2)["settings"]["run_window_deg"] == 20, "kept over a restart")
+    check(e2.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
-         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack}
+         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window}

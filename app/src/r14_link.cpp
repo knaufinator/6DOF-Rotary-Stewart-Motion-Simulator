@@ -2377,6 +2377,7 @@ bool R14Link::open(const R14LinkConfig& cfg, std::string& err) {
     for (int b : cfg.expect_build) if (b < 1 || b > 9999) { err = "expect_build: a build is 1..9999"; return false; }
     if (cfg.hold_after_ms < 20 || cfg.hold_after_ms > 1000 || cfg.stop_after_ms < cfg.hold_after_ms || cfg.stop_after_ms > 10000) { err = "hold/stop times out of range"; return false; }
     m_cfg = cfg;
+    m_open_limit = cfg.live.limit; m_open_win = cfg.live_win; m_open_cap = cfg.window_cap;
     // Build 33: motor 0 sends its setup lines as given; the board's LIVE ceilings go first when set.
     if (m_cfg.livecfg.set() && !m_cfg.live6) m_cfg.setup.insert(m_cfg.setup.begin(), r14wire::livecfg_line(m_cfg.livecfg));
     std::string logp = cfg.log_path;
@@ -4686,6 +4687,12 @@ void R14Link::pass(double now) {
                 if (!m_caps.live6) { refuse("ARM_REFUSED_BUILD_HAS_NO_LIVE6"); break; }
                 if (now - m_t_status > 1.5) { refuse("ARM_REFUSED_STATUS_OLD"); break; }
                 if (!m_cfg.dry && (!m_axes_ok || now - m_t_axes > 1.5)) { refuse("ARM_REFUSED_AXES_NOT_AT_REST"); break; }
+                {   // setRunWindow (the engine's arm travel setting): this run's lane limit and pose window; 0: the open's values
+                    const int32_t rw = m_run_win_req.load();
+                    if (rw > 0) { m_cfg.live.limit = rw; m_cfg.live_win = m_open_win > 0 ? rw : 0; m_cfg.window_cap = (std::max)(m_open_cap, rw); }
+                    else { m_cfg.live.limit = m_open_limit; m_cfg.live_win = m_open_win; m_cfg.window_cap = m_open_cap; }
+                    std::lock_guard<std::mutex> g(m_stat_lock); m_stat.live_win = m_cfg.live_win;
+                }
                 // Build 32: the lane limit and the divergence ceiling from the board when asked (kFromBoard).
                 m_live_run = m_cfg.live; m_live_run.limit = r14wire::resolve_limit(m_cfg.live.limit, m_caps);
                 m_div_run = r14wire::resolve_div(m_cfg.div_max, m_caps, m_scale);

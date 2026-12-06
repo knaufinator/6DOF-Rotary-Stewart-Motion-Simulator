@@ -109,12 +109,15 @@ static void link(bool dry) {
     R14LinkStatus s = l.status();
     require(s.tx_raw >= 95 && s.tx_raw <= 100, tag + "frames sent " + std::to_string(s.tx_raw));
     require(s.tx_refused == 0 && s.raw_rejects == 0, tag + "refused or rejected frames");
-    // A backlog of 5: one frame, the newest (review M5).
-    const uint64_t before = l.status().tx_raw;
+    // A backlog of 5: a pass sends only the newest of what it finds and counts the rest (review M5). The link thread is woken by
+    // each push (stage 1) and is time critical, so it may run between two pushes of this burst: then the burst goes out as 2 or 3
+    // frames, each the newest at its pass. What must hold: fewer frames than samples, and every sample either sent or counted.
+    const uint64_t before = l.status().tx_raw, dec0 = l.status().decimated;
     for (int i = 0; i < 5; i++) { l.push(sample(seq++, src, 1.0f)); src += 10000; }
     sleep_ms(30);
     s = l.status();
-    require(s.tx_raw == before + 1 && s.decimated >= 4, tag + "backlog: " + std::to_string(s.tx_raw - before) + " sent, " + std::to_string(s.decimated) + " decimated");
+    require(s.tx_raw > before && s.tx_raw < before + 5 && (s.tx_raw - before) + (s.decimated - dec0) == 5,
+            tag + "backlog: " + std::to_string(s.tx_raw - before) + " sent, " + std::to_string(s.decimated - dec0) + " decimated");
     // Stale: no sample for 300 ms -> HOLDING (KEEP only), then data again.
     sleep_ms(300);
     s = l.status();

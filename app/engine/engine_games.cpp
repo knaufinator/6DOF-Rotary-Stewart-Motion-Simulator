@@ -444,6 +444,7 @@ cJSON* EngineCore::gameListJson() const {
     cJSON* dl = cJSON_AddArrayToObject(o, "dirs");
     for (const auto& d : m_games.dirs()) cJSON_AddItemToArray(dl, cJSON_CreateString(d.c_str()));
     cJSON_AddStringToObject(o, "cache_dir", m_opt.paths.plugin_cache_dir.c_str());
+    cJSON_AddStringToObject(o, "user_dir", m_opt.paths.user_plugin_dir.c_str());   // where a driver drops a .simgame (the Games page's button)
     cJSON_AddNumberToObject(o, "active_game", active_game);
     return o;
 }

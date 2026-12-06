@@ -1551,7 +1551,26 @@ void App::pageRigDetails() {
 void App::pageGames() {
     if (!m_connected) return;
     Head("Games");
-    SmallDim("Each game has its own motion settings. A game appears here when its plugin is installed with the rig software.");
+    SmallDim("Each game has its own motion settings.");
+    {   // adding a game (docs/ADDING_A_GAME.md): one .simgame file in the user's plugins folder, read at the rig software's start
+        const std::string ud = js(m_games_list, "user_dir");
+        ImGui::PushFont(g_small); ImGui::PushStyleColor(ImGuiCol_Text, C_DIM);
+        ImGui::TextWrapped("To add a game: drop its .simgame file into the plugins folder %%LOCALAPPDATA%%\\stewart-engine\\plugins, then restart the rig software (Quit it from the tray icon and start it again).");
+        ImGui::PopStyleColor(); ImGui::PopFont();
+        if (Btn("Open the plugins folder##plg", ImVec2(0, 36), K_NORMAL, !ud.empty())) {
+            if (m_o.automation) setToast("Test mode: the folder is not opened.", 1);
+            else {
+                const int n = MultiByteToWideChar(CP_UTF8, 0, ud.c_str(), -1, nullptr, 0);
+                std::wstring w(size_t(n > 1 ? n : 1), L'\0');
+                if (n > 1) MultiByteToWideChar(CP_UTF8, 0, ud.c_str(), -1, &w[0], n);
+                w.resize(wcslen(w.c_str()));
+                for (auto& ch : w) if (ch == L'/') ch = L'\\';   // Explorer wants backslashes
+                CreateDirectoryW(w.c_str(), nullptr);   // the folder may not exist yet on a new install (harmless when it does)
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            }
+        }
+        rect("open_plugins");
+    }
     const std::string active = jb(m_rig, "game.active") ? js(m_rig, "game.key") : std::string();
     cJSON* l = jget(m_profiles, "profiles");
     if (!cJSON_IsArray(l)) { Dim("Reading the games..."); return; }

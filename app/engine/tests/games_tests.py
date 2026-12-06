@@ -281,6 +281,7 @@ def t_tray_choice():
     check(not any("running" in t for _, t, _ in mg), "no game marked running (none runs)")
     check(any(i["text"] == "Choose game..." and i["level"] == 1 for i in m["menu"]) and [i["text"] for i in m["menu"] if i["level"] == 0 and not i["separator"]][-1] == "Quit rig software",
           "\"Choose game...\" in the submenu; the menu of before follows")
+    check(os.path.normcase(gl["user_dir"]) == os.path.normcase(os.path.join(h, "plugins")), "game_list names the user's plugins folder (the Games page's button): %s" % gl["user_dir"])
     check(gl["chosen_game"] == "" and m["chooser_at_start"], "never chosen: the chooser would open by itself at a start (%s)" % m["chooser_why"])
     check("Assetto Corsa" in m["tooltip"], "the tooltip names the game: %s" % m["tooltip"])
     e.ok("debug_games", {"foreground": "busy"}, tok=True)

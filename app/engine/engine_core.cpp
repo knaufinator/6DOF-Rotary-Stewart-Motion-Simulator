@@ -954,8 +954,10 @@ void EngineCore::boardWatch() {
     if (want) return;   // an arm is wanted: no board reads in its way (the link refuses an arm while a read is in hand)
     if (between && s.home_op != "busy" && s.autohome_caps && now - m_board_read_t > 1.5) {
         m_board_read_t = now; std::string err; m_link.autohomeRead(err);
-        // the board's own homing in progress: its seek's progress too
-        if (s.autohomea_line.find("state=IDLE") == std::string::npos && !s.autohomea_line.empty()) m_link.seek6Read(err);
+        // the board's own homing in progress: its seek's progress too. Only FIELD / ARMING / SEEK are an attempt under way: the
+        // board keeps DONE / FAIL after an attempt until the next trigger (before: "not IDLE" read COM:SEEK6? every 1.5 s for ever).
+        const std::string& ahl = s.autohomea_line;
+        if (ahl.find("state=FIELD") != std::string::npos || ahl.find("state=ARMING") != std::string::npos || ahl.find("state=SEEK") != std::string::npos) m_link.seek6Read(err);
     }
     if (between && s.home_op != "busy" && s.estop_caps && now - m_board_es_t > 5.0) { m_board_es_t = now; std::string err; m_link.estopRead(err); }
 }

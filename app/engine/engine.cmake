@@ -68,7 +68,9 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     # The motion tick's timing (100/250/500/1000 Hz, the hold policy); the 10-minute soak and the comparison: tick_timing.py
     # APP48: the engine on the simulated build-47 board (no MOCK): homing start states, the board's own auto-home, silence, the
     # pause, rates, the recorded lap, a build-41 board, port loss, the USB identity
-    foreach(t a48_homing a48_autohome a48_silence a48_pause a48_rates a48_lap a48_old_board a48_port_loss a48_identity)
+    # a48_autohome_end: the board keeps its auto-home end state (DONE / FAIL) like the rig board's firmware 47c
+    foreach(t a48_homing a48_autohome a48_silence a48_pause a48_rates a48_lap a48_old_board a48_port_loss a48_identity
+              a48_autohome_end)
         add_test(NAME engine_${t} COMMAND ${Python3_EXECUTABLE} -I ${ENGINE_TEST_PY} ${t} ${ENGINE_TEST_ARGS})
         set_tests_properties(engine_${t} PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()

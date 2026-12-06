@@ -493,5 +493,86 @@ def t_identity():
     check(e.stop() == 0, "quit 0")
 
 
+# ── the board's auto-home end states (build 47c keeps DONE / FAIL until the next trigger) ──
+def ahstate(e):
+    """state= and result= of the board's AUTOHOMEA line, as the engine read it last."""
+    import re
+    ln = link(e)["autohomea_line"]
+    m1 = re.search(r"\bstate=(\S+)", ln); m2 = re.search(r"\bresult=(\S+)", ln)
+    return (m1.group(1) if m1 else "", m2.group(1) if m2 else "")
+
+
+def wait_ahstate(e, want, secs=15):
+    t0 = time.time(); st = ("", "")
+    while time.time() - t0 < secs:
+        st = ahstate(e)
+        if st[0] == want: return st
+        time.sleep(0.2)
+    raise AssertionError("AUTOHOMEA state %s, wanted %s" % (st, want))
+
+
+def power_cycle(e):
+    sc(e, motors_on=False); wait_phase(e, ("motors_off",), 8)
+    time.sleep(2.0); sc(e, motors_on=True)
+
+
+def stop_is_ordered(e, label):
+    """STOP while following: the ordered stop (COM:STREAM STOP), never the hard COM:STOP; the rig stays homed."""
+    check = M.check
+    mark = log_len(e)
+    e.call("stop")
+    r = wait_phase(e, ("stopped",), 20); time.sleep(1.0)
+    e.ok("debug_flush_board_log", tok=True)
+    tx = tx_since(board_log(e), mark)
+    hard = [c for c in tx if c == "COM:STOP" or c.startswith("COM:STOP ")]
+    check(any(c.startswith("COM:STREAM STOP ") for c in tx) and not hard, "%s: STOP while following sends the ordered stop (COM:STREAM STOP), no COM:STOP (%d TX lines)" % (label, len(tx)))
+    r = phase(e)
+    check(r["phase"] == "stopped" and r["home"]["homed_mask"] == 63 and not r["home"]["homing"], "%s: stopped, still homed (mask %d)" % (label, r["home"]["homed_mask"]))
+    return r
+
+
+def t_autohome_end():
+    """Regression for the rig board's first day (firmware 47c, 2026-12-05): AUTOHOMEA keeps state=DONE / FAIL after an attempt.
+    After a FAILED attempt (power-on with the switch off: SETTING_OFF) and after a DONE attempt (HOMED): not 'homing', the rig
+    setup is accepted, and STOP while following is the ordered stop, the rig stays homed."""
+    check = M.check
+    f = M.Feed("a48ahe"); f.hz(0)
+    e = eng48("a48_autohome_end", feed=f)
+    sc(e, plant=1)
+    setup_answer(e, "loaded", offer="later")
+    # (1) a FAILED attempt: the motor power comes on, the switch is off -> FAIL result=SETTING_OFF, kept
+    power_cycle(e)
+    st = wait_ahstate(e, "FAIL")
+    check(st == ("FAIL", "SETTING_OFF"), "power-on with homing by itself off: the board keeps state=FAIL result=SETTING_OFF (%s)" % (st,))
+    time.sleep(2.0); r = phase(e)
+    check(not r["home"]["homing"] and r["phase"] == "needs_home", "after the failed attempt: not homing (phase %s)" % r["phase"])
+    x = e.call("rig_load_set", {"load": "loaded"}, tok=True)
+    check(x["ok"], "after the failed attempt: the rig setup is accepted (%s)" % x.get("error", "ok"))
+    time.sleep(3.5)
+    e.ok("home", tok=True); wait_homed(e)
+    f.hz(100); wait_phase(e, ("following", "easing_in"), 30); time.sleep(1.0)
+    check(ahstate(e)[0] == "FAIL", "the driver's homing leaves the board's own attempt state as it was (FAIL)")
+    stop_is_ordered(e, "after a FAIL attempt")
+    # (2) a DONE attempt: homing by itself switched on, power cycle -> the board homes by itself -> DONE result=HOMED, kept
+    f.hz(0)
+    e.ok("rig_settings_set", {"auto_home_power": True}, tok=True)
+    power_cycle(e)
+    wait_phase(e, ("homing",), 15); wait_homed(e, 90)
+    st = wait_ahstate(e, "DONE")
+    check(st == ("DONE", "HOMED"), "the board homed by itself: it keeps state=DONE result=HOMED (%s)" % (st,))
+    r = wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    check(not r["home"]["homing"], "after the DONE attempt: not homing (phase %s)" % r["phase"])
+    f.hz(100); wait_phase(e, ("following", "easing_in"), 20); time.sleep(1.0)
+    check(ahstate(e)[0] == "DONE", "still DONE while following")
+    stop_is_ordered(e, "after a DONE attempt")
+    x = e.call("rig_load_set", {"load": "loaded"}, tok=True)
+    check(x["ok"], "after the DONE attempt: the rig setup is accepted (%s)" % x.get("error", "ok"))
+    r = phase(e)
+    check(not r["home"]["homing"] and r["home"]["homed_mask"] == 63, "the attempt state DONE stays, never read as homing")
+    f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
-         "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity}
+         "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
+         "a48_autohome_end": t_autohome_end}

@@ -937,9 +937,9 @@ private:
                  unsigned(ah_lines()), unsigned(g_sim_alarm.load() & 63), m_aw_armed ? 1 : 0, m_aw_event.c_str(), m_ah.sim ? 1 : 0, m_ah.dry ? 1 : 0);
         say(b);
         snprintf(b, sizeof(b), "AUTOHOMEA:state=%s seq=%lu trig=%s action=%s result=%s axis=%d attempts=%lu refusals=%lu homed_n=%lu skipped=%lu ignored=0 triggers=%lu partials=%lu guard=NONE"
-                 " live_nvs=%d boot_nvs=0 poweron_reset=1 homed=0x%02x (SIMULATED)", m_aa_state == 0 ? "IDLE" : m_aa_state == 1 ? "ARMING" : "SEEKING", (unsigned long)m_aa_seq, m_aa_trig.c_str(),
+                 " live_nvs=%d boot_nvs=0 poweron_reset=1 homed=0x%02x (SIMULATED)", aa_state_name(), (unsigned long)m_aa_seq, m_aa_trig.c_str(),
                  m_aa_action.c_str(), m_aa_result.c_str(), m_aa_axis, (unsigned long)m_aa_attempts, (unsigned long)m_aa_refusals, (unsigned long)m_aa_homed_n, (unsigned long)m_aa_skipped,
-                 (unsigned long)m_aa_triggers, (unsigned long)m_aa_partials, m_aa_state ? 1 : 0, m_homed & 63);
+                 (unsigned long)m_aa_triggers, (unsigned long)m_aa_partials, (m_aa_state == 1 || m_aa_state == 2) ? 1 : 0, m_homed & 63);
         say(b);
     }
     // ---- APP48 (SIMULATION of t46 R14AutoHome.h PowerWatch + the board-initiated attempt, R14Commission.cpp ah_*; decision table
@@ -949,11 +949,15 @@ private:
     // 3000), then COM:REF 11 63 + COM:ARM 11 + COM:SEEK6 through the normal request path; AUTOHOME:END at the end. One attempt per trigger.
     int m_aw_state = 0;            // 0 unknown (boot), 1 OFF, 2 ON, 3 PARTIAL
     bool m_aw_armed = false, m_aw_booted = false; int m_aw_cand = -1; double m_aw_t = 0, m_aw_first_drop = 0; std::string m_aw_event = "NONE";
-    int m_aa_state = 0; uint32_t m_aa_seq = 0; double m_aa_t = 0; std::string m_aa_trig = "NONE", m_aa_action = "NONE", m_aa_result = "NONE"; int m_aa_axis = -1;
+    // The attempt's state as the build-47c firmware reports it (AUTOHOMEA:state=): 0 IDLE (no attempt since the boot), 1 ARMING,
+    // 2 SEEK (an attempt under way), 3 DONE / 4 FAIL: the last attempt's end, KEPT until the next trigger (seen on the rig board,
+    // 2026-12-05: FAIL result=SETTING_OFF after a power-on with the switch off). Before: the simulated board fell back to IDLE.
+    int m_aa_state = 0; uint32_t m_aa_seq = 0;
+    const char* aa_state_name() const { return m_aa_state == 1 ? "ARMING" : m_aa_state == 2 ? "SEEK" : m_aa_state == 3 ? "DONE" : m_aa_state == 4 ? "FAIL" : "IDLE"; } double m_aa_t = 0; std::string m_aa_trig = "NONE", m_aa_action = "NONE", m_aa_result = "NONE"; int m_aa_axis = -1;
     uint32_t m_aa_s6_seq0 = 0, m_aa_dr_seq0 = 0; unsigned long m_aa_attempts = 0, m_aa_refusals = 0, m_aa_homed_n = 0, m_aa_skipped = 0, m_aa_triggers = 0, m_aa_partials = 0;
     int ah_lines() const { return m_ah.sim ? m_ah.sim_mask : (g_sim_alarm.load() & 63); }
     void ah_end(const std::string& result) {
-        m_aa_state = 0; m_aa_result = result;
+        m_aa_state = result == "HOMED" ? 3 : 4; m_aa_result = result;
         if (result == "HOMED") ++m_aa_homed_n; else ++m_aa_refusals;
         char b[220]; snprintf(b, sizeof(b), "AUTOHOME:END seq=%lu trig=%s result=%s action=%s axis=%d homed=0x%02x needs_home=%d (SIMULATED)", (unsigned long)m_aa_seq, m_aa_trig.c_str(),
                               result.c_str(), m_aa_action.c_str(), m_aa_axis, m_homed & 63, (m_homed & 63) == 63 ? 0 : 1);
@@ -963,7 +967,7 @@ private:
         ++m_aa_triggers; m_aa_trig = trig; m_aa_action = "NONE"; m_aa_axis = -1;
         say(std::string("AUTOHOME:TRIGGER trig=") + trig + " (SIMULATED)");
         const bool sw = !strcmp(trig, "POWER") ? m_ah.on_power : m_ah.at_boot;
-        if (!sw) { ++m_aa_skipped; m_aa_result = "SETTING_OFF"; return; }   // quiet: a blank board never moves
+        if (!sw) { ++m_aa_skipped; m_aa_state = 4; m_aa_result = "SETTING_OFF"; return; }   // quiet (no END line): a blank board never moves
         ++m_aa_seq; ++m_aa_attempts;
         const int lines = ah_lines();
         const char* pre = m_ah.load == "unset" ? "RIG_LOAD_UNSET" : !m_ah.params ? "PARAMS_UNSET" : m_conf == 0 ? "GEAR_NEVER_CONFIRMED" : m_conf != m_gear ? "GEAR_MISMATCH"

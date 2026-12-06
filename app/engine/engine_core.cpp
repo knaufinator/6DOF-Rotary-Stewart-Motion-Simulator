@@ -82,21 +82,10 @@ bool EngineCore::start(const EngineOptions& o, std::string& err) {
     m_opt = o;
     g_engine = this;
     m_t_start = qpc_seconds();
-    // Game profiles (one file per game) and the plugins next to the exe; a profile for every plugin that declares a game
-    // (exactly as the app does at its start, app.cpp App::App).
-    m_profiles.setDir(m_opt.paths.profile_dir);
-    m_plugins.scanDirectory(m_opt.paths.plugin_dir);
+    // Game plugin packages and the loose plugins of the plugins folders, their games' profiles (engine_games.cpp).
+    loadGames();
     int with_game = 0;
-    for (auto& p : m_plugins.plugins()) {
-        if (!p.valid || !p.game_id) continue;
-        ++with_game;
-        gp::GameProfile g = m_profiles.ensure(p.game_id, p.game_key, p.game_name);
-        bool add = false;
-        for (const auto& pv : p.param_values) if (!g.plugin_params.count(pv.name)) { g.plugin_params[pv.name] = pv.value; add = true; }
-        std::string e;
-        if (add && !m_profiles.put(g, e)) m_log.write("profile", "%s: %s", g.key.c_str(), e.c_str());
-        if (!m_profiles.save(p.game_id, e)) m_log.write("profile", "save %s: %s", g.key.c_str(), e.c_str());
-    }
+    for (auto& p : m_plugins.plugins()) if (p.valid && p.game_id) ++with_game;
     // Build 43 hooks: an activation restores the plugin's parameters from its game's profile and makes that profile the link's
     // next one (a run bound to another profile ends); a parameter change is kept in the profile and reaches the link at once.
     // No frame tick: the hooks and the verbs push every change (the app does the same per frame in App::profileSync).
@@ -105,10 +94,10 @@ bool EngineCore::start(const EngineOptions& o, std::string& err) {
         gp::GameProfile g;
         if (!m_profiles.get(p.game_id, g)) g = m_profiles.ensure(p.game_id, p.game_key, p.game_name);
         for (auto& pv : p.param_values) { auto it = g.plugin_params.find(pv.name); if (it != g.plugin_params.end()) pv.value = it->second; }
-        // APP48 (= app-47 build 44 / 44b): AC Raw sends every new physics sample for a fixed-tick profile (raw_emit 1), one per 10 ms
-        // frame otherwise; iRacing takes every 360 Hz sub-sample for fixed tick (rate_mode 2), never mode 2 per frame.
-        for (auto& pv : p.param_values) if (pv.name == "raw_emit") pv.value = g.cue_mode == gp::CUE_FIXED_TICK ? 1.0f : 0.0f;
-        for (auto& pv : p.param_values) if (pv.name == "rate_mode" && p.game_id == 2) { if (g.cue_mode == gp::CUE_FIXED_TICK) pv.value = 2.0f; else if (pv.value >= 1.5f) pv.value = 0.0f; }
+        // APP48 (= app-47 build 44 / 44b): the game's cue-mode parameters follow its profile (its package's cue_mode_params: AC
+        // raw_emit 1 = every new physics sample for a fixed-tick profile; iRacing rate_mode 2 = every 360 Hz sub-sample, never per frame).
+        const bool fixed = g.cue_mode == gp::CUE_FIXED_TICK;
+        for (const auto& c : cueModeParams(p.game_id)) for (auto& pv : p.param_values) if (pv.name == c.name) pv.value = c.value_for(fixed, pv.value);
         m_link.setProfile(profileArm(p.game_id));
     });
     m_plugins.setParamHook([this](const PluginInstance& p, const char* name, float value) {
@@ -118,8 +107,8 @@ bool EngineCore::start(const EngineOptions& o, std::string& err) {
     });
     refreshPluginSummary();
     rigStart();   // UI2: the rig model's settings and MOCK board facts (<data>\ui2_rig.json)
-    m_log.write("engine", "plugins: %d found in %s (%d with a game); profiles in %s", m_plugins.pluginCount(), m_opt.paths.plugin_dir.c_str(),
-                with_game, m_opt.paths.profile_dir.c_str());
+    m_log.write("engine", "plugins: %d found in %s and %s (%d with a game); profiles in %s", m_plugins.pluginCount(), m_opt.paths.plugin_dir.c_str(),
+                m_opt.paths.user_plugin_dir.c_str(), with_game, m_opt.paths.profile_dir.c_str());
     m_quit.store(false);
     m_tick_hz.store(m_opt.settings.tick_hz);
     m_tick_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -565,6 +554,7 @@ Reply EngineCore::read(const std::string& cmd, cJSON* a) {
         cJSON_AddStringToObject(o, "dir", m_opt.paths.plugin_dir.c_str());
         return ok_of(o);
     }
+    if (cmd == "game_list") return ok_of(gameListJson());   // immutable after the start (packages are read once)
     if (cmd == "profile_list") {
         cJSON* o = cJSON_CreateObject(); cJSON* l = cJSON_CreateArray();
         for (const auto& p : m_profiles.list()) {
@@ -697,6 +687,16 @@ Reply EngineCore::handle(const std::string& cmd, cJSON* a) {
         return ok_of(o);
     }
     if (cmd == "plugin") return pluginVerb(a);
+    if (cmd == "game_activate") {
+        const char* key = strarg(a, "key", nullptr);
+        if (!key) return err_of("BAD_ARGS", "game_activate {key}");
+        std::string err; int idx = -1;
+        if (!activateGame(key, err, &idx)) return err_of("REFUSED", err);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "key", key); cJSON_AddNumberToObject(o, "plugin", idx);
+        cJSON_AddNumberToObject(o, "game", m_plugins.activeGame());
+        return ok_of(o);
+    }
     if (cmd == "plugin_param_set") {
         const int idx = m_plugins.activeIndex();
         if (idx < 0) return err_of("REFUSED", "no active plugin");
@@ -962,18 +962,22 @@ void EngineCore::boardWatch() {
     if (between && s.home_op != "busy" && s.estop_caps && now - m_board_es_t > 5.0) { m_board_es_t = now; std::string err; m_link.estopRead(err); }
 }
 
-// APP48 (= app-47 App::profileSync): the active plugin's raw_emit (AC) / rate_mode (iRacing) follow the game profile's cue mode; a
-// change is kept in the profile by the parameter hook. Called before an arm, after a profile change and by the motion tick.
+// APP48 (= app-47 App::profileSync): the active plugin's cue-mode parameters (its game package's cue_mode_params: AC raw_emit,
+// iRacing rate_mode) follow the game profile's cue mode; a change is kept in the profile by the parameter hook. Called before an
+// arm, after a profile change and by the motion tick. Only a parameter the active plugin declares is set.
 void EngineCore::syncPluginTiming(uint32_t game) {
     gp::GameProfile p;
     if (!game || m_plugins.activeGame() != game || !m_profiles.get(uint16_t(game), p)) return;
-    const float want = p.cue_mode == gp::CUE_FIXED_TICK ? 1.0f : 0.0f;
-    auto it = p.plugin_params.find("raw_emit");
-    if (it != p.plugin_params.end() && it->second != want) m_plugins.setParam("raw_emit", want);
-    if (game == 2) {
-        auto r = p.plugin_params.find("rate_mode"); const float cur = r != p.plugin_params.end() ? r->second : 0.0f;
-        const float rw = p.cue_mode == gp::CUE_FIXED_TICK ? 2.0f : (cur >= 1.5f ? 0.0f : cur);
-        if (rw != cur || r == p.plugin_params.end()) m_plugins.setParam("rate_mode", rw);
+    const int idx = m_plugins.activeIndex();
+    if (idx < 0) return;
+    const bool fixed = p.cue_mode == gp::CUE_FIXED_TICK;
+    for (const auto& c : cueModeParams(game)) {
+        bool declared = false;
+        for (const auto& pv : m_plugins.plugins()[size_t(idx)].param_values) if (pv.name == c.name) declared = true;
+        if (!declared) continue;
+        auto it = p.plugin_params.find(c.name);
+        const float cur = it != p.plugin_params.end() ? it->second : 0.0f, want = c.value_for(fixed, cur);
+        if (it == p.plugin_params.end() || want != cur) m_plugins.setParam(c.name.c_str(), want);
     }
 }
 R14ProfileArm EngineCore::profileArm(uint16_t game) {
@@ -1109,6 +1113,11 @@ Reply EngineCore::pluginVerb(cJSON* a) {
 Reply EngineCore::sessionArm(cJSON* a) {
     fs::path sp(widen(m_opt.settings.session_file));
     if (sp.is_relative()) sp = fs::path(widen(m_opt.paths.exe_dir)) / sp;
+    // Game plugin packages: {game} picks the game (its package's own session recipe when it has one).
+    const char* want_game = strarg(a, "game", nullptr);
+    const games::GameManifest* wg = want_game ? m_games.byKey(want_game) : nullptr;
+    if (want_game && (!wg || !wg->isGame() || gamePlugin(*wg) < 0)) return err_of("BAD_ARGS", std::string("no game \"") + want_game + "\" (game_list)");
+    if (wg && !wg->session.empty()) sp = fs::path(widen(wg->session));
     if (const char* f = strarg(a, "file", nullptr)) sp = fs::path(widen(f));
     bool ok = false; const std::string text = read_text(narrow(sp.wstring()), ok);
     if (!ok) return err_of("BAD_ARGS", "no session file " + narrow(sp.wstring()));
@@ -1149,13 +1158,23 @@ Reply EngineCore::sessionArm(cJSON* a) {
     for (int i = 0; i < 500; ++i) { const std::string st = m_link.status().state; if (st == "READY" || st == "FAULT") break; Sleep(10); }
     const R14LinkStatus s0 = m_link.status();
     if (s0.state != "READY") return err_of("REFUSED", "board not ready: " + s0.state + " " + s0.why);
-    // 2. The session's plugin (its game's profile becomes the link's next one), its rate.
-    const char* plug = strarg(cJSON_GetObjectItem(root, "plugin") ? root : nullptr, "plugin", "AC Raw SHM");
-    const float rate = (float)num(root, "plugin_rate", 100);
+    // 2. The session's game (its plugin at its package's rate; its game's profile becomes the link's next one): {game}, else the
+    // recipe's "game", else (an older recipe) its "plugin" by name at its "plugin_rate".
+    std::string gkey = want_game ? want_game : (cJSON_IsString(cJSON_GetObjectItem(root, "game")) ? cJSON_GetObjectItem(root, "game")->valuestring : "");
+    std::string plug;
     int idx = -1;
-    for (int i = 0; i < m_plugins.pluginCount(); i++) { const char* pn = m_plugins.pluginName(i); if (pn && strstr(pn, plug)) { idx = i; break; } }
-    if (idx < 0) return err_of("REFUSED", std::string("session plugin not found: ") + plug);
-    if (m_plugins.activeIndex() != idx && !activatePlugin(idx, rate, err)) return err_of("REFUSED", err);
+    if (!gkey.empty()) {
+        if (!activateGame(gkey, err, &idx)) return err_of("REFUSED", "session game " + gkey + ": " + err);
+        plug = m_plugins.pluginName(idx);
+    } else {
+        const char* pl = strarg(root, "plugin", nullptr);
+        if (!pl) return err_of("BAD_ARGS", "session file: names no game (\"game\": <key>) and no plugin");
+        plug = pl;
+        const float rate = (float)num(root, "plugin_rate", 100);
+        for (int i = 0; i < m_plugins.pluginCount(); i++) { const char* pn = m_plugins.pluginName(i); if (pn && strstr(pn, pl)) { idx = i; break; } }
+        if (idx < 0) return err_of("REFUSED", std::string("session plugin not found: ") + pl);
+        if (m_plugins.activeIndex() != idx && !activatePlugin(idx, rate, err)) return err_of("REFUSED", err);
+    }
     // 3. The gate, then the arm (the board's ramp-in; the profile handshake on a profile=1 board).
     m_motion.store(true); m_link.setGate(true); tickWake();
     setThrottling(true);
@@ -1164,7 +1183,7 @@ Reply EngineCore::sessionArm(cJSON* a) {
         std::lock_guard<std::mutex> g(m_info_lock);
         m_session_note = "session " + narrow(sp.filename().wstring()) + " armed on " + port + (dry ? " (dry)" : "");
     }
-    m_log.write("session", "armed: %s, plugin %s, board %s%s", narrow(sp.wstring()).c_str(), plug, port.c_str(), dry ? " dry" : "");
+    m_log.write("session", "armed: %s, plugin %s, board %s%s", narrow(sp.wstring()).c_str(), plug.c_str(), port.c_str(), dry ? " dry" : "");
     cJSON* o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "requested", true); cJSON_AddStringToObject(o, "port", port.c_str()); cJSON_AddStringToObject(o, "file", narrow(sp.wstring()).c_str());
     cJSON_AddNumberToObject(o, "plugin", idx);

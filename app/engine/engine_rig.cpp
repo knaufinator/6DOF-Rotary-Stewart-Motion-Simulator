@@ -343,14 +343,24 @@ void EngineCore::rigNoteStop(const char* source) {
 Reply EngineCore::rigArm() {
     std::string err;
     if (m_plugins.activeIndex() < 0) {
-        fs::path sp(widen(m_opt.settings.session_file));
-        if (sp.is_relative()) sp = fs::path(widen(m_opt.paths.exe_dir)) / sp;
-        std::string plug = "AC Raw SHM"; float rate = 100;
-        { std::ifstream f(sp, std::ios::binary); std::stringstream ss; ss << f.rdbuf(); cJSON* r = cJSON_Parse(ss.str().c_str());
-          if (r) { plug = jstr(r, "plugin", plug.c_str()); rate = (float)jnum(r, "plugin_rate", 100); cJSON_Delete(r); } }
-        int idx = -1;
-        for (int i = 0; i < m_plugins.pluginCount(); i++) { const char* pn = m_plugins.pluginName(i); if (pn && strstr(pn, plug.c_str())) { idx = i; break; } }
-        if (idx < 0 || !activatePlugin(idx, rate, err)) { Reply x = rerr("REFUSED", "the game's plugin could not be started: " + (idx < 0 ? plug + " not found" : err)); std::lock_guard<std::mutex> g(m_rig.lock); m_rig.follow_error = x.error; m_rig.last_arm_try = qpc_seconds(); ++m_rig.change; return x; }
+        // Game plugin packages: the default game (the session recipe's "game", engine_games.cpp); an older recipe without one
+        // names its plugin and rate.
+        int idx = -1; std::string why;
+        if (!m_default_game.empty()) { if (!activateGame(m_default_game, err, &idx)) why = err; }
+        else {
+            fs::path sp(widen(m_opt.settings.session_file));
+            if (sp.is_relative()) sp = fs::path(widen(m_opt.paths.exe_dir)) / sp;
+            std::string plug; float rate = 100;
+            { std::ifstream f(sp, std::ios::binary); std::stringstream ss; ss << f.rdbuf(); cJSON* r = cJSON_Parse(ss.str().c_str());
+              if (r) { plug = jstr(r, "plugin", ""); rate = (float)jnum(r, "plugin_rate", 100); cJSON_Delete(r); } }
+            if (plug.empty()) why = "no game is installed";
+            else {
+                for (int i = 0; i < m_plugins.pluginCount(); i++) { const char* pn = m_plugins.pluginName(i); if (pn && strstr(pn, plug.c_str())) { idx = i; break; } }
+                if (idx < 0) why = plug + " not found";
+                else if (!activatePlugin(idx, rate, err)) why = err;
+            }
+        }
+        if (!why.empty()) { Reply x = rerr("REFUSED", "the game's plugin could not be started: " + why); std::lock_guard<std::mutex> g(m_rig.lock); m_rig.follow_error = x.error; m_rig.last_arm_try = qpc_seconds(); ++m_rig.change; return x; }
     }
     {   // the link out of FAULT first (one open for the engine's life); the board refuses whatever it cannot do
         const R14LinkStatus s0 = m_link.status();
@@ -560,7 +570,7 @@ cJSON* EngineCore::rigStateJson() const {
     observe(R, bv, s, const_cast<EngineLog&>(m_log));
     gp::GameProfile prof; bool have_prof = game && m_profiles.get(uint16_t(game), prof);
     const bool game_active = have_prof;
-    if (!have_prof) have_prof = m_profiles.getByKey(R.last_game.empty() ? std::string("assetto_corsa") : R.last_game, prof);
+    if (!have_prof) have_prof = m_profiles.getByKey(R.last_game.empty() ? m_default_game : R.last_game, prof);
     const std::string gname = have_prof ? prof.name : std::string("the game");
 
     const bool moving = (t == TrayState::Streaming || t == TrayState::Holding);
@@ -1309,7 +1319,7 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
             if (!gp::from_json(prev, q, err)) { r = rerr("INTERNAL", "undo: " + err); return true; }
             p = q; what = "undo: " + pw;
         } else if (cmd == "profile_reset") {
-            gp::GameProfile d = p.key == "assetto_corsa" ? gp::defaults_ac() : (p.key == "iracing" ? gp::defaults_iracing() : gp::defaults_for(p.game_id, p.key, p.name));
+            gp::GameProfile d; gameDefaultProfile(p.game_id, p.key, p.name, d);   // its game package's default (engine_games.cpp)
             d.plugin_params = p.plugin_params; p = d;
             if (what.empty()) what = "reset to the defaults";
         } else {

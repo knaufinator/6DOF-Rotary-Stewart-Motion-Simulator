@@ -64,9 +64,12 @@ bool resolve_paths(Paths& p, std::string& err) {
     p.token_file = narrow((d / L"token").wstring());
     const std::string pd = getenv_str("STEWART_PROFILE_DIR");
     p.profile_dir = !pd.empty() ? pd : narrow((d / L"profiles").wstring());
+    p.user_plugin_dir = narrow((d / L"plugins").wstring());
+    p.plugin_cache_dir = narrow((d / L"plugin-cache").wstring());
     p.log_dir = narrow((d / L"logs").wstring());
     p.crash_dir = narrow((d / L"crash").wstring());
-    return make_dir(p.data_dir, err) && make_dir(p.log_dir, err) && make_dir(p.crash_dir, err) && make_dir(p.profile_dir, err);
+    return make_dir(p.data_dir, err) && make_dir(p.log_dir, err) && make_dir(p.crash_dir, err) && make_dir(p.profile_dir, err) &&
+           make_dir(p.user_plugin_dir, err) && make_dir(p.plugin_cache_dir, err);
 }
 
 static bool hex_token(const std::string& t) {

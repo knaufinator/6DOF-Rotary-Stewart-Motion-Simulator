@@ -11,6 +11,7 @@ add_executable(stewart-engine WIN32
     ${ENGINE_DIR}/engine_log.cpp
     ${ENGINE_DIR}/r14_config_json.cpp
     ${ENGINE_DIR}/engine_rig.cpp
+    ${ENGINE_DIR}/engine_games.cpp
 )
 target_include_directories(stewart-engine PRIVATE ${ENGINE_DIR})
 target_link_libraries(stewart-engine PRIVATE stewart_core cjson ws2_32 shell32 user32 gdi32 dbghelp bcrypt psapi ole32)
@@ -21,11 +22,9 @@ set_target_properties(stewart-engine PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartu
 add_custom_command(TARGET stewart-engine POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:stewart-engine>/config
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ENGINE_DIR}/config/game_session_ac.json $<TARGET_FILE_DIR:stewart-engine>/config/game_session_ac.json)
-if(TARGET plugin_ac_raw)
-    add_dependencies(stewart-engine plugin_ac_raw)
-endif()
-if(TARGET plugin_iracing)
-    add_dependencies(stewart-engine plugin_iracing)
+# The game plugin packages (<exe_dir>\plugins\*.simgame, app/games/games.cmake) the engine loads at its start.
+if(TARGET game_packages)
+    add_dependencies(stewart-engine game_packages)
 endif()
 
 # Test-only: a hold probe DLL (a 1 ms high-resolution timer thread that records every gap over 60 ms of its own process).
@@ -61,7 +60,8 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
         set_tests_properties(engine_${t} PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()
     # M1: streams on the simulated board (the AC plugin fed by a test shared-memory page under its own prefix)
-    foreach(t m1_tick m1_stream m1_stop_latency m1_plugin_switch m1_kill m1_client_kill m1_session_lines ui2_rig ui2_consistency ui2_graph)
+    foreach(t m1_tick m1_stream m1_stop_latency m1_plugin_switch m1_kill m1_client_kill m1_session_lines ui2_rig ui2_consistency ui2_graph
+              games_shipped games_dropin games_bad_packages)
         add_test(NAME engine_${t} COMMAND ${Python3_EXECUTABLE} -I ${ENGINE_TEST_PY} ${t} ${ENGINE_TEST_ARGS})
         set_tests_properties(engine_${t} PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()

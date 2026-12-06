@@ -6,8 +6,10 @@
   "notes": [
     "The board-relevant cue values (MCA preset, COM:CUE, COM:TUNE, tilt, cueax, washout) come from the game's profile on a profile=1 board (docs/GAME_PROFILES.md); the setup lines below are the runner's and are what a board without the profile rule receives.",
     "The engine replaces port (capture:<file> of the simulated board), dry, sim_build / sim_homing / sim_profile and expect_build with its own settings in M1: the simulated homing=41 profile board, dry.",
+    "Game plugin packages (2026-12-06): \"game\" is the game the engine follows when none was chosen (its package: plugins/assetto_corsa.simgame, its plugin and rate). \"plugin\" / \"plugin_rate\" are kept for the legacy app and older engines; the engine uses them only when \"game\" is missing. The r14_open below is the rig's link recipe, the same for every game.",
     "Not carried from the runner: cueax verify / cueenv verify / metrics_hz (build 35 / 36 options of the bench sessions; the build-43 profile carries the cue set); the axis signs of ac_axes.json are the AC profile's plugin parameters (sway_inv 1, roll_inv 1)."
   ],
+  "game": "assetto_corsa",
   "plugin": "AC Raw SHM",
   "plugin_rate": 100,
   "r14_open": {

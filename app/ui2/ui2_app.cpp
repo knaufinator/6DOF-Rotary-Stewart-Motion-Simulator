@@ -1553,7 +1553,14 @@ void App::pageSettings() {
             bool v = jb(m_rig, (std::string("settings.") + it.key).c_str());
             if (Check(it.label, &v, ok && (!on_board || (board_known && !moving)))) send("rig_settings_set", std::string("{\"") + it.key + "\":" + (v ? "true" : "false") + "}", true, std::string(it.label) + (v ? ": on" : ": off"));
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 8);
-            ImGui::Indent(52); SmallDim("%s", on_board && moving ? "Change it after STOP: the rig controller takes its settings between runs." : it.help); ImGui::Unindent(52);
+            // The Windows startup entry is written only where the rig software is set up to write it (settings.auto_start_entry);
+            // elsewhere the switch is stored only, and says so instead of promising "ready without opening this app".
+            const bool start_stored_only = !strcmp(it.key, "auto_start") && !jb(m_rig, "settings.auto_start_entry", true);
+            ImGui::Indent(52);
+            SmallDim("%s", on_board && moving ? "Change it after STOP: the rig controller takes its settings between runs."
+                           : start_stored_only ? "Stored only for now: this rig software does not write the Windows startup entry yet, so start the rig software yourself after Windows starts."
+                           : it.help);
+            ImGui::Unindent(52);
             ImGui::PopID();
         }
         ImGui::Dummy(ImVec2(0, 2));

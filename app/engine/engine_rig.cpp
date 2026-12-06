@@ -909,6 +909,9 @@ cJSON* EngineCore::rigStateJson() const {
     cJSON* st = cJSON_AddObjectToObject(o, "settings");
     cJSON_AddBoolToObject(st, "auto_start", R.settings.auto_start); cJSON_AddBoolToObject(st, "auto_follow", R.settings.auto_follow);
     cJSON_AddBoolToObject(st, "notify", R.settings.notify); cJSON_AddBoolToObject(st, "keep_awake", R.settings.keep_awake);
+    // auto_start writes the Windows startup entry only where settings.autostart_real is on (engine_core.cpp autostartSet); the app
+    // says "stored only" otherwise instead of promising a start with Windows.
+    cJSON_AddBoolToObject(st, "auto_start_entry", m_opt.settings.autostart_real && !m_opt.test_seams);
     // BOARD settings, read back from the board (COM:AUTOHOME?, COM:SILENCE?, COM:ESTOP?); "known" false until the first reply.
     cJSON_AddBoolToObject(st, "board_known", bv.ah_known);
     cJSON_AddBoolToObject(st, "auto_home_power", bv.ah_power); cJSON_AddBoolToObject(st, "auto_home_boot", bv.ah_boot);

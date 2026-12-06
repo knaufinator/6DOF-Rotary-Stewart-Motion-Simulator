@@ -222,6 +222,14 @@ is not compatible with the current motion decoder; update sender and receiver to
 | VCC | 3.3 V |
 | GND | GND |
 
+### SimTools mode over USB (R14, build 49)
+
+The R14 commissioning firmware can be put into SimTools mode (`COM:MODE simtools`, stored on the board; the default is native).
+SimTools then drives the board over the same USB port with the 2020 string `<Axis1a>,<Axis2a>,<Axis3a>,<Axis4a>,<Axis5a>,<Axis6a>X`
+(decimal, 12 bits, 10 ms; axes surge sway heave roll pitch yaw), with no PC app: the board homes at drive power-on, runs the
+app-stored run settings, and walks home when the data stops. Native command frames are still accepted in SimTools mode.
+Setup and use: [docs/SIMTOOLS_MODE.md](../docs/SIMTOOLS_MODE.md). The UDP path above is not part of it.
+
 ### Debug Telemetry (10 Hz, when enabled)
 
 ```

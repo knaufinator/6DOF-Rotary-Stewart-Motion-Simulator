@@ -969,6 +969,13 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         bool explicit_args = false;
         if (confirm == "below") { q.below_mask = 63; explicit_args = true; }
         if (confirm == "above") { q.above_mask = 63; explicit_args = true; }
+        // Per motor (bit i = motor i), for a mixed start (some arms above their zone, some below): the arms not named are planned
+        // by the board. Not with confirm.
+        const int below_m = (int)jnum(a, "below_mask", 0), above_m = (int)jnum(a, "above_mask", 0);
+        if (below_m || above_m) {
+            if (!confirm.empty() || below_m < 0 || above_m < 0 || below_m > 63 || above_m > 63 || (below_m & above_m)) { r = rerr("BAD_ARGS", "below_mask / above_mask: 0..63, no motor in both, not with confirm"); return true; }
+            q.below_mask = uint8_t(below_m); q.above_mask = uint8_t(above_m); explicit_args = true;
+        }
         { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.home_by_pc = true; m_rig.homing_seen = true; m_rig.home_code.clear(); m_rig.home_raw.clear(); m_rig.home_ask = confirm;
           m_rig.want_follow = false; m_rig.board_lost = false; ++m_rig.change; }
         if (!m_link.homeAll(q, explicit_args, err)) {

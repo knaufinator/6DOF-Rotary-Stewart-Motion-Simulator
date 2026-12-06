@@ -321,7 +321,11 @@ std::string EngineCore::stopAll(StopKind kind, const char* source) {
     m_motion.store(false);
     {   // APP48: a homing in hand (the engine's, or the board's own auto-home) stops at once: COM:STOP (the board drops the reference)
         const R14LinkStatus hs = m_link.status();
-        const bool board_ah = !hs.autohomea_line.empty() && hs.autohomea_line.find("state=IDLE") == std::string::npos;
+        // An attempt under way only: the real board keeps DONE / FAIL after its last attempt (FIELD / ARMING / SEEK are the
+        // running states; the simulated board says SEEKING). Testing "not IDLE" made every STOP on the rig board a COM:STOP
+        // (hard stop, reference dropped) once the board had tried to home by itself: seen on the rig 2026-12-05.
+        const std::string& ahl = hs.autohomea_line;
+        const bool board_ah = ahl.find("state=FIELD") != std::string::npos || ahl.find("state=ARMING") != std::string::npos || ahl.find("state=SEEK") != std::string::npos;
         if (open && (hs.state == "HOMING" || hs.home_op == "busy" || board_ah)) { std::string e; m_link.homeStop(e); }
         // APP48: a run the board still holds from an earlier session (this link has none): its ordered end
         if (open && kind == StopKind::Stop && hs.board_state == 11 && (hs.state == "READY" || hs.state == "ENDED")) { std::string e; m_link.stopBoardRun(e); }

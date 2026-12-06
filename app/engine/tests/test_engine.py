@@ -270,8 +270,14 @@ def t_tray():
         time.sleep(0.1)
     check(n == 1, "TaskbarCreated: the icon is added again (readds %d)" % n)
     e.call("estop")
-    time.sleep(1.5)
-    check("FAULT" in e.ok("engine_state")["tooltip"] or e.ok("engine_state")["state"] == "fault", "tooltip follows the state: %s" % e.ok("engine_state")["tooltip"])
+    # The tooltip follows the state at the engine's 1 Hz housekeeping, and the same housekeeping clears the link's FAULT again
+    # (APP48): whether one fixed sample 1.5 s later still sees FAULT depends on that tick's phase. Polled for 3 s instead.
+    t0 = time.time(); seen = ""
+    while time.time() - t0 < 3.0:
+        st = e.ok("engine_state"); seen = st["tooltip"]
+        if "FAULT" in seen or st["state"] == "fault": break
+        time.sleep(0.05)
+    check("FAULT" in seen or st["state"] == "fault", "tooltip follows the state: %s" % seen)
     pid = e.proc.pid
     check(e.stop() == 0, "quit 0")
     check(engine_windows(pid) == [], "the tray window is gone after the quit")

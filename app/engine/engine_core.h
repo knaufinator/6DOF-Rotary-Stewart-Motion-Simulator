@@ -20,6 +20,7 @@
 #include "engine_settings.h"
 #include "engine_rig.h"
 #include "engine_presets.h"
+#include "engine_traymenu.h"
 #include "r14_link.h"
 #include "plugin_manager.h"
 #include "input_stream.h"
@@ -30,6 +31,7 @@
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <set>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -59,6 +61,10 @@ struct EngineOptions {
     bool tray = true;
     std::string test_board_tcp;    // APP48 TEST ONLY: --test-board-tcp host:port (the spare's relay on a Linux test host); needs --allow-real-port
 };
+
+// The Windows startup entry's options (HKCU Run StewartEngine = "<exe>" + these): the tray, and the real board allowed as the
+// desktop shortcut runs the engine (stewart-engine.exe --allow-real-port).
+constexpr const char* kAutostartArgs = "--tray --allow-real-port";
 
 struct Reply {
     bool ok = true;
@@ -109,6 +115,20 @@ public:
     // Thread wake counters exposed by perf (subscribe pushers add theirs through this).
     ThreadWakeCounter& coreWakes() { return m_core_wakes; }
 
+    // Choosing the game (engine_games.cpp; the tray's Game submenu and the chooser window, docs/GAME_PLUGIN_FORMAT.md). Any thread.
+    // The real games (kind "game", never the test / input plugins), in the catalog's order, each with "running now" and
+    // "the rig is set to it" (the active game, else the chosen one, else the session recipe's).
+    std::vector<GameEntry> gameEntries(bool with_running = true) const;   // false: no process snapshot
+    std::string selectedGameName() const;      // "" when there is none
+    bool gameEverChosen() const;               // a choice is stored (engine_settings.json "game")
+    bool rigFollowing() const;                 // the rule of "never while following" (a run in hand or an arm under way)
+    // Whether the chooser may open by itself at the engine's start: no game ever chosen, games installed, the rig not following,
+    // and no game / full-screen program in front (it must never take the focus from a game). why: the reason in words.
+    bool chooserAtStart(std::string& why) const;
+    std::string takeGameNote();                // the quiet "another game is running" note for the tray (main thread)
+    // The words of a game choice for the driver (balloon / chooser line): the rig is set, or why not.
+    static std::string choiceWords(const Reply& r, const std::string& name);
+
     // UI2 (engine_rig.cpp): the rig model for clients (rig_state, the rig and plot topics) and its verbs.
     cJSON* rigStateJson() const;                  // caller owns
     const RigModel& rigModel() const { return m_rig; }
@@ -156,8 +176,23 @@ private:
     bool activateGame(const std::string& key, std::string& err, int* idx_out = nullptr);
     int gamePluginByKey(const std::string& key, float& rate) const;   // a package's game, else a loose plugin's own game
     float m_legacy_rate = 100.0f;           // the session recipe's plugin_rate (a loose plugin's game)
-    std::string defaultGameKey() const;     // the game the rig follows when none was chosen (the session recipe's "game")
+    std::string defaultGameKey() const;     // the game the rig follows when none is active (the chosen one, else the recipe's "game")
+    std::string chosenGameKey() const;      // the stored choice ("" never chosen)
     cJSON* gameListJson() const;
+    // game_activate (the API, the tray menu, the chooser): refused while following; activates the game's plugin and stores the
+    // choice. Core thread.
+    Reply chooseGame(const std::string& key, const std::string& source);
+    std::set<std::string> runningProcesses() const;   // lower-case exe names (the test seam's list when set)
+    bool foregroundBusy(std::string& why) const;      // a game or a full-screen program is in front (the seam's answer when set)
+    void gameWatch(bool now);                         // core thread: the quiet note when another game than the rig's runs
+    Reply gameSeams(const std::string& cmd, cJSON* a);   // debug_games / debug_tray (--test-seams)
+    std::string m_chosen_game;              // guarded by m_info_lock (as m_default_game after the start)
+    bool m_fake_procs_on = false; std::set<std::string> m_fake_procs;   // TEST ONLY: process detection
+    int m_fake_fg = -1;                     // TEST ONLY: the foreground check (-1 real, 0 free, 1 busy)
+    std::set<std::string> m_game_noted;     // "<running key>><rig key>" pairs already noted (once each, until that game ends)
+    std::string m_game_note;                // a note waiting for the tray
+    std::vector<std::string> m_game_notes;  // every note given (tests)
+    double m_game_watch_t = 0;
     games::Catalog m_games;
     std::vector<games::Problem> m_plugin_skips;   // loose DLLs a package replaces, plugins that did not load
     std::map<std::string, int> m_game_plugin;     // game key -> plugin index

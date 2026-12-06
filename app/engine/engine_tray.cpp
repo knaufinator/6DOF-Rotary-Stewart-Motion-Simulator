@@ -107,20 +107,29 @@ void EngineTray::balloon(const std::string& title, const std::string& text) {
 }
 
 void EngineTray::showMenu() {
-    HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, TRAY_OPEN_UI, L"Open full UI");
-    AppendMenuW(m, MF_STRING, TRAY_STATUS, L"Status");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, TRAY_STOP, L"STOP (ease to a hold, stop following)");
-    AppendMenuW(m, MF_STRING, TRAY_ESTOP, L"E-STOP (COM:STOP now)");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, TRAY_QUIT, L"Quit rig software");
+    // The menu as data (engine_traymenu.h, the same items the test seam debug_tray returns), drawn here.
+    const std::vector<TrayMenuItem> items = build_tray_menu(gameEntries ? gameEntries() : std::vector<GameEntry>());
+    HMENU m = CreatePopupMenu(), sub = nullptr;
+    std::wstring sub_text;
+    for (const auto& it : items) {
+        HMENU dst = it.level ? sub : m;
+        if (it.submenu) { sub = CreatePopupMenu(); sub_text = widen(it.text); continue; }
+        if (it.level && !sub) continue;
+        if (!it.level && sub) { AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)sub, sub_text.c_str()); sub = nullptr; dst = m; }   // the submenu ends
+        if (it.separator) { AppendMenuW(dst, MF_SEPARATOR, 0, nullptr); continue; }
+        UINT f = MF_STRING | (it.checked ? MF_CHECKED : 0) | (it.disabled ? MF_GRAYED : 0);
+        AppendMenuW(dst, f, UINT_PTR(it.id), widen(it.text).c_str());
+    }
+    if (sub) AppendMenuW(m, MF_POPUP | MF_STRING, (UINT_PTR)sub, sub_text.c_str());
     POINT pt; GetCursorPos(&pt);
     SetForegroundWindow(m_hwnd);   // the menu closes when the user clicks elsewhere
     const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, m_hwnd, nullptr);
     PostMessageW(m_hwnd, WM_NULL, 0, 0);
-    DestroyMenu(m);
-    if (cmd && onCommand) onCommand(cmd);
+    DestroyMenu(m);   // destroys the submenu with it
+    if (!cmd) return;
+    const std::string key = tray_menu_game(items, cmd);
+    if (!key.empty()) { if (onGame) onGame(key); }
+    else if (onCommand) onCommand(cmd);
 }
 
 LRESULT CALLBACK EngineTray::proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
@@ -146,7 +155,10 @@ LRESULT CALLBACK EngineTray::proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         switch (msg) {
             case WM_ENGINE_TRAY:
                 switch (LOWORD(l)) {
-                    case WM_CONTEXTMENU: case NIN_SELECT: case NIN_KEYSELECT: case WM_RBUTTONUP: t->showMenu(); break;
+                    // NOTIFYICON_VERSION_4: a right click is WM_CONTEXTMENU (WM_RBUTTONUP comes too: not used, else the menu opened twice);
+                    // a left click / Enter is NIN_SELECT / NIN_KEYSELECT: the game chooser (the menu when no chooser is wired).
+                    case WM_CONTEXTMENU: t->showMenu(); break;
+                    case NIN_SELECT: case NIN_KEYSELECT: if (t->onLeftClick) t->onLeftClick(); else t->showMenu(); break;
                     default: break;
                 }
                 return 0;

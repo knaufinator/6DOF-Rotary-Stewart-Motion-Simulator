@@ -218,6 +218,8 @@ void App::setupStyle(float scale) {
     const char* bold = "C:\\Windows\\Fonts\\seguisb.ttf";
     FILE* f = fopen(reg, "rb"); const bool have = f != nullptr; if (f) fclose(f);
     FILE* fb = fopen(bold, "rb"); const bool have_b = fb != nullptr; if (fb) fclose(fb);
+    // The glyph ranges: ImGui's default (Basic Latin + Latin-1 Supplement, U+0020..U+00FF), which holds the degree sign (U+00B0)
+    // and the plus-minus sign (U+00B1) the Feel page prints (UTF-8 escapes \xC2\xB0 / \xC2\xB1 in the strings); keep every printed glyph inside that range.
     if (have) {
         g_body = io.Fonts->AddFontFromFileTTF(reg, 20.f * scale);
         g_small = io.Fonts->AddFontFromFileTTF(reg, 16.f * scale);
@@ -1068,12 +1070,12 @@ void App::presetsCard() {
         }
         Dim("%s", js(x, "description").c_str());
         char f[320];
-        snprintf(f, sizeof(f), "Speed cap %.0f deg/s   |   arm travel +-%g deg   |   Motion strength %g %%   |   smoothing (pose filter) %g Hz",
+        snprintf(f, sizeof(f), "Speed cap %.0f \xC2\xB0/s   |   arm travel \xC2\xB1%g\xC2\xB0   |   Motion strength %g %%   |   smoothing (pose filter) %g Hz",
                  jn(x, "speed_cap_dps"), jn(x, "run_window_deg"), jn(x, "strength_pct"), jn(x, "pose_filter_hz"));
         ImGui::TextUnformatted(f);
         if (cJSON_IsObject(jget(x, "offline"))) {
             std::string o = "Offline:";
-            if (jn(x, "offline.peak_dps", -1) >= 0) { snprintf(f, sizeof(f), " peak arm speed %.0f deg/s", jn(x, "offline.peak_dps")); o += f; }
+            if (jn(x, "offline.peak_dps", -1) >= 0) { snprintf(f, sizeof(f), " peak arm speed %.0f \xC2\xB0/s", jn(x, "offline.peak_dps")); o += f; }
             if (jn(x, "offline.peak_g", -1) >= 0) { snprintf(f, sizeof(f), ", peak %.2f g at the arm tip", jn(x, "offline.peak_g")); o += f; }
             if (jn(x, "offline.travel_used_pct", -1) >= 0) { snprintf(f, sizeof(f), ", %.0f %% of the travel used", jn(x, "offline.travel_used_pct")); o += f; }
             SmallDim("%s.", o.c_str());
@@ -1228,7 +1230,7 @@ void App::compareBox(float w, float h) {
     line(m_cmp_b, ImGui::GetColorU32(C_DIM), 1.5f);
     line(m_cmp_a, ImGui::GetColorU32(kAxisCol[std::max(0, std::min(5, m_cmp_axis))]), 2.f);
     // APP48: the caption names the change in the same direction as the marker on the graph (before -> after: the engine's one label).
-    char title[300]; snprintf(title, sizeof(title), "Same 10 s of the drive: grey = before, colour = after your change (%s); scale +-%g %%", m_cmp_change.c_str(), range);
+    char title[300]; snprintf(title, sizeof(title), "Same 10 s of the drive: grey = before, colour = after your change (%s); scale \xC2\xB1%g %%", m_cmp_change.c_str(), range);
     dl->AddText(g_small, g_small->FontSize, ImVec2(a.x + 6, p0.y + 5), ImGui::GetColorU32(C_TEXT), title);
     ImGui::Dummy(ImVec2(w, h));
 }
@@ -1299,7 +1301,7 @@ void App::plotBox(int axis, float w, float h, bool all) {
     dl->AddText(g_small, g_small->FontSize, ImVec2(a.x, b.y + 3), ImGui::GetColorU32(C_DIM), "-10 s");
     dl->AddText(g_small, g_small->FontSize, ImVec2(b.x - 40, b.y + 3), ImGui::GetColorU32(C_DIM), "now");
     char title[200];
-    if (rig) snprintf(title, sizeof(title), "%s: what the RIG is told to do (calculated; %% of its range, scale +-%g %%)", all ? "All six" : kAxis[axis], range);
+    if (rig) snprintf(title, sizeof(title), "%s: what the RIG is told to do (calculated; %% of its range, scale \xC2\xB1%g %%)", all ? "All six" : kAxis[axis], range);
     else snprintf(title, sizeof(title), "%s: what the GAME sends, before your settings (%% of the game's full scale)", all ? "All six" : kAxis[axis]);
     dl->AddText(g_body, g_body->FontSize, ImVec2(p0.x + lx + 6, p0.y + 3), ImGui::GetColorU32(C_TEXT), title);
     if (v.empty()) {
@@ -1338,7 +1340,7 @@ void App::plotBox(int axis, float w, float h, bool all) {
     if (all) { for (int i = 0; i < 6; ++i) { ImGui::TextColored(kAxisCol[i], "%s", kAxisShort[i]); ImGui::SameLine(0, 18); } ImGui::NewLine(); }
     // Round 6: ALWAYS one line under a panel (round 5: the clipping note came and went): the sign convention, and for the game
     // panel the clipping fact when it applies (information only: nothing to act on in this app).
-    const char* extra = clipped && !rig ? " The game line touches +-100 %: cut off at the game's full scale (before your settings)."
+    const char* extra = clipped && !rig ? " The game line touches \xC2\xB1" "100 %: cut off at the game's full scale (before your settings)."
                       : beyond ? " Part of the line is beyond this scale: press \"Fit scale\"." : "";
     if (all) SmallDim("Signs: the same on both lines. %s%s", kSignNote, extra);
     else {   // APP48: the profile's invert setting of this motion picks the words (both lines are after it)
@@ -1549,7 +1551,26 @@ void App::pageRigDetails() {
 void App::pageGames() {
     if (!m_connected) return;
     Head("Games");
-    SmallDim("Each game has its own motion settings. A game appears here when its plugin is installed with the rig software.");
+    SmallDim("Each game has its own motion settings.");
+    {   // adding a game (docs/ADDING_A_GAME.md): one .simgame file in the user's plugins folder, read at the rig software's start
+        const std::string ud = js(m_games_list, "user_dir");
+        ImGui::PushFont(g_small); ImGui::PushStyleColor(ImGuiCol_Text, C_DIM);
+        ImGui::TextWrapped("To add a game: drop its .simgame file into the plugins folder %%LOCALAPPDATA%%\\stewart-engine\\plugins, then restart the rig software (Quit it from the tray icon and start it again).");
+        ImGui::PopStyleColor(); ImGui::PopFont();
+        if (Btn("Open the plugins folder##plg", ImVec2(0, 36), K_NORMAL, !ud.empty())) {
+            if (m_o.automation) setToast("Test mode: the folder is not opened.", 1);
+            else {
+                const int n = MultiByteToWideChar(CP_UTF8, 0, ud.c_str(), -1, nullptr, 0);
+                std::wstring w(size_t(n > 1 ? n : 1), L'\0');
+                if (n > 1) MultiByteToWideChar(CP_UTF8, 0, ud.c_str(), -1, &w[0], n);
+                w.resize(wcslen(w.c_str()));
+                for (auto& ch : w) if (ch == L'/') ch = L'\\';   // Explorer wants backslashes
+                CreateDirectoryW(w.c_str(), nullptr);   // the folder may not exist yet on a new install (harmless when it does)
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            }
+        }
+        rect("open_plugins");
+    }
     const std::string active = jb(m_rig, "game.active") ? js(m_rig, "game.key") : std::string();
     cJSON* l = jget(m_profiles, "profiles");
     if (!cJSON_IsArray(l)) { Dim("Reading the games..."); return; }
@@ -1652,7 +1673,7 @@ void App::pageSettings() {
             {"auto_follow", "Follow the game automatically after homing", "On: the rig eases in when the game sends motion. Off: press Start each time."},
             {"auto_home_power", "Home by itself when I switch the motor power on", "The usual case: you switch the motors on, the rig homes."},
             {"auto_home_boot", "Home by itself when the rig controller starts and the motor power is already on", "e.g. after the controller or the PC restarted with the motors still on."},
-            {"auto_start", "Start the rig software when Windows starts", "The rig is ready without opening this app."},
+            {"auto_start", "Start the rig software when Windows starts", "It starts in the tray and connects to the rig controller, so the rig is ready without opening this app."},
             {"notify", "Show a Windows notification when something is wrong", "The tray icon also changes colour."},
             {"keep_awake", "Keep the PC awake while the rig moves", "PC sleep in the middle of a drive would stop the rig."},
         };

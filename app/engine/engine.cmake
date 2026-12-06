@@ -6,6 +6,7 @@ add_executable(stewart-engine WIN32
     ${ENGINE_DIR}/engine_core.cpp
     ${ENGINE_DIR}/engine_server.cpp
     ${ENGINE_DIR}/engine_tray.cpp
+    ${ENGINE_DIR}/engine_chooser.cpp
     ${ENGINE_DIR}/engine_paths.cpp
     ${ENGINE_DIR}/engine_settings.cpp
     ${ENGINE_DIR}/engine_log.cpp
@@ -63,7 +64,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     endforeach()
     # M1: streams on the simulated board (the AC plugin fed by a test shared-memory page under its own prefix)
     foreach(t m1_tick m1_stream m1_stop_latency m1_plugin_switch m1_kill m1_client_kill m1_session_lines ui2_rig ui2_consistency ui2_graph
-              games_shipped games_legacy_only games_dropin games_bad_packages)
+              games_shipped games_legacy_only games_dropin games_bad_packages games_tray)
         add_test(NAME engine_${t} COMMAND ${Python3_EXECUTABLE} -I ${ENGINE_TEST_PY} ${t} ${ENGINE_TEST_ARGS})
         set_tests_properties(engine_${t} PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()
@@ -73,7 +74,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     # a48_autohome_end: the board keeps its auto-home end state (DONE / FAIL) like the rig board's firmware 47c; a48_run_end: runs
     # the board ends by itself (CUE_CLIP, LIVE_DIVERGENCE): one is started again, two in a minute wait for Start
     foreach(t a48_homing a48_autohome a48_silence a48_pause a48_rates a48_lap a48_old_board a48_port_loss a48_identity
-              a48_autohome_end a48_run_end a48_follow_blocked a48_undo_stack a48_run_window a48_start_refused a48_motion_presets)
+              a48_autohome_end a48_run_end a48_follow_blocked a48_undo_stack a48_run_window a48_start_refused a48_motion_presets a48_lane_reason a48_reboot_after_home)
         add_test(NAME engine_${t} COMMAND ${Python3_EXECUTABLE} -I ${ENGINE_TEST_PY} ${t} ${ENGINE_TEST_ARGS})
         set_tests_properties(engine_${t} PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
     endforeach()

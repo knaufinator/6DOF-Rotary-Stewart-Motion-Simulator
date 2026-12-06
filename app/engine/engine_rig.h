@@ -84,6 +84,7 @@ public:
     int last_alarm_axis = -1;
     bool home_by_pc = false;         // the homing in hand / the newest one was started by "Home the rig" (auto-follow applies only to it)
     bool homing_seen = false;        // a homing (the engine's or the board's) was in hand at the last look
+    bool test_home_busy = false;     // TEST ONLY (debug_scenario home_busy): every look sees a board read in hand (home_op "busy")
     int last_homed = 0;              // the homed mask at the last look
     bool board_restarted = false;    // the board was homed, then reported home lost = BOOT (it restarted); cleared when homed again
     std::string home_code;           // the newest homing's end: "" (none yet), "OK", or the reason code

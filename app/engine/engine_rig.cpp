@@ -263,7 +263,15 @@ static bool observe(RigModel& R, const BoardView& b, const R14LinkStatus& s, Eng
     if (b.alarm_mask && !R.alarm_episode) { R.alarm_episode = true; R.last_alarm_axis = b.alarm_axis; R.want_follow = false; changed = true; log.write("rig", "motor driver alarm on motor %d (alarm lines 0x%02x)", b.alarm_axis, b.alarm_mask); }
     const bool homing = b.homing_pc || b.homing_board;
     if (homing && !R.homing_seen) { R.homing_seen = true; if (b.homing_board && !b.homing_pc) R.home_by_pc = false; R.home_code.clear(); changed = true; }
-    if (!homing && R.homing_seen && s.home_op != "busy") {
+    // A homing whose end was not taken yet (every look since it ended fell on a busy board read: home_op "busy"), and the board
+    // restarted after it had homed all six (home lost = BOOT): that homing succeeded; the restart is said as a restart below.
+    // Before, its "end" was taken after the reopen with nothing homed, and the newest home_op message (not a reason) won the card:
+    // "The rig controller refused this" (a48_homing, about 1 run in 11).
+    if (!homing && R.homing_seen && b.home_ok && b.homed == 0 && R.last_homed == 63 && b.home_lost == "BOOT") {
+        R.homing_seen = false; R.home_code = "OK"; R.home_raw.clear(); changed = true;
+        log.write("rig", "a homing end seen only after the rig controller restarted: the homing had homed all six (not a failed homing)");
+    }
+    if (!homing && R.homing_seen && s.home_op != "busy" && !R.test_home_busy) {
         R.homing_seen = false; changed = true;
         if (b.homed_all) {
             R.home_code = "OK"; R.home_raw.clear();
@@ -372,7 +380,8 @@ bool EngineCore::presetProfile(cJSON* a, gp::GameProfile& p) const {
     if (key && *key) return m_profiles.getByKey(key, p);
     uint32_t game; { std::lock_guard<std::mutex> g(m_info_lock); game = m_active_game; }
     if (game && m_profiles.get(uint16_t(game), p)) return true;
-    std::string last; { RigModel& R = const_cast<RigModel&>(m_rig); std::lock_guard<std::mutex> g(R.lock); last = R.last_game; }
+    std::string last = chosenGameKey();   // the driver's choice (the game of the next Start)
+    if (last.empty()) { RigModel& R = const_cast<RigModel&>(m_rig); std::lock_guard<std::mutex> g(R.lock); last = R.last_game; }
     return m_profiles.getByKey(last.empty() ? std::string("assetto_corsa") : last, p);
 }
 // One preset for clients: its words, its values in the driver's units, the offline figures, and whether it can be chosen now.
@@ -431,7 +440,8 @@ Reply EngineCore::rigArm() {
         // Game plugin packages: the default game (the session recipe's "game", engine_games.cpp); an older recipe without one
         // names its plugin and rate.
         int idx = -1; std::string why;
-        if (!m_default_game.empty()) { if (!activateGame(m_default_game, err, &idx)) why = err; }
+        const std::string dg = defaultGameKey();   // the driver's choice (tray / chooser), else the session recipe's game
+        if (!dg.empty()) { if (!activateGame(dg, err, &idx)) why = err; }
         else {
             fs::path sp(widen(m_opt.settings.session_file));
             if (sp.is_relative()) sp = fs::path(widen(m_opt.paths.exe_dir)) / sp;
@@ -668,7 +678,8 @@ cJSON* EngineCore::rigStateJson() const {
     observe(R, bv, s, const_cast<EngineLog&>(m_log));
     gp::GameProfile prof; bool have_prof = game && m_profiles.get(uint16_t(game), prof);
     const bool game_active = have_prof;
-    if (!have_prof) have_prof = m_profiles.getByKey(R.last_game.empty() ? m_default_game : R.last_game, prof);
+    // no game active: the game the next Start activates (the driver's choice), else the newest one followed, else the default
+    if (!have_prof) { const std::string ch = chosenGameKey(); have_prof = m_profiles.getByKey(!ch.empty() ? ch : R.last_game.empty() ? defaultGameKey() : R.last_game, prof); }
     const std::string gname = have_prof ? prof.name : std::string("the game");
 
     const bool moving = (t == TrayState::Streaming || t == TrayState::Holding);
@@ -866,6 +877,12 @@ cJSON* EngineCore::rigStateJson() const {
         phase = "starting"; level = "info"; head = "Starting..."; shrt = "Starting...";
         detail = R.follow_error.empty() ? std::string("Connecting the rig to the game.") : "Could not start: " + reason_text(reason_code_in(R.follow_error));
         fix = R.follow_error.empty() ? std::string("Wait a moment.") : std::string("The rig software tries again every few seconds."); actions.push_back("stop");
+        // The link's own check refused the arm after the request was taken (its reason in the link status, e.g.
+        // ARM_REFUSED_LANE_RATES): said in words from the reason table, never "Connecting" while every try is refused.
+        if (R.follow_error.empty() && s.why.rfind("ARM_REFUSED_", 0) == 0 && reason_find(s.why)) {
+            detail = "Could not start: " + reason_text(s.why);
+            fix = reason_todo(s.why);
+        }
         now_next = "It connects, then eases in as soon as the game sends motion.";
     } else if (run_ended) {
         // The rig controller ended the run by itself twice within a minute: no blind re-arming; the driver changes the feel and
@@ -1793,6 +1810,7 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         if (jbool(a, "reboot", false)) {   // the board powers up again: close + open (the simulated NVS stays, RAM is new)
             m_link.close(); openBoardStatus();
         }
+        if (cJSON* v = cJSON_GetObjectItem(a, "home_busy")) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.test_home_busy = cJSON_IsTrue(v); }
         if (cJSON* v = cJSON_GetObjectItem(a, "want_follow")) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = cJSON_IsTrue(v); }
         if (const char* sr = jstr(a, "stop_reason", nullptr)) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.stop_reason = sr; }
         if (cJSON* s = cJSON_GetObjectItem(a, "settings")) {   // engine settings only (the board's are written through rig_settings_set)

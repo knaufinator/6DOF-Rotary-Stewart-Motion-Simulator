@@ -12,6 +12,7 @@
 #include "engine_core.h"
 #include "engine_server.h"
 #include "engine_tray.h"
+#include "engine_chooser.h"
 #include "engine_crash.h"
 #include "engine_log.h"
 #include "engine_paths.h"
@@ -155,6 +156,36 @@ int main(int argc, char** argv) {
         tray.setState(core.trayState(), core.tooltip()); core.setTrayInfo(tray.added(), tray.adds(), tray.readds());
         const std::string n = core.takeNotify();   // APP48: a problem started (setting "notify"): one balloon
         if (!n.empty() && tray.added()) tray.balloon("6DOF rig software", n);
+        // another game than the rig's runs: ONE quiet balloon (EngineCore::gameWatch); never a switch
+        const std::string gn = core.takeGameNote();
+        if (gn.size() && n.empty() && tray.added()) tray.balloon("6DOF rig software", gn);
+    };
+    // Choosing the game (the tray's Game menu and the chooser window): the API's game_activate, the same refusals; the result in
+    // plain words (a balloon; in the chooser, its own line when refused).
+    GameChooser chooser;
+    auto choose = [&](const std::string& key, const std::string& name) -> bool {
+        std::string args;
+        { cJSON* aj = cJSON_CreateObject(); cJSON_AddStringToObject(aj, "key", key.c_str()); cJSON_AddStringToObject(aj, "source", "tray");
+          char* t = cJSON_PrintUnformatted(aj); args = t ? t : "{}"; if (t) cJSON_free(t); cJSON_Delete(aj); }
+        const Reply r = core.execute("game_activate", args, 5000);
+        const std::string words = EngineCore::choiceWords(r, name);
+        log.write("tray", "game %s: %s", key.c_str(), words.c_str());
+        tray.setState(core.trayState(), core.tooltip());
+        if (chooser.open()) { if (r.ok) chooser.close(); else chooser.setMessage(words); }
+        if (!r.ok || !chooser.open()) tray.balloon("6DOF rig software", words);
+        return r.ok;
+    };
+    tray.gameEntries = [&] { return core.gameEntries(); };
+    tray.onGame = [&](const std::string& key) {
+        std::string name = key;
+        for (const auto& e : core.gameEntries(false)) if (e.key == key) name = e.name;
+        choose(key, name);
+    };
+    tray.onLeftClick = [&] { chooser.show(core.gameEntries(), true); };
+    chooser.onChoose = [&](const std::string& key, const std::string& name) { choose(key, name); };
+    chooser.onOpenApp = [&] {
+        const Reply r = core.launchUi(false);
+        tray.balloon("6DOF rig software", r.ok ? (r.result.find("\"dry_run\":true") != std::string::npos ? "Open full UI: launch hook only (M0)" : "Full UI started") : r.error);
     };
     tray.onEndSession = [&] { log.write("engine", "end of session: quitting"); SetEvent(quit_ev); };
     tray.onCommand = [&](int cmd) {
@@ -165,12 +196,22 @@ int main(int argc, char** argv) {
                 break;
             }
             case TRAY_STATUS: tray.balloon("6DOF rig software", core.tooltip()); break;
+            case TRAY_CHOOSER: chooser.show(core.gameEntries(), true); break;
             case TRAY_STOP: core.stopAll(StopKind::Stop, "tray"); break;
             case TRAY_ESTOP: core.stopAll(StopKind::EStop, "tray"); break;
             case TRAY_QUIT: log.write("engine", "quit from the tray"); SetEvent(quit_ev); break;
             default: break;
         }
     };
+
+    // The chooser once at the start when no game was ever chosen: only with the tray icon, never in a test (--test-seams), never
+    // while the rig follows, never with a game or a full-screen program in front (shown without taking the focus).
+    if (tray.added()) {
+        std::string why;
+        const bool show = !opt.test_seams && core.chooserAtStart(why);
+        log.write("tray", "game chooser at start: %s (%s)", show ? "shown" : "not shown", opt.test_seams ? "test seams" : why.c_str());
+        if (show) chooser.show(core.gameEntries(), false);
+    }
 
     // 4. The main loop: only events and window messages wake it.
     HANDLE hs[2] = {quit_ev, show_ev};
@@ -186,6 +227,7 @@ int main(int argc, char** argv) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) { SetEvent(quit_ev); break; }
+            if (chooser.open() && IsDialogMessageW(chooser.hwnd(), &m)) continue;   // Tab / Enter / Esc in the chooser
             TranslateMessage(&m); DispatchMessageW(&m);
         }
         core.setTrayInfo(tray.added(), tray.adds(), tray.readds());
@@ -197,6 +239,7 @@ int main(int argc, char** argv) {
     server.stop();
     core.shutdown();
     *tray_hwnd = nullptr;
+    chooser.close();
     tray.destroy();
     log.write("engine", "bye");
     log.close();

@@ -91,11 +91,30 @@ the refusal rules and every safety check are those of build 43 / APP48, unchange
 
 - `game_list` (read): `games[]` (key, name, kind, game_id, version, source shipped/user/loose plugin, file, plugin {name, file,
   index, stream, rate_hz}, processes, running, active, default), `loose_plugins[]`, `skipped[]` ({file, name, reason}), `dirs`,
-  `cache_dir`, `format_version`, `default_game`.
-- `game_activate {key}` (state): starts the game's plugin at its rate; its profile becomes the next arm's.
-- `session_arm {game, ...}`: as before, for that game (its package's session recipe if it has one).
-- The default game (what the rig follows when nothing was chosen) is the session recipe's `"game"`
-  (`config\game_session_ac.json`: `assetto_corsa`).
+  `cache_dir`, `format_version`, `default_game`, `chosen_game` ("" never chosen), `selected_game` (the game the rig is set to:
+  the active one, else the chosen / default one).
+- `game_activate {key}` (state): choosing the game. Refused while the rig follows ("press STOP first"); starts the game's plugin
+  at its rate (its profile becomes the next arm's) and stores the choice in `engine_settings.json` `"game"` (the key: keys are
+  stable, so the choice survives package updates and restarts).
+- `session_arm {game, ...}`: as before, for that game (its package's session recipe if it has one); it does not store a choice.
+- The default game (what the rig follows when nothing is active) is the stored choice, else the session recipe's `"game"`
+  (`config\game_session_ac.json`: `assetto_corsa`). A stored choice of a game that is no longer installed is kept in the file
+  but not used.
+
+### Choosing the game from the tray
+
+The game is chosen by the driver; the rig never switches by itself.
+
+- Right-click on the tray icon: **Game: <name>** submenu, one entry per game (kind `game`; the test and input plugins are not
+  listed), a check mark on the game the rig is set to, `(running now)` on each game whose process runs, then **Choose game...**.
+  Choosing an entry is `game_activate` (the same refusals; the result as a balloon in plain words).
+- Left-click on the icon (or **Choose game...**): a small window with one large button per game (the same marks), a line for a
+  refusal, **Open the full app** and **Close**; it closes itself after a choice the rig took.
+- At the engine's start, the window opens once by itself only when no game was ever chosen, the rig is not following, and no
+  game or full-screen program is in front; it is then shown without taking the focus. Never in a test (`--test-seams`).
+- When another game than the rig's runs (and the rig's own does not), one quiet balloon: "iRacing is running; the rig is set to
+  Assetto Corsa. Right-click the rig icon to change." Once per game, until that game ends; nothing is switched.
+- The tooltip names the game the rig is set to.
 
 ## 5. Trust
 

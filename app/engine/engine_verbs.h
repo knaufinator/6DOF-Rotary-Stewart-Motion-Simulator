@@ -64,7 +64,7 @@ inline const VerbDef* verb_table(int* n) {
         {"r14_close", VerbClass::State, "close the board link (ordered end first)"},
         {"board_status_open", VerbClass::State, "open the configured board for status only (what the engine does at start)"},
         {"plugin", VerbClass::State, "{action: list|activate|deactivate, name|index, rate} (activate selects the game's profile)"},
-        {"game_activate", VerbClass::State, "{key}: start the game's plugin at its rate (its profile becomes the next arm's)"},
+        {"game_activate", VerbClass::State, "{key}: choose the game: refused while the rig follows; starts the game's plugin at its rate (its profile becomes the next arm's) and stores the choice (engine_settings.json \"game\"; the tray's Game menu and the chooser take this same path)"},
         {"plugin_param_set", VerbClass::State, "{name, value} on the active plugin (kept in its game profile)"},
         {"ui_launch", VerbClass::State, "start the full UI (M0: launch hook; dry-run unless enabled in settings)"},
         {"autostart_set", VerbClass::State, "{on} the per-user startup entry (M0: dry-run record only)"},
@@ -129,10 +129,12 @@ inline const VerbDef* verb_table(int* n) {
         {"debug_sleep", VerbClass::Test, "{ms}: the core thread is busy this long (a long command)"},
         {"debug_crash", VerbClass::Test, "an access violation on the core thread (the crash handler's last gasp)"},
         {"debug_flush_board_log", VerbClass::Test, "the board link's log written out now (before a test kills the engine)"},
-        {"debug_scenario", VerbClass::Test, "UI2: the SIMULATED BOARD's hardware {motors_on, alarm_drive, estop, field, move_deg, start_deg, plant, mismatch, reboot, nvs_clear, mute, want_follow, settings, usb_present}"},
+        {"debug_scenario", VerbClass::Test, "UI2: the SIMULATED BOARD's hardware {motors_on, alarm_drive, estop, field, move_deg, start_deg, plant, mismatch, reboot, nvs_clear, mute, want_follow, settings, usb_present, home_busy}"},
         {"cue_compare", VerbClass::Read, "UI2 r6: {key, axis, secs}: the newest settings change of a game, before and after, on the same stored game samples (the motion code run twice)"},
         {"debug_feed", VerbClass::Test, "APP48: {game, rows_hz, per_row, secs}: a synthetic game source (rate tests: iRacing 60 rows x 6 = 360/s)"},
         {"debug_cue_trace", VerbClass::Test, "UI2 r4: the samples since the newest cue-preview restart (seq, t_us, game, preview) and its profile"},
+        {"debug_games", VerbClass::Test, "{processes: [exe...] | null, foreground: free|busy|real, watch}: fake the game process detection / the foreground check, run the other-game watch now; the entries and every note given"},
+        {"debug_tray", VerbClass::Test, "{menu, command: id, chooser}: the tray menu as drawn, a menu command through the menu's mapping (game_activate's path), whether the chooser would open by itself at a start"},
         {"debug_sim_cued", VerbClass::Test, "{clear}: the simulated profile board's record of every COM:RAW it took (cued, tag, order)"},
     };
     *n = int(sizeof(t) / sizeof(t[0]));

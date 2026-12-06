@@ -916,7 +916,56 @@ def t_motion_presets():
     check(e.stop() == 0, "quit 0")
 
 
+def t_reboot_after_home():
+    """The 1-in-11 a48_homing card: a homing whose end the engine had not taken yet (every look fell on a busy board read), then the
+    board restarts. Forced here with the seam home_busy (every look sees home_op "busy"): the card must name the restart, never
+    "The rig controller refused this" with a code from an old homing message."""
+    check = M.check
+    e = eng48("a48_reboot_after_home")
+    sc(e, plant=1)
+    setup_answer(e, "loaded")
+    time.sleep(3.5)
+    sc(e, home_busy=True)
+    e.ok("home", tok=True); wait_homed(e)
+    e.call("stop"); time.sleep(0.5)
+    sc(e, reboot=True); M.wait_board(e)
+    t0 = time.time()   # the reopen's first reads: home lost = BOOT, nothing homed; then the board read in hand ends
+    while time.time() - t0 < 10 and phase(e)["home"]["lost"] != "BOOT": time.sleep(0.1)
+    time.sleep(1.5)
+    sc(e, home_busy=False)
+    r = wait_phase(e, ("needs_home",), 15)
+    t0 = time.time()
+    while time.time() - t0 < 4: time.sleep(0.3); r = phase(e)
+    print("  card:", r["detail"], "| home", r["home"]["result_code"], r["home"]["result_raw"][:80])
+    check("restarted" in r["detail"] and "refused this" not in r["detail"] and r["home"]["result_code"] in ("", "OK") and no_code_on_top(r),
+          "the restart is named, no homing failure recorded (%s)" % r["detail"])
+    check(e.stop() == 0, "quit 0")
+
+
+def t_lane_reason():
+    """A motion preset's speed limits refused by the link's own check (ARM_REFUSED_LANE_RATES): plain words on the card."""
+    check = M.check
+    # lane rules the link refuses at the arm (vmax must be a whole step of 2000 pps): as a hand-edited settings file would carry
+    e = eng48("a48_lane_reason", settings={"motion_preset": "hand-edited", "lane": {"vmax": 3001, "w20": 100, "w100": 500}})
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "unloaded")
+    time.sleep(3.5); e.ok("home", {"confirm": "below"}, tok=True); wait_homed(e); wait_phase(e, ("stopped",), 10)
+    r = e.call("follow", tok=True)
+    print("  follow:", r)
+    t0 = time.time(); st = {}
+    while time.time() - t0 < 10:
+        st = phase(e)
+        if "speed limits" in st["detail"] or "speed limits" in st.get("fix", ""): break
+        time.sleep(0.2)
+    print("  card:", st["phase"], "|", st["headline"], "|", st["detail"], "|", st["fix"])
+    check("ARM_REFUSED_LANE_RATES" in json.dumps(r) or "ARM_REFUSED_LANE_RATES" in json.dumps(st), "the link refused the arm: ARM_REFUSED_LANE_RATES")
+    check("speed limits of the motion preset" in st["detail"] and no_code_on_top(st), "the card says it in plain words, no raw code on top: %s" % st["detail"])
+    check(link(e)["state"] != "STREAMING", "nothing streams")
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
          "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window,
-         "a48_start_refused": t_start_refused, "a48_motion_presets": t_motion_presets}
+         "a48_start_refused": t_start_refused, "a48_motion_presets": t_motion_presets, "a48_lane_reason": t_lane_reason,
+         "a48_reboot_after_home": t_reboot_after_home}

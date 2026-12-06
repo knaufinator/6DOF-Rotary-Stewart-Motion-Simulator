@@ -174,7 +174,7 @@ void EngineCore::coreLoop() {
             delete j;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now >= next_hk) { housekeeping(); rigHousekeeping(); next_hk = now + std::chrono::milliseconds(1000); }   // UI2: rig model
+        if (now >= next_hk) { housekeeping(); rigHousekeeping(); gameWatch(false); next_hk = now + std::chrono::milliseconds(1000); }   // UI2: rig model
     }
     // Answer whatever is left.
     std::deque<Job*> left;
@@ -366,7 +366,8 @@ std::string EngineCore::tooltip() const {
         case TrayState::Fault: words = "FAULT"; break;
     }
     std::string sim = m_link.isOpen() && m_link.status().simulated ? " [simulated rig controller]" : "";
-    return std::string("6DOF rig software: ") + words + sim;
+    const std::string game = selectedGameName();   // the game the rig is set to (the tray's Game menu)
+    return std::string("6DOF rig software: ") + words + (game.empty() ? std::string(" | no game chosen") : " | " + game) + sim;
 }
 
 cJSON* EngineCore::statusPushJson() const {
@@ -690,13 +691,10 @@ Reply EngineCore::handle(const std::string& cmd, cJSON* a) {
     if (cmd == "game_activate") {
         const char* key = strarg(a, "key", nullptr);
         if (!key) return err_of("BAD_ARGS", "game_activate {key}");
-        std::string err; int idx = -1;
-        if (!activateGame(key, err, &idx)) return err_of("REFUSED", err);
-        cJSON* o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "key", key); cJSON_AddNumberToObject(o, "plugin", idx);
-        cJSON_AddNumberToObject(o, "game", m_plugins.activeGame());
-        return ok_of(o);
+        // the one path of the API, the tray's Game menu and the chooser: refused while following, the choice stored
+        return chooseGame(key, strarg(a, "source", "api"));
     }
+    if (cmd == "debug_games" || cmd == "debug_tray") return gameSeams(cmd, a);
     if (cmd == "plugin_param_set") {
         const int idx = m_plugins.activeIndex();
         if (idx < 0) return err_of("REFUSED", "no active plugin");
@@ -1236,7 +1234,11 @@ Reply EngineCore::autostartSet(bool on) {
     // settings.autostart_real is true and test seams are off; otherwise the toggle writes a dry-run record next to the settings.
     const std::wstring key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const std::wstring name = L"StewartEngine";
-    const std::wstring value = L"\"" + widen(m_opt.paths.exe_path) + L"\" --tray";
+    // The engine as the desktop shortcut runs it for the real board (stewart-engine.exe --allow-real-port), in the tray. Without
+    // --allow-real-port a start with Windows never opened the rig controller (only "usb" mode with an approved identity opens a
+    // real board; in "sim" mode the option opens nothing real). The port, the board mode and the identity come from
+    // engine_settings.json as for every start; a test's --port / --instance / --test-seams are never written.
+    const std::wstring value = L"\"" + widen(m_opt.paths.exe_path) + L"\" " + widen(kAutostartArgs);
     const bool real = m_opt.settings.autostart_real && !m_opt.test_seams;
     cJSON* o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "on", on);
@@ -1244,6 +1246,7 @@ Reply EngineCore::autostartSet(bool on) {
     cJSON_AddStringToObject(o, "key", narrow(key).c_str());
     cJSON_AddStringToObject(o, "name", narrow(name).c_str());
     cJSON_AddStringToObject(o, "value", narrow(value).c_str());
+    cJSON_AddStringToObject(o, "args", kAutostartArgs);
     cJSON_AddBoolToObject(o, "real_registry", real);
     bool done = false;
     if (real) {

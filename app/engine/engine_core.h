@@ -62,6 +62,10 @@ struct EngineOptions {
     std::string test_board_tcp;    // APP48 TEST ONLY: --test-board-tcp host:port (the spare's relay on a Linux test host); needs --allow-real-port
 };
 
+// The Windows startup entry's options (HKCU Run StewartEngine = "<exe>" + these): the tray, and the real board allowed as the
+// desktop shortcut runs the engine (stewart-engine.exe --allow-real-port).
+constexpr const char* kAutostartArgs = "--tray --allow-real-port";
+
 struct Reply {
     bool ok = true;
     std::string code;     // "" when ok; else UI_ONLY, NOT_IN_ENGINE, TOKEN_REQUIRED, BAD_ARGS, REFUSED, BUSY, TIMEOUT, SHUTDOWN, INTERNAL ...

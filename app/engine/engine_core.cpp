@@ -1234,7 +1234,11 @@ Reply EngineCore::autostartSet(bool on) {
     // settings.autostart_real is true and test seams are off; otherwise the toggle writes a dry-run record next to the settings.
     const std::wstring key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const std::wstring name = L"StewartEngine";
-    const std::wstring value = L"\"" + widen(m_opt.paths.exe_path) + L"\" --tray";
+    // The engine as the desktop shortcut runs it for the real board (stewart-engine.exe --allow-real-port), in the tray. Without
+    // --allow-real-port a start with Windows never opened the rig controller (only "usb" mode with an approved identity opens a
+    // real board; in "sim" mode the option opens nothing real). The port, the board mode and the identity come from
+    // engine_settings.json as for every start; a test's --port / --instance / --test-seams are never written.
+    const std::wstring value = L"\"" + widen(m_opt.paths.exe_path) + L"\" " + widen(kAutostartArgs);
     const bool real = m_opt.settings.autostart_real && !m_opt.test_seams;
     cJSON* o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "on", on);
@@ -1242,6 +1246,7 @@ Reply EngineCore::autostartSet(bool on) {
     cJSON_AddStringToObject(o, "key", narrow(key).c_str());
     cJSON_AddStringToObject(o, "name", narrow(name).c_str());
     cJSON_AddStringToObject(o, "value", narrow(value).c_str());
+    cJSON_AddStringToObject(o, "args", kAutostartArgs);
     cJSON_AddBoolToObject(o, "real_registry", real);
     bool done = false;
     if (real) {

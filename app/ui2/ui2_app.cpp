@@ -1652,7 +1652,7 @@ void App::pageSettings() {
             {"auto_follow", "Follow the game automatically after homing", "On: the rig eases in when the game sends motion. Off: press Start each time."},
             {"auto_home_power", "Home by itself when I switch the motor power on", "The usual case: you switch the motors on, the rig homes."},
             {"auto_home_boot", "Home by itself when the rig controller starts and the motor power is already on", "e.g. after the controller or the PC restarted with the motors still on."},
-            {"auto_start", "Start the rig software when Windows starts", "The rig is ready without opening this app."},
+            {"auto_start", "Start the rig software when Windows starts", "It starts in the tray and connects to the rig controller, so the rig is ready without opening this app."},
             {"notify", "Show a Windows notification when something is wrong", "The tray icon also changes colour."},
             {"keep_awake", "Keep the PC awake while the rig moves", "PC sleep in the middle of a drive would stop the rig."},
         };

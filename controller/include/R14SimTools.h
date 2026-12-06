@@ -9,9 +9,13 @@
 //   SimTools "Interface - Output":  <Axis1a>,<Axis2a>,<Axis3a>,<Axis4a>,<Axis5a>,<Axis6a>X
 //   Output Type Decimal, Output Bit Range 12 (0..4095; 8..16 settable on the board), any baud (USB CDC: the baud is not used),
 //   Output Rate 10 ms (1..20 ms work: the board resamples at its own cue rate). No startup / shutdown string needed.
-//   Axis1..Axis6 = surge, sway, heave, roll, pitch, yaw (SimTools' axis assignments make each a motion axis, 50 % = neutral);
-//   the board's stored map (st_map) may reorder and invert them. The board's own cue, pose stage, governor, travel window and
-//   kinematics turn them into arm positions: SimTools never commands an arm directly.
+//   Axis1..Axis6 = the 2020 firmware's x, y, z, Ry, Rx, Rz (Controller.ino 61d0859, helpers.cpp getAlpha; the 2020 tester
+//   Form1.cs): x forward (surge), y to the left (sway, + = left), z up (heave), Ry pitch (+ = nose down), Rx roll (+ = left side
+//   up), Rz yaw (+ = nose left). The default stored map (kMap2020) turns them into the board's surge sway heave roll pitch yaw
+//   with the board's signs (sway + = right, pitch + = nose up). Owner 2026-12-06: "same as old". SimTools never commands an arm:
+//   the board's pose stage, governor, travel window and kinematics turn the values into arm positions.
+//   SimTools mode is UNFILTERED on the board (owner: "board cue off for SIMtools, rely on SIMtools filtering"): the default run
+//   settings (default_recipe) have no washout preset, no tilt, no input or pose low-pass; every limit stays.
 //
 // THE MODE (NVS st_mode, COM:MODE native|simtools; a blank board, and every board that never stored it: native = build 48 bit for bit):
 //   native    nothing here runs; every byte goes to the COBS reader as before.
@@ -24,14 +28,17 @@
 //   the stored recipe (the native setup lines the app chose, COM:CUE / COM:TUNE / COM:GOV / ... / COM:PROFILE bind) line by line
 //   through the normal command path, each waited for its COM:ACCEPT; COM:ARM; COM:STREAM LIVE (the recipe's last line); then one
 //   COM:RAW (FRAME mode, at the cue rate) or COM:RAWT (TICK / PLAY mode) per period with the newest SimTools sample while the data
-//   is fresh. Silence: nothing is sent, so the board's own walk home on silence (COM:HOMEAFTER) runs; after end_ms of silence with
-//   the arms held or waiting at home the runner ends the run (COM:STREAM STOP: the ordered end walks home, disarms). A run the board
-//   ended itself (fault, E-stop in stop mode, drive alarm) waits kCooldownUs; two such ends within kLockWindowUs lock the runner until
-//   the data has been silent for kUnlockSilenceUs (the user stopped SimTools / the game).
+//   is fresh. Silence (owner: "should just mimic data always, SIMtools will home after runs anyway"): the board HOLDS the last pose
+//   and stays armed; data again is followed (the pose stage's rejoin, the governor limits the catch-up). Two stored options, both
+//   OFF (0) by default: walk_ms (st_walk_ms: the run's walk home on silence, as COM:HOMEAFTER does in native mode) and end_ms
+//   (st_end_ms: the ordered end, COM:STREAM STOP, once held or at home). A run the board ended itself (a limit, divergence, a fault)
+//   waits kCooldownUs and starts again while data arrives; conditions that need a person (E-stop, drive alarm, lost home) refuse a
+//   start until cleared and re-homed, as in native mode.
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
 
 namespace r14st {
 
@@ -46,25 +53,32 @@ inline int mode_of(const char* s){return !std::strcmp(s,"native")?M_NATIVE:!std:
 constexpr const char* kKeyMode="st_mode";     // 0 native (default), 1 simtools
 constexpr const char* kKeyBits="st_bits";     // SimTools Output Bit Range, 8..16 (default 12)
 constexpr const char* kKeyMap="st_map";       // packed axis map (pack_map)
-constexpr const char* kKeyEnd="st_end_ms";    // silence end of a run, ms: 0 never, 1000..600000 (default 10000)
+constexpr const char* kKeyEnd="st_end_ms";    // silence end of a run, ms: 0 never (default), 1000..600000
+constexpr const char* kKeyWalk="st_walk_ms";  // the run's walk home on silence, ms: 0 never (default), 500..600000
 constexpr const char* kKeyRLen="st_rlen";     // the recipe blob's length
 constexpr const char* kKeyRSum="st_rsum";     // and its FNV-1a sum (a cut-short write is no recipe)
 constexpr const char* kKeyRecipe="st_recipe"; // the recipe (blob)
 constexpr int kBitsMin=8,kBitsMax=16,kBitsDefault=12;
-constexpr int32_t kEndMinMs=1000,kEndMaxMs=600000,kEndDefaultMs=10000;
+constexpr int32_t kEndMinMs=1000,kEndMaxMs=600000,kEndDefaultMs=0;
+constexpr int32_t kWalkMinMs=500,kWalkMaxMs=600000,kWalkDefaultMs=0;
+// The 2020 firmware's order and signs (see the header comment): board surge = +Axis1, sway = -Axis2, heave = +Axis3,
+// roll = +Axis5, pitch = -Axis4, yaw = +Axis6.
+constexpr int8_t kMap2020[6]={1,-2,3,5,-4,6};
 struct Settings {
     int mode=M_NATIVE;
     int bits=kBitsDefault;
     // map[j]: the SimTools axis (1..6, negative = inverted) that feeds board axis j (surge sway heave roll pitch yaw).
-    int8_t map[6]={1,2,3,4,5,6};
+    int8_t map[6]={kMap2020[0],kMap2020[1],kMap2020[2],kMap2020[3],kMap2020[4],kMap2020[5]};
     int32_t end_ms=kEndDefaultMs;
+    int32_t walk_ms=kWalkDefaultMs;
     static bool end_ok(int32_t v){return v==0 || (v>=kEndMinMs && v<=kEndMaxMs);}
+    static bool walk_ok(int32_t v){return v==0 || (v>=kWalkMinMs && v<=kWalkMaxMs);}
     bool map_ok() const {
         int seen=0;
         for(int j=0;j<6;++j){const int a=map[j]<0?-map[j]:map[j];if(a<1 || a>6 || ((seen>>a)&1))return false;seen|=1<<a;}
         return true;
     }
-    bool valid() const {return (mode==M_NATIVE || mode==M_SIMTOOLS) && bits>=kBitsMin && bits<=kBitsMax && end_ok(end_ms) && map_ok();}
+    bool valid() const {return (mode==M_NATIVE || mode==M_SIMTOOLS) && bits>=kBitsMin && bits<=kBitsMax && end_ok(end_ms) && walk_ok(walk_ms) && map_ok();}
 };
 // 4 bits per board axis: bit 3 = inverted, bits 0..2 = SimTools axis 1..6.
 inline int32_t pack_map(const int8_t m[6]){int32_t v=0;for(int j=0;j<6;++j){const int a=m[j]<0?-m[j]:m[j];v|=int32_t((a&7)|(m[j]<0?8:0))<<(4*j);}return v;}
@@ -80,12 +94,13 @@ inline int load(SettingGet get,Settings& out) {
     if(get(kKeyBits,&v)){s.bits=int(v);any=true;}
     if(get(kKeyMap,&v)){unpack_map(v,s.map);any=true;}
     if(get(kKeyEnd,&v)){s.end_ms=v;any=true;}
+    if(get(kKeyWalk,&v)){s.walk_ms=v;any=true;}
     if(!any)return ST_NONE;
     if(!s.valid())return ST_BAD;
     out=s;return ST_OK;
 }
 // The configuration (bits, map, end) first, the mode last: a store cut short before the mode keeps the mode it had.
-inline bool save_cfg(SettingSet set,const Settings& s){return set && s.valid() && set(kKeyBits,s.bits) && set(kKeyMap,pack_map(s.map)) && set(kKeyEnd,s.end_ms);}
+inline bool save_cfg(SettingSet set,const Settings& s){return set && s.valid() && set(kKeyBits,s.bits) && set(kKeyMap,pack_map(s.map)) && set(kKeyEnd,s.end_ms) && set(kKeyWalk,s.walk_ms);}
 inline bool save_mode(SettingSet set,int mode){return set && (mode==M_NATIVE || mode==M_SIMTOOLS) && set(kKeyMode,mode);}
 
 // ---- The SimTools frame parser ----
@@ -229,7 +244,7 @@ struct Recipe {
             for(int k=0;l[k];++k) {
                 if(l[k]!='$')continue;
                 const char t=l[k+1];
-                if(!(t=='T' || (t=='A' && kind==23)) || (l[k+2] && l[k+2]!=' ') || k==0 || l[k-1]!=' '){bad_line=i;why="PLACEHOLDER";return why;}
+                if(!(t=='T' || (t=='A' && kind==23) || (t=='D' && kind==43)) || (l[k+2] && l[k+2]!=' ') || k==0 || l[k-1]!=' '){bad_line=i;why="PLACEHOLDER";return why;}
             }
             if(kind==23){if(live>=0){bad_line=i;why="TWO_LIVE_LINES";return why;}live=i;}
         }
@@ -239,12 +254,13 @@ struct Recipe {
     }
     uint32_t sum() const {return fnv1a(text,len);}
 };
-// Line i with $T / $A filled in. false: it does not fit.
-inline bool fill(const char* l,uint32_t token,uint32_t arm,char* out,size_t cap) {
+// Line i with $T / $A / $D filled in ($D: the board's own profile digest, 8 hex digits). false: it does not fit.
+inline bool fill(const char* l,uint32_t token,uint32_t arm,char* out,size_t cap,uint32_t digest=0) {
     size_t w=0;
     for(int k=0;l[k];++k) {
-        if(l[k]=='$' && (l[k+1]=='T' || l[k+1]=='A')) {
-            char num[12];const int n=std::snprintf(num,sizeof(num),"%lu",(unsigned long)(l[k+1]=='T'?token:arm));
+        if(l[k]=='$' && (l[k+1]=='T' || l[k+1]=='A' || l[k+1]=='D')) {
+            char num[12];const int n=l[k+1]=='D'?std::snprintf(num,sizeof(num),"%08lx",(unsigned long)digest):
+                                 std::snprintf(num,sizeof(num),"%lu",(unsigned long)(l[k+1]=='T'?token:arm));
             if(n<0 || w+size_t(n)>=cap)return false;
             std::memcpy(out+w,num,size_t(n));w+=size_t(n);++k;continue;
         }
@@ -252,6 +268,36 @@ inline bool fill(const char* l,uint32_t token,uint32_t arm,char* out,size_t cap)
         out[w++]=l[k];
     }
     out[w]=0;return true;
+}
+
+// The default SimTools run settings (owner 2026-12-06: the board adds no cueing and no smoothing; every limit stays):
+//   MCA:preset:off                      no washout (also drops any COM:CUEWASH override)
+//   COM:CUE 1000 100000 0 100           gain 1.0, the soft limit at 100 % of the axis scale (a limit, not a filter: linear to
+//                                       80 %, then a tanh knee to 100 %), no input low-pass, 100 frames a second
+//   COM:TUNE 20000 <win> 0 707 0 8 0 0 0 0 1000 3000 100 50000 500000
+//                                       pose low-pass OFF, no interpolation (the newest pose held), no slew, no lead,
+//                                       ease in / out 3 s (as native), the stream gap 100 ms, jump limits wide; window = lane limit
+//   COM:TILT OFF / COM:CUEAX RESET      no tilt coordination, no per-axis gain or low-pass
+//   COM:CUEMODE FRAME                   one cue step per frame (the runner sends at 100 Hz)
+//   COM:GOV on 1 use 800 rise 25 tau 30 groups 110222 edge 500 vmax <vmax>   the pose governor (speed / accel budget)
+//   COM:PADSEL 1                        the pulse-count check of the lanes (as every native game run)
+//   COM:PROFILE $T <game> $D            the run's binding to what the board holds (its own digest)
+//   COM:STREAM LIVE $T $A 1 <limit> <vmax> <w20> <acc> 0 50 0 63   six lanes, the lane limit, speed / step / accel caps, no time cap
+// limit: the lane travel limit in pulses (the caller: the stored travel limit and kDefaultWindowDeg at the gear in force, the
+// smaller); vmax, w20, acc: the "gentle" rig-ready caps (62 deg/s at gear 2). The app may store its own recipe instead.
+constexpr uint32_t kSimToolsGame=65000;
+constexpr int32_t kDefaultWindowDeg=15,kDefaultVmax=86000,kDefaultW20=1720,kDefaultAcc=3800;
+inline bool default_recipe(Recipe& r,int32_t limit,int32_t vmax=kDefaultVmax,int32_t w20=kDefaultW20,int32_t acc=kDefaultAcc,uint32_t game=kSimToolsGame) {
+    r.clear();
+    const int32_t win=limit<10500?limit:10500;   // PoseTune::kWindowMax
+    char t[kLineMax+1],g[kLineMax+1],p[kLineMax+1],lv[kLineMax+1];
+    std::snprintf(t,sizeof(t),"COM:TUNE 20000 %ld 0 707 0 8 0 0 0 0 3000 3000 100 50000 500000",(long)win);
+    std::snprintf(g,sizeof(g),"COM:GOV on 1 use 800 rise 25 tau 30 groups 110222 edge 500 vmax %ld",(long)vmax);
+    std::snprintf(p,sizeof(p),"COM:PROFILE $T %lu $D",(unsigned long)game);
+    std::snprintf(lv,sizeof(lv),"COM:STREAM LIVE $T $A 1 %ld %ld %ld %ld 0 50 0 63",(long)limit,(long)vmax,(long)w20,(long)acc);
+    const char* const l[]={"MCA:preset:off","COM:CUE 1000 100000 0 100",t,"COM:TILT OFF","COM:CUEAX RESET","COM:CUEMODE FRAME",g,"COM:PADSEL 1",p,lv};
+    for(const char* x:l)if(!r.add(x))return false;
+    return r.validate()==nullptr;
 }
 
 // ---- The runner ----
@@ -265,9 +311,6 @@ constexpr uint64_t kArmUs=3000000;           // COM:ARM to ARMED (the supervisor
 constexpr uint64_t kStopUs=60000000;         // the ordered end's walk home (the board's own budget is far below)
 constexpr uint64_t kNativeQuietUs=5000000;   // a native command suspends the runner this long
 constexpr uint64_t kCooldownUs=3000000;      // after a run the board ended, or a start that failed
-constexpr uint64_t kLockWindowUs=60000000;   // two board-ended runs (or failed starts) within this ...
-constexpr int kLockEnds=2;
-constexpr uint64_t kUnlockSilenceUs=5000000; // ... lock until the data was silent this long
 constexpr uint32_t kTickPeriodUs=5000;
 constexpr uint64_t kSampleGraceUs=200000;    // the board's sample may lag an answer by a pass       // TICK / PLAY runs: one COM:RAWT per 5 ms (dt_us 5000 >= PLAY's 2000)
 
@@ -289,15 +332,16 @@ struct View {
     int cue_mode=0;              // 0 FRAME, 1 TICK, 2 PLAY (after the recipe)
     int cue_hz=100;              // FRAME rate
     bool prof_bound=false;uint32_t prof_game=0;
+    uint32_t (*digest)(uint32_t game)=nullptr;   // the board's own profile digest of what it holds now ($D)
 };
 // The poll task's answers to requests, newest last: the glue keeps them, the runner asks for the first answer of a kind after seq.
 struct Answer { uint32_t seq=0; int kind=0; bool accepted=false; };
 using AnswerOf=bool(*)(int kind,uint32_t after,bool* accepted);
 
-enum State : int { S_OFF=0, S_IDLE, S_SETUP, S_ARM, S_ARMWAIT, S_OPEN, S_RUN, S_STOP, S_COOL, S_LOCKED };
+enum State : int { S_OFF=0, S_IDLE, S_SETUP, S_ARM, S_ARMWAIT, S_OPEN, S_RUN, S_STOP, S_COOL };
 inline const char* state_name(int s) {
-    static const char* const n[]={"OFF","IDLE","SETUP","ARM","ARMWAIT","OPEN","RUN","STOP","COOL","LOCKED"};
-    return s>=S_OFF && s<=S_LOCKED?n[s]:"?";
+    static const char* const n[]={"OFF","IDLE","SETUP","ARM","ARMWAIT","OPEN","RUN","STOP","COOL"};
+    return s>=S_OFF && s<=S_COOL?n[s]:"?";
 }
 struct Runner {
     int state=S_OFF;
@@ -313,7 +357,6 @@ struct Runner {
     uint32_t token=0,arm=0,n=0;uint64_t next_emit=0;int run_mode=0;int run_hz=100;uint32_t tag=0;
     const char* last_end="NONE";
     uint32_t runs=0,ends_board=0,ends_silence=0,ends_app=0,fails=0;
-    uint64_t end_times[kLockEnds]={};int end_w=0;
     bool stop_sent=false,seen_live=false;const char* stop_why="NONE";
     char line[256]={};          // the line the glue sends this pass (empty: none)
     uint32_t seq_now=0;         // the newest answer seq the glue had when the runner sent (snapshot)
@@ -335,12 +378,8 @@ struct Runner {
     void to(int s,uint64_t now,const char* w=nullptr){state=s;t_state=now;if(w)why=w;}
     void say(const char* l){std::snprintf(line,sizeof(line),"%s",l);}
     void expect(int kind,uint32_t seq){wait_kind=kind;wait_seq=seq;}
-    // A start that failed, or a run the board ended: counted toward the lock.
-    void count_end(uint64_t now) {
-        end_times[end_w%kLockEnds]=now;++end_w;
-        int recent=0;for(int i=0;i<kLockEnds && i<end_w;++i)if(now-end_times[i]<=kLockWindowUs)++recent;
-        to(recent>=kLockEnds?S_LOCKED:S_COOL,now);
-    }
+    // A start that failed, or a run the board ended: the cooldown, then a new start while data arrives (owner 2026-12-06: no lock).
+    void count_end(uint64_t now){to(S_COOL,now);}
     // Why a run cannot start now (nullptr: it can). Only asked with data flowing.
     const char* start_refusal(const View& v) const {
         if(v.setup)return v.setup;
@@ -376,8 +415,8 @@ struct Runner {
                 break;
             case S_IDLE: case S_SETUP:
                 to(S_IDLE,now,"APP_CONNECTED");return;
-            case S_COOL: case S_LOCKED:
-                return;   // the app on the port does not clear a cooldown or the lock (SimTools is silent meanwhile: that unlocks)
+            case S_COOL:
+                return;   // the app on the port does not shorten a cooldown
             default:break;   // S_ARM / S_OPEN wait for their answer; S_STOP for the end
             }
         }
@@ -420,12 +459,12 @@ struct Runner {
             if(v.run_live)seen_live=true;
             if(!v.run_live && (seen_live || now-t_state>kSampleGraceUs)) {
                 // The board ended the run itself (a fault, a held stop, the E-stop in stop mode, a drive alarm, a lost home, a
-                // CUE_CLIP / LIVE_DIVERGENCE end). Never restarted at once: kCooldownUs, and the lock after kLockEnds.
+                // CUE_CLIP / LIVE_DIVERGENCE end). Never restarted at once: kCooldownUs, then again while data arrives.
                 ++ends_board;last_end=v.reason;why="RUN_ENDED_BY_BOARD";count_end(now);return;
             }
             if(fresh(now)){emit(v);return;}
-            // Silence: the board holds, then walks home by itself (COM:HOMEAFTER). end_ms after the last sample, held or at home:
-            // the ordered end (it walks home from a HOLD, disarms at home).
+            // Silence: the board holds the last pose, armed (walk_ms 0, the default) or walks home after walk_ms. end_ms (0 = never,
+            // the default) after the last sample, held or at home: the ordered end (it walks home from a HOLD, disarms at home).
             why="SILENCE";
             if(end_ms_>0 && silent_for(now,uint64_t(end_ms_)*1000) && (v.sil==1 || v.sil==3) && !stop_sent) {
                 say_stop();stop_why="SILENCE";++ends_silence;to(S_STOP,now,"ENDING");
@@ -440,10 +479,6 @@ struct Runner {
         case S_COOL:
             why="COOLDOWN";
             if(now-t_state>=kCooldownUs){to(S_IDLE,now,"NO_DATA");}
-            return;
-        case S_LOCKED:
-            why="LOCKED_TWO_ENDS";
-            if(silent_for(now,kUnlockSilenceUs) && now-t_state>=kUnlockSilenceUs){end_w=0;to(S_IDLE,now,"NO_DATA");}
             return;
         default:return;
         }
@@ -466,8 +501,11 @@ private:
         if(const char* r=start_refusal(v)){fail(now,r);return;}
         if(line_i<recipe->lines-1) {
             char raw[kLineMax+1];recipe->line(line_i,raw);
-            if(!fill(raw,token,0,line,sizeof(line))){fail(now,"LINE_TOO_LONG");line[0]=0;return;}
-            expect(line_kind(raw),seq);++line_i;t_state=now;return;
+            const int kind=line_kind(raw);
+            uint32_t dig=0;
+            if(kind==43 && std::strstr(raw,"$D")){if(!v.digest){fail(now,"NO_DIGEST");return;}dig=v.digest(uint32_t(std::strtoul(raw+15,nullptr,10)));}
+            if(!fill(raw,token,0,line,sizeof(line),dig)){fail(now,"LINE_TOO_LONG");line[0]=0;return;}
+            expect(kind,seq);++line_i;t_state=now;return;
         }
         // The setup is in: arm.
         char l[64];std::snprintf(l,sizeof(l),"COM:ARM %lu",(unsigned long)token);say(l);

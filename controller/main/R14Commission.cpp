@@ -239,6 +239,9 @@ struct PosePub {
 std::atomic<uint32_t> sil_walks_total{0};
 // home_after_a: the silence walk time of the pose stage (R14PoseStage.h home_after_ms), NVS home_aft, default 3000 ms, 0 = never.
 std::atomic<int32_t> home_after_a{r14::PoseStage::kHomeAfterDefaultMs};
+// Build 49: while the SimTools runner owns the run in hand, its walk home on silence is SimTools mode's own (st_walk_ms, default 0 =
+// hold forever: SimTools homes the rig itself); -1 = not SimTools' run (native: home_after_a as build 48).
+std::atomic<int32_t> st_run_home_after{-1};
 // Counts of the six axes when a stage starts (under track_lock), and the pose sequence number.
 int32_t pose_base[6]={};
 uint32_t pose_seq=0;
@@ -587,7 +590,8 @@ void pose_tick(const R14CommissionOps* p) {
         }
         if(es_pose_hold.exchange(false))stage.hold_here(now);}   // build 47: a resumed session starts held
     stage.live=live;   // build 31css2: LIVE books want as issued (rejoin from the counts given, review R2)
-    stage.home_after_ms=home_after_a.load(std::memory_order_relaxed);   // build 46: walk home on silence (0 = hold forever)
+    {const int32_t sw=st_run_home_after.load(std::memory_order_relaxed);   // build 49: a SimTools run's own (st_walk_ms)
+     stage.home_after_ms=sw>=0?sw:home_after_a.load(std::memory_order_relaxed);}   // build 46: walk home on silence (0 = hold forever)
     int32_t cost=-1;
     // Build 44: in a TICK run the pose task is woken by its own 4 ms timer and evaluates at every wake (div 8 = 4 ms is
     // the period its filters are computed for); otherwise every div-th 500 us tick as before.
@@ -2103,15 +2107,21 @@ void st_status_reply() {
     const r14st::Runner& r=st_runner;const uint64_t now=esp_timer_get_time();
     const char* setup=st_setup_refusal();
     const long age=r.n_frame?long((now-r.last_frame)/1000):-1;
-    wide_printf("SIMTOOLS:mode=%s state=%s why=%s setup=%s data=%d age_ms=%ld bits=%d map=%d,%d,%d,%d,%d,%d end_ms=%ld recipe=%s lines=%d sum=%08lx"
+    wide_printf("SIMTOOLS:mode=%s state=%s why=%s setup=%s data=%d age_ms=%ld bits=%d map=%d,%d,%d,%d,%d,%d walk_ms=%ld end_ms=%ld recipe=%s lines=%d sum=%08lx"
         " frames=%lu bad=%lu clamped=%lu sent=%lu runs=%lu ends_board=%lu ends_silence=%lu ends_app=%lu fails=%lu last_end=%s natives=%lu\r\n",
         r14st::mode_name(st_mode.load()),r14st::state_name(r.state),r.why,setup?setup:"OK",r.flowing(now)?1:0,age,st_set.bits,
-        st_set.map[0],st_set.map[1],st_set.map[2],st_set.map[3],st_set.map[4],st_set.map[5],(long)st_set.end_ms,
+        st_set.map[0],st_set.map[1],st_set.map[2],st_set.map[3],st_set.map[4],st_set.map[5],(long)st_set.walk_ms,(long)st_set.end_ms,
         st_recipe.ok?"ok":st_rstored==r14st::ST_BAD?"bad":"none",st_recipe.ok?st_recipe.lines:0,(unsigned long)(st_recipe.ok?st_recipe.sum():0u),
         (unsigned long)st_parser.frames,(unsigned long)st_parser.bad,(unsigned long)r.clamped,(unsigned long)r.sent,(unsigned long)r.runs,
         (unsigned long)r.ends_board,(unsigned long)r.ends_silence,(unsigned long)r.ends_app,(unsigned long)r.fails,r.last_end,(unsigned long)r.natives);
 }
-// COM:SIMTOOLS? | CFG <bits> <m0..m5> <end_ms> | CLEAR | ADD <line> | SAVE | ERASE | LINE? <i>
+// COM:SIMTOOLS? | CFG <bits> <m0..m5> <walk_ms> <end_ms> | DEFAULT | CLEAR | ADD <line> | SAVE | ERASE | LINE? <i>
+// The recipe store: the length key to 0 first, the blob, the sum, the length (a cut-short store is no recipe).
+bool st_store_recipe(const R14CommissionOps* o,const r14st::Recipe& r) {
+    return o && o->blob_set && o->setting_set && o->setting_set(r14st::kKeyRLen,0) &&
+           o->blob_set(r14st::kKeyRecipe,reinterpret_cast<const uint8_t*>(r.text),uint32_t(r.len)) &&
+           o->setting_set(r14st::kKeyRSum,int32_t(r.sum())) && o->setting_set(r14st::kKeyRLen,r.len);
+}
 void st_simtools_cmd(const char* command) {
     auto err=[](){serial_printf("COM:ERR invalid command or bounds\r\n");};
     if(!std::strcmp(command,"COM:SIMTOOLS?")){st_status_reply();return;}
@@ -2124,17 +2134,31 @@ void st_simtools_cmd(const char* command) {
     }
     if(st_run_in_hand()){serial_printf("SIMTOOLS:refused why=RUN_IN_HAND state=%s\r\n",r14st::state_name(st_runner.state));return;}
     if(!std::strncmp(q,"CFG ",4)) {
-        const char* p=q+4;int32_t bits=0,m[6]={},end=0;
+        const char* p=q+4;int32_t bits=0,m[6]={},walk=0,end=0;
         bool ok=signed_value(p,bits,r14st::kBitsMin,r14st::kBitsMax);
         for(int j=0;j<6 && ok;++j)ok=signed_value(p,m[j],-6,6);
-        ok=ok && signed_value(p,end,0,r14st::kEndMaxMs) && ending(p);
+        ok=ok && signed_value(p,walk,0,r14st::kWalkMaxMs) && signed_value(p,end,0,r14st::kEndMaxMs) && ending(p);
         if(!ok){err();return;}
-        r14st::Settings s=st_set;s.bits=int(bits);for(int j=0;j<6;++j)s.map[j]=int8_t(m[j]);s.end_ms=end;
+        r14st::Settings s=st_set;s.bits=int(bits);for(int j=0;j<6;++j)s.map[j]=int8_t(m[j]);s.walk_ms=walk;s.end_ms=end;
         if(!s.valid()){err();return;}
         const bool stored=o && r14st::save_cfg(o->setting_set,s);
         if(stored){st_set=s;st_stored=r14st::ST_OK;}
-        serial_printf("SIMTOOLS:cfg ok=%d bits=%d map=%d,%d,%d,%d,%d,%d end_ms=%ld why=%s\r\n",stored?1:0,st_set.bits,st_set.map[0],st_set.map[1],st_set.map[2],
-            st_set.map[3],st_set.map[4],st_set.map[5],(long)st_set.end_ms,stored?"NONE":"NVS_WRITE");
+        serial_printf("SIMTOOLS:cfg ok=%d bits=%d map=%d,%d,%d,%d,%d,%d walk_ms=%ld end_ms=%ld why=%s\r\n",stored?1:0,st_set.bits,st_set.map[0],st_set.map[1],st_set.map[2],
+            st_set.map[3],st_set.map[4],st_set.map[5],(long)st_set.walk_ms,(long)st_set.end_ms,stored?"NONE":"NVS_WRITE");
+        return;
+    }
+    if(!std::strcmp(q,"DEFAULT")) {
+        // The built-in SimTools run settings (R14SimTools.h default_recipe): no cue, no filter, every limit; the lane limit is the
+        // stored travel limit or kDefaultWindowDeg at the gear in force, the smaller.
+        const int g=r14gear::now();
+        int32_t limit=r14limit::counts(int32_t(r14st::kDefaultWindowDeg)*1000,g>0?g:2);
+        if(limit>r14limit::now_counts())limit=r14limit::now_counts();
+        r14st::Recipe d;const bool built=g>0 && r14st::default_recipe(d,limit);
+        const bool stored=built && st_store_recipe(o,d);
+        if(stored){st_recipe=d;st_rstored=r14st::ST_OK;}
+        else if(built){st_recipe.clear();st_rstored=r14st::ST_BAD;}
+        serial_printf("SIMTOOLS:saved=%d why=%s default=1 limit=%ld lines=%d sum=%08lx\r\n",stored?1:0,!built?"BUILD":stored?"NONE":"NVS_WRITE",(long)limit,
+            d.lines,(unsigned long)(stored?d.sum():0u));
         return;
     }
     if(!std::strcmp(q,"CLEAR")){st_stage.clear();serial_printf("SIMTOOLS:stage lines=0\r\n");return;}
@@ -2147,9 +2171,7 @@ void st_simtools_cmd(const char* command) {
         const char* why=st_stage.validate();
         bool stored=false;
         if(!why) {
-            stored=o && o->blob_set && o->setting_set && o->setting_set(r14st::kKeyRLen,0) &&
-                   o->blob_set(r14st::kKeyRecipe,reinterpret_cast<const uint8_t*>(st_stage.text),uint32_t(st_stage.len)) &&
-                   o->setting_set(r14st::kKeyRSum,int32_t(st_stage.sum())) && o->setting_set(r14st::kKeyRLen,st_stage.len);
+            stored=st_store_recipe(o,st_stage);
             if(!stored)why="NVS_WRITE";
         }
         if(stored){st_recipe=st_stage;st_rstored=r14st::ST_OK;}
@@ -4683,9 +4705,13 @@ void r14_simtools_poll() {
         v.cue_mode=cue_tune.mode;v.cue_hz=cue_tune.hz;v.prof_bound=prof_pub.bound;v.prof_game=prof_pub.game;v.sil=pose_on?pose_pub.sil:0;
         portEXIT_CRITICAL(&track_lock);
     }
-    v.setup=st_setup_refusal();
+    v.setup=st_setup_refusal();v.digest=prof_board_digest;
     st_runner.end_ms_=st_set.end_ms;st_runner.recipe=&st_recipe;
+    // The run's walk home on silence is SimTools mode's own from the LIVE line on (the stage reads it when the run opens and
+    // at every evaluation); -1 again once the runner holds no run.
+    {const int s=st_runner.state;st_run_home_after.store(mode==r14st::M_SIMTOOLS && s>=r14st::S_OPEN && s<=r14st::S_STOP?st_set.walk_ms:-1);}
     st_runner.pass(mode,v,st_answer_of,st_ans_seq.load());
+    {const int s=st_runner.state;st_run_home_after.store(mode==r14st::M_SIMTOOLS && s>=r14st::S_ARMWAIT && s<=r14st::S_STOP?st_set.walk_ms:-1);}
     if(st_runner.line[0]) {
         st_injecting=true;
         r14_commission_command(st_runner.line,COBS_SRC_SERIAL);

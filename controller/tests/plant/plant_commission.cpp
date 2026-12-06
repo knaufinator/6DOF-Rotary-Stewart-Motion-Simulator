@@ -10022,27 +10022,26 @@ std::vector<std::string> st_prof_lines(const prf::Canon& c) {
     for(int i=0;i<6;++i)if(c.ax_gain_milli[i]!=1000 || c.ax_lp_mhz[i]!=-1)v.push_back(std::string("COM:CUEAX ")+kAx[i]+" "+std::to_string(c.ax_gain_milli[i])+" "+std::to_string(c.ax_lp_mhz[i]));
     return v;
 }
-const char* const kStGov="COM:GOV on 1 use 800 rise 25 tau 30 groups 110222 edge 500 vmax 500000";
+// The board's default SimTools run settings (R14SimTools.h default_recipe) at gear 2: no cue, no filter, the 15 degree lane limit.
+const long kStLimit=long(r14limit::counts(15000,2));
 std::vector<std::string> st_lines() {
-    std::vector<std::string> v=st_prof_lines(ac_canon());
-    v.push_back("COM:CUEMODE FRAME");v.push_back(kStGov);v.push_back("COM:PADSEL 1");
-    v.push_back("COM:PROFILE $T 1 "+hex(prf::digest(1,ac_canon())));
-    v.push_back("COM:STREAM LIVE $T $A"+live6_src1(0));
+    r14st::Recipe d;require(r14st::default_recipe(d,int32_t(kStLimit)),"default recipe");
+    std::vector<std::string> v;char l[r14st::kLineMax+1];for(int i=0;i<d.lines;++i){d.line(i,l);v.push_back(l);}
     return v;
 }
 std::string st_join(const std::vector<std::string>& l){std::string t;for(const auto& x:l){if(!t.empty())t+='\n';t+=x;}return t;}
 // The store as the app leaves it after the SimTools setup (COM:SIMTOOLS CFG / ADD / SAVE, COM:MODE simtools).
-void st_seed(int mode,int32_t end_ms=5000) {
-    r14st::Settings s;s.mode=mode;s.end_ms=end_ms;
+void st_seed(int mode,int32_t walk_ms=0,int32_t end_ms=0) {
+    r14st::Settings s;s.mode=mode;s.walk_ms=walk_ms;s.end_ms=end_ms;
     require(r14st::save_cfg(store_set,s) && r14st::save_mode(store_set,mode),"seed SimTools settings");
     const std::string t=st_join(st_lines());
     blobs["st_recipe"]=t;store["st_rlen"]=int32_t(t.size());store["st_rsum"]=int32_t(r14st::fnv1a(t.data(),int(t.size())));
 }
 // A board with the rig setup the app leaves (auto-home on power, unloaded, calibration, gear confirmed), drives OFF at boot.
-void st_boot(bool simtools,bool on_power=true,int32_t end_ms=5000) {
+void st_boot(bool simtools,bool on_power=true,int32_t walk_ms=0,int32_t end_ms=0) {
     boot_home_after=-1;boot_es_mode=-1;boot_es_unc=-1;boot_ef_way=-1;   // the board's own defaults (nothing stored)
     hall_reset();store.clear();blobs.clear();zones42();ah_store(on_power,false,r14auto::RL_UNLOADED);
-    if(simtools)st_seed(r14st::M_SIMTOOLS,end_ms);
+    if(simtools)st_seed(r14st::M_SIMTOOLS,walk_ms,end_ms);
     r14_commission_profile_gate(true);
     sts=StSend{};
     boot46(0x3f);
@@ -10060,12 +10059,13 @@ long lanes_max(){long m=0;for(int a=0;a<6;++a)m=std::max(m,std::labs(long(m0f.li
 bool st_wait_state(const char* st,int ms){for(int t=0;t<ms;t+=10){if(st_q().at("state")==st)return true;run_ms(10);}return st_q().at("state")==st;}
 bool st_wait_phase(int ph,int ms){for(int t=0;t<ms;t+=10){if(phase()==ph)return true;run_ms(10);}return phase()==ph;}
 int count_since(size_t m,const char* prefix){int n=0;for(size_t i=m;i<lines.size();++i)if(lines[i].rfind(prefix,0)==0)++n;return n;}
-constexpr long kStLimit=10500;   // the recipe's LIVE lane limit (live6_src1)
 
-// The whole life with no PC: power-on homes, SimTools data starts a run (recipe, arm, LIVE6, ease in), the platform follows inside
-// the lane limit, silence holds, walks home, the run ends after end_ms; data again starts a new run.
+// The whole life with no PC: power-on homes, SimTools data starts a run (the default run settings, arm, LIVE6, ease in), the
+// platform follows inside the lane limit; silence (the defaults: walk 0, end 0) HOLDS the last pose armed for minutes, data again
+// is followed in the same run; the stored options (walk 3 s, end 5 s) give the walk home and the ordered end.
 void st49_run() {
     st_boot(true);
+    sts.scale=0.5;   // inside the travel window (full-scale input is st49_garbage's; at the edge the governor dithers, see the report)
     {const Fields q=st_q();require(q.at("mode")=="simtools" && q.at("setup")=="OK" && q.at("recipe")=="ok" && num(q,"lines")==int(st_lines().size()),"boot: "+q.at("mode")+" setup "+q.at("setup")+" recipe "+q.at("recipe"));}
     {const Fields q=mode_q();require(q.at("mode")=="simtools" && q.at("nvs")=="simtools" && num(q,"st")==1,"COM:MODE? at boot");}
     st_power_home();
@@ -10085,7 +10085,29 @@ void st49_run() {
     {const ProfQ q=prof_q();require(num(q.f,"bound")==1 && num(q.f,"frames")>1500,"the run's frames on the bound profile: "+q.f.at("frames"));}
     {const Fields q=st_q();require(num(q,"bad")==0 && num(q,"clamped")==0 && num(q,"runs")==1,"counters "+q.at("bad")+" "+q.at("clamped"));}
     std::printf("st49_run: power-on homed; SimTools data -> run open after %d ms of data; 20 s followed, lane peak %ld (limit %ld), largest 10 ms step %ld\n",t_open,peak,kStLimit,steady);
-    // Silence: HOLD, the walk home at home_after (3 s), waiting at home, the ordered end at end_ms (5 s) after the last frame.
+    // Silence with the defaults: HOLD the last pose, armed, for 5 minutes; no walk, no end.
+    st_off();
+    {int settle=0;int32_t prev[6];for(int a=0;a<6;++a)prev[a]=m0f.linked6[a];int still=0;
+     for(;settle<10000 && still<1000;settle+=10){run_ms(10);bool same=true;for(int a=0;a<6;++a){if(m0f.linked6[a]!=prev[a])same=false;prev[a]=m0f.linked6[a];}still=same?still+10:0;}
+     if(still<1000){std::string d;for(int k=0;k<5;++k){for(int a=0;a<6;++a)d+=std::to_string(m0f.linked6[a])+",";d+=" sil="+sil_q().at("phase")+" eng="+status().at("eng")+" | ";run_ms(100);}
+         require(false,"the lanes never came to rest in the silence ("+std::to_string(settle)+" ms): "+d);}
+     std::printf("  silence: lanes at rest %d ms after the last frame (the governor's catch-up to the last pose)\n",settle-1000);}
+    {int32_t held[6];for(int a=0;a<6;++a)held[a]=m0f.linked6[a];
+     for(int k=0;k<5;++k){run_ms(60000);
+         require(phase()==Model::STREAM && sil_q().at("phase")=="HOLD" && num(sil_q(),"walks")==0 && st_q().at("state")=="RUN","silence "+std::to_string(k+1)+" min: "+sil_q().at("phase")+" "+reason());
+         for(int a=0;a<6;++a)require(m0f.linked6[a]==held[a],"a lane moved in the hold");}
+     require(lanes_moved()>100,"held at home? the hold should be the last pose");}
+    // Data again: followed in the same run (the stage's rejoin eases in from the held pose; no new run, no jump).
+    {LaneStep r;r.reset();st_on();for(int t=0;t<5000;t+=10){run_ms(10);r.sample();}
+     require(phase()==Model::STREAM && num(st_q(),"runs")==1 && sil_q().at("phase")=="NONE","data after the hold: "+sil_q().at("phase"));
+     require(r.maxd<=steady*3/2+60,"a jump when the data came back: "+std::to_string(r.maxd)+" (steady "+std::to_string(steady)+")");
+     std::printf("  silence (defaults): held the last pose 5 min armed, no walk; data again followed in the same run (largest step %ld)\n",r.maxd);}
+    // The options: walk home after 3 s, end 5 s after the last frame (COM:SIMTOOLS CFG by the app: it ends the run first).
+    command("COM:SIMTOOLS CFG 12 1 -2 3 5 -4 6 3000 5000");
+    for(int k=0;k<3000 && st_q().at("state")!="IDLE";k+=10)run_ms(10);
+    {const size_t m=lines.size();command("COM:SIMTOOLS CFG 12 1 -2 3 5 -4 6 3000 5000");require(said(m,"SIMTOOLS:cfg ok=1"),"CFG walk 3000 end 5000: "+lines.back());}
+    require(st_wait_phase(Model::STREAM,9000),"no run after the app's CFG: "+st_q().at("why"));
+    run_ms(3000);
     st_off();
     int t=0;
     while(sil_q().at("phase")!="WALKING_HOME" && t<5000){run_ms(10);t+=10;}
@@ -10096,16 +10118,16 @@ void st49_run() {
     for(int a=0;a<6;++a)require(m0f.linked6[a]==0 && plant::axes[a].physical==st_home[a],"axis "+std::to_string(a)+" not home after the silence end ("+std::to_string(plant::axes[a].physical-st_home[a])+")");
     require(st_wait_state("IDLE",2000),"not IDLE after the end");
     {const Fields q=st_q();require(q.at("last_end")=="SILENCE" && num(q,"ends_silence")==1 && num(q,"ends_board")==0,"last_end "+q.at("last_end"));}
-    std::printf("  silence: walking home at %d ms... ended in order at %d ms (end_ms 5000), all six home, reference kept\n",2900,t);
+    std::printf("  options walk 3000 / end 5000: walking home at 3 s, ended in order at %d ms, all six home, reference kept\n",t);
     // Data again: a new run (ease in from home).
     st_on();
     require(st_wait_phase(Model::STREAM,3000),"no second run: "+st_q().at("why"));
-    run_ms(5000);require(lanes_moved()>300 && num(st_q(),"runs")==2,"second run does not move");
+    run_ms(5000);require(lanes_moved()>300 && num(st_q(),"runs")==3,"third run does not move");
     // Short dropouts (200 ms) hold and rejoin, no walk, no end.
     const long w0=num(sil_q(),"walks");
     st_off();run_ms(200);st_on();run_ms(2000);
     require(phase()==Model::STREAM && num(sil_q(),"walks")==w0 && sil_q().at("phase")=="NONE","a 200 ms dropout walked or ended the run");
-    std::printf("st49_run: data again -> second run; a 200 ms dropout held and rejoined\n");
+    std::printf("st49_run: data again -> a new run; a 200 ms dropout held and rejoined\n");
 }
 // No motion before homing, without drive power, under the E-stop, without the stored setup: the runner refuses with zero motion.
 void st49_gate() {
@@ -10198,26 +10220,56 @@ void st49_estop() {
     require(uint32_t(num(q,"runs"))==starts0 || !resumed,"the runner opened another run over the pause");
     std::printf("st49_estop: E-stop in a SimTools run: paused, zero steps for 5 s; after the reset %s in %d ms (runner %s)\n",resumed?"resumed by the board":"ended",t,q.at("state").c_str());
 }
-// A run the board ends itself: cooldown, and two such ends in a minute lock the runner until SimTools is silent 5 s.
-void st49_lock() {
+// A run the board ends itself: no lock (owner 2026-12-06). A drive alarm drops the reference: nothing starts until the board is
+// homed again (drive power cycle, its own auto-home); then the data still arriving starts the run again after the cooldown, every time.
+void st49_restart() {
     st_boot(true);st_power_home();
+    sts.scale=0.15;   // small motion: an unloaded arm stopped by the alarm stays below its magnet (else the power-on rule's ABOVE refusal)
     st_on();
-    for(int k=0;k<2;++k) {
+    for(int k=0;k<3;++k) {
         require(st_wait_phase(Model::STREAM,6000),"run "+std::to_string(k)+": "+st_q().at("why"));
         run_ms(1000);
         board.alarm=0x04;run_ms(300);   // a drive alarm on motor 2: the board ends the run (a fault, the reference dropped)
         require(phase()!=Model::STREAM,"the alarm did not end the run");
-        // rehome by a drive power cycle (the board's own auto-home)
+        board.alarm=0;run_ms(4000);
+        {const Fields q=st_q();require(q.at("why")=="NEEDS_HOME" && phase()!=Model::STREAM,"after the alarm, not homed: "+q.at("why"));}
         board.alarm=0x3f;run_ms(1500);board.alarm=0;const size_t m=lines.size();const AhEnd e=ah_wait(m,400000);
         require(e.ended && e.end.at("result")=="HOMED","rehome "+std::to_string(k));
-        run_ms(500);
     }
-    {const Fields q=st_q();require(q.at("state")=="LOCKED" && num(q,"ends_board")+num(q,"fails")>=2,"not locked after two board ends: "+q.at("state")+" "+q.at("why"));}
-    run_ms(5000);require(phase()==Model::OFF && st_q().at("state")=="LOCKED","locked but restarted");
-    st_off();run_ms(6000);
-    require(st_q().at("state")=="IDLE","not unlocked by 5 s of silence: "+st_q().at("state"));
-    st_on();require(st_wait_phase(Model::STREAM,3000),"no run after the unlock");
-    std::printf("st49_lock: two board-ended runs -> LOCKED (no restart with data flowing); 5 s of silence unlocks; data starts a run again\n");
+    require(st_wait_phase(Model::STREAM,6000),"no run after the third rehome: "+st_q().at("why"));
+    {const Fields q=st_q();require(num(q,"runs")==4 && num(q,"ends_board")==3 && q.at("state")=="RUN","counters: runs "+q.at("runs")+" ends_board "+q.at("ends_board"));}
+    std::printf("st49_restart: three alarm-ended runs: each time NEEDS_HOME until the board re-homed, then the run again with the data (no lock)\n");
+}
+// The unfiltered mapping (default run settings): a constant SimTools value per axis gives exactly the pose
+// pct = (2v - 4095) / 4095 x 100 of the axis scale (linear below the 80 % knee), through the 2020 axis order and signs, as IK counts.
+void st49_map() {
+    st_boot(true);st_power_home();
+    float scale[6];raw_scales(scale);
+    sts.fixed=true;for(int i=0;i<6;++i)sts.fix[i]=2048;
+    st_on();require(st_wait_phase(Model::STREAM,3000),"no run");run_ms(4000);
+    static const char* const kName[6]={"Axis1 x","Axis2 y","Axis3 z","Axis4 Ry","Axis5 Rx","Axis6 Rz"};
+    for(int k=0;k<6;++k) {
+        for(int i=0;i<6;++i)sts.fix[i]=2048;
+        const uint32_t v=2048+200;sts.fix[k]=v;
+        run_ms(6000);
+        // expected: board axis j fed by SimTools axis |map[j]| with its sign; app order surge sway heave roll pitch yaw
+        int32_t pm[6];uint32_t in[6];for(int i=0;i<6;++i)in[i]=sts.fix[i];
+        r14st::Settings d;r14st::map_frame(in,d,pm);
+        float pct[6];for(int j=0;j<6;++j)pct[j]=float(pm[j])*1e-3f;
+        // device order (x = sway, y = surge), mm and rad
+        const float dev[6]={pct[1],pct[0],pct[2],pct[3],pct[4],pct[5]};
+        float pose[6];for(int i=0;i<6;++i)pose[i]=dev[i]*0.01f*scale[i]*(i>=3?float(kPi/180.0):1.0f);
+        int32_t want[6];ik(pose,want);
+        const Fields q=query("COM:POSE?","POSE:");
+        long worst=0;for(int i=0;i<6;++i){char key[8];std::snprintf(key,sizeof(key),"want%d",i);worst=std::max(worst,std::labs(num(q,key)-long(want[i])));}
+        long big=0;for(int i=0;i<6;++i)big=std::max(big,std::labs(long(want[i])));
+        require(big>200,std::string(kName[k])+": the expected pose moves nothing");
+        require(worst<=8,std::string(kName[k])+": board want differs from the mapping by "+std::to_string(worst)+" counts (largest "+std::to_string(big)+")");
+        std::printf("  %s = %u: pose x %.2f y %.2f z %.2f mm roll %.3f pitch %.3f yaw %.3f deg; want = IK within %ld counts\n",kName[k],v,pose[0],pose[1],pose[2],
+            pose[3]*180/kPi,pose[4]*180/kPi,pose[5]*180/kPi,worst);
+    }
+    std::printf("st49_map: unfiltered direct mapping and the 2020 axis order / signs confirmed against the IK (scale x %.1f y %.1f z %.1f mm, r %.1f p %.1f y %.1f deg at 100 %%)\n",
+        scale[0],scale[1],scale[2],scale[3],scale[4],scale[5]);
 }
 // The setup by the app (COM:SIMTOOLS CFG / CLEAR / ADD / SAVE / LINE?, COM:MODE simtools) is stored; a reboot (a new process
 // with that store) runs SimTools with no app: power-on homes, data starts the run.
@@ -10245,8 +10297,12 @@ void st49_persist() {
     // the app's setup
     auto said_line=[&](const std::string& c,const char* head)->std::string{const size_t m=lines.size();command(c);require(said(m,head),"no "+std::string(head)+" to "+c);return lines.back();};
     require(said_line("COM:MODE simtools","MODE:").find("why=NO_RECIPE")!=std::string::npos,"simtools without a recipe");
-    require(said_line("COM:SIMTOOLS CFG 12 1 2 3 4 5 6 5000","SIMTOOLS:cfg").find("ok=1")!=std::string::npos,"cfg");
-    expect_err("COM:SIMTOOLS CFG 17 1 2 3 4 5 6 5000");expect_err("COM:SIMTOOLS CFG 12 1 1 3 4 5 6 5000");expect_err("COM:SIMTOOLS CFG 12 1 2 3 4 5 6 999");
+    require(said_line("COM:SIMTOOLS CFG 12 1 -2 3 5 -4 6 0 0","SIMTOOLS:cfg").find("ok=1")!=std::string::npos,"cfg");
+    expect_err("COM:SIMTOOLS CFG 17 1 2 3 4 5 6 0 0");expect_err("COM:SIMTOOLS CFG 12 1 1 3 4 5 6 0 0");expect_err("COM:SIMTOOLS CFG 12 1 2 3 4 5 6 0 999");
+    expect_err("COM:SIMTOOLS CFG 12 1 2 3 4 5 6 499 0");expect_err("COM:SIMTOOLS CFG 12 1 2 3 4 5 6 0");
+    {const std::string d=said_line("COM:SIMTOOLS DEFAULT","SIMTOOLS:saved");require(d.find("saved=1")!=std::string::npos && d.find("limit="+std::to_string(kStLimit))!=std::string::npos,"DEFAULT: "+d);}
+    for(size_t i=0;i<st_lines().size();++i){said_line("COM:SIMTOOLS LINE? "+std::to_string(i),"SIMTOOLS:line");const std::string& l=lines.back();
+        require(l.substr(l.find("text=")+5)==st_lines()[i],"DEFAULT line "+std::to_string(i)+": "+l);}
     said_line("COM:SIMTOOLS CLEAR","SIMTOOLS:stage");
     require(said_line("COM:SIMTOOLS ADD COM:REF $T 63","SIMTOOLS:stage").find("kind=0")!=std::string::npos,"COM:REF taken as a recipe verb");
     require(said_line("COM:SIMTOOLS SAVE","SIMTOOLS:saved").find("why=VERB_NOT_ALLOWED")!=std::string::npos,"a recipe with COM:REF saved");
@@ -10314,7 +10370,7 @@ int main(int argc,char** argv) {
         r14_commission_profile_gate(false);r14_commission_home_gate(false);
         show_lines=argc>2 && !std::strcmp(argv[2],"log");
         static const std::pair<const char*,void(*)()> k49[]={{"st49_run",st49_run},{"st49_gate",st49_gate},{"st49_garbage",st49_garbage},
-            {"st49_native",st49_native},{"st49_estop",st49_estop},{"st49_lock",st49_lock},{"st49_persist",st49_persist},{"st49_native_default",st49_native_default}};
+            {"st49_native",st49_native},{"st49_estop",st49_estop},{"st49_restart",st49_restart},{"st49_map",st49_map},{"st49_persist",st49_persist},{"st49_native_default",st49_native_default}};
         void (*f49)()=nullptr;for(const auto& k:k49)if(name==k.first)f49=k.second;
         if(f49 || name=="st49_persist_boot") {
             try{if(f49)f49(); else st49_persist_boot(argc>2?argv[2]:"");return 0;}

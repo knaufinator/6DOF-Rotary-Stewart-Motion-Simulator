@@ -74,11 +74,15 @@ void test_values() {
     c=false;milli_pct(4095,12,&c);check(!c,"B5 the top value is not a clamp");
     bool mono=true;for(uint32_t v=0;v<4095;++v)if(milli_pct(v+1,12)<milli_pct(v,12))mono=false;
     check(mono,"B6 monotone");
-    Settings s;uint32_t in[6]={0,4095,2048,1024,3072,2047};int32_t out[6];
+    Settings s;const int8_t id[6]={1,2,3,4,5,6};std::memcpy(s.map,id,6);uint32_t in[6]={0,4095,2048,1024,3072,2047};int32_t out[6];
     check(map_frame(in,s,out)==0 && out[0]==-100000 && out[1]==100000,"B7 identity map");
+    {Settings d;check(std::memcmp(d.map,kMap2020,6)==0 && d.map[0]==1 && d.map[1]==-2 && d.map[2]==3 && d.map[3]==5 && d.map[4]==-4 && d.map[5]==6,"B7b the default map is the 2020 order and signs");
+     uint32_t f[6]={4095,4095,4095,4095,4095,4095};int32_t o[6];map_frame(f,d,o);
+     check(o[0]==100000 && o[1]==-100000 && o[2]==100000 && o[3]==100000 && o[4]==-100000 && o[5]==100000,"B7c 2020: +x surge, +y = left (sway -), +Ry = nose down (pitch -), +Rx = roll +");
+     uint32_t g[6]={2048,2048,2048,2048,3000,2048};map_frame(g,d,o);check(o[3]>0 && o[4]==-milli_pct(2048,12) && std::abs(o[4])<=25,"B7d Axis5 feeds roll, Axis4 pitch");}
     s.map[0]=-2;s.map[1]=1;
     map_frame(in,s,out);check(out[0]==-100000 && out[1]==-100000,"B8 swap + invert (surge = -Axis2, sway = Axis1)");
-    uint32_t hi[6]={70000,0,0,0,0,0};Settings d;check(map_frame(hi,d,out)==1 && out[0]==100000,"B9 clamped counted");
+    uint32_t hi[6]={70000,0,0,0,0,0};Settings d;std::memcpy(d.map,id,6);check(map_frame(hi,d,out)==1 && out[0]==100000,"B9 clamped counted");
 }
 // ---------------- C ----------------
 std::vector<std::string> good_lines() {
@@ -112,6 +116,17 @@ void test_recipe() {
     check(!fill("COM:PROFILE $T 1 afda4597",4000000000u,0,out,12),"C14 fill refuses what does not fit");
     {Recipe a=make(good_lines());a.validate();Recipe b;b.set(a.text,a.len);check(!b.validate() && b.sum()==a.sum() && b.lines==a.lines,"C15 set from the stored text, same sum");
      Recipe c;std::string t(a.text,size_t(a.len));t[20]^=1;c.set(t.data(),int(t.size()));check(c.sum()!=a.sum(),"C16 a changed byte changes the sum");}
+    {std::vector<std::string> l=good_lines();l[8]="COM:PROFILE $T 1 $D";Recipe r=make(l);check(!r.validate(),"C18 $D in the PROFILE line");
+     l[1]="COM:CUE $D 100000 0 100";Recipe q=make(l);check(q.validate() && !std::strcmp(q.why,"PLACEHOLDER"),"C19 $D elsewhere refused");}
+    check(fill("COM:PROFILE $T 65000 $D",11,0,out,sizeof(out),0xab12cdu) && !std::strcmp(out,"COM:PROFILE 11 65000 00ab12cd"),std::string("C20 fill $D: ")+out);
+    {Recipe d;check(default_recipe(d,10417) && d.ok && d.lines==10,"C21 the default recipe is valid");
+     char l[kLineMax+1];d.line(0,l);check(!std::strcmp(l,"MCA:preset:off"),"C22 no washout preset");
+     d.line(1,l);check(!std::strcmp(l,"COM:CUE 1000 100000 0 100"),"C23 gain 1, soft limit 100 %, no input low-pass, 100 Hz");
+     d.line(2,l);check(!std::strcmp(l,"COM:TUNE 20000 10417 0 707 0 8 0 0 0 0 3000 3000 100 50000 500000"),std::string("C24 pose low-pass off, no interpolation: ")+l);
+     d.line(3,l);check(!std::strcmp(l,"COM:TILT OFF"),"C25 no tilt");
+     d.line(6,l);check(std::string(l).rfind("COM:GOV on 1 use 800 ",0)==0,"C26 the governor on");
+     d.line(9,l);check(!std::strcmp(l,"COM:STREAM LIVE $T $A 1 10417 86000 1720 3800 0 50 0 63"),std::string("C27 LIVE line: ")+l);
+     Recipe e;default_recipe(e,20833);e.line(2,l);check(std::string(l).find(" 10500 ")!=std::string::npos,"C28 the pose window capped at 10500");}
     check(line_kind("COM:TUNE 1")==7 && line_kind("COM:GOV on 1")==29 && line_kind("COM:PADSEL 1")==19 && line_kind("COM:PROFILE $T 1 x")==43 &&
           line_kind("MCA:preset:off")==12 && line_kind("COM:CUEWASH heave 1 2 3 4 5")==12 && line_kind("COM:LIVECFG w20 1 acc 1 w100 1")==29 &&
           line_kind("COM:LIVE6CFG css 1")==29 && line_kind("COM:CUELIVE x")==0 && line_kind("COM:CUEENV x")==0 && line_kind("COM:PROFILE 11 1 x")==0,"C17 kinds");
@@ -122,11 +137,12 @@ bool mget(const char* k,int32_t* v){auto it=mem.find(k);if(it==mem.end())return 
 bool mset(const char* k,int32_t v){mem[k]=v;return true;}
 void test_settings() {
     mem.clear();Settings s;
-    check(load(mget,s)==ST_NONE && s.mode==M_NATIVE && s.bits==12 && s.end_ms==kEndDefaultMs,"D1 blank: native, defaults");
+    check(load(mget,s)==ST_NONE && s.mode==M_NATIVE && s.bits==12 && s.end_ms==0 && s.walk_ms==0,"D1 blank: native, defaults (no walk, no end)");
     check(load(nullptr,s)==ST_NONE && s.mode==M_NATIVE,"D2 no store: native");
-    Settings w;w.mode=M_SIMTOOLS;w.bits=10;w.map[0]=-3;w.map[2]=1;w.end_ms=0;
+    Settings w;w.mode=M_SIMTOOLS;w.bits=10;w.map[0]=-3;w.map[2]=1;w.end_ms=0;w.walk_ms=3000;
     check(save_cfg(mset,w) && save_mode(mset,M_SIMTOOLS),"D3 save");
-    check(load(mget,s)==ST_OK && s.mode==M_SIMTOOLS && s.bits==10 && s.map[0]==-3 && s.map[2]==1 && s.end_ms==0,"D4 load back");
+    check(load(mget,s)==ST_OK && s.mode==M_SIMTOOLS && s.bits==10 && s.map[0]==-3 && s.map[2]==1 && s.end_ms==0 && s.walk_ms==3000,"D4 load back");
+    {Settings b2;b2.walk_ms=499;check(!b2.valid(),"D4b walk 499 refused");}
     mem["st_bits"]=40;check(load(mget,s)==ST_BAD && s.mode==M_NATIVE,"D5 a bad value: native (never left in SimTools by a broken store)");
     mem["st_bits"]=12;{int8_t twice[6]={1,1,3,4,5,6};mem["st_map"]=pack_map(twice);}
     check(load(mget,s)==ST_BAD && s.mode==M_NATIVE,"D6 a map with an axis twice: bad");
@@ -222,15 +238,14 @@ void test_runner() {
         check(g.count("COM:RAW ")-g0>=49 && g.count("COM:RAW ")-g0<=51 && gl.rfind("COM:RAW 11 2 20 ",0)==0 && gl.substr(gl.size()-2)==" 3","E19 FRAME 50 Hz: interval 20, tag: "+gl);
     }
     {
-        // a setup line refused: no ARM, cooldown; two failures within a minute: locked until 5 s of silence
+        // a setup line refused: no ARM, cooldown; then tried again while data flows, every time (no lock, owner 2026-12-06)
         Fake f;f.refuse_prefix="COM:TUNE ";
         for(int t=0;t<300;++t)f.step(true);
         check(f.count("COM:ARM")==0 && f.r.state==S_COOL && !std::strcmp(f.r.last_end,"SETUP_REJECTED") && f.count("COM:TILT")==0,std::string("E20 a refused setup line: nothing after it, no arm, cooldown: ")+state_name(f.r.state));
         f.run(3500,true);
-        check(f.r.state==S_LOCKED && f.count("COM:TUNE ")==2,std::string("E21 two failures in a minute: locked, state ")+state_name(f.r.state));
-        f.run(20000,true);check(f.r.state==S_LOCKED && f.count("COM:ARM")==0,"E22 locked while data flows");
-        f.r.on_native(f.v.now);f.run(100,false);check(f.r.state==S_LOCKED,"E22b the app on the port does not clear the lock");
-        f.run(5100,false);f.run(10,false);check(f.r.state==S_IDLE,std::string("E23 5 s of silence unlocks: ")+state_name(f.r.state));
+        check(f.r.state==S_COOL && f.count("COM:TUNE ")==2,std::string("E21 tried again after the cooldown: ")+state_name(f.r.state));
+        f.run(20000,true);check(f.count("COM:TUNE ")>=7 && f.count("COM:ARM")==0,"E22 every 3 s while data flows, never armed past a refused line");
+        f.refuse_prefix.clear();f.run(4000,true);check(f.r.state==S_RUN,"E23 once the line is taken: running");
     }
     {
         // the board ends the run itself: counted, cooldown, no restart for 3 s
@@ -273,6 +288,12 @@ void test_runner() {
         // a stream must be a stream: one stray frame (or four) starts nothing
         Fake f;f.frame();f.run(200,false);check(f.sent.empty(),"E36 one frame starts nothing");
         Fake h;for(int i=0;i<4;++i){h.frame();h.pass();}h.run(300,false);check(h.sent.empty(),"E37 four frames start nothing");
+        // the default recipe: $D filled with the board's own digest of what it holds at that moment
+        Fake d;default_recipe(d.rec,10417);d.v.digest=[](uint32_t game)->uint32_t{return game==65000?0x1234abcdu:0;};d.run(400,true);
+        check(d.count("COM:PROFILE 11 65000 1234abcd")==1 && d.r.state==S_RUN,"E39 default recipe: $D from the board, running");
+        Fake e;default_recipe(e.rec,10417);e.run(400,true);check(e.count("COM:ARM")==0 && !std::strcmp(e.r.last_end,"NO_DIGEST"),"E40 no digest source: no arm");
+        // silence with the defaults (end_ms 0): never ended by the runner, frames stop
+        Fake h2;h2.r.end_ms_=0;h2.run(400,true);h2.v.sil=1;h2.run(60000,false);check(h2.r.state==S_RUN && h2.count("COM:STREAM STOP")==0,"E41 defaults: a minute of silence held, no end");
         // stale data (frames more than 100 ms old) starts nothing
         Fake g;for(int i=0;i<10;++i){g.frame();g.v.now+=200000;g.pass();}check(g.sent.empty(),"E38 a slow trickle (5 Hz) starts nothing");
     }

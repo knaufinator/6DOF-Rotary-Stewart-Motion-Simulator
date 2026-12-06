@@ -556,7 +556,9 @@ endforeach()
 # the gates (drives off, not homed, E-stop, no recipe: zero motion), garbage / partial / binary / out-of-range frames, the app back
 # in (queries do not count, a command ends the run in order, COM:MODE native / simtools), the E-stop pause, the lock after two
 # board-ended runs, the setup stored and a reboot that runs alone, native mode ignoring SimTools bytes.
-foreach(scenario st49_run st49_gate st49_garbage st49_native st49_estop st49_lock st49_persist st49_native_default)
+# Owner 2026-12-06: the default run settings (no cue, no filter, every limit), the 2020 axis order / signs (st49_map against the IK),
+# hold on silence by default (walk / end as options), restart after a board-ended run once homed (st49_restart, no lock).
+foreach(scenario st49_run st49_gate st49_garbage st49_native st49_estop st49_restart st49_map st49_persist st49_native_default)
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
 endforeach()

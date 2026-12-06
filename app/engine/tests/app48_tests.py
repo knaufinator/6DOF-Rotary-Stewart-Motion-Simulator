@@ -493,5 +493,287 @@ def t_identity():
     check(e.stop() == 0, "quit 0")
 
 
+# ── the board's auto-home end states (build 47c keeps DONE / FAIL until the next trigger) ──
+def ahstate(e):
+    """state= and result= of the board's AUTOHOMEA line, as the engine read it last."""
+    import re
+    ln = link(e)["autohomea_line"]
+    m1 = re.search(r"\bstate=(\S+)", ln); m2 = re.search(r"\bresult=(\S+)", ln)
+    return (m1.group(1) if m1 else "", m2.group(1) if m2 else "")
+
+
+def wait_ahstate(e, want, secs=15):
+    t0 = time.time(); st = ("", "")
+    while time.time() - t0 < secs:
+        st = ahstate(e)
+        if st[0] == want: return st
+        time.sleep(0.2)
+    raise AssertionError("AUTOHOMEA state %s, wanted %s" % (st, want))
+
+
+def power_cycle(e):
+    sc(e, motors_on=False); wait_phase(e, ("motors_off",), 8)
+    time.sleep(2.0); sc(e, motors_on=True)
+
+
+def stop_is_ordered(e, label):
+    """STOP while following: the ordered stop (COM:STREAM STOP), never the hard COM:STOP; the rig stays homed."""
+    check = M.check
+    mark = log_len(e)
+    e.call("stop")
+    r = wait_phase(e, ("stopped",), 20); time.sleep(1.0)
+    e.ok("debug_flush_board_log", tok=True)
+    tx = tx_since(board_log(e), mark)
+    hard = [c for c in tx if c == "COM:STOP" or c.startswith("COM:STOP ")]
+    check(any(c.startswith("COM:STREAM STOP ") for c in tx) and not hard, "%s: STOP while following sends the ordered stop (COM:STREAM STOP), no COM:STOP (%d TX lines)" % (label, len(tx)))
+    r = phase(e)
+    check(r["phase"] == "stopped" and r["home"]["homed_mask"] == 63 and not r["home"]["homing"], "%s: stopped, still homed (mask %d)" % (label, r["home"]["homed_mask"]))
+    return r
+
+
+def t_autohome_end():
+    """Regression for the rig board's first day (firmware 47c, 2026-12-05): AUTOHOMEA keeps state=DONE / FAIL after an attempt.
+    After a FAILED attempt (power-on with the switch off: SETTING_OFF) and after a DONE attempt (HOMED): not 'homing', the rig
+    setup is accepted, and STOP while following is the ordered stop, the rig stays homed."""
+    check = M.check
+    f = M.Feed("a48ahe"); f.hz(0)
+    e = eng48("a48_autohome_end", feed=f)
+    sc(e, plant=1)
+    setup_answer(e, "loaded", offer="later")
+    # (1) a FAILED attempt: the motor power comes on, the switch is off -> FAIL result=SETTING_OFF, kept
+    power_cycle(e)
+    st = wait_ahstate(e, "FAIL")
+    check(st == ("FAIL", "SETTING_OFF"), "power-on with homing by itself off: the board keeps state=FAIL result=SETTING_OFF (%s)" % (st,))
+    time.sleep(2.0); r = phase(e)
+    check(not r["home"]["homing"] and r["phase"] == "needs_home", "after the failed attempt: not homing (phase %s)" % r["phase"])
+    x = e.call("rig_load_set", {"load": "loaded"}, tok=True)
+    check(x["ok"], "after the failed attempt: the rig setup is accepted (%s)" % x.get("error", "ok"))
+    time.sleep(3.5)
+    e.ok("home", tok=True); wait_homed(e)
+    f.hz(100); wait_phase(e, ("following", "easing_in"), 30); time.sleep(1.0)
+    check(ahstate(e)[0] == "FAIL", "the driver's homing leaves the board's own attempt state as it was (FAIL)")
+    stop_is_ordered(e, "after a FAIL attempt")
+    # (2) a DONE attempt: homing by itself switched on, power cycle -> the board homes by itself -> DONE result=HOMED, kept
+    f.hz(0)
+    e.ok("rig_settings_set", {"auto_home_power": True}, tok=True)
+    power_cycle(e)
+    wait_phase(e, ("homing",), 15); wait_homed(e, 90)
+    st = wait_ahstate(e, "DONE")
+    check(st == ("DONE", "HOMED"), "the board homed by itself: it keeps state=DONE result=HOMED (%s)" % (st,))
+    r = wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    check(not r["home"]["homing"], "after the DONE attempt: not homing (phase %s)" % r["phase"])
+    f.hz(100); wait_phase(e, ("following", "easing_in"), 20); time.sleep(1.0)
+    check(ahstate(e)[0] == "DONE", "still DONE while following")
+    stop_is_ordered(e, "after a DONE attempt")
+    x = e.call("rig_load_set", {"load": "loaded"}, tok=True)
+    check(x["ok"], "after the DONE attempt: the rig setup is accepted (%s)" % x.get("error", "ok"))
+    r = phase(e)
+    check(not r["home"]["homing"] and r["home"]["homed_mask"] == 63, "the attempt state DONE stays, never read as homing")
+    f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── runs the rig controller ends by itself (CUE_CLIP, LIVE_DIVERGENCE) ──
+def end_log_lines(e):
+    return [l["msg"] for l in e.ok("log_tail", {"n": 500})["lines"] if "ended the run itself" in l["msg"]]
+
+
+def t_run_end():
+    """One run ended by the board: armed again by itself, the reason in words in rig_state (and one engine log line with the raw
+    STREAM:END6 line). Two within a minute: phase run_ended, no further arm until Start; Start clears it."""
+    check = M.check
+    f = M.Feed("a48re"); f.hz(0)
+    e = eng48("a48_run_end", feed=f)
+    follow_ready(e, f); time.sleep(1.5)
+    r = phase(e)
+    check(r["run_end"]["code"] == "" and r["run_end"]["count_60s"] == 0, "following: no run ended by the board yet")
+    runs0 = link(e)["runs"]
+    x = e.call("debug_scenario", {"run_end": "SOMETHING"}, tok=True)
+    check(not x["ok"] and x["code"] == "BAD_ARGS", "the test seam takes CUE_CLIP or LIVE_DIVERGENCE only")
+    # (1) one end: CUE_CLIP -> the engine arms again by itself; the reason stays visible
+    sc(e, run_end="CUE_CLIP")
+    t0 = time.time(); seen = set(); texts = set()
+    while time.time() - t0 < 20:
+        r = phase(e); s = link(e); seen.add(r["phase"]); texts.add(r["detail"])
+        if s["runs"] > runs0 and r["phase"] in ("following", "easing_in") and r["run_end"]["code"]: break
+        time.sleep(0.1)
+    print("  after one CUE_CLIP: phases %s" % sorted(seen))
+    check(link(e)["runs"] > runs0 and r["phase"] in ("following", "easing_in") and r["motion"]["want_follow"], "one board end: armed again by itself, following (%s)" % r["phase"])
+    re1 = r["run_end"]
+    check(re1["code"] == "CUE_CLIP" and re1["count_60s"] == 1 and re1["recent"] and not re1["stopped_starting"] and "edge of the allowed travel" in re1["text"],
+          "rig_state.run_end: %s (%d in the last 60 s)" % (re1["text"], re1["count_60s"]))
+    check("started again by itself" in re1["todo"] and "Feel page" in re1["todo"], "what to do: %s" % re1["todo"])
+    check("edge of the allowed travel" in r["detail"] and no_code_on_top(r), "the card says why the last run ended: %s" % r["detail"])
+    check("STREAM:END6 " in re1["raw"] and "end=CUE_CLIP" in re1["raw"], "the raw end line kept for details: %s" % re1["raw"][:80])
+    lg = end_log_lines(e)
+    check(len(lg) == 1 and "CUE_CLIP" in lg[0] and "STREAM:END6 " in lg[0] and "starting again" in lg[0], "one engine log line with the raw STREAM:END6 line: %s" % (lg[-1][:140] if lg else lg))
+    check(not contradictions(r), "texts agree (%s)" % contradictions(r))
+    # (2) a second end within the minute: LIVE_DIVERGENCE -> no more automatic starts, the steady phase run_ended
+    time.sleep(1.0)
+    sc(e, run_end="LIVE_DIVERGENCE")
+    r = wait_phase(e, ("run_ended",), 15)
+    re2 = r["run_end"]
+    check(r["level"] == "warn" and "follow" in r["actions"] and "open_feel" in r["actions"] and not r["motion"]["want_follow"] and r["stop_reason"] == "run_ended",
+          "two board ends in a minute: phase run_ended, Start offered: \"%s\"" % r["headline"])
+    check("faster than the motors could follow" in r["detail"] and "twice within a minute" in r["detail"] and "Feel page" in r["fix"] and "press Start" in r["fix"],
+          "the reason and the fix in words: %s | %s" % (r["detail"], r["fix"]))
+    check(re2["code"] == "LIVE_DIVERGENCE" and re2["count_60s"] == 2 and re2["stopped_starting"], "rig_state.run_end: 2 in the last 60 s, stopped starting")
+    check(no_code_on_top(r) and not contradictions(r) and "waits for Start" in r["next"]["now"] and "ended the run twice" in r["next"]["summary"],
+          "texts agree: next %s | %s" % (r["next"]["now"], r["next"]["summary"]))
+    lg = end_log_lines(e)
+    check(len(lg) == 2 and "LIVE_DIVERGENCE" in lg[1] and "no more automatic starts" in lg[1], "the second end logged: %s" % (lg[-1][:140] if lg else lg))
+    runs1 = link(e)["runs"]
+    time.sleep(7.0)
+    r = phase(e)
+    check(r["phase"] == "run_ended" and link(e)["runs"] == runs1 and not r["attached"], "no further arm for 7 s (runs %d, phase %s)" % (link(e)["runs"], r["phase"]))
+    check(r["home"]["homed_mask"] == 63, "the rig stays homed")
+    # (3) Start clears it
+    e.ok("follow", tok=True)
+    r = wait_phase(e, ("following", "easing_in"), 20)
+    check(r["run_end"]["count_60s"] == 0 and not r["run_end"]["stopped_starting"] and r["stop_reason"] == "", "Start: following again, the count cleared")
+    # (4) a STOP by the driver is not a board end
+    n_before = len(end_log_lines(e))
+    e.call("stop"); wait_phase(e, ("stopped",), 20); time.sleep(1.5)
+    check(len(end_log_lines(e)) == n_before and phase(e)["run_end"]["count_60s"] == 0, "the driver's STOP (CONSOLE_STOP) is not counted")
+    f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── Start (follow) refuses while a blocker stands ───────────────────
+def t_follow_blocked():
+    """Seen on the rig board: the gear not confirmed -> follow answered ok and the rig looped in 'Starting...'. Now follow is refused
+    with the blocker's own sentence and fix, nothing is wanted, nothing is armed."""
+    check = M.check
+    f = M.Feed("a48fb"); f.hz(0)
+    e = eng48("a48_follow_blocked", feed=f)
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "loaded")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e)
+    wait_phase(e, ("stopped",), 10)
+    sc(e, gear_unconfirm=True)
+    r = wait_phase(e, ("gear_unconfirmed",), 10)
+    check(r["blockers"][0]["code"] == "gear_unconfirmed" and r["home"]["homed_mask"] == 63, "homed, gear not confirmed: the gear blocker stands")
+    runs0 = link(e)["runs"]
+    x = e.call("follow", tok=True)
+    check(not x["ok"] and x["code"] == "REFUSED" and "drive gear" in x["error"] and "confirm the drive gear" in x["error"] and "[code: gear_unconfirmed]" in x["error"],
+          "follow refused with the blocker's sentence and fix: %s" % x.get("error"))
+    r = phase(e)
+    check(not r["motion"]["want_follow"] and r["phase"] == "gear_unconfirmed", "nothing wanted after the refusal (phase %s)" % r["phase"])
+    time.sleep(5.0); r = phase(e)
+    check(r["phase"] == "gear_unconfirmed" and link(e)["runs"] == runs0 and not r["attached"], "no 'Starting...' loop, no arm for 5 s (phase %s)" % r["phase"])
+    e.ok("gear_confirm", {"gear": int(r["board"]["gear"])}, tok=True)
+    wait_phase(e, ("stopped",), 10)
+    e.ok("follow", tok=True)
+    r = wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    check(r["motion"]["want_follow"] and r["attached"], "gear confirmed: Start follows (%s)" % r["phase"])
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    check(e.stop() == 0, "quit 0")
+
+
+# ── undo of a game's motion feel: a stack per game ──────────────────
+def t_undo_stack():
+    check = M.check
+    e = eng48("a48_undo_stack")
+    K = {"key": "assetto_corsa"}
+    gain = lambda: e.ok("profile_get", K)["profile"]["cue"]["gain_milli"]
+    top = lambda: ([u for u in phase(e)["undo"] if u["key"] == "assetto_corsa"] or [None])[0]
+    g0 = gain()
+    for i in range(1, 13):
+        e.ok("profile_set", dict(K, gain_milli=g0 + 10 * i), tok=True)
+    u = top()
+    check(u and u["depth"] == 12 and u["kind"] == "one" and phase(e)["profile"]["undo"], "12 changes: 12 steps to undo (%s)" % (u and u["label"]))
+    for k in range(1, 13):
+        want_label = "Undo: Motion strength %d %% -> %d %%" % ((g0 + 10 * (13 - k)) // 10, (g0 + 10 * (12 - k)) // 10)
+        check(top()["label"] == want_label, "step %d: the label names the newest change: %s" % (k, top()["label"]))
+        e.ok("profile_undo", K, tok=True)
+        check(gain() == g0 + 10 * (12 - k), "undo %d: strength back to %d" % (k, g0 + 10 * (12 - k)))
+    check(top() is None and not phase(e)["profile"]["undo"], "all undone: no undo left")
+    x = e.call("profile_undo", K, tok=True)
+    check(not x["ok"] and "nothing to undo" in x["error"], "one more undo: refused in words (%s)" % x.get("error"))
+    # the stack keeps the newest 20 steps
+    for i in range(1, 23): e.ok("profile_set", dict(K, gain_milli=g0 + 10 * i), tok=True)
+    check(top()["depth"] == 20, "22 changes: the newest 20 are kept")
+    for _ in range(20): e.ok("profile_undo", K, tok=True)
+    check(gain() == g0 + 20 and top() is None, "20 undos: back to the value after the 2nd change (%d)" % gain())
+    # a reset is one step too
+    e.ok("profile_set", dict(K, gain_milli=g0 + 50), tok=True)
+    e.ok("profile_reset", K, tok=True)
+    check(top()["kind"] == "reset" and top()["depth"] == 2, "a reset is a step: %s" % top()["label"])
+    e.ok("profile_undo", K, tok=True); check(gain() == g0 + 50, "undo the reset")
+    e.ok("profile_undo", K, tok=True); check(gain() == g0 + 20, "then the change before it")
+    check(e.stop() == 0, "quit 0")
+
+
+# ── the arm travel of a game run as an engine setting (run_window_deg) ──
+def arm_line(e, mark):
+    e.ok("debug_flush_board_log", tok=True)
+    ls = [c for c in tx_since(board_log(e), mark) if c.startswith("COM:STREAM LIVE ") and not c.startswith("COM:STREAM LIVE DRY ")]
+    if not ls: raise AssertionError("no COM:STREAM LIVE line since the mark")
+    w = ls[-1].split()
+    return int(w[5]), int(w[-1]), ls[-1]
+
+
+def t_run_window():
+    check = M.check
+    e = eng48("a48_run_window")
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "loaded")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e); wait_phase(e, ("stopped",), 10)
+    st = phase(e)["settings"]
+    check(st["run_window_deg"] == 5.76 and st["run_window_counts"] == 8000 and abs(st["run_window_max_deg"] - 29.51) < 0.001,
+          "default 5.76 deg = 8000 counts at gear 1 (the recipe's value); at most %.2f deg (41000 counts)" % st["run_window_max_deg"])
+    mark = log_len(e)
+    e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    lim, win, ln = arm_line(e, mark)
+    check(lim == 8000 and win == 8000, "the default arm line: limit %d, window %d (%s)" % (lim, win, ln))
+    x = e.call("rig_settings_set", {"run_window_deg": 20}, tok=True)
+    check(not x["ok"] and "STOP" in x["error"], "while following: refused (%s)" % x.get("error"))
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    for bad in (0.5, 30, 61):
+        x = e.call("rig_settings_set", {"run_window_deg": bad}, tok=True)
+        check(not x["ok"] and x["code"] == "REFUSED" and "between 1 and 29.51 degrees" in x["error"], "%g deg refused in words: %s" % (bad, x.get("error")))
+    x = e.call("rig_settings_set", {"run_window_deg": "wide"}, tok=True)
+    check(not x["ok"] and x["code"] == "BAD_ARGS", "not a number: BAD_ARGS")
+    x = e.ok("rig_settings_set", {"run_window_deg": 20}, tok=True)
+    check(x["settings"]["run_window_deg"] == 20 and x["settings"]["run_window_counts"] == 27778, "20 deg = 27778 counts at gear 1")
+    with open(os.path.join(e.home, "engine_settings.json")) as fp: js = json.load(fp)
+    check(js["run_window_deg"] == 20, "stored in engine_settings.json")
+    mark = log_len(e)
+    e.ok("follow", tok=True); wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    lim, win, ln = arm_line(e, mark)
+    check(lim == 27778 and win == 27778, "the next arm line carries the converted values: limit %d, window %d" % (lim, win))
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    # kept over a restart of the rig software
+    check(e.stop() == 0, "quit 0")
+    e2 = M.eng("a48_run_window2", home=e.home, env={"STEWART_EXPORT_DIR": os.path.join(M.A.work, "a48rw2_exports")}).start(); M.wait_board(e2)
+    t0 = time.time()
+    while time.time() - t0 < 10 and phase(e2)["settings"].get("run_window_deg") != 20: time.sleep(0.2)
+    check(phase(e2)["settings"]["run_window_deg"] == 20, "kept over a restart")
+    check(e2.stop() == 0, "quit 0")
+
+
+# ── a start the rig controller refuses: the reason in words (was: "Homed: press Start" with no reason) ──
+def t_start_refused():
+    check = M.check
+    e = eng48("a48_start_refused")
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "loaded")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e); wait_phase(e, ("stopped",), 10)
+    sc(e, refuse_start=True)
+    e.call("follow", tok=True)
+    t0 = time.time(); r = phase(e)
+    while time.time() - t0 < 15 and not (r["phase"] == "stopped" and r["stop_reason"] == "fault"): time.sleep(0.2); r = phase(e)
+    check(r["phase"] == "stopped" and r["stop_reason"] == "fault" and not r["motion"]["want_follow"], "the board refused the start: stopped, nothing wanted (%s)" % r["phase"])
+    check("refused to start the run" in r["detail"] and "Press Start again" in r["fix"] and no_code_on_top(r), "the reason in words: %s | %s" % (r["detail"], r["fix"]))
+    check(not contradictions(r), "texts agree")
+    e.ok("follow", tok=True)
+    r = wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    check(r["attached"], "Start again: it starts (%s)" % r["phase"])
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
-         "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity}
+         "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
+         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window,
+         "a48_start_refused": t_start_refused}

@@ -130,7 +130,8 @@ facts on a build-47 board: `rig_state.mock` is empty there).
 | `phase`, `level`, `headline`, `short`, `detail`, `fix`, `actions[]` | the status card; `level` ok / info / warn / error; `short` is the top-bar text |
 | `blockers[{code, text, fix}]`, `can_follow` | everything that prevents a run, in the order it must be resolved; the first one is the card |
 | `next {now, after_home, power_on, summary, exceptions, home_then_follow}` | the "what happens next" sentences (section 5) |
-| `stop_reason`, `stopped_by_you` | why the rig is not following (you, alarm, bench, auto_off, refused, fault, restart, lost) |
+| `stop_reason`, `stopped_by_you` | why the rig is not following (you, alarm, bench, auto_off, refused, fault, restart, lost, run_ended) |
+| `run_end {code, text, todo, raw, ago_s, count_60s, recent, stopped_starting}` | the newest run the rig controller ended by itself (section 5.4) |
 | `board {connected, simulated, dry, lost, engine_state, link_state, why, build, level, full, port, gear, gear_confirmed, identity}` | the rig controller |
 | `drives {known, power, alarm_drive, alarm_lines, power_label, alarm_episode}` | motor power and driver alarms from R14:STATUS |
 | `home {homed_mask, homing, by, progress_pct, result, result_code, result_todo, drop_phase, lost, board_attempt}` | homing |
@@ -139,27 +140,36 @@ facts on a build-47 board: `rig_state.mock` is empty there).
 | `profile {key, name, tested, board, board_raw, digest_app, digest_board, strength_pct, rev, undo, cue_mode, tick_hz, playout, dropped_other_game}` | the game's settings and their check by the board (`board`: confirmed, confirmed_kept, pending, ready, applying, not_accepted) |
 | `motion {want_follow, moving, applying, silence_phase, last_stop, follow_error, fixed_tick}` | run state |
 | `pause {state, label, paused, mode, fast_caps, way, fr_phase}` | the Pause (E-stop) button (section 7) |
-| `settings {auto_start, auto_follow, notify, keep_awake, board_known, auto_home_power, auto_home_boot, silence_s, pause_mode, pause_way, autohome_offer}` | engine settings and the board settings read back |
-| `undo[{key, label, kind, restore}]`, `attached`, `previous_app {path, exists}` | undo per game, run in hand, the full app's location |
+| `settings {auto_start, auto_follow, notify, keep_awake, board_known, auto_home_power, auto_home_boot, silence_s, pause_mode, pause_way, autohome_offer, run_window_deg, run_window_max_deg, run_window_counts}` | engine settings and the board settings read back; `run_window_*`: the arm travel a game run may use (below) |
+| `undo[{key, label, kind, restore, depth}]`, `attached`, `previous_app {path, exists}` | undo per game, run in hand, the full app's location |
 | `mock[]`, `not_yet[]` | honest lists: `mock` only for a pre-47 board; `not_yet`: auto-start entry (written at install, M5), easing in (timed 3.5 s), the rig line (calculated, not read back) |
 
 Verbs used by the app (class in brackets; state and motion verbs need the per-user token):
 
 | Verb | What |
 |---|---|
-| `follow` (motion) | Start: arm on the open board (profile handshake on a profile=1 board) |
+| `follow` (motion) | Start: arm on the open board (profile handshake on a profile=1 board). Refused `REFUSED` with the first standing blocker's text and fix (`[code: <blocker>]` for details) and nothing wanted, except for `board_fault` (Start clears it), `settings_not_accepted` (Start re-sends the settings) and `autohome_question` (test `a48_follow_blocked`) |
 | `stop`, `home_stop` (stop) | ordered stop; stop a homing now |
 | `home {confirm: below\|above, stop_first}` (motion) | home all six through the board's 42b rules; `stop_first` = stop following, then home |
 | `pause_resume` (motion) | resume a paused run in pause mode "wait" |
 | `profile_resend` (motion) | Send settings again (a fresh arm and handshake) |
 | `rig_load_set {load}`, `autohome_offer {answer}`, `gear_confirm {gear}` (state) | board settings, written and read back |
-| `rig_settings_set {...}` (state) | engine: `auto_start`, `auto_follow`, `notify`, `keep_awake`; board: `auto_home_power`, `auto_home_boot`, `silence_s` (0 or 0.5..600), `pause_mode` (rehome / ramp / wait / stop), `pause_way` (fast / full, build 47c) |
+| `rig_settings_set {...}` (state) | engine: `auto_start`, `auto_follow`, `notify`, `keep_awake`; board: `auto_home_power`, `auto_home_boot`, `silence_s` (0 or 0.5..600), `pause_mode` (rehome / ramp / wait / stop), `pause_way` (fast / full, build 47c); engine, between runs: `run_window_deg` (see below) |
 | `drives_recheck` (state) | read the board's drive lines again (changes nothing) |
-| `profile_set`, `profile_reset`, `profile_undo` (state) | edit / reset / undo a game's profile; while following: ordered stop and an automatic re-arm with ramp-in ("applying your change", about 2 s) |
+| `profile_set`, `profile_reset`, `profile_undo` (state) | edit / reset / undo a game's profile (undo is a stack of the newest 20 changes per game, in memory: `undo[].label` names the newest one, `undo[].depth` how many can be undone in turn; test `a48_undo_stack`); while following: ordered stop and an automatic re-arm with ramp-in ("applying your change", about 2 s) |
 | `board_approve {serial, name}`, `board_forget {serial}` (state); `boards_list` (read) | the rig controller by USB identity |
 | `logs_export` (state) | one `.zip` (newest logs, profiles, settings, state) to `Documents\6DOF Rig support\` (`STEWART_EXPORT_DIR` overrides) |
 | `board_command {line}` (state) | refused `NOT_IN_ENGINE` until M4; nothing is sent |
 | `subscribe {topics:[plot]}` (read) | every plugin sample since the last push: 13 columns (`t`, six game axes, six `rig_*` axes) in % |
+
+**Arm travel while following (`run_window_deg`).** An engine setting in `engine_settings.json` (default 5.76 degrees = 8000
+counts at gear 1, the session recipe's bench value, so nothing changes until the driver raises it). At each arm `rigArm()`
+converts it with the board's `COM:GEAR? ppd_milli` and hands it to the link (`R14Link::setRunWindow`): the run's lane `limit` and
+`live_win` take the counts, `window_cap` is raised to them when they are larger (it is never lowered below the recipe's: it also
+caps the COM:TUNE window). It is never above the board's travel limit (`COM:LIMIT?` counts) or the link's LIVE ceiling (41000
+counts, `kRunWindowMaxCounts`): `rig_settings_set {run_window_deg}` refuses a value outside 1..`run_window_max_deg` in words, and
+while following ("Press STOP first"). The board's scale not read yet: the recipe's values. Rig page: "Arm travel allowed while
+following: N degrees" with -1 / +1 (+1 asks for a second click). Test `a48_run_window` (the arm line the simulated board receives).
 
 The plot's "rig" line is the rig controller's own cue code (`R14CueStage.h` via `gp::cue_tune`) run by the engine on every game
 sample, including seat tilt; it is a calculation, not a read-back from the board.
@@ -218,7 +228,19 @@ power on, no alarm, rig setup stored, no homing, no refused settings): a retry e
 The armed run waits for game data and ramps in when it arrives ("Ready: start driving", then "Easing in", then "Following").
 
 `want_follow` is cleared, and the rig waits for Start, by: STOP (`stop_reason = "you"`), a run fault (`"fault"` or `"alarm"`),
-a start of the engine (`rigStart()` sets `"restart"`), and a lost port (`"lost"`, set by the engine's port watch).
+a start of the engine (`rigStart()` sets `"restart"`), a lost port (`"lost"`, set by the engine's port watch), and the second run
+in a minute that the rig controller ended by itself (`"run_ended"`, below).
+
+**Runs the rig controller ends by itself.** The board ends a run on its own for its own reasons (`STREAM:END end=CUE_CLIP`: an arm
+reached the edge of the allowed travel; `end=LIVE_DIVERGENCE`: the motion asked for was faster than the motors could follow;
+[motion-guide.md](motion-guide.md)); it eases back to the middle and keeps its reference. `rigHousekeeping()` sees each ended run
+once (the link's run count): an end that is not `CONSOLE_STOP` (a stop from this PC) is counted, written to the engine log as one
+line with the raw `STREAM:END6` line, and kept in `rig_state.run_end {code, text, todo, raw, ago_s, count_60s, recent,
+stopped_starting}`. One such end: the rig is armed again by itself as before, and for a minute the card's detail adds "The last run
+ended early: <reason> It started again by itself." Two within 60 s: no more automatic arms; phase `run_ended` (level warn, actions
+`follow` and `open_feel`) with the reason and the fix "Lower Motion strength or add smoothing on the Feel page, then press Start."
+Start (`follow`) clears it and the count; STOP and a homing replace it as usual. Test: `a48_run_end` (the simulated board ends a
+run through `debug_scenario {run_end: "CUE_CLIP" | "LIVE_DIVERGENCE"}`).
 
 ### 5.5 `next.now` per phase
 
@@ -242,6 +264,7 @@ a start of the engine (`rigStart()` sets `"restart"`), and a lost port (`"lost"`
 | `holding`, `walking_home`, `waiting_home` | section 7.2 |
 | `paused`, `resuming`, `re_referencing`, `stopping` | section 7.1 |
 | `stopped` | "It waits for Start (<why>); after Start it eases in to the game." |
+| `run_ended` | "It waits for Start (the rig controller ended the run twice within a minute); after Start it eases in to the game." |
 
 The homing card of a homing the rig controller started by itself carries the same after-home sentence as a homing the driver
 started. The `stopped` branch for `stop_reason = "board_home"` is kept for older states but is no longer produced by `observe()`.
@@ -275,6 +298,9 @@ representative part:
 | `GEAR_NEVER_CONFIRMED` | The drive gear has never been confirmed on the rig controller, so it does not home or move. | Confirm the drive gear on the Rig page. |
 | `NEEDS_HOME` | The rig needs homing before it can move. | Press "Home the rig". |
 | `PROFILE_MISMATCH` | The rig controller checked this game's motion settings and they did not match what the rig software sent, so it will not move for this game. | Press "Send settings again". If it repeats, reset this game's settings in Games. |
+| `LIVE6_REFUSED` (the start of a run refused) | The rig controller refused to start the run. (Shown on the `stopped` card after the refusal; on a dry board: "The rig controller refused to start the dry test run. In dry test mode it starts a run only while its Pause (E-stop) input is held, so that the motors cannot move.") | Press Start again. If it repeats, export the logs. (Dry: "Hold the Pause (E-stop) input (press the button, or connect the input as on the rig), then press Start.") |
+| `CUE_CLIP` (a run the rig controller ended) | An arm reached the edge of the allowed travel, so the rig controller ended the run and eased back to the middle. | Lower Motion strength or add smoothing on the Feel page, then press Start. |
+| `LIVE_DIVERGENCE` (a run the rig controller ended) | The motion asked for was faster than the motors could follow, so the rig controller ended the run and eased back to the middle. | Lower Motion strength or add smoothing on the Feel page, then press Start. |
 | `ARM_REFUSED_PROFILE_NEEDS_PLAYOUT` | This game's settings use "play out every sample", which this rig controller's firmware does not have. | Switch it off in Games > this game > Advanced, or update the firmware. |
 | `PORT_LOST` | The connection to the rig controller was lost (cable, USB or its power). | Check the USB cable and power. The rig software reconnects by itself and then only shows the status; press Start again to move. |
 | `BOARD_NOT_PRESENT` | The approved rig controller is not plugged in (no USB device with its serial number). | Plug in the rig controller's USB cable. |
@@ -390,7 +416,8 @@ Environment variables:
   replays the traced samples through an independent cue stage (`ui2_cue_check`, `tests/cue_check.cpp`) and compares sample for
   sample, units and return times.
 - `a48_homing`, `a48_autohome`, `a48_silence`, `a48_pause`, `a48_rates`, `a48_lap`, `a48_old_board`, `a48_port_loss`,
-  `a48_identity` (`tests/app48_tests.py`): see [ENGINE_ARCHITECTURE.md](ENGINE_ARCHITECTURE.md) section 11. `a48_autohome` checks
+  `a48_identity`, `a48_autohome_end` (the board keeps its auto-home end state DONE / FAIL, as firmware 47c does: not "homing",
+  the rig setup accepted, STOP is the ordered stop), `a48_run_end` (section 5.4) (`tests/app48_tests.py`): see [ENGINE_ARCHITECTURE.md](ENGINE_ARCHITECTURE.md) section 11. `a48_autohome` checks
   that after the board's own homing with automatic follow on the engine follows the game, with no homing command from the PC, and
   that after an alarm and a power cycle it waits for Start once.
 

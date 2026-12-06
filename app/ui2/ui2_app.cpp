@@ -766,6 +766,11 @@ void App::statusCard(bool compact) {
         if (has_action(m_rig, "follow")) {
             if (Btn(busy("follow") ? "Starting..." : "Start", ImVec2(260, 54), K_PRIMARY, !busy("follow"))) send("follow", "{}", true, "start following the game");
         }
+        if (has_action(m_rig, "open_feel")) {   // phase run_ended: the fix is on the Feel page (strength, smoothing)
+            if (has_action(m_rig, "follow")) ImGui::SameLine();
+            if (Btn("Open the Feel page >##runend", ImVec2(280, 54), K_NORMAL)) go(Feel);
+            rect("open_feel");
+        }
         if (has_action(m_rig, "profile_resend")) {
             if (Btn(busy("profile_resend") ? "Sending..." : "Send settings again", ImVec2(300, 54), K_PRIMARY, !busy("profile_resend"))) send("profile_resend", "{}", true, "send the game settings again");
         }
@@ -1278,6 +1283,27 @@ void App::pageRig() {
         ImGui::PushFont(g_small); ImGui::PushStyleColor(ImGuiCol_Text, C_DIM); ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x - 230 + ImGui::GetCursorPosX());
         ImGui::TextWrapped("%s", js(m_rig, "next.summary").c_str()); ImGui::PopTextWrapPos(); ImGui::PopStyleColor(); ImGui::PopFont();
         ImGui::SameLine(); if (Btn("Change in Settings >##ra", ImVec2(0, 36))) go(Settings);
+    }
+    CardEnd();
+    // The arm travel a game run may use (engine setting run_window_deg, between runs). -1 at once; +1 asks for a second click.
+    if (CardBegin("##travel")) {
+        const double deg = jn(m_rig, "settings.run_window_deg", -1), mx = jn(m_rig, "settings.run_window_max_deg", 60);
+        ImGui::AlignTextToFramePadding();
+        if (deg < 0) ImGui::TextUnformatted("Arm travel allowed while following: reading...");
+        else ImGui::Text("Arm travel allowed while following: %g degrees", std::round(deg * 100.0) / 100.0);
+        const bool ok = deg > 0 && !attached && !busy("rig_settings_set");
+        auto set_to = [&](double v, const char* what) { char b[96]; snprintf(b, sizeof(b), "{\"run_window_deg\":%g}", v); send("rig_settings_set", b, true, what); };
+        ImGui::SameLine();
+        if (Btn("-1##rwm", ImVec2(56, 46), K_NORMAL, ok && deg - 1.0 >= 1.0)) { set_to(std::max(1.0, std::ceil(deg) - 1.0), "arm travel allowed while following"); m_confirm.clear(); }
+        ImGui::SameLine();
+        const double up = std::min(mx, std::floor(deg) + 1.0);
+        if (m_confirm == "travel_up") {
+            char lb[96]; snprintf(lb, sizeof(lb), "Click again: allow %g degrees##rwp", up);
+            if (Btn(lb, ImVec2(300, 46), K_DANGER, ok && armed())) { set_to(up, "arm travel allowed while following"); m_confirm.clear(); }
+            ImGui::SameLine(); if (Btn("Cancel##rwc", ImVec2(110, 46))) m_confirm.clear();
+        } else if (Btn("+1##rwp", ImVec2(56, 46), K_NORMAL, ok && up > deg)) arm("travel_up");
+        SmallDim("%s", attached ? "Change it after STOP: it is taken at the next Start." :
+                       "More travel lets strong motion through; too little ends runs early (\"an arm reached the edge of the allowed travel\").");
     }
     CardEnd();
     if (CardBegin("##board")) {

@@ -25,8 +25,21 @@ def pick_port(exclude=()):
     raise RuntimeError("no free port in 8791..8799")
 
 
+def connect(port, timeout):
+    """A loopback connection. Every call opens one, so a PC where other programs also open many short connections can run out of
+    local ports for a moment (WinError 10048 / 10055 on connect, thousands of TIME_WAIT): that is waited out (up to 20 s), never
+    reported as an engine failure."""
+    t0 = time.time()
+    while True:
+        try:
+            return socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        except OSError as ex:
+            if getattr(ex, "winerror", None) not in (10048, 10055) or time.time() - t0 > 20.0: raise
+            time.sleep(0.05)
+
+
 def call(port, cmd, args=None, token=None, timeout=15.0, rid=1):
-    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    s = connect(port, timeout)
     try:
         req = {"id": rid, "cmd": cmd, "args": args or {}}
         if token: req["token"] = token
@@ -44,7 +57,7 @@ def call(port, cmd, args=None, token=None, timeout=15.0, rid=1):
 class Conn:
     """A persistent connection (subscribe, or several requests on one connection)."""
     def __init__(self, port, timeout=10.0):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.s = connect(port, timeout)
         self.buf = b""; self.rid = 100
 
     def send(self, cmd, args=None, token=None):

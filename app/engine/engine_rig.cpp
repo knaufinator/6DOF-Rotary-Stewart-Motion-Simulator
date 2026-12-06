@@ -156,6 +156,21 @@ static BoardView view_of(const R14LinkStatus& s) {
     return v;
 }
 
+// The arm travel a run may use (setting run_window_deg) in counts at the board's gear (COM:GEAR? ppd_milli), and the largest value
+// allowed: the board's travel limit (COM:LIMIT? / COM:GEAR? live_max counts), the link's LIVE ceiling, at most 60 degrees.
+struct RunWindow { bool known = false; long counts = 0, cap_counts = 0; double max_deg = kRunWindowDegMax; };
+static RunWindow run_window(const R14LinkStatus& s, double deg) {
+    RunWindow w;
+    if (s.ppd_milli != 1388889 && s.ppd_milli != 694444) return w;
+    const long board = s.limit_counts > 0 ? long(s.limit_counts) : s.live_max > 0 ? long(s.live_max) : 0;
+    if (board <= 0) return w;
+    w.known = true;
+    w.cap_counts = std::min(board, kRunWindowMaxCounts);
+    w.max_deg = std::min(kRunWindowDegMax, std::floor(double(w.cap_counts) * 1000.0 / double(s.ppd_milli) * 100.0) / 100.0);
+    w.counts = std::min(w.cap_counts, long(std::lround(deg * double(s.ppd_milli) / 1000.0)));
+    return w;
+}
+
 // ── RigModel ────────────────────────────────────────────────────────
 void RigModel::load(const std::string& file) {
     m_file = file;
@@ -347,6 +362,13 @@ Reply EngineCore::rigArm() {
     const uint32_t ag = m_plugins.activeGame();
     if (ag) { syncPluginTiming(ag); m_link.setProfile(profileArm(uint16_t(ag))); }
     for (int i = 0; i < 300 && m_link.status().home_op == "busy"; ++i) Sleep(10);   // a board read in hand ends first (else ARM_REFUSED_HOMING_BUSY)
+    {   // the arm travel of this run (setting run_window_deg) at the board's gear; not known yet: the session recipe's values
+        const R14LinkStatus s1 = m_link.status();
+        const RunWindow w = run_window(s1, m_opt.settings.run_window_deg);
+        m_link.setRunWindow(w.known ? int32_t(w.counts) : 0);
+        m_log.write("rig", "run window: %.2f deg -> %ld counts (gear scale %lld, board limit %lld counts, cap %ld)%s", m_opt.settings.run_window_deg, w.counts,
+                    (long long)s1.ppd_milli, (long long)s1.limit_counts, w.cap_counts, w.known ? "" : ": the board's scale not read yet, the session recipe's values");
+    }
     Reply r;
     if (!m_link.arm(err)) { r = rerr("REFUSED", err); m_motion.store(false); m_link.setGate(false); housekeeping(); }
     else { r = rok(nullptr); m_log.write("rig", "armed on the open board (%s)", m_link.status().port.c_str()); }
@@ -375,8 +397,27 @@ void EngineCore::rigHousekeeping() {
             clear = true;
             const bool own = s.why.find("ESTOP_SENT") != std::string::npos || s.why.find("GATE_CLOSED") != std::string::npos;
             if (!own && m_rig.stop_reason != "alarm") m_rig.stop_reason = b.alarm_mask ? "alarm" : "fault";
+            if (!own) { m_rig.fault_why = s.why; m_rig.fault_line = s.refused; }
             m_rig.want_follow = false; ++m_rig.change;
             m_log.write("rig", "the run ended with a fault (%s): link ready again, nothing armed", s.why.c_str());
+        }
+        // A run the rig controller ended by itself (CUE_CLIP, LIVE_DIVERGENCE, ...: the board names a stop from this PC
+        // CONSOLE_STOP). Seen once per run, here, before the arm decision below. One end: armed again as before (the board eased
+        // back to the middle and kept its reference); two within a minute: no blind re-arming, the driver decides (Start).
+        if (s.state == "ENDED" && s.runs != m_rig.run_end_seen) {
+            m_rig.run_end_seen = s.runs;
+            const std::string& be = s.board_end;
+            if (!be.empty() && be != "CONSOLE_STOP" && be != "PATTERN_DONE") {
+                auto& v = m_rig.board_end_t;
+                v.erase(std::remove_if(v.begin(), v.end(), [&](double x) { return now - x > RigModel::kRunEndWindowS; }), v.end());
+                v.push_back(now);
+                m_rig.run_end_code = be; m_rig.run_end_raw = s.last_end6.empty() ? s.last_end : s.last_end6; m_rig.run_end_t = now;
+                const bool give_up = int(v.size()) >= RigModel::kRunEndsMax && m_rig.want_follow;
+                m_log.write("rig", "the rig controller ended the run itself: %s (%d in the last %.0f s)%s | %s", be.c_str(), int(v.size()), RigModel::kRunEndWindowS,
+                            give_up ? "; no more automatic starts until Start" : m_rig.want_follow ? "; starting again" : "", m_rig.run_end_raw.c_str());
+                if (give_up) { m_rig.want_follow = false; m_rig.stop_reason = "run_ended"; m_rig.stop_t = now; }
+                ++m_rig.change;
+            }
         }
         if (b.open && !b.simulated && b.rig_load.size()) m_link.setRigLoad(r14wire::rig_load_of(b.rig_load), 3000);
         if (b.simulated && b.rig_load.size()) m_link.setRigLoad(r14wire::rig_load_of(b.rig_load), 3000);
@@ -441,6 +482,7 @@ static NextUp next_up(const RigModel& R, const BoardView& b, bool mismatch = fal
     else if (b.homed_all && !R.want_follow && R.stop_reason == "restart") fp = "waits for Start now (the rig software restarted)";
     else if (b.homed_all && !R.want_follow && R.stop_reason == "board_home") fp = "waits for Start now (the rig controller homed by itself)";
     else if (b.homed_all && !R.want_follow && R.stop_reason == "lost") fp = "waits for Start now (the connection was lost)";
+    else if (b.homed_all && !R.want_follow && R.stop_reason == "run_ended") fp = "waits for Start now (the rig controller ended the run twice within a minute)";
     else if (b.homed_all && !R.want_follow) fp = R.settings.auto_follow ? "waits for Start now" : "waits for Start now (automatic follow is off)";
     else if (!R.settings.auto_follow) fp = "waits for Start after homing";
     else fp = "follows the game after homing";
@@ -532,6 +574,14 @@ cJSON* EngineCore::rigStateJson() const {
     const bool dry = bv.connected && bv.dry;
     const bool homing = bv.homing_pc || bv.homing_board;
     const bool load_set = bv.rig_load == "loaded" || bv.rig_load == "unloaded";
+    // Runs the rig controller ended by itself (rigHousekeeping counts them): the newest one's words, the count in the window.
+    { auto& v = R.board_end_t; v.erase(std::remove_if(v.begin(), v.end(), [&](double x) { return now - x > RigModel::kRunEndWindowS; }), v.end()); }
+    const int run_ends = int(R.board_end_t.size());
+    const bool run_ended = R.stop_reason == "run_ended" && !R.want_follow;
+    const bool recent_end = !R.run_end_code.empty() && R.run_end_t > 0 && now - R.run_end_t < RigModel::kRunEndWindowS;
+    const std::string end_text = R.run_end_code.empty() ? std::string() : reason_find(R.run_end_code) ? reason_text(R.run_end_code)
+                               : std::string("The rig controller ended the run by itself (the reason is under Technical details) and eased back to the middle.");
+    const std::string end_fix = reason_find(R.run_end_code) ? reason_todo(R.run_end_code) : std::string("Lower Motion strength or add smoothing on the Feel page, then press Start.");
 
     std::string phase, level, head, detail, fix; std::vector<std::string> actions;
     cJSON* blockers = cJSON_CreateArray();
@@ -689,6 +739,13 @@ cJSON* EngineCore::rigStateJson() const {
         detail = R.follow_error.empty() ? std::string("Connecting the rig to the game.") : "Could not start: " + reason_text(reason_code_in(R.follow_error));
         fix = R.follow_error.empty() ? std::string("Wait a moment.") : std::string("The rig software tries again every few seconds."); actions.push_back("stop");
         now_next = "It connects, then eases in as soon as the game sends motion.";
+    } else if (run_ended) {
+        // The rig controller ended the run by itself twice within a minute: no blind re-arming; the driver changes the feel and
+        // presses Start (which also clears the count). Homed, in the middle.
+        phase = "run_ended"; level = "warn"; head = "The rig controller ended the run twice"; shrt = "Run ended: press Start";
+        detail = end_text + " It happened twice within a minute, so the rig software stopped starting again by itself. The rig is in the middle and stays homed.";
+        fix = end_fix; actions.push_back("follow"); actions.push_back("open_feel");
+        now_next = "It waits for Start (the rig controller ended the run twice within a minute); after Start it eases in to the game.";
     } else {
         phase = "stopped"; level = "info"; actions.push_back("follow"); fix = "Press Start to follow the game.";
         const std::string in = bv.rig_load == "loaded" ? " You can get in." : "";
@@ -698,7 +755,10 @@ cJSON* EngineCore::rigStateJson() const {
         else if (R.stop_reason == "you") { head = "Stopped by you"; shrt = "Stopped by you"; detail = "You stopped the motion. The rig is in the middle (the homed position) and holds there; it stays homed." + in; why = "you stopped it"; }
         else if (R.stop_reason == "alarm") { head = "Homed after the alarm: press Start"; shrt = "Homed: press Start"; detail = "Homed again." + in; why = "after a motor alarm it always waits for you once"; }
         else if (R.stop_reason == "refused") { head = "Settings accepted again: press Start"; shrt = "Homed: press Start"; detail = "Homed." + in; why = "the settings were refused before"; }
-        else if (R.stop_reason == "fault") { head = "Homed: press Start"; shrt = "Homed: press Start"; detail = "The rig controller stopped with a fault earlier." + in; why = "after a fault it waits for you"; }
+        else if (R.stop_reason == "fault") { head = "Homed: press Start"; shrt = "Homed: press Start"; why = "after a fault it waits for you";
+            const std::string fc = reason_code_in(R.fault_why);
+            detail = (reason_find(fc) ? reason_text(fc) : std::string("The rig controller stopped with a fault earlier.")) + in;
+            if (reason_find(fc)) fix = reason_todo(fc); }
         else if (R.stop_reason == "board_home") { head = "Homed by itself: press Start"; shrt = "Homed: press Start"; detail = "The rig controller homed all six by itself when the motor power came on." + in; why = "after the rig controller homes by itself it waits for you"; }
         else if (R.stop_reason == "lost") { head = "Connected again: press Start"; shrt = "Homed: press Start"; detail = "The connection was lost and is back; the rig controller kept its state." + in; why = "after a lost connection it always waits for you"; }
         else if (R.stop_reason == "restart") { head = "Homed: press Start"; shrt = "Homed: press Start";
@@ -706,12 +766,34 @@ cJSON* EngineCore::rigStateJson() const {
         else if (R.stop_reason == "bench") { head = "Homed (bench test): press Start"; shrt = "Homed: press Start"; detail = "Homed."; why = "with bare arms it never follows the game by itself"; }
         else if (!R.settings.auto_follow) { head = "Homed: press Start"; shrt = "Homed: press Start"; detail = "Homed." + in; why = "automatic follow is off"; }
         else { head = "Homed: press Start"; shrt = "Homed: press Start"; detail = "Homed." + in; why = "it is not following the game"; }
-        if (dry) { head = "Dry test: press Start"; detail = "This rig controller runs in dry test mode (no motors): Start streams the game data without motion."; why = "dry test"; }
+        if (dry && R.stop_reason == "fault" && R.fault_why == "LIVE6_REFUSED") {
+            // Seen on the rig board (47c): a dry stream is refused unless the Pause (E-stop) input is held (the firmware's dry rule).
+            head = "Dry test refused: press Start again"; shrt = "Dry test refused";
+            detail = "The rig controller refused to start the dry test run. In dry test mode it starts a run only while its Pause (E-stop) input is held, so that the motors cannot move.";
+            fix = "Hold the Pause (E-stop) input (press the button, or connect the input as on the rig), then press Start."; why = "the rig controller refused the dry test run";
+        }
+        else if (dry) { head = "Dry test: press Start"; detail = "This rig controller runs in dry test mode (no motors): Start streams the game data without motion."; why = "dry test"; }
         now_next = (R.stop_reason == "you" && easing_back ? std::string("Then it holds in the middle and waits for Start (") : std::string("It waits for Start (")) + why + "); after Start it eases in to the game.";
     }
 
+    // One run ended by the rig controller and started again by itself: the reason stays visible for a minute while it runs again.
+    if (recent_end && !run_ended && !nb && (phase == "starting" || phase == "waiting_game" || phase == "easing_in" || (phase == "following" && !applying)))
+        detail += " The last run ended early: " + end_text + " It started again by itself.";
+
     cJSON* o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "api", 5);
+    {   // the newest run the rig controller ended by itself (CUE_CLIP, LIVE_DIVERGENCE, ...): words on top, the code and line for details
+        cJSON* re = cJSON_AddObjectToObject(o, "run_end");
+        cJSON_AddStringToObject(re, "code", R.run_end_code.c_str());
+        cJSON_AddStringToObject(re, "text", end_text.c_str());
+        cJSON_AddStringToObject(re, "todo", R.run_end_code.empty() ? "" : run_ended ? end_fix.c_str()
+                                : "Nothing now: it started again by itself. If the rig controller ends the run again within a minute, the rig waits for Start; then lower Motion strength or add smoothing on the Feel page.");
+        cJSON_AddStringToObject(re, "raw", R.run_end_raw.c_str());
+        cJSON_AddNumberToObject(re, "ago_s", R.run_end_t > 0 ? std::floor(now - R.run_end_t) : -1.0);
+        cJSON_AddNumberToObject(re, "count_60s", run_ends);
+        cJSON_AddBoolToObject(re, "recent", recent_end);
+        cJSON_AddBoolToObject(re, "stopped_starting", run_ended);
+    }
     cJSON_AddStringToObject(o, "phase", phase.c_str());
     cJSON_AddStringToObject(o, "level", level.c_str());
     cJSON_AddStringToObject(o, "headline", head.c_str());
@@ -806,10 +888,17 @@ cJSON* EngineCore::rigStateJson() const {
     cJSON_AddStringToObject(st, "pause_mode", bv.es_mode.c_str());
     cJSON_AddStringToObject(st, "pause_way", bv.es_fast_caps ? bv.es_way.c_str() : "");   // build 47c only
     cJSON_AddStringToObject(st, "autohome_offer", R.offer.c_str());
+    {   // the engine's arm travel setting for game runs, with its counts at the board's gear and the largest value allowed now
+        const RunWindow w = run_window(s, m_opt.settings.run_window_deg);
+        cJSON_AddNumberToObject(st, "run_window_deg", m_opt.settings.run_window_deg);
+        cJSON_AddNumberToObject(st, "run_window_max_deg", w.max_deg);
+        cJSON_AddNumberToObject(st, "run_window_counts", w.known ? double(w.counts) : -1.0);
+    }
     cJSON* undo = cJSON_AddArrayToObject(o, "undo");
     for (auto& kv : R.undo) { cJSON* u = cJSON_CreateObject(); cJSON_AddStringToObject(u, "key", kv.first.c_str()); cJSON_AddStringToObject(u, "what", R.undo_what[kv.first].c_str());
                               cJSON_AddStringToObject(u, "label", R.undo_what[kv.first].c_str()); cJSON_AddStringToObject(u, "kind", R.undo_kind[kv.first].c_str());
-                              cJSON_AddStringToObject(u, "restore", profile_summary(kv.second).c_str()); cJSON_AddItemToArray(undo, u); }
+                              cJSON_AddStringToObject(u, "restore", profile_summary(kv.second).c_str());
+                              cJSON_AddNumberToObject(u, "depth", (double)R.undoDepth(kv.first)); cJSON_AddItemToArray(undo, u); }   // steps that can be undone in turn
     {
         cJSON* nj = cJSON_AddObjectToObject(o, "next");
         cJSON_AddStringToObject(nj, "now", now_next.c_str()); cJSON_AddStringToObject(nj, "after_home", nx.after_home.c_str());
@@ -1014,8 +1103,24 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         else if (!bv.dry && !bv.homed_all) code = "NEEDS_HOME";
         if (!code.empty()) { r = refuse_code(code); return true; }
         if (!why.empty()) { r = refuse(why, fix); return true; }
+        if (!moving) {
+            // A blocker the arm would be refused for (seen on the rig board: gear not confirmed -> Start looped in "Starting..."):
+            // refused now with the blocker's own words, and nothing is wanted. Not refused, as before: board_fault (Start is its
+            // designed way out: the arm clears the link's fault first), settings_not_accepted (Start re-sends the settings like
+            // "Send settings again"), autohome_question (a question; the arm does not depend on the answer).
+            cJSON* st = rigStateJson(); cJSON* bl = cJSON_GetObjectItem(st, "blockers");
+            std::string bc, bt, bf;
+            for (cJSON* x = bl ? bl->child : nullptr; x; x = x->next) {
+                const std::string c = jstr(x, "code", "");
+                if (c == "board_fault" || c == "settings_not_accepted" || c == "autohome_question") continue;
+                bc = c; bt = jstr(x, "text", ""); bf = jstr(x, "fix", ""); break;
+            }
+            cJSON_Delete(st);
+            if (!bc.empty()) { r = rerr("REFUSED", bt + (bf.empty() ? "" : " " + bf) + " [code: " + bc + "]"); return true; }
+        }
         if (moving) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; cJSON* o = cJSON_CreateObject(); cJSON_AddBoolToObject(o, "following", true); add_next(o); r = rok(o); return true; }
-        { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; m_rig.last_stop_source.clear(); m_rig.stop_reason.clear(); ++m_rig.change; }
+        // Start also clears the count of runs the rig controller ended by itself (the driver decided to try again).
+        { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; m_rig.last_stop_source.clear(); m_rig.stop_reason.clear(); m_rig.board_end_t.clear(); ++m_rig.change; }
         Reply x = rigArm();
         if (!x.ok) { const std::string c2 = reason_code_in(x.error); r = refuse("Could not start following: " + (c2.empty() ? x.error : reason_text(c2)), "The rig software tries again every few seconds; STOP cancels."); return true; }
         cJSON* o = cJSON_CreateObject(); cJSON_AddBoolToObject(o, "following", true); add_next(o); r = rok(o); return true;
@@ -1103,15 +1208,32 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         cJSON* o = cJSON_CreateObject(); cJSON_AddStringToObject(o, "name", name.c_str()); cJSON_AddStringToObject(o, "serial", id.serial.c_str()); r = rok(o); return true;
     }
     if (cmd == "rig_settings_set") {
-        if (!a) { r = rerr("BAD_ARGS", "rig_settings_set {auto_start, auto_follow, notify, keep_awake: bool; BOARD: auto_home_power, auto_home_boot: bool, silence_s: 0 | 0.5..600, pause_way: fast|full (build 47c), pause_mode: rehome|ramp|wait|stop}"); return true; }
+        if (!a) { r = rerr("BAD_ARGS", "rig_settings_set {auto_start, auto_follow, notify, keep_awake: bool; BOARD: auto_home_power, auto_home_boot: bool, silence_s: 0 | 0.5..600, pause_way: fast|full (build 47c), pause_mode: rehome|ramp|wait|stop; ENGINE: run_window_deg: 1..the board's travel limit}"); return true; }
         bool auto_start_changed = false, as = false; int n = 0;
         std::vector<std::string> board_tails; long home_after_ms = -1; std::string pause_mode, pause_way;
+        if (cJSON* v = cJSON_GetObjectItem(a, "run_window_deg")) {
+            // The arm travel a game run may use: an engine setting (engine_settings.json), taken at the next Start, so between runs
+            // only like the board's settings.
+            if (!cJSON_IsNumber(v)) { r = rerr("BAD_ARGS", "run_window_deg: a number of degrees"); return true; }
+            if (moving) { r = refuse("The rig is following the game.", "Press STOP first: the arm travel is taken at the next Start."); return true; }
+            const RunWindow w = run_window(s0, v->valuedouble);
+            char lim[200];
+            snprintf(lim, sizeof(lim), "The arm travel allowed while following must be between 1 and %g degrees%s.", w.max_deg,
+                     w.known ? " (the rig controller's travel limit at its gear)" : "");
+            if (!(v->valuedouble >= kRunWindowDegMin && v->valuedouble <= w.max_deg)) { r = refuse(lim, "Choose a value in that range."); return true; }
+            Settings& st = const_cast<Settings&>(m_opt.settings);
+            const double old = st.run_window_deg;
+            st.run_window_deg = std::round(v->valuedouble * 100.0) / 100.0;
+            std::string e; if (!save_settings(m_opt.paths.settings_file, st, e)) { st.run_window_deg = old; r = rerr("INTERNAL", "settings: " + e); return true; }
+            m_log.write("rig", "arm travel while following: %.2f -> %.2f deg (taken at the next Start)", old, st.run_window_deg);
+            ++n;
+        }
         {
             std::lock_guard<std::mutex> g(m_rig.lock);
             RigSettings& S = m_rig.settings;
             struct K { const char* k; bool* v; } ks[] = {{"auto_start", &S.auto_start}, {"auto_follow", &S.auto_follow}, {"notify", &S.notify}, {"keep_awake", &S.keep_awake}};
             for (cJSON* it = a->child; it; it = it->next) {
-                bool known = false;
+                bool known = !strcmp(it->string, "run_window_deg");   // taken above
                 if (!strcmp(it->string, "silence_s")) {
                     known = true;
                     if (!cJSON_IsNumber(it) || !(it->valuedouble == 0 || (it->valuedouble >= 0.5 && it->valuedouble <= 600))) { r = rerr("BAD_ARGS", "silence_s: 0 (never) or 0.5..600 seconds"); return true; }
@@ -1181,7 +1303,7 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         std::string what = jstr(a, "what", "");
         if (cmd == "profile_undo") {
             std::string prev, pw;
-            { std::lock_guard<std::mutex> gg(m_rig.lock); auto it = m_rig.undo.find(p.key); if (it != m_rig.undo.end()) { prev = it->second; pw = m_rig.undo_what[p.key]; m_rig.undo.erase(it); m_rig.undo_what.erase(p.key); } }
+            { std::lock_guard<std::mutex> gg(m_rig.lock); RigModel::UndoStep u; if (m_rig.undoPop(p.key, u)) { prev = u.json; pw = u.what; } }   // the newest step; the one before it becomes the top
             if (prev.empty()) { r = refuse("There is nothing to undo for " + p.name + ".", ""); return true; }
             std::string err; gp::GameProfile q;
             if (!gp::from_json(prev, q, err)) { r = rerr("INTERNAL", "undo: " + err); return true; }
@@ -1253,8 +1375,8 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
                 for (size_t k = 0; k < chg.size() && k < 3; ++k) label += (k ? "; " : "") + chg[k].name + (chg[k].from.empty() ? std::string() : " " + chg[k].to + " -> " + chg[k].from);
                 if (chg.empty()) label += "your change";
             }
-            std::lock_guard<std::mutex> gg(m_rig.lock); m_rig.undo[p.key] = before; m_rig.undo_what[p.key] = label; m_rig.undo_kind[p.key] = copy ? "copy" : reset ? "reset" : "one";
-        } else { std::lock_guard<std::mutex> gg(m_rig.lock); m_rig.undo_kind.erase(p.key); }
+            std::lock_guard<std::mutex> gg(m_rig.lock); m_rig.undoPush(p.key, before, label, copy ? "copy" : reset ? "reset" : "one");
+        }
         uint32_t ag; { std::lock_guard<std::mutex> gg(m_info_lock); ag = m_active_game; }
         bool restarted = false;
         if (ag == p.game_id) {
@@ -1375,6 +1497,14 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         if (cJSON* v = cJSON_GetObjectItem(a, "field")) r14_sim_field(cJSON_IsTrue(v));
         if (cJSON* v = cJSON_GetObjectItem(a, "plant")) r14_sim_plant(v->valueint);
         if (cJSON* v = cJSON_GetObjectItem(a, "mute")) r14_sim_mute(cJSON_IsTrue(v));
+        if (jbool(a, "gear_unconfirm", false)) {   // the simulated board's gear confirmation cleared (COM:GEAR n: as a new or re-geared board)
+            std::string e; if (!m_link.setGear(s0.gear == 2 ? 2 : 1, false, e)) { r = rerr("REFUSED", "gear_unconfirm: " + e); return true; }
+            for (int i = 0; i < 300 && m_link.status().gear_confirmed != 0; ++i) Sleep(10);
+        }
+        if (jbool(a, "refuse_start", false)) r14_sim_refuse_live();   // the next COM:STREAM LIVE is refused by the board (STREAM:REFUSED)
+        if (const char* re = jstr(a, "run_end", nullptr)) {   // the run in hand (or the next) ends by the board: CUE_CLIP | LIVE_DIVERGENCE
+            if (!r14_sim_run_end(re)) { r = rerr("BAD_ARGS", "run_end: CUE_CLIP or LIVE_DIVERGENCE"); return true; }
+        }
         if (cJSON* v = cJSON_GetObjectItem(a, "port_fail")) r14_sim_port_fail(cJSON_IsTrue(v));   // APP48: an unplugged port (reads fail)
         if (cJSON* v = cJSON_GetObjectItem(a, "mismatch")) r14_sim_profile_corrupt(cJSON_IsTrue(v) ? 3 : -1);
         if (cJSON* v = cJSON_GetObjectItem(a, "move_deg")) { const double d = v->valuedouble; const int ax = (int)jnum(a, "axis", -1); for (int i = 0; i < 6; ++i) if (ax < 0 || ax == i) r14_sim_move(i, d); }

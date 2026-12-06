@@ -45,12 +45,33 @@ public:
     double last_arm_try = 0;
     uint64_t samples_at_arm = 0;
     uint64_t change = 1;
-    std::string stop_reason;         // why the rig is homed but not following: you | restart | fault | alarm | refused | bench | auto_off | lost | board_home | ""
+    std::string stop_reason;         // why the rig is homed but not following: you | restart | fault | alarm | refused | bench | auto_off | lost | board_home | run_ended | ""
     double hold_t0 = 0;
     bool arming = false;             // a session arm is in hand
     double applying_until = 0;       // a feel change while following: re-arm in progress
     std::string last_game;           // the newest game key the rig followed (persisted)
-    std::map<std::string, std::string> undo;   // game key -> profile JSON before its newest change (one level, RAM)
+    // Undo per game: a stack of up to kUndoDepth steps (RAM only: empty after a start of the engine). undo / undo_what / undo_kind
+    // mirror the TOP step (the newest change) for every reader that shows or compares one change.
+    struct UndoStep { std::string json, what, kind; };
+    static constexpr size_t kUndoDepth = 20;
+    std::map<std::string, std::vector<UndoStep>> undo_stack;
+    void undoPush(const std::string& key, const std::string& json, const std::string& what, const std::string& kind) {
+        auto& v = undo_stack[key]; v.push_back({json, what, kind});
+        if (v.size() > kUndoDepth) v.erase(v.begin());
+        undoMirror(key);
+    }
+    bool undoPop(const std::string& key, UndoStep& out) {   // caller holds lock
+        auto it = undo_stack.find(key); if (it == undo_stack.end() || it->second.empty()) return false;
+        out = it->second.back(); it->second.pop_back();
+        undoMirror(key); return true;
+    }
+    void undoMirror(const std::string& key) {
+        auto it = undo_stack.find(key);
+        if (it == undo_stack.end() || it->second.empty()) { undo.erase(key); undo_what.erase(key); undo_kind.erase(key); if (it != undo_stack.end()) undo_stack.erase(it); return; }
+        const UndoStep& t = it->second.back(); undo[key] = t.json; undo_what[key] = t.what; undo_kind[key] = t.kind;
+    }
+    size_t undoDepth(const std::string& key) const { auto it = undo_stack.find(key); return it == undo_stack.end() ? 0 : it->second.size(); }
+    std::map<std::string, std::string> undo;   // game key -> profile JSON before its newest change (the top of undo_stack)
     std::map<std::string, std::string> undo_what;
     double arm_ok_t = 0;             // the newest successful arm: the "easing in" seconds after it (timed: the board reports no ramp state)
     MotorPos motors[6] = {{"front right", 70}, {"front left", 110}, {"left", 190},
@@ -71,6 +92,17 @@ public:
     bool board_lost = false;         // the port was lost since the last open (shown until the next deliberate act)
     std::string offer;               // the first-run question "home by itself at power-on": "" not answered, "yes", "later" (persisted)
     bool notified = false; std::string notified_phase;   // the newest problem phase a notification was shown for
+    // Runs the rig controller ended by itself (STREAM:END end= CUE_CLIP, LIVE_DIVERGENCE, ...; not a STOP from this PC). One end:
+    // the run is armed again as before; kRunEndsMax within kRunEndWindowS: no more arms, stop_reason "run_ended" (phase run_ended)
+    // until the driver's Start (follow), which also clears the count.
+    static constexpr int kRunEndsMax = 2;
+    static constexpr double kRunEndWindowS = 60.0;
+    std::vector<double> board_end_t;  // the times of the board's own run ends (pruned to the window)
+    std::string run_end_code;         // the newest one's end name (Technical details) ...
+    std::string run_end_raw;          // ... and its raw STREAM:END6 line (or STREAM:END)
+    double run_end_t = 0;             // ... and when it was seen (qpc seconds; 0 none)
+    std::string fault_why, fault_line;   // the newest run fault the engine noted (link reason, the board's STREAM:REFUSED line)
+    uint64_t run_end_seen = 0;       // the link's run count of the newest ENDED run looked at (each run counted once)
 
     void push(double t, const float v[6], const float c[6]);
     void since(uint64_t& cursor, std::vector<PlotRow>& out, size_t max) const;

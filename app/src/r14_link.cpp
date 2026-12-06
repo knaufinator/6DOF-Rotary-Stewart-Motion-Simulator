@@ -365,6 +365,8 @@ std::atomic<bool> g_sim_field{true}, g_sim_keep_ignore{false};
 std::atomic<int> g_sim_alarm{0};
 std::atomic<bool> g_sim_estop{false};   // APP39
 std::atomic<bool> g_sim_mute{false};    // APP40 unit tests: r14_sim_mute (the board says nothing: a lost link)
+std::atomic<bool> g_sim_refuse_live{false};   // tests: r14_sim_refuse_live: the next COM:STREAM LIVE is refused (STREAM:REFUSED, kind 23/24)
+std::atomic<int> g_sim_run_end{0};      // tests: r14_sim_run_end: the next LIVE6 run (or the one in hand) ends by the board: 1 CUE_CLIP, 2 LIVE_DIVERGENCE
 std::mutex g_sim_move_lock;              // APP42 unit tests: r14_sim_move (an arm moved between runs, the reference kept)
 std::vector<std::pair<int, double>> g_sim_moves;
 // APP42b unit tests (SIMULATION of build 42b): the drop=1 caps (default on), the plant (0 unloaded: arms stay; 1 loaded: an arm falls
@@ -501,6 +503,12 @@ private:
         if (m_six && m_phase == 7 && !h41() && now - m_t_keep > 0.25) { m_phase = 8; m_t_park = now; m_host_lost = true; m_reason = "HOST_LOST_PARKING"; }
         if (m_six && m_phase == 8 && now - m_t_park > 0.4) {
             m_phase = 0; m_reason = m_host_lost ? "HOST_LOST_PARKED_REFERENCE_KEPT" : "PARKED_REFERENCE_KEPT"; m_host_lost = false;
+        }
+        if (m_live6 && m_phase == 11 && !m_stopping && !m_homing && g_sim_run_end.load()) {
+            // tests (r14_sim_run_end): the board ends the run in hand by itself, named as the firmware names it (its pose-window
+            // guard: CUE_CLIP; the motion chain's divergence check: LIVE_DIVERGENCE), then walks home with the reference kept.
+            const int c = g_sim_run_end.exchange(0);
+            m_stopping = true; m_t_stop = now; m_end = c == 2 ? "LIVE_DIVERGENCE" : "CUE_CLIP";
         }
         if (m_live6 && m_phase == 11 && m_stopping && now - m_t_stop > 0.06 && !m_homing) {
             // Build 28: STREAM:END (axis 0) then STREAM:END6, then engine 0 walks every axis home (S_HOME).
@@ -734,6 +742,11 @@ private:
                 const bool dry = starts(c, "COM:STREAM LIVE DRY ");
                 if (!r14wire::live6_line_ok(c)) { say("STREAM:REFUSED reason=AXES live=1 (SIMULATED)"); say("COM:ERR invalid command or bounds"); return; }
                 if (!dry && m_phase == 4 && home_gated(23)) return;   // APP39 needs-home (dry streams are not gated)
+                if (g_sim_refuse_live.exchange(false)) {   // tests: one refused start; the board disarms (reference kept)
+                    say("STREAM:REFUSED reason=SIM_REFUSED live=1 (SIMULATED)"); reject(dry ? 24 : 23);
+                    if (m_phase == 4) { m_phase = 0; m_reason = "DISARMED_REFERENCE_KEPT"; }
+                    return;
+                }
                 if (dry ? (m_phase == 0 && m_dry) : m_phase == 4) { if (dry) m_arm++; m_phase = 11; m_t_keep = now; m_end = "CONSOLE_STOP"; m_live_win = live_win_of(c); accept(dry ? 24 : 23); if (m_build == 36 || m_build == 37) chain_start(c, now); pose_start(now); }
                 else reject(dry ? 24 : 23);
                 return;
@@ -938,9 +951,9 @@ private:
                  unsigned(ah_lines()), unsigned(g_sim_alarm.load() & 63), m_aw_armed ? 1 : 0, m_aw_event.c_str(), m_ah.sim ? 1 : 0, m_ah.dry ? 1 : 0);
         say(b);
         snprintf(b, sizeof(b), "AUTOHOMEA:state=%s seq=%lu trig=%s action=%s result=%s axis=%d attempts=%lu refusals=%lu homed_n=%lu skipped=%lu ignored=0 triggers=%lu partials=%lu guard=NONE"
-                 " live_nvs=%d boot_nvs=0 poweron_reset=1 homed=0x%02x (SIMULATED)", m_aa_state == 0 ? "IDLE" : m_aa_state == 1 ? "ARMING" : "SEEKING", (unsigned long)m_aa_seq, m_aa_trig.c_str(),
+                 " live_nvs=%d boot_nvs=0 poweron_reset=1 homed=0x%02x (SIMULATED)", aa_state_name(), (unsigned long)m_aa_seq, m_aa_trig.c_str(),
                  m_aa_action.c_str(), m_aa_result.c_str(), m_aa_axis, (unsigned long)m_aa_attempts, (unsigned long)m_aa_refusals, (unsigned long)m_aa_homed_n, (unsigned long)m_aa_skipped,
-                 (unsigned long)m_aa_triggers, (unsigned long)m_aa_partials, m_aa_state ? 1 : 0, m_homed & 63);
+                 (unsigned long)m_aa_triggers, (unsigned long)m_aa_partials, (m_aa_state == 1 || m_aa_state == 2) ? 1 : 0, m_homed & 63);
         say(b);
     }
     // ---- APP48 (SIMULATION of t46 R14AutoHome.h PowerWatch + the board-initiated attempt, R14Commission.cpp ah_*; decision table
@@ -950,11 +963,15 @@ private:
     // 3000), then COM:REF 11 63 + COM:ARM 11 + COM:SEEK6 through the normal request path; AUTOHOME:END at the end. One attempt per trigger.
     int m_aw_state = 0;            // 0 unknown (boot), 1 OFF, 2 ON, 3 PARTIAL
     bool m_aw_armed = false, m_aw_booted = false; int m_aw_cand = -1; double m_aw_t = 0, m_aw_first_drop = 0; std::string m_aw_event = "NONE";
-    int m_aa_state = 0; uint32_t m_aa_seq = 0; double m_aa_t = 0; std::string m_aa_trig = "NONE", m_aa_action = "NONE", m_aa_result = "NONE"; int m_aa_axis = -1;
+    // The attempt's state as the build-47c firmware reports it (AUTOHOMEA:state=): 0 IDLE (no attempt since the boot), 1 ARMING,
+    // 2 SEEK (an attempt under way), 3 DONE / 4 FAIL: the last attempt's end, KEPT until the next trigger (seen on the rig board,
+    // 2026-12-05: FAIL result=SETTING_OFF after a power-on with the switch off). Before: the simulated board fell back to IDLE.
+    int m_aa_state = 0; uint32_t m_aa_seq = 0;
+    const char* aa_state_name() const { return m_aa_state == 1 ? "ARMING" : m_aa_state == 2 ? "SEEK" : m_aa_state == 3 ? "DONE" : m_aa_state == 4 ? "FAIL" : "IDLE"; } double m_aa_t = 0; std::string m_aa_trig = "NONE", m_aa_action = "NONE", m_aa_result = "NONE"; int m_aa_axis = -1;
     uint32_t m_aa_s6_seq0 = 0, m_aa_dr_seq0 = 0; unsigned long m_aa_attempts = 0, m_aa_refusals = 0, m_aa_homed_n = 0, m_aa_skipped = 0, m_aa_triggers = 0, m_aa_partials = 0;
     int ah_lines() const { return m_ah.sim ? m_ah.sim_mask : (g_sim_alarm.load() & 63); }
     void ah_end(const std::string& result) {
-        m_aa_state = 0; m_aa_result = result;
+        m_aa_state = result == "HOMED" ? 3 : 4; m_aa_result = result;
         if (result == "HOMED") ++m_aa_homed_n; else ++m_aa_refusals;
         char b[220]; snprintf(b, sizeof(b), "AUTOHOME:END seq=%lu trig=%s result=%s action=%s axis=%d homed=0x%02x needs_home=%d (SIMULATED)", (unsigned long)m_aa_seq, m_aa_trig.c_str(),
                               result.c_str(), m_aa_action.c_str(), m_aa_axis, m_homed & 63, (m_homed & 63) == 63 ? 0 : 1);
@@ -964,7 +981,7 @@ private:
         ++m_aa_triggers; m_aa_trig = trig; m_aa_action = "NONE"; m_aa_axis = -1;
         say(std::string("AUTOHOME:TRIGGER trig=") + trig + " (SIMULATED)");
         const bool sw = !strcmp(trig, "POWER") ? m_ah.on_power : m_ah.at_boot;
-        if (!sw) { ++m_aa_skipped; m_aa_result = "SETTING_OFF"; return; }   // quiet: a blank board never moves
+        if (!sw) { ++m_aa_skipped; m_aa_state = 4; m_aa_result = "SETTING_OFF"; return; }   // quiet (no END line): a blank board never moves
         ++m_aa_seq; ++m_aa_attempts;
         const int lines = ah_lines();
         const char* pre = m_ah.load == "unset" ? "RIG_LOAD_UNSET" : !m_ah.params ? "PARAMS_UNSET" : m_conf == 0 ? "GEAR_NEVER_CONFIRMED" : m_conf != m_gear ? "GEAR_MISMATCH"
@@ -2102,6 +2119,12 @@ void r14_sim_cued_clear() { std::lock_guard<std::mutex> g(g_sim_cued_lock); g_si
 void r14_sim_profile_corrupt(int field) { g_sim_prof_corrupt.store(field); }
 void r14_sim_estop(bool on) { g_sim_estop.store(on); }
 void r14_sim_mute(bool on) { g_sim_mute.store(on); }
+void r14_sim_refuse_live() { g_sim_refuse_live.store(true); }
+bool r14_sim_run_end(const char* end) {
+    const int c = !end ? 0 : !strcmp(end, "CUE_CLIP") ? 1 : !strcmp(end, "LIVE_DIVERGENCE") ? 2 : -1;
+    if (c < 0) return false;
+    g_sim_run_end.store(c); return true;
+}
 void r14_sim_drop_caps(bool on) { g_sim_drop_caps.store(on); }   // APP42b
 void r14_sim_plant(int mode) { g_sim_plant.store(mode < 0 || mode > 3 ? 0 : mode); }
 void r14_sim_driven_down(long long out[6], bool reset) { std::lock_guard<std::mutex> g(g_sim_down_lock); for (int i = 0; i < 6; ++i) { if (out) out[i] = g_sim_down_max[i]; if (reset) g_sim_down_max[i] = 0; } }
@@ -2366,6 +2389,7 @@ bool R14Link::open(const R14LinkConfig& cfg, std::string& err) {
     for (int b : cfg.expect_build) if (b < 1 || b > 9999) { err = "expect_build: a build is 1..9999"; return false; }
     if (cfg.hold_after_ms < 20 || cfg.hold_after_ms > 1000 || cfg.stop_after_ms < cfg.hold_after_ms || cfg.stop_after_ms > 10000) { err = "hold/stop times out of range"; return false; }
     m_cfg = cfg;
+    m_open_limit = cfg.live.limit; m_open_win = cfg.live_win; m_open_cap = cfg.window_cap;
     // Build 33: motor 0 sends its setup lines as given; the board's LIVE ceilings go first when set.
     if (m_cfg.livecfg.set() && !m_cfg.live6) m_cfg.setup.insert(m_cfg.setup.begin(), r14wire::livecfg_line(m_cfg.livecfg));
     std::string logp = cfg.log_path;
@@ -4678,6 +4702,12 @@ void R14Link::pass(double now) {
                 if (!m_caps.live6) { refuse("ARM_REFUSED_BUILD_HAS_NO_LIVE6"); break; }
                 if (now - m_t_status > 1.5) { refuse("ARM_REFUSED_STATUS_OLD"); break; }
                 if (!m_cfg.dry && (!m_axes_ok || now - m_t_axes > 1.5)) { refuse("ARM_REFUSED_AXES_NOT_AT_REST"); break; }
+                {   // setRunWindow (the engine's arm travel setting): this run's lane limit and pose window; 0: the open's values
+                    const int32_t rw = m_run_win_req.load();
+                    if (rw > 0) { m_cfg.live.limit = rw; m_cfg.live_win = m_open_win > 0 ? rw : 0; m_cfg.window_cap = (std::max)(m_open_cap, rw); }
+                    else { m_cfg.live.limit = m_open_limit; m_cfg.live_win = m_open_win; m_cfg.window_cap = m_open_cap; }
+                    std::lock_guard<std::mutex> g(m_stat_lock); m_stat.live_win = m_cfg.live_win;
+                }
                 // Build 32: the lane limit and the divergence ceiling from the board when asked (kFromBoard).
                 m_live_run = m_cfg.live; m_live_run.limit = r14wire::resolve_limit(m_cfg.live.limit, m_caps);
                 m_div_run = r14wire::resolve_div(m_cfg.div_max, m_caps, m_scale);

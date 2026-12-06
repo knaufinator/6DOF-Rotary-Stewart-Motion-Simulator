@@ -207,6 +207,18 @@ void test_decide() {
     }
     // the drop not built in: loaded falls back to a refusal, never something else
     {Post q;q.rig_load=RL_LOADED;q.hall_closed=0x0f;q.drop_caps=false;const Decision d=post_decide(q);check(d.action==A_NONE && d.why && !std::strcmp(d.why,"DROP_NOT_SUPPORTED"),"B9 no drop=1");}
+    // 48-gov-c: the power-on rule (unloaded): a plan refused only because positions are not known -> BELOW for those arms, 70 degrees.
+    {Post q;q.rig_load=RL_UNLOADED;q.hall_closed=0x3f;q.plan_refusal="HINT_LEFT_MAGNET";q.plan_axis=0;q.refused=0x01;q.unknown=0x01;q.power_rule=true;const Decision d=post_decide(q);
+     check(d.action==A_BELOW && !d.why && d.below==0x01 && d.rule,"rule: HINT_LEFT_MAGNET on a power trigger homes up, bounded");}
+    {Post q;q.rig_load=RL_UNLOADED;q.hall_closed=0x3f;q.plan_refusal="CLOSED_NO_HINT";q.plan_axis=0;q.refused=0x3f;q.unknown=0x3f;q.power_rule=true;const Decision d=post_decide(q);
+     check(d.action==A_BELOW && d.below==0x3f && d.rule,"rule: all six unknown");}
+    {Post q;q.rig_load=RL_UNLOADED;q.hall_closed=0x3f;q.plan_refusal="HINT_LEFT_MAGNET";q.plan_axis=0;q.refused=0x01;q.unknown=0x01;q.power_rule=false;const Decision d=post_decide(q);
+     check(d.action==A_NONE && d.why && !std::strcmp(d.why,"HINT_LEFT_MAGNET") && !d.rule,"rule: not on another trigger");}
+    {Post q;q.rig_load=RL_UNLOADED;q.hall_closed=0x3e;q.plan_refusal="ABOVE_NEEDS_CONFIRM";q.plan_axis=1;q.refused=0x03;q.unknown=0x01;q.power_rule=true;const Decision d=post_decide(q);
+     check(d.action==A_NONE && d.why && !std::strcmp(d.why,"ABOVE_NEEDS_CONFIRM"),"rule: a known-above arm still refuses");}
+    {Post q;q.rig_load=RL_UNLOADED;q.hall_closed=0x3f;q.power_rule=true;const Decision d=post_decide(q);check(d.action==A_PLAIN && !d.rule,"rule: a good plan stays the plain one");}
+    check(unknown_position("HINT_LEFT_MAGNET") && unknown_position("CLOSED_NO_HINT") && unknown_position("CLOSED_HINT_STALE") && unknown_position("CLOSED_HINT_GEAR") &&
+          !unknown_position("ABOVE_NEEDS_CONFIRM") && !unknown_position("HINT_BELOW_BUT_OPEN") && !unknown_position(nullptr),"rule: which refusals mean not known");
     // reboot guard
     check(boot_guard(false,false,false)==nullptr && boot_guard(false,false,true)==nullptr,"B10 no flags: allowed");
     check(!std::strcmp(boot_guard(true,false,true),"BOOT_GUARD_UNFINISHED") && !std::strcmp(boot_guard(true,true,false),"BOOT_GUARD_UNFINISHED"),"B10 unfinished");

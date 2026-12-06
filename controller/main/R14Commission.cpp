@@ -1177,10 +1177,20 @@ void autohome_pass(uint64_t now,const Model::Inputs& in,const r14::BoardInputs& 
             uint8_t refused=0;int32_t need[6]={};int pb=-1;
             po.plan_refusal=r14home::plan_start6(sp,63,in.hall_closed,hints.ram,r14gear::now(),home_cal,&pb,&refused,need);po.plan_axis=pb;
             po.plain_all_u=!po.plan_refusal;
+            if(po.plan_refusal) {   // 48-gov-c: which arms, and whether only because their position is not known (the power-on rule)
+                po.refused=refused;
+                for(int a=0;a<6;++a) {
+                    if(!((refused>>a)&1))continue;
+                    r14home::Params t=sp[a];
+                    if(r14auto::unknown_position(r14home::plan_start(t,((in.hall_closed>>a)&1)!=0,hints.ram[a],r14gear::now(),home_cal.ax[a].set?home_cal.ax[a].offset:0)))po.unknown|=uint8_t(1u<<a);
+                }
+                po.power_rule=ah.trig==r14auto::T_POWER || (ah.trig==r14auto::T_RETRY && ah_es_orig==r14auto::T_POWER);
+            }
             for(int a=0;a<6 && po.plain_all_u;++a)po.plain_all_u=r14home::plan_code(sp[a].plan)=='U';
         }
         const r14auto::Decision d=r14auto::post_decide(po);
         ah.action=d.action;ah.below=d.below;ah.drop_ms=d.drop_ms;
+        if(d.rule)serial_printf("AUTOHOME:RULE seq=%lu power_on below=0x%02x travel_md=%ld (position not known: up, bounded by the stored travel)\r\n",(unsigned long)ah.seq,(unsigned)d.below,(long)ah_set.p.travel);
         serial_printf("AUTOHOME:DECIDE seq=%lu action=%s why=%s axis=%d hall=0x%02x torque_off=%d off_ms=%lu plain_u=%d\r\n",(unsigned long)ah.seq,
             r14auto::action_name(d.action),d.why?d.why:"NONE",d.axis,(unsigned)in.hall_closed,po.torque_off?1:0,(unsigned long)(po.off_us/1000),po.plain_all_u?1:0);
         if(d.why){ah_end(d.why,d.axis,now,p);break;}

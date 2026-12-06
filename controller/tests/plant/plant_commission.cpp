@@ -9120,6 +9120,14 @@ void ah46_matrix(const std::string& st,const std::string& trig,const std::string
         require(res=="HOMED" && act=="PLAIN","unloaded, in the magnets: "+res);
         ah_homed_check("unloaded magnet");
         for(int a=0;a<6;++a)require(e.start[a]-e.lo[a]<=r14home::md_counts(r14home::kDownCeilMd,2)+16,"unloaded: axis "+std::to_string(a)+" went down more than 10 degrees unconfirmed");
+    } else if(!boot && (ah_state_kind==0 || ah_state_kind==3)) {
+        // 48-gov-c, the owner's power-on rule (2026-12-06): a power trigger with positions not known (no hint, a stale hint)
+        // seeks up as BELOW, bounded by the stored travel and max steps. Fallen arms home. Arms left ABOVE their magnets (the
+        // unloaded worst case he named) go up to the bound and end in the seek's own fault, stopped: never a guard refusal.
+        require(act=="BELOW","unloaded, power-on rule: action "+act+" result "+res);
+        if(ah_state_kind==0){require(res=="HOMED","unloaded fallen at power-on: "+res);ah_homed_check("unloaded fallen, power-on rule");}
+        else require(res=="HOMED" || res.rfind("SEEK_",0)==0,"unloaded stale at power-on: "+res);
+        if(res!="HOMED")require(home_q().at("homed")=="0x00" && num(home_q(),"needs_home")==1,"a failed seek leaves needs-home");
     } else {
         static const char* const kGuard[]={"CLOSED_NO_HINT","CLOSED_HINT_STALE","CLOSED_HINT_GEAR","HINT_LEFT_MAGNET","HINT_BELOW_BUT_OPEN","ABOVE_NEEDS_CONFIRM"};
         bool named=false;for(const char* g:kGuard)if(res==g)named=true;
@@ -9169,13 +9177,14 @@ void ah46_partial() {
     std::printf("ah46_partial: three drives on for 15 s: PARTIAL, nothing; the rest later: nothing; a full off and a staggered on (6 s): homed (%s)\n",e.end.at("action").c_str());
 }
 void ah46_once() {
-    hall_reset();store.clear();zones42();ah_store(true,false,r14auto::RL_UNLOADED);
-    const size_t m=lines.size();boot46(0x3f);run_ms(1000);board.alarm=0;
+    // 48-gov-c: the refused attempt is the boot one (the power-on rule homes a power trigger from an unknown position).
+    hall_reset();store.clear();zones42();ah_store(true,true,r14auto::RL_UNLOADED);
+    const size_t m=lines.size();boot46(0x00);
     const AhEnd e=ah_wait(m,10000);require(e.ended && e.end.at("result")=="CLOSED_NO_HINT","first: "+(e.ended?e.end.at("result"):std::string("none")));
     run_ms(60000);
     {const AhQ q=ah_q();require(num(q.a,"attempts")==1 && num(q.a,"refusals")==1,"a retry without a trigger");}
-    ah_power_cycle();const size_t m2=lines.size();const AhEnd e2=ah_wait(m2,10000);
-    require(e2.ended && num(ah_q().a,"attempts")==2,"the next power-on: a second attempt");
+    ah_power_cycle();const size_t m2=lines.size();const AhEnd e2=ah_wait(m2,400000);
+    require(e2.ended && e2.end.at("result")=="HOMED" && num(ah_q().a,"attempts")==2,"the next power-on: a second attempt");
     std::printf("ah46_once: a refused attempt is not retried (60 s); the next power-on is the next attempt\n");
 }
 void ah46_gear() {

@@ -194,8 +194,20 @@ struct Post {
     bool torque_off=false;
     uint64_t off_us=0;                    // torque off continuously this long
     bool drop_caps=true;                  // the torque-drop homing is built in (drop=1)
+    // 48-gov-c (owner 2026-12-06): the power-on rule. "The motors don't keep track of where they're at when it's off ... you turn
+    // it on, it's got to do the homing ... it's not going to go more than, let's say, 70 degrees or so, in case it was already
+    // higher than the sensor." A power trigger whose plain plan is refused ONLY because the position of an arm is not known
+    // (unknown_position) seeks those arms up as BELOW, bounded as every seek (stored travel, max steps); every other refusal stands.
+    bool power_rule=false;                // the trigger is the drive power (or the retry of one)
+    uint8_t refused=0;                    // the axes the plain plan refused
+    uint8_t unknown=0;                    // of those, the ones refused because the position is not known
 };
-struct Decision { int action=A_NONE; const char* why=nullptr; int axis=-1; uint8_t below=0; int32_t drop_ms=0; };
+// The bound of that seek is the stored homing travel and the per-axis max steps (COM:AUTOHOME PARAMS, the calibration): the
+// owner, same day: "it's like 110 degrees ... that value should also be a parameter ... establish something through calibration".
+inline bool unknown_position(const char* w) {
+    return w && (!std::strcmp(w,"HINT_LEFT_MAGNET") || !std::strcmp(w,"CLOSED_NO_HINT") || !std::strcmp(w,"CLOSED_HINT_STALE") || !std::strcmp(w,"CLOSED_HINT_GEAR"));
+}
+struct Decision { int action=A_NONE; const char* why=nullptr; int axis=-1; uint8_t below=0; int32_t drop_ms=0; bool rule=false; };   // rule: the power-on rule decided it
 inline Decision post_decide(const Post& q) {
     Decision d;
     if(q.params_refusal){d.why=q.params_refusal;d.axis=q.params_axis;return d;}
@@ -203,7 +215,10 @@ inline Decision post_decide(const Post& q) {
     if(q.rig_load==RL_UNLOADED) {
         // decide42: unloaded = no automatic confirmation, never DROP, no automatic BELOW: the plain request, which the
         // board's 42b guard caps or refuses. Refused here before anything is armed (the same plan_start6 the seek runs).
-        if(q.plan_refusal){d.why=q.plan_refusal;d.axis=q.plan_axis;return d;}
+        if(q.plan_refusal) {
+            if(q.power_rule && q.unknown && q.unknown==q.refused){d.action=A_BELOW;d.below=q.unknown;d.rule=true;return d;}
+            d.why=q.plan_refusal;d.axis=q.plan_axis;return d;
+        }
         d.action=A_PLAIN;return d;
     }
     if(q.rig_load!=RL_LOADED){d.why="RIG_LOAD_UNSET";return d;}

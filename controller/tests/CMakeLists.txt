@@ -551,6 +551,12 @@ foreach(scenario es47_phases_frame es47_phases_tick es47_loss es47_reref es47_lo
     add_test(NAME plant_${scenario} COMMAND r14-plant-commission ${scenario})
     set_tests_properties(plant_${scenario} PROPERTIES TIMEOUT 3600)
 endforeach()
+# Build 49 (pure logic): the SimTools parser, the value map, the recipe rules, the settings, the runner's life, and the console's
+# byte demultiplexing against a COBS reader with the board's rules (cobs.h).
+add_executable(r14-simtools-unit test_r14_simtools.cpp)
+target_include_directories(r14-simtools-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME commission_simtools49_unit COMMAND r14-simtools-unit)
+set_tests_properties(commission_simtools49_unit PROPERTIES TIMEOUT 600)
 # Build 47 (pure logic): the cut and the books of R14EStopPause.h on the engine's own chain (R14StreamEngineModel.h).
 add_executable(r14-estop47-unit test_r14_estop47.cpp)
 target_include_directories(r14-estop47-unit PRIVATE ../include ${CMAKE_CURRENT_SOURCE_DIR})

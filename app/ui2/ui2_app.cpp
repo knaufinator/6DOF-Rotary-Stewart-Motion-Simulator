@@ -586,7 +586,12 @@ bool App::backButton() {
 void App::toast() {
     if (m_toast.empty()) return;
     ImGuiIO& io = ImGui::GetIO();
-    const float x0 = 250, x1 = io.DisplaySize.x - 220, y0 = 8, y1 = 64;
+    // Right of the "BENCH TEST: arms bare" tag when it is shown (it starts at x 140; the toast at 250 covered it, screenshot
+    // 07_stopped), so the rig's mode stays readable while a message shows.
+    float x0 = 250;
+    if (m_connected && js(m_rig, "rig_load") == "unloaded")
+        x0 = std::max(x0, 140.f + g_small->CalcTextSizeA(g_small->FontSize, 1e9f, 0, "BENCH TEST: arms bare").x + 16.f + 12.f);
+    const float x1 = io.DisplaySize.x - 220, y0 = 8, y1 = 64;
     if (x1 - x0 < 200) return;
     const ImVec4 c = m_toast_level == 2 ? C_ERR : m_toast_level == 1 ? C_WARN : C_OK;
     ImDrawList* dl = ImGui::GetForegroundDrawList();

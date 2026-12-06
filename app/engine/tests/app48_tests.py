@@ -752,6 +752,28 @@ def t_run_window():
     check(e2.stop() == 0, "quit 0")
 
 
+# ── a start the rig controller refuses: the reason in words (was: "Homed: press Start" with no reason) ──
+def t_start_refused():
+    check = M.check
+    e = eng48("a48_start_refused")
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "loaded")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e); wait_phase(e, ("stopped",), 10)
+    sc(e, refuse_start=True)
+    e.call("follow", tok=True)
+    t0 = time.time(); r = phase(e)
+    while time.time() - t0 < 15 and not (r["phase"] == "stopped" and r["stop_reason"] == "fault"): time.sleep(0.2); r = phase(e)
+    check(r["phase"] == "stopped" and r["stop_reason"] == "fault" and not r["motion"]["want_follow"], "the board refused the start: stopped, nothing wanted (%s)" % r["phase"])
+    check("refused to start the run" in r["detail"] and "Press Start again" in r["fix"] and no_code_on_top(r), "the reason in words: %s | %s" % (r["detail"], r["fix"]))
+    check(not contradictions(r), "texts agree")
+    e.ok("follow", tok=True)
+    r = wait_phase(e, ("waiting_game", "following", "easing_in"), 20)
+    check(r["attached"], "Start again: it starts (%s)" % r["phase"])
+    e.call("stop"); wait_phase(e, ("stopped",), 20)
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
-         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window}
+         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window,
+         "a48_start_refused": t_start_refused}

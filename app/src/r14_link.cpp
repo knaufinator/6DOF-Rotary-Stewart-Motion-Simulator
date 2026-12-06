@@ -365,6 +365,7 @@ std::atomic<bool> g_sim_field{true}, g_sim_keep_ignore{false};
 std::atomic<int> g_sim_alarm{0};
 std::atomic<bool> g_sim_estop{false};   // APP39
 std::atomic<bool> g_sim_mute{false};    // APP40 unit tests: r14_sim_mute (the board says nothing: a lost link)
+std::atomic<bool> g_sim_refuse_live{false};   // tests: r14_sim_refuse_live: the next COM:STREAM LIVE is refused (STREAM:REFUSED, kind 23/24)
 std::atomic<int> g_sim_run_end{0};      // tests: r14_sim_run_end: the next LIVE6 run (or the one in hand) ends by the board: 1 CUE_CLIP, 2 LIVE_DIVERGENCE
 std::mutex g_sim_move_lock;              // APP42 unit tests: r14_sim_move (an arm moved between runs, the reference kept)
 std::vector<std::pair<int, double>> g_sim_moves;
@@ -740,6 +741,11 @@ private:
                 const bool dry = starts(c, "COM:STREAM LIVE DRY ");
                 if (!r14wire::live6_line_ok(c)) { say("STREAM:REFUSED reason=AXES live=1 (SIMULATED)"); say("COM:ERR invalid command or bounds"); return; }
                 if (!dry && m_phase == 4 && home_gated(23)) return;   // APP39 needs-home (dry streams are not gated)
+                if (g_sim_refuse_live.exchange(false)) {   // tests: one refused start; the board disarms (reference kept)
+                    say("STREAM:REFUSED reason=SIM_REFUSED live=1 (SIMULATED)"); reject(dry ? 24 : 23);
+                    if (m_phase == 4) { m_phase = 0; m_reason = "DISARMED_REFERENCE_KEPT"; }
+                    return;
+                }
                 if (dry ? (m_phase == 0 && m_dry) : m_phase == 4) { if (dry) m_arm++; m_phase = 11; m_t_keep = now; m_end = "CONSOLE_STOP"; m_live_win = live_win_of(c); accept(dry ? 24 : 23); if (m_build == 36 || m_build == 37) chain_start(c, now); pose_start(now); }
                 else reject(dry ? 24 : 23);
                 return;
@@ -2108,6 +2114,7 @@ void r14_sim_cued_clear() { std::lock_guard<std::mutex> g(g_sim_cued_lock); g_si
 void r14_sim_profile_corrupt(int field) { g_sim_prof_corrupt.store(field); }
 void r14_sim_estop(bool on) { g_sim_estop.store(on); }
 void r14_sim_mute(bool on) { g_sim_mute.store(on); }
+void r14_sim_refuse_live() { g_sim_refuse_live.store(true); }
 bool r14_sim_run_end(const char* end) {
     const int c = !end ? 0 : !strcmp(end, "CUE_CLIP") ? 1 : !strcmp(end, "LIVE_DIVERGENCE") ? 2 : -1;
     if (c < 0) return false;

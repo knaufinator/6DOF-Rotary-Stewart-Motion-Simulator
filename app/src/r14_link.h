@@ -156,7 +156,8 @@ void r14_sim_home_walk_ms(int ms);                    // build 46: the simulated
 void r14_sim_alarm(int mask);                           // drive alarms (R14:STATUS alarms=; a seek on that axis faults DRIVE_ALARM)
 void r14_sim_estop(bool on);                            // APP39: the E-stop chain open (a seek faults SEEK_ESTOP)
 void r14_sim_mute(bool on);                             // APP40: the simulated board says nothing (a lost link); it still runs
-bool r14_sim_run_end(const char* end);                  // tests: the LIVE6 run in hand (or the next) ends by the board: "CUE_CLIP" | "LIVE_DIVERGENCE"
+void r14_sim_refuse_live();                             // tests: the next COM:STREAM LIVE (dry or not) is refused by the board
+bool r14_sim_run_end(const char* end);                 // tests: the LIVE6 run in hand (or the next) ends by the board: "CUE_CLIP" | "LIVE_DIVERGENCE"
 // APP42 (unit tests, SIMULATION of build 42): move one arm of the simulated board by deg (+ = up) between runs, the count moving
 // with it and the reference kept (an unloaded arm left above / below home by a game, or a hand). Taken at the board's next pass in
 // phase OFF only (else dropped). Process-wide like the NVS.

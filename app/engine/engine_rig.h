@@ -101,7 +101,8 @@ public:
     std::string run_end_code;         // the newest one's end name (Technical details) ...
     std::string run_end_raw;          // ... and its raw STREAM:END6 line (or STREAM:END)
     double run_end_t = 0;             // ... and when it was seen (qpc seconds; 0 none)
-    uint64_t run_end_seen = 0;        // the link's run count of the newest ENDED run looked at (each run counted once)
+    std::string fault_why, fault_line;   // the newest run fault the engine noted (link reason, the board's STREAM:REFUSED line)
+    uint64_t run_end_seen = 0;       // the link's run count of the newest ENDED run looked at (each run counted once)
 
     void push(double t, const float v[6], const float c[6]);
     void since(uint64_t& cursor, std::vector<PlotRow>& out, size_t max) const;

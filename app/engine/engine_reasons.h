@@ -90,6 +90,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"PROFILE_MISMATCH", "The rig controller checked this game's motion settings and they did not match what the rig software sent, so it will not move for this game.", "Press \"Send settings again\". If it repeats, reset this game's settings in Games.", false},
         {"ARM_REFUSED_PROFILE_NEEDS_PLAYOUT", "This game's settings use \"play out every sample\", which this rig controller's firmware does not have.", "Switch it off in Games > this game > Advanced, or update the firmware.", false},
         {"ARM_REFUSED_AXES_NOT_AT_REST", "The arms were still settling after homing.", "Nothing: it starts again in a few seconds.", false},
+        {"LIVE6_REFUSED", "The rig controller refused to start the run.", "Press Start again. If it repeats, export the logs (Settings > Help and logs).", false},
         // ── a run the rig controller ended by itself (STREAM:END end=...): it eases back to the middle and stays homed ──
         {"CUE_CLIP", "An arm reached the edge of the allowed travel, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength or add smoothing on the Feel page, then press Start.", false},
         {"LIVE_DIVERGENCE", "The motion asked for was faster than the motors could follow, so the rig controller ended the run and eased back to the middle.", "Lower Motion strength or add smoothing on the Feel page, then press Start.", false},

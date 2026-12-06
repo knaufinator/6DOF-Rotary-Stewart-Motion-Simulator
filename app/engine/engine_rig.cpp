@@ -397,6 +397,7 @@ void EngineCore::rigHousekeeping() {
             clear = true;
             const bool own = s.why.find("ESTOP_SENT") != std::string::npos || s.why.find("GATE_CLOSED") != std::string::npos;
             if (!own && m_rig.stop_reason != "alarm") m_rig.stop_reason = b.alarm_mask ? "alarm" : "fault";
+            if (!own) { m_rig.fault_why = s.why; m_rig.fault_line = s.refused; }
             m_rig.want_follow = false; ++m_rig.change;
             m_log.write("rig", "the run ended with a fault (%s): link ready again, nothing armed", s.why.c_str());
         }
@@ -754,7 +755,10 @@ cJSON* EngineCore::rigStateJson() const {
         else if (R.stop_reason == "you") { head = "Stopped by you"; shrt = "Stopped by you"; detail = "You stopped the motion. The rig is in the middle (the homed position) and holds there; it stays homed." + in; why = "you stopped it"; }
         else if (R.stop_reason == "alarm") { head = "Homed after the alarm: press Start"; shrt = "Homed: press Start"; detail = "Homed again." + in; why = "after a motor alarm it always waits for you once"; }
         else if (R.stop_reason == "refused") { head = "Settings accepted again: press Start"; shrt = "Homed: press Start"; detail = "Homed." + in; why = "the settings were refused before"; }
-        else if (R.stop_reason == "fault") { head = "Homed: press Start"; shrt = "Homed: press Start"; detail = "The rig controller stopped with a fault earlier." + in; why = "after a fault it waits for you"; }
+        else if (R.stop_reason == "fault") { head = "Homed: press Start"; shrt = "Homed: press Start"; why = "after a fault it waits for you";
+            const std::string fc = reason_code_in(R.fault_why);
+            detail = (reason_find(fc) ? reason_text(fc) : std::string("The rig controller stopped with a fault earlier.")) + in;
+            if (reason_find(fc)) fix = reason_todo(fc); }
         else if (R.stop_reason == "board_home") { head = "Homed by itself: press Start"; shrt = "Homed: press Start"; detail = "The rig controller homed all six by itself when the motor power came on." + in; why = "after the rig controller homes by itself it waits for you"; }
         else if (R.stop_reason == "lost") { head = "Connected again: press Start"; shrt = "Homed: press Start"; detail = "The connection was lost and is back; the rig controller kept its state." + in; why = "after a lost connection it always waits for you"; }
         else if (R.stop_reason == "restart") { head = "Homed: press Start"; shrt = "Homed: press Start";
@@ -762,7 +766,13 @@ cJSON* EngineCore::rigStateJson() const {
         else if (R.stop_reason == "bench") { head = "Homed (bench test): press Start"; shrt = "Homed: press Start"; detail = "Homed."; why = "with bare arms it never follows the game by itself"; }
         else if (!R.settings.auto_follow) { head = "Homed: press Start"; shrt = "Homed: press Start"; detail = "Homed." + in; why = "automatic follow is off"; }
         else { head = "Homed: press Start"; shrt = "Homed: press Start"; detail = "Homed." + in; why = "it is not following the game"; }
-        if (dry) { head = "Dry test: press Start"; detail = "This rig controller runs in dry test mode (no motors): Start streams the game data without motion."; why = "dry test"; }
+        if (dry && R.stop_reason == "fault" && R.fault_why == "LIVE6_REFUSED") {
+            // Seen on the rig board (47c): a dry stream is refused unless the Pause (E-stop) input is held (the firmware's dry rule).
+            head = "Dry test refused: press Start again"; shrt = "Dry test refused";
+            detail = "The rig controller refused to start the dry test run. In dry test mode it starts a run only while its Pause (E-stop) input is held, so that the motors cannot move.";
+            fix = "Hold the Pause (E-stop) input (press the button, or connect the input as on the rig), then press Start."; why = "the rig controller refused the dry test run";
+        }
+        else if (dry) { head = "Dry test: press Start"; detail = "This rig controller runs in dry test mode (no motors): Start streams the game data without motion."; why = "dry test"; }
         now_next = (R.stop_reason == "you" && easing_back ? std::string("Then it holds in the middle and waits for Start (") : std::string("It waits for Start (")) + why + "); after Start it eases in to the game.";
     }
 
@@ -1491,6 +1501,7 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
             std::string e; if (!m_link.setGear(s0.gear == 2 ? 2 : 1, false, e)) { r = rerr("REFUSED", "gear_unconfirm: " + e); return true; }
             for (int i = 0; i < 300 && m_link.status().gear_confirmed != 0; ++i) Sleep(10);
         }
+        if (jbool(a, "refuse_start", false)) r14_sim_refuse_live();   // the next COM:STREAM LIVE is refused by the board (STREAM:REFUSED)
         if (const char* re = jstr(a, "run_end", nullptr)) {   // the run in hand (or the next) ends by the board: CUE_CLIP | LIVE_DIVERGENCE
             if (!r14_sim_run_end(re)) { r = rerr("BAD_ARGS", "run_end: CUE_CLIP or LIVE_DIVERGENCE"); return true; }
         }

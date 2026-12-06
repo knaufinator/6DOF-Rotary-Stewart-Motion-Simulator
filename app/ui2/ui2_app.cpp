@@ -715,7 +715,11 @@ void App::statusCard(bool compact) {
         ImGui::TextWrapped("%s", js(m_rig, "detail").c_str());
         const std::string fix = js(m_rig, "fix"), nxt = js(m_rig, "next.now");
         const std::string ah = js(m_rig, "next.after_home"), po = js(m_rig, "next.power_on");
-        if (!fix.empty() && fix != "Nothing to do.") { ImGui::PushStyleColor(ImGuiCol_Text, C_DIM); ImGui::TextWrapped("What to do: %s", fix.c_str()); ImGui::PopStyleColor(); }
+        // A "What to do" that only names the button on this card (Start) or the red STOP above, while "Next" already says what that
+        // button does, is left out: on the rig the Stopped and Following cards said the same thing three times.
+        const bool fix_is_button = (fix == "Press Start to follow the game." && has_action(m_rig, "follow")) ||
+                                   (fix.rfind("Press STOP to stop following", 0) == 0 && nxt.find("STOP") != std::string::npos);
+        if (!fix.empty() && fix != "Nothing to do." && !fix_is_button) { ImGui::PushStyleColor(ImGuiCol_Text, C_DIM); ImGui::TextWrapped("What to do: %s", fix.c_str()); ImGui::PopStyleColor(); }
         // "Next" from the one rule, unless the fix already says the same sentence.
         const bool said = (!ah.empty() && fix.find(ah) != std::string::npos && nxt.find(ah) != std::string::npos) || (!po.empty() && fix.find(po) != std::string::npos);
         if (!nxt.empty() && !said) { ImGui::PushStyleColor(ImGuiCol_Text, C_INFO); ImGui::TextWrapped("Next: %s", nxt.c_str()); ImGui::PopStyleColor(); }

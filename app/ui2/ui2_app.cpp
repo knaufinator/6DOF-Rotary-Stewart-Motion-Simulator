@@ -1267,6 +1267,14 @@ void App::pageRig() {
             // Round 4: disabled with the reason (the real controller needs the power cycle before it can home after a driver alarm).
             Btn("Home the rig##h", ImVec2(240, 46), K_PRIMARY, false);
             ImGui::SameLine(); ImGui::AlignTextToFramePadding(); SmallDim("Not now: a motor driver alarm needs the motor power switched off and on first.");
+        } else if (jb(m_rig, "drives.known") && !power && mask != 0x3f && !jb(m_rig, "board.dry")) {
+            // The rig software refuses homing with the motor power off; say it here instead of a blue button that only answers
+            // "Could not ..." (seen on the rig page with the power off: "Needs homing." over an enabled "Home the rig").
+            Btn("Home the rig##h", ImVec2(240, 46), K_PRIMARY, false);
+            ImGui::SameLine(); ImGui::AlignTextToFramePadding();
+            ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX());
+            SmallDim("Not now: the motor power is off. %s", js(m_rig, "next.power_on").c_str());
+            ImGui::PopTextWrapPos();
         } else if (attached) {
             if (m_confirm == "home_stop") {
                 if (Btn("Click again: stop following, then home##h", ImVec2(420, 46), K_DANGER, ok && armed())) { send("home", "{\"stop_first\":true}", true, "stop and home the rig"); m_confirm.clear(); }

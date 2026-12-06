@@ -565,7 +565,8 @@ private:
             if (m_prof && m_fix) b += " fixtick=1";                         // build 44: the fixed-tick cue (t44 kR14FixTickTag; t46: after run_cap=0)
             if (m_b46) b += " silence=1 autohome=1 playout=1";             // build 46 (t46 r14auto::kR14Build46Tag)
             if (m_b47) b += " estop_pause=1";                               // build 47 (t47 r14pause::kR14Build47Tag)
-            if (m_b47 && m_b47c) b += " estop_fastref=1";                   // build 47c (t47c r14fast::kTag, last)
+            if (m_b47 && m_b47c) b += " estop_fastref=1";                   // build 47c (t47c r14fast::kTag)
+            if (m_sim_gov) b += " gov=1";                                   // 48-gov (STEWART_SIM_GOV=1: offline studies)
             say(b); return;
         }
         if (m_build >= 30) {
@@ -1315,6 +1316,9 @@ private:
         r.wash = m_wash;   // build 43: COM:CUEWASH (unset: the preset's table)
         if (m_fix) { r.cue_mode = m_mode; r.tick_hz = m_tick; }   // build 44: COM:CUEMODE
         r.gear = m_gear; r.limit_deg = float(m_limit_md) / 1000.0f;
+        // 48-gov: the governor setting the board holds (COM:GOV), for the chain model
+        r.gov_on = m_gov.on; r.gov_use_pm = m_gov.use_pm; r.gov_rise = m_gov.rise; r.gov_tau_ms = m_gov.tau_ms; r.gov_edge_md = m_gov.edge_md;
+        r.gov_vmax = m_gov.vmax; r.gov_per_us = m_gov.per_us; for (int i = 0; i < 6; ++i) r.gov_groups[i] = m_gov.groups[i];
         return r;
     }
     r14::CueTune arm_tune() const { r14::CueTune t; if (m_chain_on) return m_chain.cue_tune(); tune::cue_tune_of(rig_now(), t); return t; }
@@ -2074,6 +2078,7 @@ private:
         if (why) reject(r14wire::kHomecalKind); else accept(r14wire::kHomecalKind);
     }
     r14wire::GovSetting m_gov = [] { r14wire::GovSetting g; g.on = 0; return g; }();   // build 34: off at every boot
+    bool m_sim_gov = [] { const char* e = getenv("STEWART_SIM_GOV"); return e && !strcmp(e, "1"); }();   // 48-gov
     long long m_clip_after = [] { const char* e = getenv("R14_SIM_CLIP_AFTER_RAW"); return e ? atoll(e) : 0LL; }();   // g31b capture tests
     int m_gear = 2, m_conf = 0; long long m_limit_md = 60000;   // builds 30/31: a fresh board (nothing stored: 60)
     int m_padsel = 0, m_seq = 0; bool m_homing = false; double m_t_home = 0; std::string m_end = "CONSOLE_STOP";
@@ -2477,7 +2482,7 @@ bool R14Link::open(const R14LinkConfig& cfg, std::string& err) {
     m_css.store(cfg.css); m_css_arm = -1;
     { std::lock_guard<std::mutex> g(m_stat_lock); m_stat.css_next = cfg.css; }
     m_tilt_probe = 0; m_t_tilt_probe = 0; m_have_axes = m_axes_ok = m_got_end6 = m_end6_ok = m_live6_asked = false;
-    m_t_axes = m_t_status = m_t_live6 = 0; m_padsel_seen = -1; m_build = -1; m_poll_k = 0; m_caps = r14wire::BuildCaps();
+    m_t_axes = m_t_status = m_t_live6 = 0; m_padsel_seen = -1; m_build = -1; m_poll_k = 0; m_caps = r14wire::BuildCaps(); m_gov_tag = false;
     m_scale = r14wire::BoardScale(); m_gear_asked = false; m_t_gear_ask = 0;
     { std::lock_guard<std::mutex> g(m_set_lock); m_set_lines.clear(); }
     m_state = CLOSED; m_have_build = m_have_status = m_status_ok = m_build_ok = false;
@@ -3801,6 +3806,7 @@ bool R14Link::setLimit(double deg, std::string& err) {
 // The board's gear and travel limit into the caps of its build, and into the status (link thread).
 void R14Link::applyScale() {
     m_caps = r14wire::build_caps(m_build);
+    if (m_gov_tag) m_caps.gov = true;   // 48-gov: the caps are rebuilt here; the BUILD line's gov=1 stays
     r14wire::apply_scale(m_caps, m_scale, m_build);
     std::lock_guard<std::mutex> g(m_stat_lock);
     m_stat.limit_max = m_caps.limit_max; m_stat.win_max = m_caps.win_max; m_stat.window_max = m_caps.window_max;
@@ -3928,6 +3934,8 @@ void R14Link::onLine(const std::string& line, double now) {
         m_build_ok = field_num(line, "rev") == 11 && std::find(m_cfg.expect_build.begin(), m_cfg.expect_build.end(), field_num(line, "build")) != m_cfg.expect_build.end() && commit.find("dirty") == std::string::npos &&
                      (m_cfg.expect_commit.empty() || commit.compare(0, m_cfg.expect_commit.size(), m_cfg.expect_commit) == 0);
         m_build = field_num(line, "build"); m_caps = r14wire::build_caps(m_build);
+        m_gov_tag = line.find(" gov=1") != std::string::npos;   // 48-gov: build 47c + the build-34b governor (COM:GOV grammar unchanged)
+        if (m_gov_tag) m_caps.gov = true;
         {   // APP39b: what was expected and what the board says, in words (BOARD_BUILD_NOT_EXPECTED)
             std::string w;
             const long long rev = field_num(line, "rev");
@@ -4689,6 +4697,7 @@ void R14Link::pass(double now) {
                 // board sends a COM:GOV line (the one-shot setting, else OFF), so the board's governor is never left on by accident.
                 bool gov_has = false; r14wire::GovSetting gov_set;
                 { std::lock_guard<std::mutex> s(m_shape_lock); gov_has = m_gov_has; gov_set = m_gov_next; }
+                if (!gov_has && m_cfg.gov_each_arm && m_caps.gov) { gov_has = true; gov_set = m_cfg.gov; }   // 48-gov: the session recipe's governor, every arm
                 if (gov_has && gov_set.on && !m_caps.gov) { refuse("ARM_REFUSED_GOV_NEEDS_BUILD_34"); break; }
                 if (gov_has && gov_set.vmax == 0) gov_set.vmax = int(m_live_run.vmax);   // F6: the run's LIVE vmax
                 if (gov_has && r14wire::gov_refusal(gov_set)) { refuse("ARM_REFUSED_GOV_SETTING"); break; }

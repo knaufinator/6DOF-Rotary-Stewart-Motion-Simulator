@@ -113,6 +113,12 @@ bool r14_config_from_json(cJSON* a, R14LinkConfig& c, std::string& err) {
     c.live_win = (int32_t)num(a, "live_win", c.live_win);
     c.tilt_level = (int)num(a, "tilt_level", c.tilt_level);
     c.css = (int)num(a, "css", c.css);
+    if (cJSON* gv = a ? cJSON_GetObjectItem(a, "gov") : nullptr) {   // 48-gov: the pose governor for every arm (a gov=1 board only)
+        r14wire::GovSetting g; g.on = (int)num(gv, "on", 1); g.use_pm = (int)num(gv, "use", g.use_pm); g.rise = (int)num(gv, "rise", g.rise); g.tau_ms = (int)num(gv, "tau", g.tau_ms);
+        g.edge_md = (int)num(gv, "edge", g.edge_md); g.vmax = (int)num(gv, "vmax", 0); g.per_us = (int)num(gv, "per", g.per_us);
+        if (cJSON* gs = cJSON_GetObjectItem(gv, "groups")) { if (cJSON_IsString(gs) && strlen(gs->valuestring) == 6) for (int i = 0; i < 6; ++i) g.groups[i] = gs->valuestring[i] - '0'; else arrays_ok = false; }
+        c.gov = g; c.gov_each_arm = true;
+    }
     c.tilt.k_surge = (int32_t)num(a, "tilt_k_surge", c.tilt.k_surge);
     c.tilt.k_sway = (int32_t)num(a, "tilt_k_sway", c.tilt.k_sway);
     c.tilt.lp_mhz = (int32_t)num(a, "tilt_lp_mhz", c.tilt.lp_mhz);

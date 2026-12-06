@@ -269,6 +269,8 @@ struct R14LinkConfig {
     // is 0, build 31 per-lane shaping); 0 off; 1 on. Sent before every arm; a board without the verb answers
     // COM:ERR and the arm ends SETUP_REJECTED. live6 only; set between runs with setCss().
     int css = -1;
+    // 48-gov: the pose governor's setting for EVERY arm of this open (the session recipe's "gov"); a one-shot setGovernor() wins.
+    bool gov_each_arm = false; r14wire::GovSetting gov;
     // Build 33: the board's LIVE ceilings (r14wire::LiveCfg, COM:LIVECFG). All 0 (default): nothing sent, the bounds as
     // before (3800 / 3800 / 3800). Set: COM:LIVECFG before every arm (a board older than 33 refuses the arm), and the
     // run's w20 / acc / w100 may go up to these values. Both modes (motor 0 and live6).
@@ -798,6 +800,7 @@ private:
     int m_padsel_next = 0, m_poll_k = 0;
     int m_padsel_arm = 0;                // the COM:PADSEL set sent in this arm (0: none): END6 counted must be its mask (review)
     r14wire::BuildCaps m_caps;
+    bool m_gov_tag = false;   // 48-gov: COM:BUILD? named gov=1
     void passLive6Stopping(double now);
     // Build 30/31 (link thread): the board's gear and travel limit; settings asked by the control API.
     r14wire::BoardScale m_scale;

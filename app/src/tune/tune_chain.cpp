@@ -4,6 +4,7 @@
 #include "R14CueStage.h"
 #include "R14FixTick.h"   // build 44: the fixed-tick cue (COM:CUEMODE TICK)
 #include "R14PoseStage.h"
+#include "R14PoseGovernor.h"
 #include "R14StreamM0Model.h"
 #include "R14Gear.h"
 #include "InverseKinematics.h"
@@ -49,6 +50,7 @@ struct LiveChain::Impl {
     IkCtx2 ik;
     r14::CueStage cue;
     r14::PoseStage st;
+    r14::PoseGovernor gov;      // 48-gov
     r14::PoseInput in;
     r14::PoseTune pt;
     r14m0::LiveGen6 gen;
@@ -104,7 +106,20 @@ bool LiveChain::start(const RigModel& rig, const ChainLane& lane, std::string& e
         c.tk.start(ct, scale, pt.gap_ms, 0); c.tick_us = 1000000 / ct.tick_hz;
     } else c.cue.start(ct, scale, pt.gap_ms);
     const int32_t zero[6] = {};
+    // 48-gov: with the governor on the board evaluates every ~6 ms (MEASURED, FIX34): the replay divider, as tune_replay.cpp.
+    if (rig.gov_on && !c.tickmode && rig.gov_sim_div > 0 && !(pt.lp_hz > 0 && double(pt.lp_hz) * 4.0 * double(r14::PoseTune::kTickUs) * double(rig.gov_sim_div) > 1e6)) pt.div = uint32_t(rig.gov_sim_div);
     c.st.start(pt, zero, 63); c.st.live = true;
+    if (rig.gov_on) {
+        r14::GovTune gt;
+        gt.on = true; gt.use = float(rig.gov_use_pm) * 1e-3f; gt.rise = float(rig.gov_rise); gt.ret_tau = float(rig.gov_tau_ms) * 1e-3f;
+        gt.vmax = float(rig.gov_vmax > 0 ? rig.gov_vmax : lane.vmax); gt.per = float(rig.gov_per_us) * 1e-6f;
+        for (int i = 0; i < 6; ++i) gt.group[i] = uint8_t(rig.gov_groups[i]);
+        c.gov.init(&c.ik.geo, c.ik.geo.steps_per_degree);
+        gt.travel = pt.window - int32_t(lroundf(float(rig.gov_edge_md) * 1e-3f * c.ik.geo.steps_per_degree));
+        if (gt.travel < 1) gt.travel = 1;
+        if (!gt.valid()) { err = "governor settings refused by the board's bounds (GovTune::valid)"; return false; }
+        c.gov.start(gt); c.st.gov = &c.gov;
+    }
     r14m0::LiveParams lp; lp.limit = lane.limit; lp.vmax = lane.vmax; lp.w20 = lane.w20; lp.acc = lane.acc; lp.w100 = lane.w100;
     lp.stale_ms = lane.stale_ms; lp.max_s = 240; lp.src = 1; lp.axes = 63; lp.div_max = lane.div_max; lp.win = pt.window; lp.css = lane.css;
     r14m0::LiveCaps caps; caps.w20 = lane.cap_w20; caps.acc = lane.cap_acc; caps.w100 = lane.cap_w100;

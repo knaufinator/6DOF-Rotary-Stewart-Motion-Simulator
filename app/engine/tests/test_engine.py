@@ -425,6 +425,8 @@ import ui2_tests  # noqa: E402  (UI2: the rig model, api 4)
 TESTS.update(ui2_tests.TESTS)
 import app48_tests  # noqa: E402  (APP48: the engine on the simulated build-47 board, no MOCK)
 TESTS.update(app48_tests.TESTS)
+import games_tests  # noqa: E402  (game plugin packages: the shipped games, a dropped-in game, bad packages)
+TESTS.update(games_tests.TESTS)
 
 
 def main():
@@ -437,6 +439,7 @@ def main():
     d = os.path.join(A.work, A.test)
     if os.path.exists(d): shutil.rmtree(d, ignore_errors=True)
     m1_tests.setup(A, eng, check, wait_board)
+    games_tests.setup(A, eng, check, wait_board)
     print("engine test %s (%s)" % (A.test, A.exe))
     rc = 0
     try:

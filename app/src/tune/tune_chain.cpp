@@ -114,6 +114,7 @@ bool LiveChain::start(const RigModel& rig, const ChainLane& lane, std::string& e
         gt.on = true; gt.use = float(rig.gov_use_pm) * 1e-3f; gt.rise = float(rig.gov_rise); gt.ret_tau = float(rig.gov_tau_ms) * 1e-3f;
         gt.vmax = float(rig.gov_vmax > 0 ? rig.gov_vmax : lane.vmax); gt.per = float(rig.gov_per_us) * 1e-6f;
         for (int i = 0; i < 6; ++i) gt.group[i] = uint8_t(rig.gov_groups[i]);
+        gt.acc = float(lane.acc);   // build 34b: the accel budget plans to this run's LIVE acc (ause: the board's default 0.95)
         c.gov.init(&c.ik.geo, c.ik.geo.steps_per_degree);
         gt.travel = pt.window - int32_t(lroundf(float(rig.gov_edge_md) * 1e-3f * c.ik.geo.steps_per_degree));
         if (gt.travel < 1) gt.travel = 1;

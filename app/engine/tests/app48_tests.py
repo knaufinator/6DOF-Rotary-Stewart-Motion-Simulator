@@ -670,6 +670,40 @@ def t_follow_blocked():
     check(e.stop() == 0, "quit 0")
 
 
+# ── undo of a game's motion feel: a stack per game ──────────────────
+def t_undo_stack():
+    check = M.check
+    e = eng48("a48_undo_stack")
+    K = {"key": "assetto_corsa"}
+    gain = lambda: e.ok("profile_get", K)["profile"]["cue"]["gain_milli"]
+    top = lambda: ([u for u in phase(e)["undo"] if u["key"] == "assetto_corsa"] or [None])[0]
+    g0 = gain()
+    for i in range(1, 13):
+        e.ok("profile_set", dict(K, gain_milli=g0 + 10 * i), tok=True)
+    u = top()
+    check(u and u["depth"] == 12 and u["kind"] == "one" and phase(e)["profile"]["undo"], "12 changes: 12 steps to undo (%s)" % (u and u["label"]))
+    for k in range(1, 13):
+        want_label = "Undo: Motion strength %d %% -> %d %%" % ((g0 + 10 * (13 - k)) // 10, (g0 + 10 * (12 - k)) // 10)
+        check(top()["label"] == want_label, "step %d: the label names the newest change: %s" % (k, top()["label"]))
+        e.ok("profile_undo", K, tok=True)
+        check(gain() == g0 + 10 * (12 - k), "undo %d: strength back to %d" % (k, g0 + 10 * (12 - k)))
+    check(top() is None and not phase(e)["profile"]["undo"], "all undone: no undo left")
+    x = e.call("profile_undo", K, tok=True)
+    check(not x["ok"] and "nothing to undo" in x["error"], "one more undo: refused in words (%s)" % x.get("error"))
+    # the stack keeps the newest 20 steps
+    for i in range(1, 23): e.ok("profile_set", dict(K, gain_milli=g0 + 10 * i), tok=True)
+    check(top()["depth"] == 20, "22 changes: the newest 20 are kept")
+    for _ in range(20): e.ok("profile_undo", K, tok=True)
+    check(gain() == g0 + 20 and top() is None, "20 undos: back to the value after the 2nd change (%d)" % gain())
+    # a reset is one step too
+    e.ok("profile_set", dict(K, gain_milli=g0 + 50), tok=True)
+    e.ok("profile_reset", K, tok=True)
+    check(top()["kind"] == "reset" and top()["depth"] == 2, "a reset is a step: %s" % top()["label"])
+    e.ok("profile_undo", K, tok=True); check(gain() == g0 + 50, "undo the reset")
+    e.ok("profile_undo", K, tok=True); check(gain() == g0 + 20, "then the change before it")
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
-         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked}
+         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack}

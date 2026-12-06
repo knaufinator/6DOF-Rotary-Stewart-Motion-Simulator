@@ -50,7 +50,28 @@ public:
     bool arming = false;             // a session arm is in hand
     double applying_until = 0;       // a feel change while following: re-arm in progress
     std::string last_game;           // the newest game key the rig followed (persisted)
-    std::map<std::string, std::string> undo;   // game key -> profile JSON before its newest change (one level, RAM)
+    // Undo per game: a stack of up to kUndoDepth steps (RAM only: empty after a start of the engine). undo / undo_what / undo_kind
+    // mirror the TOP step (the newest change) for every reader that shows or compares one change.
+    struct UndoStep { std::string json, what, kind; };
+    static constexpr size_t kUndoDepth = 20;
+    std::map<std::string, std::vector<UndoStep>> undo_stack;
+    void undoPush(const std::string& key, const std::string& json, const std::string& what, const std::string& kind) {
+        auto& v = undo_stack[key]; v.push_back({json, what, kind});
+        if (v.size() > kUndoDepth) v.erase(v.begin());
+        undoMirror(key);
+    }
+    bool undoPop(const std::string& key, UndoStep& out) {   // caller holds lock
+        auto it = undo_stack.find(key); if (it == undo_stack.end() || it->second.empty()) return false;
+        out = it->second.back(); it->second.pop_back();
+        undoMirror(key); return true;
+    }
+    void undoMirror(const std::string& key) {
+        auto it = undo_stack.find(key);
+        if (it == undo_stack.end() || it->second.empty()) { undo.erase(key); undo_what.erase(key); undo_kind.erase(key); if (it != undo_stack.end()) undo_stack.erase(it); return; }
+        const UndoStep& t = it->second.back(); undo[key] = t.json; undo_what[key] = t.what; undo_kind[key] = t.kind;
+    }
+    size_t undoDepth(const std::string& key) const { auto it = undo_stack.find(key); return it == undo_stack.end() ? 0 : it->second.size(); }
+    std::map<std::string, std::string> undo;   // game key -> profile JSON before its newest change (the top of undo_stack)
     std::map<std::string, std::string> undo_what;
     double arm_ok_t = 0;             // the newest successful arm: the "easing in" seconds after it (timed: the board reports no ramp state)
     MotorPos motors[6] = {{"front right", 70}, {"front left", 110}, {"left", 190},

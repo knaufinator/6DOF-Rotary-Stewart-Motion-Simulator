@@ -141,7 +141,7 @@ facts on a build-47 board: `rig_state.mock` is empty there).
 | `motion {want_follow, moving, applying, silence_phase, last_stop, follow_error, fixed_tick}` | run state |
 | `pause {state, label, paused, mode, fast_caps, way, fr_phase}` | the Pause (E-stop) button (section 7) |
 | `settings {auto_start, auto_follow, notify, keep_awake, board_known, auto_home_power, auto_home_boot, silence_s, pause_mode, pause_way, autohome_offer}` | engine settings and the board settings read back |
-| `undo[{key, label, kind, restore}]`, `attached`, `previous_app {path, exists}` | undo per game, run in hand, the full app's location |
+| `undo[{key, label, kind, restore, depth}]`, `attached`, `previous_app {path, exists}` | undo per game, run in hand, the full app's location |
 | `mock[]`, `not_yet[]` | honest lists: `mock` only for a pre-47 board; `not_yet`: auto-start entry (written at install, M5), easing in (timed 3.5 s), the rig line (calculated, not read back) |
 
 Verbs used by the app (class in brackets; state and motion verbs need the per-user token):
@@ -156,7 +156,7 @@ Verbs used by the app (class in brackets; state and motion verbs need the per-us
 | `rig_load_set {load}`, `autohome_offer {answer}`, `gear_confirm {gear}` (state) | board settings, written and read back |
 | `rig_settings_set {...}` (state) | engine: `auto_start`, `auto_follow`, `notify`, `keep_awake`; board: `auto_home_power`, `auto_home_boot`, `silence_s` (0 or 0.5..600), `pause_mode` (rehome / ramp / wait / stop), `pause_way` (fast / full, build 47c) |
 | `drives_recheck` (state) | read the board's drive lines again (changes nothing) |
-| `profile_set`, `profile_reset`, `profile_undo` (state) | edit / reset / undo a game's profile; while following: ordered stop and an automatic re-arm with ramp-in ("applying your change", about 2 s) |
+| `profile_set`, `profile_reset`, `profile_undo` (state) | edit / reset / undo a game's profile (undo is a stack of the newest 20 changes per game, in memory: `undo[].label` names the newest one, `undo[].depth` how many can be undone in turn; test `a48_undo_stack`); while following: ordered stop and an automatic re-arm with ramp-in ("applying your change", about 2 s) |
 | `board_approve {serial, name}`, `board_forget {serial}` (state); `boards_list` (read) | the rig controller by USB identity |
 | `logs_export` (state) | one `.zip` (newest logs, profiles, settings, state) to `Documents\6DOF Rig support\` (`STEWART_EXPORT_DIR` overrides) |
 | `board_command {line}` (state) | refused `NOT_IN_ENGINE` until M4; nothing is sent |

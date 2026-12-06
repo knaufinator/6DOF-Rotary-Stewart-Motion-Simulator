@@ -859,7 +859,8 @@ cJSON* EngineCore::rigStateJson() const {
     cJSON* undo = cJSON_AddArrayToObject(o, "undo");
     for (auto& kv : R.undo) { cJSON* u = cJSON_CreateObject(); cJSON_AddStringToObject(u, "key", kv.first.c_str()); cJSON_AddStringToObject(u, "what", R.undo_what[kv.first].c_str());
                               cJSON_AddStringToObject(u, "label", R.undo_what[kv.first].c_str()); cJSON_AddStringToObject(u, "kind", R.undo_kind[kv.first].c_str());
-                              cJSON_AddStringToObject(u, "restore", profile_summary(kv.second).c_str()); cJSON_AddItemToArray(undo, u); }
+                              cJSON_AddStringToObject(u, "restore", profile_summary(kv.second).c_str());
+                              cJSON_AddNumberToObject(u, "depth", (double)R.undoDepth(kv.first)); cJSON_AddItemToArray(undo, u); }   // steps that can be undone in turn
     {
         cJSON* nj = cJSON_AddObjectToObject(o, "next");
         cJSON_AddStringToObject(nj, "now", now_next.c_str()); cJSON_AddStringToObject(nj, "after_home", nx.after_home.c_str());
@@ -1247,7 +1248,7 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         std::string what = jstr(a, "what", "");
         if (cmd == "profile_undo") {
             std::string prev, pw;
-            { std::lock_guard<std::mutex> gg(m_rig.lock); auto it = m_rig.undo.find(p.key); if (it != m_rig.undo.end()) { prev = it->second; pw = m_rig.undo_what[p.key]; m_rig.undo.erase(it); m_rig.undo_what.erase(p.key); } }
+            { std::lock_guard<std::mutex> gg(m_rig.lock); RigModel::UndoStep u; if (m_rig.undoPop(p.key, u)) { prev = u.json; pw = u.what; } }   // the newest step; the one before it becomes the top
             if (prev.empty()) { r = refuse("There is nothing to undo for " + p.name + ".", ""); return true; }
             std::string err; gp::GameProfile q;
             if (!gp::from_json(prev, q, err)) { r = rerr("INTERNAL", "undo: " + err); return true; }
@@ -1319,8 +1320,8 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
                 for (size_t k = 0; k < chg.size() && k < 3; ++k) label += (k ? "; " : "") + chg[k].name + (chg[k].from.empty() ? std::string() : " " + chg[k].to + " -> " + chg[k].from);
                 if (chg.empty()) label += "your change";
             }
-            std::lock_guard<std::mutex> gg(m_rig.lock); m_rig.undo[p.key] = before; m_rig.undo_what[p.key] = label; m_rig.undo_kind[p.key] = copy ? "copy" : reset ? "reset" : "one";
-        } else { std::lock_guard<std::mutex> gg(m_rig.lock); m_rig.undo_kind.erase(p.key); }
+            std::lock_guard<std::mutex> gg(m_rig.lock); m_rig.undoPush(p.key, before, label, copy ? "copy" : reset ? "reset" : "one");
+        }
         uint32_t ag; { std::lock_guard<std::mutex> gg(m_info_lock); ag = m_active_game; }
         bool restarted = false;
         if (ag == p.game_id) {

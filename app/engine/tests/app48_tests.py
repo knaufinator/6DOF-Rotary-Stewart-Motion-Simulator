@@ -799,6 +799,7 @@ def t_motion_presets():
     with open(spath, "w") as f: json.dump(sess, f, indent=1)
     recipe = sess["r14_open"]
     e = eng48("a48_presets", settings={"session_file": spath}, env={"STEWART_SIM_GOV": "1"})
+    e.ok("profile_reset", {"key": "assetto_corsa"}, tok=True)   # the shipped AC profile (the home folder is kept between runs)
     # a user preset file: one good, one with a speed cap the board takes only in whole steps of 2000 pps, one repeating a shipped name
     user = {"format": "stewart-motion-presets", "version": 1, "presets": [
         {"name": "my-calm", "title": "My calm", "description": "test", "lane": {"vmax": 60000, "w20": 1200, "w100": 6000}, "pose_lp_mhz": 1500, "run_window_deg": 12, "gain_milli": 150},

@@ -520,6 +520,13 @@ private:
             char b[200]; snprintf(b, sizeof(b), "STREAM:END6 seq=%d axes=63 counted=0x%02x booked=0,0,0,0,0,0 pin=%s diff=%s end=%s reason=%s",
                                   m_seq, counted, pin.c_str(), diff.c_str(), m_end.c_str(), m_bad_lane >= 0 ? "STREAM_COUNT_MISMATCH" : "STREAMING");
             say(std::string(b) + " open=0,0 fault_axis=-1 div=0,0,0,0 gen_max_us=0 hold_max_us=0 canary=0,0,0,0,0 (SIMULATED)");
+            if (m_chain_on) {   // offline studies: what the lanes delivered in this run (deg/s, deg/s/s per arm)
+                const tune::LiveChain::RunStats rs = m_chain.run_stats(); char sb2[360]; const double k = rs.ppd > 0 ? 1.0 / rs.ppd : 0;
+                snprintf(sb2, sizeof(sb2), "SIM:lanes v_peak_dps=%.1f,%.1f,%.1f,%.1f,%.1f,%.1f a_peak_dps2=%.0f,%.0f,%.0f,%.0f,%.0f,%.0f (SIMULATED)",
+                         rs.v_peak[0] * k, rs.v_peak[1] * k, rs.v_peak[2] * k, rs.v_peak[3] * k, rs.v_peak[4] * k, rs.v_peak[5] * k,
+                         rs.a_peak[0] * k, rs.a_peak[1] * k, rs.a_peak[2] * k, rs.a_peak[3] * k, rs.a_peak[4] * k, rs.a_peak[5] * k);
+                say(sb2);
+            }
             m_homing = true; m_t_home = now; m_stopping = false;
             if (m_bad_lane >= 0) { m_phase = 6; m_reason = "STREAM_COUNT_MISMATCH_AXIS" + std::to_string(m_bad_lane); m_homing = false; }
         }
@@ -2704,6 +2711,7 @@ void R14Link::beginShapeRun() {
     // REVIEW R1: one-shot. This run takes the next shape and the next is identity again.
     tune::AxisShape s;
     { std::lock_guard<std::mutex> g(m_shape_lock); s = m_shape_next; m_shape_next = tune::AxisShape(); }
+    if (!s.any() && m_cfg.shape_each_arm) s = m_cfg.shape;   // the session recipe's shaping, every arm
     m_shape_on = s.any();
     m_shaper.start(s, 100);
     if (m_shape_on) log("EV shape %s", s.text().c_str());

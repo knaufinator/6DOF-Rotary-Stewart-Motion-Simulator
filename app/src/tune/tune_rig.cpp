@@ -31,7 +31,7 @@ bool tag_parse(const std::string& s, Tag& t) {
 
 // ── AxisShape ──────────────────────────────────────────────────────
 bool AxisShape::any() const {
-    for (int i = 0; i < 6; ++i) if (gain[i] != 1.0f || lp_hz[i] != 0.0f) return true;
+    for (int i = 0; i < 6; ++i) if (gain[i] != 1.0f || lp_hz[i] != 0.0f || rate_max[i] > 0.0f || (split_hz > 0.0f && detail[i] != 1.0f)) return true;
     return false;
 }
 std::string AxisShape::text() const {
@@ -40,7 +40,10 @@ std::string AxisShape::text() const {
         if (lp_hz[i] > 0) snprintf(b, sizeof(b), "%s%s g%.2f lp %.2f Hz", i ? ", " : "", kAxisName[i], gain[i], lp_hz[i]);
         else snprintf(b, sizeof(b), "%s%s g%.2f lp off", i ? ", " : "", kAxisName[i], gain[i]);
         s += b;
+        if (split_hz > 0 && detail[i] != 1.0f) { snprintf(b, sizeof(b), " detail %.0f%%", detail[i] * 100.0f); s += b; }
+        if (rate_max[i] > 0) { snprintf(b, sizeof(b), " rate %.0f%%/s", rate_max[i]); s += b; }
     }
+    if (split_hz > 0) { snprintf(b, sizeof(b), "; layers split at %.1f Hz", split_hz); s += b; }
     return s;
 }
 bool AxisShape::valid(int hz, std::string* why) const {
@@ -49,7 +52,10 @@ bool AxisShape::valid(int hz, std::string* why) const {
         if (!(lp_hz[i] == 0.0f || (lp_hz[i] >= 0.3f && lp_hz[i] <= 0.4f * float(hz)))) {
             if (why) *why = std::string(kAxisName[i]) + " low-pass must be off (0) or 0.3 .. 0.4 x frame rate Hz"; return false;
         }
+        if (!(detail[i] >= 0.0f && detail[i] <= 1.0f)) { if (why) *why = std::string(kAxisName[i]) + " detail must be 0..1"; return false; }
+        if (!(rate_max[i] == 0.0f || (rate_max[i] >= 10.0f && rate_max[i] <= 100000.0f))) { if (why) *why = std::string(kAxisName[i]) + " rate limit must be off (0) or 10 .. 100000 percent per second"; return false; }
     }
+    if (!(split_hz == 0.0f || (split_hz >= 0.5f && split_hz <= 0.2f * float(hz)))) { if (why) *why = "layer split must be off (0) or 0.5 .. 0.2 x frame rate Hz"; return false; }
     return true;
 }
 
@@ -766,14 +772,30 @@ void AxisShaper::start(const AxisShape& s, int hz) {
         memset(&m_f[i], 0, sizeof(m_f[i]));
         if (s.lp_hz[i] > 0) biquadSetLowpass(&m_f[i], s.lp_hz[i], float(hz), 0.707f);
         biquadReset(&m_f[i]);
-        m_prev[i] = 0; m_out[i] = 0;
+        memset(&m_split[i], 0, sizeof(m_split[i]));
+        if (s.split_hz > 0 && s.detail[i] != 1.0f) biquadSetLowpass(&m_split[i], s.split_hz, float(hz), 0.707f);
+        biquadReset(&m_split[i]);
+        m_prev[i] = 0; m_out[i] = 0; m_lim[i] = 0;
     }
+    m_dt = 1.0f / float(hz > 0 ? hz : 100); m_lim_have = false;
+}
+// One step of motion i: the two layers (slow + detail[i] of the rest), then the smoothing low-pass, then the rate limit.
+float AxisShaper::one(int i, float x) {
+    if (m_s.split_hz > 0 && m_s.detail[i] != 1.0f) { const float lo = biquadProcess(&m_split[i], x); x = lo + m_s.detail[i] * (x - lo); }
+    float y = m_s.lp_hz[i] > 0 ? biquadProcess(&m_f[i], x) : x;
+    if (m_s.rate_max[i] > 0) {
+        if (m_lim_have) { const float d = m_s.rate_max[i] * m_dt; if (y > m_lim[i] + d) y = m_lim[i] + d; else if (y < m_lim[i] - d) y = m_lim[i] - d; }
+        m_lim[i] = y;
+    }
+    return y;
 }
 void AxisShaper::prime(const float x[6]) {
-    for (int i = 0; i < 6; ++i) if (m_s.lp_hz[i] > 0) {
-        BiquadFilter& f = m_f[i];
-        f.z1 = x[i] - f.b0 * x[i]; f.z2 = f.b2 * x[i] - f.a2 * x[i];   // R14CueStage settle(): steady at the input
+    for (int i = 0; i < 6; ++i) {
+        if (m_s.lp_hz[i] > 0) { BiquadFilter& f = m_f[i]; f.z1 = x[i] - f.b0 * x[i]; f.z2 = f.b2 * x[i] - f.a2 * x[i]; }   // R14CueStage settle(): steady at the input
+        if (m_s.split_hz > 0 && m_s.detail[i] != 1.0f) { BiquadFilter& f = m_split[i]; f.z1 = x[i] - f.b0 * x[i]; f.z2 = f.b2 * x[i] - f.a2 * x[i]; }
+        m_lim[i] = x[i];
     }
+    m_lim_have = true;
 }
 void AxisShaper::feed(uint32_t n, const float in[6], float out[6]) {
     if (!m_on) { for (int i = 0; i < 6; ++i) out[i] = in[i]; return; }
@@ -785,12 +807,12 @@ void AxisShaper::feed(uint32_t n, const float in[6], float out[6]) {
     const uint32_t k = n - m_last;
     if (!m_have || k > 10u) {
         prime(in);
-        for (int i = 0; i < 6; ++i) y[i] = m_s.lp_hz[i] > 0 ? biquadProcess(&m_f[i], in[i]) : in[i];
+        for (int i = 0; i < 6; ++i) y[i] = one(i, in[i]);
     } else {
         for (uint32_t j = 1; j <= k; ++j)
             for (int i = 0; i < 6; ++i) {
                 const float x = j == k ? in[i] : m_prev[i] + (in[i] - m_prev[i]) * (float(j) / float(k));
-                y[i] = m_s.lp_hz[i] > 0 ? biquadProcess(&m_f[i], x) : x;
+                y[i] = one(i, x);
             }
     }
     for (int i = 0; i < 6; ++i) { m_prev[i] = in[i]; out[i] = m_out[i] = y[i] * m_s.gain[i]; }

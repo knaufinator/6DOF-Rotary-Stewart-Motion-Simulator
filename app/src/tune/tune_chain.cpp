@@ -51,6 +51,7 @@ struct LiveChain::Impl {
     r14::CueStage cue;
     r14::PoseStage st;
     r14::PoseGovernor gov;      // 48-gov
+    int32_t hist[6][80] = {}; int hi = 0; int64_t sa[6] = {}, sb[6] = {}; LiveChain::RunStats rs;
     r14::PoseInput in;
     r14::PoseTune pt;
     r14m0::LiveGen6 gen;
@@ -183,6 +184,13 @@ void LiveChain::blocks_to(int64_t T) {
         for (int a = 0; a < 6; ++a) {
             const int64_t stp = tg[a] - c.P[a];
             if (stp >= 250 || stp <= -250) fast = true;
+            {   // run statistics: S20 now (sa) and S20 of the 20 ms before (sb), in pulses per 40 blocks
+                const int32_t o40 = c.hist[a][(c.hi + 40) % 80], o80 = c.hist[a][c.hi];
+                c.sa[a] += stp - o40; c.sb[a] += o40 - o80; c.hist[a][c.hi] = int32_t(stp);
+                const double v = double(c.sa[a] < 0 ? -c.sa[a] : c.sa[a]) * 50.0, ac = double(c.sa[a] - c.sb[a] < 0 ? c.sb[a] - c.sa[a] : c.sa[a] - c.sb[a]) * 2500.0;
+                if (v > c.rs.v_peak[a]) c.rs.v_peak[a] = v;
+                if (ac > c.rs.a_peak[a]) c.rs.a_peak[a] = ac;
+            }
             // The lag as the board's err_max measures it (LiveShaper, before the block's step): the target in force less the
             // count the block started from.
             int64_t lag = int64_t(c.gen.T[a]) - c.P[a]; if (lag < 0) lag = -lag;
@@ -199,10 +207,12 @@ void LiveChain::blocks_to(int64_t T) {
         ++c.w.blocks;
         if (fast) ++c.w.n500;
         if (c.gen.was_stale) ++c.w.stale;
+        c.hi = (c.hi + 1) % 80;
         c.now += r14::PoseTune::kTickUs; ++c.tick;
     }
 }
 
+LiveChain::RunStats LiveChain::run_stats() const { RunStats r = m->rs; r.ppd = m->ik.geo.steps_per_degree; return r; }
 void LiveChain::live_set(const r14::CueLiveValues& v) { if (m_on) m->cs().live_set(v); }
 r14::CueLiveValues LiveChain::live_now() const { return m->cs().live_now(); }
 r14::CueLiveValues LiveChain::live_arm() const { return m->cs().live_arm; }

@@ -46,6 +46,9 @@ public:
     bool div_end() const;          // the run's divergence ceiling was passed (the board ends the run LIVE_DIVERGENCE)
     int32_t div_peak() const;
     ChainWindow take_window();     // read and clear
+    // The whole run: per arm, the fastest 20 ms (pulses/s) and the biggest change of that speed over 20 ms (pulses/s/s), as delivered by the lanes.
+    struct RunStats { double v_peak[6] = {}, a_peak[6] = {}; double ppd = 0; };
+    RunStats run_stats() const;
     bool running() const { return m_on; }
     const r14::CueTune& cue_tune() const;   // the run's arm values
 private:

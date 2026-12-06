@@ -119,6 +119,12 @@ bool r14_config_from_json(cJSON* a, R14LinkConfig& c, std::string& err) {
         if (cJSON* gs = cJSON_GetObjectItem(gv, "groups")) { if (cJSON_IsString(gs) && strlen(gs->valuestring) == 6) for (int i = 0; i < 6; ++i) g.groups[i] = gs->valuestring[i] - '0'; else arrays_ok = false; }
         c.gov = g; c.gov_each_arm = true;
     }
+    if (cJSON* sh = a ? cJSON_GetObjectItem(a, "shape") : nullptr) {   // layered motion prototype: {split_hz, detail[6], rate_max[6], lp_hz[6], gain[6]} (surge sway heave roll pitch yaw)
+        tune::AxisShape s; s.split_hz = (float)num(sh, "split_hz", 0);
+        struct { const char* k; float* v; } arr[] = {{"detail", s.detail}, {"rate_max", s.rate_max}, {"lp_hz", s.lp_hz}, {"gain", s.gain}};
+        for (auto& e : arr) if (cJSON* x = cJSON_GetObjectItem(sh, e.k)) { if (!cJSON_IsArray(x) || cJSON_GetArraySize(x) != 6) arrays_ok = false; else for (int i = 0; i < 6; ++i) e.v[i] = (float)cJSON_GetArrayItem(x, i)->valuedouble; }
+        std::string why; if (!s.valid(100, &why)) arrays_ok = false; else { c.shape = s; c.shape_each_arm = true; c.allow_app_shaping = true; }
+    }
     c.tilt.k_surge = (int32_t)num(a, "tilt_k_surge", c.tilt.k_surge);
     c.tilt.k_sway = (int32_t)num(a, "tilt_k_sway", c.tilt.k_sway);
     c.tilt.lp_mhz = (int32_t)num(a, "tilt_lp_mhz", c.tilt.lp_mhz);

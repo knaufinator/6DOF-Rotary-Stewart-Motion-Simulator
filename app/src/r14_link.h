@@ -273,6 +273,8 @@ struct R14LinkConfig {
     int css = -1;
     // 48-gov: the pose governor's setting for EVERY arm of this open (the session recipe's "gov"); a one-shot setGovernor() wins.
     bool gov_each_arm = false; r14wire::GovSetting gov;
+    // Layered motion prototype: the session recipe's "shape" for EVERY arm of this open (PC-side; a one-shot setAxisShaping wins).
+    bool shape_each_arm = false; tune::AxisShape shape;
     // Build 33: the board's LIVE ceilings (r14wire::LiveCfg, COM:LIVECFG). All 0 (default): nothing sent, the bounds as
     // before (3800 / 3800 / 3800). Set: COM:LIVECFG before every arm (a board older than 33 refuses the arm), and the
     // run's w20 / acc / w100 may go up to these values. Both modes (motor 0 and live6).

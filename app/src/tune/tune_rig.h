@@ -37,6 +37,12 @@ extern const int kDevToApp[6];
 struct AxisShape {
     float gain[6] = {1, 1, 1, 1, 1, 1};
     float lp_hz[6] = {0, 0, 0, 0, 0, 0};
+    // Layered motion (owner 2026-12-05): each motion is split at split_hz into a slow layer and a detail layer; the slow layer
+    // passes whole and detail[i] (0..1) of the detail layer is added back. split_hz 0 or detail 1: off (the signal as sent).
+    float split_hz = 0.0f;
+    float detail[6] = {1, 1, 1, 1, 1, 1};
+    // The fastest the shaped signal may change, percent of full scale per second (0: no limit).
+    float rate_max[6] = {0, 0, 0, 0, 0, 0};
     bool any() const;
     std::string text() const;   // "surge g1.00 lp off, ..." (one line)
     bool valid(int hz, std::string* why = nullptr) const;   // gain 0..1.5, lp 0 or 0.3 .. 0.4*hz
@@ -222,7 +228,10 @@ public:
 private:
     AxisShape m_s;
     BiquadFilter m_f[6] = {};   // stewart-core biquad (the firmware's filter code)
-    float m_prev[6] = {}, m_out[6] = {};
+    BiquadFilter m_split[6] = {};   // the layer split (low-pass at split_hz)
+    float m_prev[6] = {}, m_out[6] = {}, m_lim[6] = {};
+    float m_dt = 0.01f; bool m_lim_have = false;
+    float one(int i, float x);   // one filter step of motion i
     uint32_t m_last = 0;
     bool m_have = false, m_on = false;
     void prime(const float x[6]);

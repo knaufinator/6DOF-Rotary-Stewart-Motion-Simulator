@@ -263,7 +263,15 @@ static bool observe(RigModel& R, const BoardView& b, const R14LinkStatus& s, Eng
     if (b.alarm_mask && !R.alarm_episode) { R.alarm_episode = true; R.last_alarm_axis = b.alarm_axis; R.want_follow = false; changed = true; log.write("rig", "motor driver alarm on motor %d (alarm lines 0x%02x)", b.alarm_axis, b.alarm_mask); }
     const bool homing = b.homing_pc || b.homing_board;
     if (homing && !R.homing_seen) { R.homing_seen = true; if (b.homing_board && !b.homing_pc) R.home_by_pc = false; R.home_code.clear(); changed = true; }
-    if (!homing && R.homing_seen && s.home_op != "busy") {
+    // A homing whose end was not taken yet (every look since it ended fell on a busy board read: home_op "busy"), and the board
+    // restarted after it had homed all six (home lost = BOOT): that homing succeeded; the restart is said as a restart below.
+    // Before, its "end" was taken after the reopen with nothing homed, and the newest home_op message (not a reason) won the card:
+    // "The rig controller refused this" (a48_homing, about 1 run in 11).
+    if (!homing && R.homing_seen && b.home_ok && b.homed == 0 && R.last_homed == 63 && b.home_lost == "BOOT") {
+        R.homing_seen = false; R.home_code = "OK"; R.home_raw.clear(); changed = true;
+        log.write("rig", "a homing end seen only after the rig controller restarted: the homing had homed all six (not a failed homing)");
+    }
+    if (!homing && R.homing_seen && s.home_op != "busy" && !R.test_home_busy) {
         R.homing_seen = false; changed = true;
         if (b.homed_all) {
             R.home_code = "OK"; R.home_raw.clear();
@@ -1802,6 +1810,7 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         if (jbool(a, "reboot", false)) {   // the board powers up again: close + open (the simulated NVS stays, RAM is new)
             m_link.close(); openBoardStatus();
         }
+        if (cJSON* v = cJSON_GetObjectItem(a, "home_busy")) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.test_home_busy = cJSON_IsTrue(v); }
         if (cJSON* v = cJSON_GetObjectItem(a, "want_follow")) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = cJSON_IsTrue(v); }
         if (const char* sr = jstr(a, "stop_reason", nullptr)) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.stop_reason = sr; }
         if (cJSON* s = cJSON_GetObjectItem(a, "settings")) {   // engine settings only (the board's are written through rig_settings_set)

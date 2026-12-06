@@ -130,7 +130,8 @@ facts on a build-47 board: `rig_state.mock` is empty there).
 | `phase`, `level`, `headline`, `short`, `detail`, `fix`, `actions[]` | the status card; `level` ok / info / warn / error; `short` is the top-bar text |
 | `blockers[{code, text, fix}]`, `can_follow` | everything that prevents a run, in the order it must be resolved; the first one is the card |
 | `next {now, after_home, power_on, summary, exceptions, home_then_follow}` | the "what happens next" sentences (section 5) |
-| `stop_reason`, `stopped_by_you` | why the rig is not following (you, alarm, bench, auto_off, refused, fault, restart, lost) |
+| `stop_reason`, `stopped_by_you` | why the rig is not following (you, alarm, bench, auto_off, refused, fault, restart, lost, run_ended) |
+| `run_end {code, text, todo, raw, ago_s, count_60s, recent, stopped_starting}` | the newest run the rig controller ended by itself (section 5.4) |
 | `board {connected, simulated, dry, lost, engine_state, link_state, why, build, level, full, port, gear, gear_confirmed, identity}` | the rig controller |
 | `drives {known, power, alarm_drive, alarm_lines, power_label, alarm_episode}` | motor power and driver alarms from R14:STATUS |
 | `home {homed_mask, homing, by, progress_pct, result, result_code, result_todo, drop_phase, lost, board_attempt}` | homing |
@@ -218,7 +219,19 @@ power on, no alarm, rig setup stored, no homing, no refused settings): a retry e
 The armed run waits for game data and ramps in when it arrives ("Ready: start driving", then "Easing in", then "Following").
 
 `want_follow` is cleared, and the rig waits for Start, by: STOP (`stop_reason = "you"`), a run fault (`"fault"` or `"alarm"`),
-a start of the engine (`rigStart()` sets `"restart"`), and a lost port (`"lost"`, set by the engine's port watch).
+a start of the engine (`rigStart()` sets `"restart"`), a lost port (`"lost"`, set by the engine's port watch), and the second run
+in a minute that the rig controller ended by itself (`"run_ended"`, below).
+
+**Runs the rig controller ends by itself.** The board ends a run on its own for its own reasons (`STREAM:END end=CUE_CLIP`: an arm
+reached the edge of the allowed travel; `end=LIVE_DIVERGENCE`: the motion asked for was faster than the motors could follow;
+[motion-guide.md](motion-guide.md)); it eases back to the middle and keeps its reference. `rigHousekeeping()` sees each ended run
+once (the link's run count): an end that is not `CONSOLE_STOP` (a stop from this PC) is counted, written to the engine log as one
+line with the raw `STREAM:END6` line, and kept in `rig_state.run_end {code, text, todo, raw, ago_s, count_60s, recent,
+stopped_starting}`. One such end: the rig is armed again by itself as before, and for a minute the card's detail adds "The last run
+ended early: <reason> It started again by itself." Two within 60 s: no more automatic arms; phase `run_ended` (level warn, actions
+`follow` and `open_feel`) with the reason and the fix "Lower Motion strength or add smoothing on the Feel page, then press Start."
+Start (`follow`) clears it and the count; STOP and a homing replace it as usual. Test: `a48_run_end` (the simulated board ends a
+run through `debug_scenario {run_end: "CUE_CLIP" | "LIVE_DIVERGENCE"}`).
 
 ### 5.5 `next.now` per phase
 
@@ -242,6 +255,7 @@ a start of the engine (`rigStart()` sets `"restart"`), and a lost port (`"lost"`
 | `holding`, `walking_home`, `waiting_home` | section 7.2 |
 | `paused`, `resuming`, `re_referencing`, `stopping` | section 7.1 |
 | `stopped` | "It waits for Start (<why>); after Start it eases in to the game." |
+| `run_ended` | "It waits for Start (the rig controller ended the run twice within a minute); after Start it eases in to the game." |
 
 The homing card of a homing the rig controller started by itself carries the same after-home sentence as a homing the driver
 started. The `stopped` branch for `stop_reason = "board_home"` is kept for older states but is no longer produced by `observe()`.
@@ -275,6 +289,8 @@ representative part:
 | `GEAR_NEVER_CONFIRMED` | The drive gear has never been confirmed on the rig controller, so it does not home or move. | Confirm the drive gear on the Rig page. |
 | `NEEDS_HOME` | The rig needs homing before it can move. | Press "Home the rig". |
 | `PROFILE_MISMATCH` | The rig controller checked this game's motion settings and they did not match what the rig software sent, so it will not move for this game. | Press "Send settings again". If it repeats, reset this game's settings in Games. |
+| `CUE_CLIP` (a run the rig controller ended) | An arm reached the edge of the allowed travel, so the rig controller ended the run and eased back to the middle. | Lower Motion strength or add smoothing on the Feel page, then press Start. |
+| `LIVE_DIVERGENCE` (a run the rig controller ended) | The motion asked for was faster than the motors could follow, so the rig controller ended the run and eased back to the middle. | Lower Motion strength or add smoothing on the Feel page, then press Start. |
 | `ARM_REFUSED_PROFILE_NEEDS_PLAYOUT` | This game's settings use "play out every sample", which this rig controller's firmware does not have. | Switch it off in Games > this game > Advanced, or update the firmware. |
 | `PORT_LOST` | The connection to the rig controller was lost (cable, USB or its power). | Check the USB cable and power. The rig software reconnects by itself and then only shows the status; press Start again to move. |
 | `BOARD_NOT_PRESENT` | The approved rig controller is not plugged in (no USB device with its serial number). | Plug in the rig controller's USB cable. |
@@ -390,7 +406,8 @@ Environment variables:
   replays the traced samples through an independent cue stage (`ui2_cue_check`, `tests/cue_check.cpp`) and compares sample for
   sample, units and return times.
 - `a48_homing`, `a48_autohome`, `a48_silence`, `a48_pause`, `a48_rates`, `a48_lap`, `a48_old_board`, `a48_port_loss`,
-  `a48_identity` (`tests/app48_tests.py`): see [ENGINE_ARCHITECTURE.md](ENGINE_ARCHITECTURE.md) section 11. `a48_autohome` checks
+  `a48_identity`, `a48_autohome_end` (the board keeps its auto-home end state DONE / FAIL, as firmware 47c does: not "homing",
+  the rig setup accepted, STOP is the ordered stop), `a48_run_end` (section 5.4) (`tests/app48_tests.py`): see [ENGINE_ARCHITECTURE.md](ENGINE_ARCHITECTURE.md) section 11. `a48_autohome` checks
   that after the board's own homing with automatic follow on the engine follows the game, with no homing command from the PC, and
   that after an alarm and a power cycle it waits for Start once.
 

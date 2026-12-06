@@ -45,7 +45,7 @@ public:
     double last_arm_try = 0;
     uint64_t samples_at_arm = 0;
     uint64_t change = 1;
-    std::string stop_reason;         // why the rig is homed but not following: you | restart | fault | alarm | refused | bench | auto_off | lost | board_home | ""
+    std::string stop_reason;         // why the rig is homed but not following: you | restart | fault | alarm | refused | bench | auto_off | lost | board_home | run_ended | ""
     double hold_t0 = 0;
     bool arming = false;             // a session arm is in hand
     double applying_until = 0;       // a feel change while following: re-arm in progress
@@ -71,6 +71,16 @@ public:
     bool board_lost = false;         // the port was lost since the last open (shown until the next deliberate act)
     std::string offer;               // the first-run question "home by itself at power-on": "" not answered, "yes", "later" (persisted)
     bool notified = false; std::string notified_phase;   // the newest problem phase a notification was shown for
+    // Runs the rig controller ended by itself (STREAM:END end= CUE_CLIP, LIVE_DIVERGENCE, ...; not a STOP from this PC). One end:
+    // the run is armed again as before; kRunEndsMax within kRunEndWindowS: no more arms, stop_reason "run_ended" (phase run_ended)
+    // until the driver's Start (follow), which also clears the count.
+    static constexpr int kRunEndsMax = 2;
+    static constexpr double kRunEndWindowS = 60.0;
+    std::vector<double> board_end_t;  // the times of the board's own run ends (pruned to the window)
+    std::string run_end_code;         // the newest one's end name (Technical details) ...
+    std::string run_end_raw;          // ... and its raw STREAM:END6 line (or STREAM:END)
+    double run_end_t = 0;             // ... and when it was seen (qpc seconds; 0 none)
+    uint64_t run_end_seen = 0;        // the link's run count of the newest ENDED run looked at (each run counted once)
 
     void push(double t, const float v[6], const float c[6]);
     void since(uint64_t& cursor, std::vector<PlotRow>& out, size_t max) const;

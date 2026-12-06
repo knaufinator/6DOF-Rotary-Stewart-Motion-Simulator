@@ -766,6 +766,11 @@ void App::statusCard(bool compact) {
         if (has_action(m_rig, "follow")) {
             if (Btn(busy("follow") ? "Starting..." : "Start", ImVec2(260, 54), K_PRIMARY, !busy("follow"))) send("follow", "{}", true, "start following the game");
         }
+        if (has_action(m_rig, "open_feel")) {   // phase run_ended: the fix is on the Feel page (strength, smoothing)
+            if (has_action(m_rig, "follow")) ImGui::SameLine();
+            if (Btn("Open the Feel page >##runend", ImVec2(280, 54), K_NORMAL)) go(Feel);
+            rect("open_feel");
+        }
         if (has_action(m_rig, "profile_resend")) {
             if (Btn(busy("profile_resend") ? "Sending..." : "Send settings again", ImVec2(300, 54), K_PRIMARY, !busy("profile_resend"))) send("profile_resend", "{}", true, "send the game settings again");
         }

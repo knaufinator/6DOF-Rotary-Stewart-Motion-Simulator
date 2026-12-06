@@ -573,6 +573,72 @@ def t_autohome_end():
     check(e.stop() == 0, "quit 0")
 
 
+# ── runs the rig controller ends by itself (CUE_CLIP, LIVE_DIVERGENCE) ──
+def end_log_lines(e):
+    return [l["msg"] for l in e.ok("log_tail", {"n": 500})["lines"] if "ended the run itself" in l["msg"]]
+
+
+def t_run_end():
+    """One run ended by the board: armed again by itself, the reason in words in rig_state (and one engine log line with the raw
+    STREAM:END6 line). Two within a minute: phase run_ended, no further arm until Start; Start clears it."""
+    check = M.check
+    f = M.Feed("a48re"); f.hz(0)
+    e = eng48("a48_run_end", feed=f)
+    follow_ready(e, f); time.sleep(1.5)
+    r = phase(e)
+    check(r["run_end"]["code"] == "" and r["run_end"]["count_60s"] == 0, "following: no run ended by the board yet")
+    runs0 = link(e)["runs"]
+    x = e.call("debug_scenario", {"run_end": "SOMETHING"}, tok=True)
+    check(not x["ok"] and x["code"] == "BAD_ARGS", "the test seam takes CUE_CLIP or LIVE_DIVERGENCE only")
+    # (1) one end: CUE_CLIP -> the engine arms again by itself; the reason stays visible
+    sc(e, run_end="CUE_CLIP")
+    t0 = time.time(); seen = set(); texts = set()
+    while time.time() - t0 < 20:
+        r = phase(e); s = link(e); seen.add(r["phase"]); texts.add(r["detail"])
+        if s["runs"] > runs0 and r["phase"] in ("following", "easing_in") and r["run_end"]["code"]: break
+        time.sleep(0.1)
+    print("  after one CUE_CLIP: phases %s" % sorted(seen))
+    check(link(e)["runs"] > runs0 and r["phase"] in ("following", "easing_in") and r["motion"]["want_follow"], "one board end: armed again by itself, following (%s)" % r["phase"])
+    re1 = r["run_end"]
+    check(re1["code"] == "CUE_CLIP" and re1["count_60s"] == 1 and re1["recent"] and not re1["stopped_starting"] and "edge of the allowed travel" in re1["text"],
+          "rig_state.run_end: %s (%d in the last 60 s)" % (re1["text"], re1["count_60s"]))
+    check("started again by itself" in re1["todo"] and "Feel page" in re1["todo"], "what to do: %s" % re1["todo"])
+    check("edge of the allowed travel" in r["detail"] and no_code_on_top(r), "the card says why the last run ended: %s" % r["detail"])
+    check("STREAM:END6 " in re1["raw"] and "end=CUE_CLIP" in re1["raw"], "the raw end line kept for details: %s" % re1["raw"][:80])
+    lg = end_log_lines(e)
+    check(len(lg) == 1 and "CUE_CLIP" in lg[0] and "STREAM:END6 " in lg[0] and "starting again" in lg[0], "one engine log line with the raw STREAM:END6 line: %s" % (lg[-1][:140] if lg else lg))
+    check(not contradictions(r), "texts agree (%s)" % contradictions(r))
+    # (2) a second end within the minute: LIVE_DIVERGENCE -> no more automatic starts, the steady phase run_ended
+    time.sleep(1.0)
+    sc(e, run_end="LIVE_DIVERGENCE")
+    r = wait_phase(e, ("run_ended",), 15)
+    re2 = r["run_end"]
+    check(r["level"] == "warn" and "follow" in r["actions"] and "open_feel" in r["actions"] and not r["motion"]["want_follow"] and r["stop_reason"] == "run_ended",
+          "two board ends in a minute: phase run_ended, Start offered: \"%s\"" % r["headline"])
+    check("faster than the motors could follow" in r["detail"] and "twice within a minute" in r["detail"] and "Feel page" in r["fix"] and "press Start" in r["fix"],
+          "the reason and the fix in words: %s | %s" % (r["detail"], r["fix"]))
+    check(re2["code"] == "LIVE_DIVERGENCE" and re2["count_60s"] == 2 and re2["stopped_starting"], "rig_state.run_end: 2 in the last 60 s, stopped starting")
+    check(no_code_on_top(r) and not contradictions(r) and "waits for Start" in r["next"]["now"] and "ended the run twice" in r["next"]["summary"],
+          "texts agree: next %s | %s" % (r["next"]["now"], r["next"]["summary"]))
+    lg = end_log_lines(e)
+    check(len(lg) == 2 and "LIVE_DIVERGENCE" in lg[1] and "no more automatic starts" in lg[1], "the second end logged: %s" % (lg[-1][:140] if lg else lg))
+    runs1 = link(e)["runs"]
+    time.sleep(7.0)
+    r = phase(e)
+    check(r["phase"] == "run_ended" and link(e)["runs"] == runs1 and not r["attached"], "no further arm for 7 s (runs %d, phase %s)" % (link(e)["runs"], r["phase"]))
+    check(r["home"]["homed_mask"] == 63, "the rig stays homed")
+    # (3) Start clears it
+    e.ok("follow", tok=True)
+    r = wait_phase(e, ("following", "easing_in"), 20)
+    check(r["run_end"]["count_60s"] == 0 and not r["run_end"]["stopped_starting"] and r["stop_reason"] == "", "Start: following again, the count cleared")
+    # (4) a STOP by the driver is not a board end
+    n_before = len(end_log_lines(e))
+    e.call("stop"); wait_phase(e, ("stopped",), 20); time.sleep(1.5)
+    check(len(end_log_lines(e)) == n_before and phase(e)["run_end"]["count_60s"] == 0, "the driver's STOP (CONSOLE_STOP) is not counted")
+    f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
-         "a48_autohome_end": t_autohome_end}
+         "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end}

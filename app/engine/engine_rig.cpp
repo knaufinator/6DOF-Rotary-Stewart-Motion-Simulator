@@ -378,6 +378,24 @@ void EngineCore::rigHousekeeping() {
             m_rig.want_follow = false; ++m_rig.change;
             m_log.write("rig", "the run ended with a fault (%s): link ready again, nothing armed", s.why.c_str());
         }
+        // A run the rig controller ended by itself (CUE_CLIP, LIVE_DIVERGENCE, ...: the board names a stop from this PC
+        // CONSOLE_STOP). Seen once per run, here, before the arm decision below. One end: armed again as before (the board eased
+        // back to the middle and kept its reference); two within a minute: no blind re-arming, the driver decides (Start).
+        if (s.state == "ENDED" && s.runs != m_rig.run_end_seen) {
+            m_rig.run_end_seen = s.runs;
+            const std::string& be = s.board_end;
+            if (!be.empty() && be != "CONSOLE_STOP" && be != "PATTERN_DONE") {
+                auto& v = m_rig.board_end_t;
+                v.erase(std::remove_if(v.begin(), v.end(), [&](double x) { return now - x > RigModel::kRunEndWindowS; }), v.end());
+                v.push_back(now);
+                m_rig.run_end_code = be; m_rig.run_end_raw = s.last_end6.empty() ? s.last_end : s.last_end6; m_rig.run_end_t = now;
+                const bool give_up = int(v.size()) >= RigModel::kRunEndsMax && m_rig.want_follow;
+                m_log.write("rig", "the rig controller ended the run itself: %s (%d in the last %.0f s)%s | %s", be.c_str(), int(v.size()), RigModel::kRunEndWindowS,
+                            give_up ? "; no more automatic starts until Start" : m_rig.want_follow ? "; starting again" : "", m_rig.run_end_raw.c_str());
+                if (give_up) { m_rig.want_follow = false; m_rig.stop_reason = "run_ended"; m_rig.stop_t = now; }
+                ++m_rig.change;
+            }
+        }
         if (b.open && !b.simulated && b.rig_load.size()) m_link.setRigLoad(r14wire::rig_load_of(b.rig_load), 3000);
         if (b.simulated && b.rig_load.size()) m_link.setRigLoad(r14wire::rig_load_of(b.rig_load), 3000);
         const TrayState t = tray_state_of(s);
@@ -441,6 +459,7 @@ static NextUp next_up(const RigModel& R, const BoardView& b, bool mismatch = fal
     else if (b.homed_all && !R.want_follow && R.stop_reason == "restart") fp = "waits for Start now (the rig software restarted)";
     else if (b.homed_all && !R.want_follow && R.stop_reason == "board_home") fp = "waits for Start now (the rig controller homed by itself)";
     else if (b.homed_all && !R.want_follow && R.stop_reason == "lost") fp = "waits for Start now (the connection was lost)";
+    else if (b.homed_all && !R.want_follow && R.stop_reason == "run_ended") fp = "waits for Start now (the rig controller ended the run twice within a minute)";
     else if (b.homed_all && !R.want_follow) fp = R.settings.auto_follow ? "waits for Start now" : "waits for Start now (automatic follow is off)";
     else if (!R.settings.auto_follow) fp = "waits for Start after homing";
     else fp = "follows the game after homing";
@@ -532,6 +551,14 @@ cJSON* EngineCore::rigStateJson() const {
     const bool dry = bv.connected && bv.dry;
     const bool homing = bv.homing_pc || bv.homing_board;
     const bool load_set = bv.rig_load == "loaded" || bv.rig_load == "unloaded";
+    // Runs the rig controller ended by itself (rigHousekeeping counts them): the newest one's words, the count in the window.
+    { auto& v = R.board_end_t; v.erase(std::remove_if(v.begin(), v.end(), [&](double x) { return now - x > RigModel::kRunEndWindowS; }), v.end()); }
+    const int run_ends = int(R.board_end_t.size());
+    const bool run_ended = R.stop_reason == "run_ended" && !R.want_follow;
+    const bool recent_end = !R.run_end_code.empty() && R.run_end_t > 0 && now - R.run_end_t < RigModel::kRunEndWindowS;
+    const std::string end_text = R.run_end_code.empty() ? std::string() : reason_find(R.run_end_code) ? reason_text(R.run_end_code)
+                               : std::string("The rig controller ended the run by itself (the reason is under Technical details) and eased back to the middle.");
+    const std::string end_fix = reason_find(R.run_end_code) ? reason_todo(R.run_end_code) : std::string("Lower Motion strength or add smoothing on the Feel page, then press Start.");
 
     std::string phase, level, head, detail, fix; std::vector<std::string> actions;
     cJSON* blockers = cJSON_CreateArray();
@@ -689,6 +716,13 @@ cJSON* EngineCore::rigStateJson() const {
         detail = R.follow_error.empty() ? std::string("Connecting the rig to the game.") : "Could not start: " + reason_text(reason_code_in(R.follow_error));
         fix = R.follow_error.empty() ? std::string("Wait a moment.") : std::string("The rig software tries again every few seconds."); actions.push_back("stop");
         now_next = "It connects, then eases in as soon as the game sends motion.";
+    } else if (run_ended) {
+        // The rig controller ended the run by itself twice within a minute: no blind re-arming; the driver changes the feel and
+        // presses Start (which also clears the count). Homed, in the middle.
+        phase = "run_ended"; level = "warn"; head = "The rig controller ended the run twice"; shrt = "Run ended: press Start";
+        detail = end_text + " It happened twice within a minute, so the rig software stopped starting again by itself. The rig is in the middle and stays homed.";
+        fix = end_fix; actions.push_back("follow"); actions.push_back("open_feel");
+        now_next = "It waits for Start (the rig controller ended the run twice within a minute); after Start it eases in to the game.";
     } else {
         phase = "stopped"; level = "info"; actions.push_back("follow"); fix = "Press Start to follow the game.";
         const std::string in = bv.rig_load == "loaded" ? " You can get in." : "";
@@ -710,8 +744,24 @@ cJSON* EngineCore::rigStateJson() const {
         now_next = (R.stop_reason == "you" && easing_back ? std::string("Then it holds in the middle and waits for Start (") : std::string("It waits for Start (")) + why + "); after Start it eases in to the game.";
     }
 
+    // One run ended by the rig controller and started again by itself: the reason stays visible for a minute while it runs again.
+    if (recent_end && !run_ended && !nb && (phase == "starting" || phase == "waiting_game" || phase == "easing_in" || (phase == "following" && !applying)))
+        detail += " The last run ended early: " + end_text + " It started again by itself.";
+
     cJSON* o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "api", 5);
+    {   // the newest run the rig controller ended by itself (CUE_CLIP, LIVE_DIVERGENCE, ...): words on top, the code and line for details
+        cJSON* re = cJSON_AddObjectToObject(o, "run_end");
+        cJSON_AddStringToObject(re, "code", R.run_end_code.c_str());
+        cJSON_AddStringToObject(re, "text", end_text.c_str());
+        cJSON_AddStringToObject(re, "todo", R.run_end_code.empty() ? "" : run_ended ? end_fix.c_str()
+                                : "Nothing now: it started again by itself. If the rig controller ends the run again within a minute, the rig waits for Start; then lower Motion strength or add smoothing on the Feel page.");
+        cJSON_AddStringToObject(re, "raw", R.run_end_raw.c_str());
+        cJSON_AddNumberToObject(re, "ago_s", R.run_end_t > 0 ? std::floor(now - R.run_end_t) : -1.0);
+        cJSON_AddNumberToObject(re, "count_60s", run_ends);
+        cJSON_AddBoolToObject(re, "recent", recent_end);
+        cJSON_AddBoolToObject(re, "stopped_starting", run_ended);
+    }
     cJSON_AddStringToObject(o, "phase", phase.c_str());
     cJSON_AddStringToObject(o, "level", level.c_str());
     cJSON_AddStringToObject(o, "headline", head.c_str());
@@ -1015,7 +1065,8 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         if (!code.empty()) { r = refuse_code(code); return true; }
         if (!why.empty()) { r = refuse(why, fix); return true; }
         if (moving) { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; cJSON* o = cJSON_CreateObject(); cJSON_AddBoolToObject(o, "following", true); add_next(o); r = rok(o); return true; }
-        { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; m_rig.last_stop_source.clear(); m_rig.stop_reason.clear(); ++m_rig.change; }
+        // Start also clears the count of runs the rig controller ended by itself (the driver decided to try again).
+        { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.want_follow = true; m_rig.last_stop_source.clear(); m_rig.stop_reason.clear(); m_rig.board_end_t.clear(); ++m_rig.change; }
         Reply x = rigArm();
         if (!x.ok) { const std::string c2 = reason_code_in(x.error); r = refuse("Could not start following: " + (c2.empty() ? x.error : reason_text(c2)), "The rig software tries again every few seconds; STOP cancels."); return true; }
         cJSON* o = cJSON_CreateObject(); cJSON_AddBoolToObject(o, "following", true); add_next(o); r = rok(o); return true;
@@ -1375,6 +1426,9 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         if (cJSON* v = cJSON_GetObjectItem(a, "field")) r14_sim_field(cJSON_IsTrue(v));
         if (cJSON* v = cJSON_GetObjectItem(a, "plant")) r14_sim_plant(v->valueint);
         if (cJSON* v = cJSON_GetObjectItem(a, "mute")) r14_sim_mute(cJSON_IsTrue(v));
+        if (const char* re = jstr(a, "run_end", nullptr)) {   // the run in hand (or the next) ends by the board: CUE_CLIP | LIVE_DIVERGENCE
+            if (!r14_sim_run_end(re)) { r = rerr("BAD_ARGS", "run_end: CUE_CLIP or LIVE_DIVERGENCE"); return true; }
+        }
         if (cJSON* v = cJSON_GetObjectItem(a, "port_fail")) r14_sim_port_fail(cJSON_IsTrue(v));   // APP48: an unplugged port (reads fail)
         if (cJSON* v = cJSON_GetObjectItem(a, "mismatch")) r14_sim_profile_corrupt(cJSON_IsTrue(v) ? 3 : -1);
         if (cJSON* v = cJSON_GetObjectItem(a, "move_deg")) { const double d = v->valuedouble; const int ax = (int)jnum(a, "axis", -1); for (int i = 0; i < 6; ++i) if (ax < 0 || ax == i) r14_sim_move(i, d); }

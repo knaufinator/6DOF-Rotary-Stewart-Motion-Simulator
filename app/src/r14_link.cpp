@@ -365,6 +365,7 @@ std::atomic<bool> g_sim_field{true}, g_sim_keep_ignore{false};
 std::atomic<int> g_sim_alarm{0};
 std::atomic<bool> g_sim_estop{false};   // APP39
 std::atomic<bool> g_sim_mute{false};    // APP40 unit tests: r14_sim_mute (the board says nothing: a lost link)
+std::atomic<int> g_sim_run_end{0};      // tests: r14_sim_run_end: the next LIVE6 run (or the one in hand) ends by the board: 1 CUE_CLIP, 2 LIVE_DIVERGENCE
 std::mutex g_sim_move_lock;              // APP42 unit tests: r14_sim_move (an arm moved between runs, the reference kept)
 std::vector<std::pair<int, double>> g_sim_moves;
 // APP42b unit tests (SIMULATION of build 42b): the drop=1 caps (default on), the plant (0 unloaded: arms stay; 1 loaded: an arm falls
@@ -501,6 +502,12 @@ private:
         if (m_six && m_phase == 7 && !h41() && now - m_t_keep > 0.25) { m_phase = 8; m_t_park = now; m_host_lost = true; m_reason = "HOST_LOST_PARKING"; }
         if (m_six && m_phase == 8 && now - m_t_park > 0.4) {
             m_phase = 0; m_reason = m_host_lost ? "HOST_LOST_PARKED_REFERENCE_KEPT" : "PARKED_REFERENCE_KEPT"; m_host_lost = false;
+        }
+        if (m_live6 && m_phase == 11 && !m_stopping && !m_homing && g_sim_run_end.load()) {
+            // tests (r14_sim_run_end): the board ends the run in hand by itself, named as the firmware names it (its pose-window
+            // guard: CUE_CLIP; the motion chain's divergence check: LIVE_DIVERGENCE), then walks home with the reference kept.
+            const int c = g_sim_run_end.exchange(0);
+            m_stopping = true; m_t_stop = now; m_end = c == 2 ? "LIVE_DIVERGENCE" : "CUE_CLIP";
         }
         if (m_live6 && m_phase == 11 && m_stopping && now - m_t_stop > 0.06 && !m_homing) {
             // Build 28: STREAM:END (axis 0) then STREAM:END6, then engine 0 walks every axis home (S_HOME).
@@ -2101,6 +2108,11 @@ void r14_sim_cued_clear() { std::lock_guard<std::mutex> g(g_sim_cued_lock); g_si
 void r14_sim_profile_corrupt(int field) { g_sim_prof_corrupt.store(field); }
 void r14_sim_estop(bool on) { g_sim_estop.store(on); }
 void r14_sim_mute(bool on) { g_sim_mute.store(on); }
+bool r14_sim_run_end(const char* end) {
+    const int c = !end ? 0 : !strcmp(end, "CUE_CLIP") ? 1 : !strcmp(end, "LIVE_DIVERGENCE") ? 2 : -1;
+    if (c < 0) return false;
+    g_sim_run_end.store(c); return true;
+}
 void r14_sim_drop_caps(bool on) { g_sim_drop_caps.store(on); }   // APP42b
 void r14_sim_plant(int mode) { g_sim_plant.store(mode < 0 || mode > 3 ? 0 : mode); }
 void r14_sim_driven_down(long long out[6], bool reset) { std::lock_guard<std::mutex> g(g_sim_down_lock); for (int i = 0; i < 6; ++i) { if (out) out[i] = g_sim_down_max[i]; if (reset) g_sim_down_max[i] = 0; } }

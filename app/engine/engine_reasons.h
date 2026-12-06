@@ -37,7 +37,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"SPEED_RANGE", "The homing speed setting is out of range. Nothing moved.", "Check the rig software's homing settings.", false},
         {"TRAVEL_RANGE", "The homing travel setting is out of range. Nothing moved.", "Check the rig software's homing settings.", false},
         {"BAD_REQUEST", "The rig controller did not accept the homing request. Nothing moved.", "Export the logs (Settings > Help and logs) and send them.", false},
-        {"STATE", "The rig controller was busy and did not take the request. Nothing moved.", "Wait a moment and try again.", false},
+        {"STATE", "The rig controller was in the middle of another step (homing, a run or storing a setting) and did not take the request. Nothing moved.", "Wait a moment and try again.", false},
         // ── homing that started and stopped ──
         {"SEEK_DOWN_CAP", "An arm went down the allowed 10 degrees without reaching its sensor and stopped there.", "Look at the arm: if it is above home, press \"Home the rig\" and choose \"The arms are above home\".", true},
         {"SEEK_OPEN_NOT_CLEARED", "An arm did not leave its sensor while moving down and stopped.", "Check that arm's sensor and its magnet, then home again.", true},
@@ -67,7 +67,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"DROP_SEEK_REFUSED", "After the drop the rig controller did not start the homing.", "Home again. If it repeats, export the logs.", true},
         // ── the board's own homing (build 46 auto-home): results ──
         {"SETTING_OFF", "Homing by itself is switched off on the rig controller.", "Press \"Home the rig\", or switch \"Home by itself when I switch the motor power on\" on in Settings.", false},
-        {"BOOT_SETTING_OFF", "The motor power was already on when the rig controller started, and \"Home by itself when the rig controller starts\" is off, so it did not home by itself.", "Press \"Home the rig\", or switch the motor power off and on.", false},
+        {"BOOT_SETTING_OFF", "The motor power was already on when the rig controller started, and \"Home by itself when the rig controller starts\" is off.", "Press \"Home the rig\", or switch the motor power off and on.", false},
         {"BOOT_GUARD_UNFINISHED", "The rig controller restarted in the middle of homing, so it did not home by itself again.", "Press \"Home the rig\".", false},
         {"BOOT_GUARD_RESET", "The rig controller restarted unexpectedly (not a power-on), so it did not home by itself.", "Press \"Home the rig\". If it keeps restarting, check its power supply.", false},
         {"PARAMS_UNSET", "The rig controller has no homing settings stored, so it did not home by itself.", "Switch \"Home by itself\" off and on again in Settings (that stores them), or press \"Home the rig\".", false},
@@ -78,7 +78,7 @@ inline const ReasonWords* reason_table(int* n) {
         {"ESTOP", "The Pause (E-stop) button was pressed, so the rig controller did not home.", "Release the button; it tries once more by itself after the release.", false},
         {"DRIVES_OFF", "The motor power was off, so the rig controller did not home.", "Switch the motor power on.", false},
         {"DRIVE_ALARM", "A motor driver was in alarm, so nothing moved.", "Switch the motor power off and on.", true},
-        {"BOARD_BUSY", "The rig controller was busy, so it did not home by itself.", "Press \"Home the rig\".", false},
+        {"BOARD_BUSY", "The rig controller was still busy with an earlier step (for example the end of the last run). Nothing moved.", "Press \"Home the rig\".", false},
         {"ALREADY_HOMED", "The rig was already homed.", "Nothing to do.", false},
         {"NVS_WRITE", "The rig controller could not store a setting.", "Try again. If it repeats, export the logs.", true},
         {"FIELD_NOT_GOOD", "The sensor power did not come up, so the rig controller did not home.", "Check the 12 V sensor supply, then press \"Home the rig\".", false},

@@ -294,7 +294,7 @@ representative part:
 | `SEEK_DRIVE_ALARM` | A motor driver reported an alarm during homing; the arms stopped. | Switch the motor power off and on, then home again. |
 | `DROP_TORQUE_NOT_RELEASED` | The motors did not let go of the arms when asked, so the drop homing stopped. | Check the drives' torque-enable wiring and settings, then home again. |
 | `SETTING_OFF` | Homing by itself is switched off on the rig controller. | Press "Home the rig", or switch "Home by itself when I switch the motor power on" on in Settings. |
-| `BOOT_SETTING_OFF` | The motor power was already on when the rig controller started, and "Home by itself when the rig controller starts" is off, so it did not home by itself. | Press "Home the rig", or switch the motor power off and on. |
+| `BOOT_SETTING_OFF` | The motor power was already on when the rig controller started, and "Home by itself when the rig controller starts" is off. | Press "Home the rig", or switch the motor power off and on. |
 | `GEAR_NEVER_CONFIRMED` | The drive gear has never been confirmed on the rig controller, so it does not home or move. | Confirm the drive gear on the Rig page. |
 | `NEEDS_HOME` | The rig needs homing before it can move. | Press "Home the rig". |
 | `PROFILE_MISMATCH` | The rig controller checked this game's motion settings and they did not match what the rig software sent, so it will not move for this game. | Press "Send settings again". If it repeats, reset this game's settings in Games. |

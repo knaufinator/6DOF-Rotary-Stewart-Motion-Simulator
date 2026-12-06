@@ -634,7 +634,10 @@ cJSON* EngineCore::rigStateJson() const {
             std::string why = "The rig has not been homed since the motor power came on.", f = std::string("Press \"Home the rig\": all six arms move slowly to their sensors. ") + nx.after_home + seat;
             if (!R.home_code.empty() && R.home_code != "OK") { why = reason_text(R.home_code); f = reason_todo(R.home_code) + " " + nx.after_home; }
             else if (bv.ah_power && !bv.ah_result.empty() && bv.ah_result != "NONE" && bv.ah_result != "HOMED" && bv.ah_result != "ALREADY_HOMED")
-                why = "The rig controller did not home by itself: " + reason_text(bv.ah_trig == "BOOT" && bv.ah_result == "SETTING_OFF" ? std::string("BOOT_SETTING_OFF") : bv.ah_result);
+                // Two sentences: what did not happen and when, then the board's reason in its own words (before: "...did not home by
+                // itself: The rig controller was busy, so it did not home by itself." - the same clause twice, seen on the rig).
+                why = std::string("The rig controller did not home by itself ") + (bv.ah_trig == "BOOT" ? "when it started. " : "when the motor power came on. ") +
+                      reason_text(bv.ah_trig == "BOOT" && bv.ah_result == "SETTING_OFF" ? std::string("BOOT_SETTING_OFF") : bv.ah_result);
             else if (R.alarm_episode) why = "The rig needs homing after the motor alarm.";
             else if (!bv.home_lost.empty() && bv.home_lost != "BOOT" && bv.home_lost != "NONE") { why = "The rig needs homing: " + reason_text(bv.home_lost); }
             block("needs_home", why, f);

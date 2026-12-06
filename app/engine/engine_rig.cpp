@@ -869,6 +869,12 @@ cJSON* EngineCore::rigStateJson() const {
         phase = "starting"; level = "info"; head = "Starting..."; shrt = "Starting...";
         detail = R.follow_error.empty() ? std::string("Connecting the rig to the game.") : "Could not start: " + reason_text(reason_code_in(R.follow_error));
         fix = R.follow_error.empty() ? std::string("Wait a moment.") : std::string("The rig software tries again every few seconds."); actions.push_back("stop");
+        // The link's own check refused the arm after the request was taken (its reason in the link status, e.g.
+        // ARM_REFUSED_LANE_RATES): said in words from the reason table, never "Connecting" while every try is refused.
+        if (R.follow_error.empty() && s.why.rfind("ARM_REFUSED_", 0) == 0 && reason_find(s.why)) {
+            detail = "Could not start: " + reason_text(s.why);
+            fix = reason_todo(s.why);
+        }
         now_next = "It connects, then eases in as soon as the game sends motion.";
     } else if (run_ended) {
         // The rig controller ended the run by itself twice within a minute: no blind re-arming; the driver changes the feel and

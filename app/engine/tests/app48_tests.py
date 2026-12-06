@@ -916,7 +916,29 @@ def t_motion_presets():
     check(e.stop() == 0, "quit 0")
 
 
+def t_lane_reason():
+    """A motion preset's speed limits refused by the link's own check (ARM_REFUSED_LANE_RATES): plain words on the card."""
+    check = M.check
+    # lane rules the link refuses at the arm (vmax must be a whole step of 2000 pps): as a hand-edited settings file would carry
+    e = eng48("a48_lane_reason", settings={"motion_preset": "hand-edited", "lane": {"vmax": 3001, "w20": 100, "w100": 500}})
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "unloaded")
+    time.sleep(3.5); e.ok("home", {"confirm": "below"}, tok=True); wait_homed(e); wait_phase(e, ("stopped",), 10)
+    r = e.call("follow", tok=True)
+    print("  follow:", r)
+    t0 = time.time(); st = {}
+    while time.time() - t0 < 10:
+        st = phase(e)
+        if "speed limits" in st["detail"] or "speed limits" in st.get("fix", ""): break
+        time.sleep(0.2)
+    print("  card:", st["phase"], "|", st["headline"], "|", st["detail"], "|", st["fix"])
+    check("ARM_REFUSED_LANE_RATES" in json.dumps(r) or "ARM_REFUSED_LANE_RATES" in json.dumps(st), "the link refused the arm: ARM_REFUSED_LANE_RATES")
+    check("speed limits of the motion preset" in st["detail"] and no_code_on_top(st), "the card says it in plain words, no raw code on top: %s" % st["detail"])
+    check(link(e)["state"] != "STREAMING", "nothing streams")
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
          "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window,
-         "a48_start_refused": t_start_refused, "a48_motion_presets": t_motion_presets}
+         "a48_start_refused": t_start_refused, "a48_motion_presets": t_motion_presets, "a48_lane_reason": t_lane_reason}

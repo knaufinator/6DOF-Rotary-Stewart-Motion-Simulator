@@ -859,6 +859,9 @@ void App::pageDrive() {
     const int hz = (int)jn(m_rig, "game.data_hz"), rpeak = (int)jn(m_rig, "game.rig_peak_pct");
     std::string dval, dsub; ImVec4 dcol = C_DIM;
     if (flowing && js(m_rig, "phase") == "easing_in") { dval = "Easing in"; dsub = "gently at first; game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }   // round 5: no number the preview cannot know
+    // The peak comes rounded to 5 %: 0 means under 2.5 % (a parked car, a menu with data). "Rig moving, up to 0 %" read as a
+    // contradiction on the rig (screenshot 03_following); say what is true instead.
+    else if (flowing && following && rpeak < 5) { dval = "Following, nearly still"; dsub = "under 3 % of its range (last 2 s); game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }
     else if (flowing && following) { dval = "Rig moving, up to " + std::to_string(rpeak) + " %"; dsub = "of its range (last 2 s); game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }
     else if (flowing) { dval = "Game sending " + std::to_string(hz) + "/s"; dsub = "The rig is not following it now"; }
     else if (attached || active) { dval = "Waiting for the game"; dsub = "The game is not sending motion now"; }

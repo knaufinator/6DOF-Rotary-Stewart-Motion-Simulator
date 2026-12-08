@@ -20,6 +20,7 @@
 #include "engine_settings.h"
 #include "engine_rig.h"
 #include "engine_presets.h"
+#include "engine_axistest.h"
 #include "engine_traymenu.h"
 #include "r14_link.h"
 #include "plugin_manager.h"
@@ -134,8 +135,46 @@ public:
     const RigModel& rigModel() const { return m_rig; }
     R14Link* linkPtr() { return &m_link; }
     void onStreamSample(const HostSample& h);     // the stream thread, every plugin sample (the plot ring)
+    // The motion test (engine_axistest.cpp, docs/AXIS_TEST.md) feeds the link itself while it runs; R14Link::push has ONE producer, so
+    // the game stream's samples are held back then (neither sent nor plotted). The stream thread brackets each sample with these.
+    bool sinkEnter() { m_sink_busy.fetch_add(1); if (m_axt_owns.load()) { m_sink_busy.fetch_sub(1); return false; } return true; }
+    void sinkLeave() { m_sink_busy.fetch_sub(1); }
+    bool axisTestRunning() const { return m_axt_on.load(); }
 
 private:
+    // ── the motion test (engine_axistest.cpp; the verb, its preconditions and its card in engine_rig.cpp) ──
+    struct AxtMeas { double lo[6] = {}, hi[6] = {}; double counts = 0, dps = 0; long long window = 0; bool seen = false; };
+    struct AxtState {
+        std::string stage;                 // "" (not running) | arming | lead_in | running | ending
+        int step = -1;                     // the plan's step in hand (-1 none)
+        std::string move;                  // the move in words ("Roll: tilt left")
+        double t = 0;                      // seconds since the run streams (the program's clock)
+        std::string result, result_text;   // the newest test's end: done | stopped | failed, and its words
+        std::vector<int> step_state;       // per plan step: 0 next, 1 now, 2 done, 3 not done (stopped or failed before it)
+        std::vector<AxtMeas> meas;         // TEST ONLY (the simulated board's chain read-out, debug_axis_test): per plan step
+        double end_t = 0;
+        uint64_t runs = 0;
+    };
+    mutable std::mutex m_axt_lock;         // m_axt, m_axt_plan, m_axt_abort_src, the preview below
+    AxtState m_axt;
+    axt::Plan m_axt_plan;                  // the plan of the test in hand / the newest one
+    std::string m_axt_abort_src;
+    mutable axt::Plan m_axt_preview; mutable std::string m_axt_preview_key;   // the plan with today's settings (rig_state), cached
+    mutable double m_lane_vmax_t = -10; mutable int32_t m_lane_vmax_recipe = 0;   // the session recipe's lane vmax, read at most every 5 s
+    std::thread m_axt_thread;
+    std::atomic<bool> m_axt_on{false};     // a test in hand (from its arm to its end)
+    std::atomic<bool> m_axt_owns{false};   // the test feeds the link (the game's samples are held back)
+    std::atomic<bool> m_axt_abort{false};  // a stop came while the test ran (stopAll)
+    std::atomic<int> m_sink_busy{0};       // the stream thread is inside a push (sinkEnter / sinkLeave)
+    Reply axisTestStart(cJSON* a);                                                    // engine_rig.cpp
+    bool axisTestLimits(const R14LinkStatus& s, axt::Limits& l, std::string& why) const;   // engine_rig.cpp
+    axt::Want axisTestWant() const;                                                   // engine_axistest.cpp: the stored settings
+    gp::GameProfile axisTestProfile() const;                                          // engine_axistest.cpp: the test's own profile
+    R14ProfileArm axisTestArm(const gp::GameProfile& p) const;
+    void axisTestThread();                                                            // engine_axistest.cpp
+    cJSON* axisTestJson(const R14LinkStatus& s, const std::string& why_not, const std::string& fix) const;   // rig_state.axis_test
+    Reply axisTestSettings(cJSON* a);                                                 // axis_test_settings_set
+    Reply axisTestDebug() const;                                                      // debug_axis_test (--test-seams)
     bool rigRead(const std::string& cmd, cJSON* a, Reply& r);
     bool rigHandle(const std::string& cmd, cJSON* a, Reply& r);
     void rigHousekeeping();

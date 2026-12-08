@@ -142,6 +142,11 @@ private:
     double m_presets_t = -10;              // when it was last asked (Feel page: every 3 s, and after each change)
     bool m_presets_open = false;           // the picker unfolded (one line with the preset in force otherwise)
     void presetsCard();
+    // The motion test (engine axis_test_*, docs/AXIS_TEST.md): a card on the Rig page under Homing
+    void axisTestCard();
+    bool m_axt_clear = false;              // "Nobody is in the seat and the area around the rig is clear" ticked (cleared at each start)
+    bool m_axt_opts = false;               // the Options part unfolded
+    bool m_axt_axes[6] = {true, true, true, true, true, true};   // heave roll pitch yaw surge sway (this app's choice, sent with Start)
 };
 
 }  // namespace ui2

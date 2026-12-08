@@ -49,6 +49,9 @@ public:
     // The whole run: per arm, the fastest 20 ms (pulses/s) and the biggest change of that speed over 20 ms (pulses/s/s), as delivered by the lanes.
     struct RunStats { double v_peak[6] = {}, a_peak[6] = {}; double ppd = 0; };
     RunStats run_stats() const;
+    // The engine's motion test (SIMULATION read-out): the pose stage's pose given to the IK (device order, mm / rad), the lanes'
+    // positions (counts from home) and the run's pose window (counts), as of the newest block run.
+    void probe(float pose[6], int64_t counts[6], int32_t& window, int64_t& t_us) const;   // t_us: the chain's clock (the run's time)
     bool running() const { return m_on; }
     const r14::CueTune& cue_tune() const;   // the run's arm values
 private:

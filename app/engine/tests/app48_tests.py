@@ -964,8 +964,165 @@ def t_lane_reason():
     check(e.stop() == 0, "quit 0")
 
 
+# ── the motion test (docs/AXIS_TEST.md): the rig walks through its six motions from a stopped, homed rig ──
+def sim_lanes(e, mark):
+    """The simulated board's own figures of the runs since the mark (SIM:lanes v_peak_dps per arm, written at each run's end)."""
+    e.ok("debug_flush_board_log", tok=True)
+    out = []
+    with open(board_log(e), errors="replace") as f:
+        for i, l in enumerate(f):
+            if i >= mark and " SIM:lanes v_peak_dps=" in l:
+                out.append([float(x) for x in l.split("v_peak_dps=")[1].split()[0].split(",")])
+    return out
+
+
+def axis_run(e, args, secs=240, during=None):
+    """Start the motion test and follow it to its end: the steps seen (in order) and the newest rig_state."""
+    a = {"confirm_clear": True}; a.update(args)
+    x = e.ok("axis_test_start", a, tok=True)
+    t0 = time.time(); seen = []; r = phase(e); did = False
+    while time.time() - t0 < secs:
+        r = phase(e); at = r["axis_test"]
+        if at["running"]:
+            if r["phase"] != "axis_test" or "stop" not in r["actions"] or contradictions(r) or not no_code_on_top(r):
+                raise AssertionError("while the test runs the card must be the test's, STOP offered, texts agreeing: %s %s %s" % (r["phase"], r["actions"], contradictions(r)))
+            if at["step_index"] and (not seen or seen[-1] != at["step_index"]): seen.append(at["step_index"])
+            if during and not did and at["step_index"] >= 1: did = during(r) or True
+        elif time.time() - t0 > 1.0: break
+        time.sleep(0.1)
+    return x, seen, r
+
+
+def t_axis_test():
+    check = M.check
+    # The installed rig's way: the governor on in the session recipe, a motion preset's speed cap (86000 pps = 61.9 deg/s at gear 1) and
+    # an arm travel of 15 deg; the AC feed runs all the time (its samples must be held back while the test feeds the link).
+    exe_dir = os.path.dirname(os.path.abspath(M.A.exe))
+    with open(os.path.join(exe_dir, "config", "game_session_ac.json"), encoding="utf-8-sig") as f: sess = json.load(f)
+    sess["r14_open"]["gov"] = {"on": 1, "use": 800}
+    sdir = os.path.join(M.A.work, "a48_axis_session"); os.makedirs(sdir, exist_ok=True)
+    spath = os.path.join(sdir, "game_session_ac.json")
+    with open(spath, "w") as f: json.dump(sess, f, indent=1)
+    f = M.Feed("a48axt"); f.hz(100)
+    e = eng48("a48_axis_test", feed=f, settings={"session_file": spath, "run_window_deg": 15, "motion_preset": "test-cap",
+                                                 "lane": {"vmax": 86000, "w20": 1720, "w100": 8600}}, env={"STEWART_SIM_GOV": "1"})
+    e.ok("profile_reset", {"key": "assetto_corsa"}, tok=True)
+    sc(e, plant=1, settings={"auto_follow": False})
+    setup_answer(e, "loaded")
+    # 1. not homed: refused, in words, nothing armed
+    r = phase(e)
+    check(not r["axis_test"]["allowed"] and "not homed" in r["axis_test"]["why_not"], "not homed: the card's test is not allowed (%s)" % r["axis_test"]["why_not"])
+    x = e.call("axis_test_start", {"confirm_clear": True}, tok=True)
+    check(not x["ok"] and x["code"] == "REFUSED" and "not homed" in x["error"] and "Home the rig" in x["error"], "start refused when not homed: %s" % x.get("error"))
+    check(not phase(e)["attached"] and link(e)["state"] not in ("STREAMING", "SETUP", "ARMING", "STARTING"), "nothing armed")
+    time.sleep(3.5); e.ok("home", tok=True); wait_homed(e); r = wait_phase(e, ("stopped",), 15)
+    # 2. no confirmation: refused
+    x = e.call("axis_test_start", {}, tok=True)
+    check(not x["ok"] and "nobody is in the seat" in x["error"], "start refused without the confirmation: %s" % x.get("error"))
+    x = e.call("axis_test_start", {"confirm_clear": True, "axes": ["heave", "wobble"]}, tok=True)
+    check(not x["ok"] and x["code"] == "BAD_ARGS", "an unknown axis: BAD_ARGS")
+    # 3. the plan: full extension per axis from the geometry, inside the travel in force
+    P = e.ok("axis_test_plan")
+    print("  plan: travel %.2f deg (usable %.2f), cap %.1f deg/s, slow %.1f / fast %.1f deg/s, %d moves, %.1f s" %
+          (P["travel_deg"], P["usable_deg"], P["speed_cap_dps"], P["slow_dps"], P["fast_dps"], P["moves"], P["total_s"]))
+    for k, v in P["axes"].items():
+        print("    %-5s +%6.2f %% = %7.2f %-3s (arms %5.2f deg)   -%6.2f %% = %7.2f %-3s (arms %5.2f deg)" % (k, v["pos"]["pct"], v["pos"]["value"], v["unit"], v["pos"]["arm_deg"], v["neg"]["pct"], v["neg"]["value"], v["unit"], v["neg"]["arm_deg"]))
+    check(P["ok"] and [s["key"] for s in P["steps"]] == ["heave_slow", "heave_fast", "roll", "pitch", "yaw", "surge", "sway"], "the owner's order: %s" % [s["key"] for s in P["steps"]])
+    check(abs(P["travel_deg"] - 15.0) < 0.01 and P["usable_deg"] <= 15.0 * 0.95 + 1e-6, "travel 15 deg, usable %.2f deg (95 %%, 0.5 deg inside)" % P["usable_deg"])
+    check(all(0 < v[d]["arm_deg"] <= P["usable_deg"] + 0.01 and v[d]["pct"] > 0 for v in P["axes"].values() for d in ("pos", "neg")), "every axis and direction reaches out, every arm inside the usable travel")
+    check(abs(P["speed_cap_dps"] - 61.9) < 0.1 and P["slow_dps"] == 10 and P["fast_dps"] == 30 and P["speed_limit_dps"] >= P["fast_dps"], "speeds 10 / 30 deg/s under 70 %% of the cap %.1f" % P["speed_cap_dps"])
+    # 4. the whole sequence
+    mark = log_len(e)
+    blocked = {}
+    def during(r):
+        y = e.call("follow", tok=True); blocked["follow"] = y
+        blocked["home"] = e.call("home", tok=True)
+        blocked["again"] = e.call("axis_test_start", {"confirm_clear": True}, tok=True)
+        blocked["preset"] = e.call("motion_preset_apply", {"name": "gentle"}, tok=True)
+        blocked["state"] = r
+        blocked["link"] = link(e)
+        return True
+    x, seen, r = axis_run(e, {}, secs=300, during=during)
+    check(x["started"] and x["steps"] == 7, "started: 7 steps, about %d s" % x["total_s"])
+    check(seen == list(range(1, 8)), "the steps ran in order: %s (%s)" % (seen, r["axis_test"]["result_text"]))
+    st = blocked["state"]
+    print("  card while testing:", st["headline"], "|", st["detail"], "|", st["fix"])
+    check(st["phase"] == "axis_test" and st["headline"].startswith("Motion test") and no_code_on_top(st), "the card says the test is running in words")
+    for k in ("follow", "home", "again", "preset"):
+        y = blocked[k]
+        check(not y["ok"] and y["code"] == "REFUSED" and ("motion test" in y["error"]), "%s during the test: refused (%s)" % (k, y.get("error")))
+    lk = blocked["link"]
+    check(lk["profile_state"] in ("BINDING", "VERIFIED") and lk["profile_game"] == 65000, "the board bound the test's own profile (game 65000, %s)" % lk["profile_state"])
+    at = r["axis_test"]
+    check(at["result"] == "done" and all(s["state"] == "done" for s in at["steps"]), "the sequence ran to completion: %s / %s" % (at["result"], at["result_text"]))
+    r = wait_phase(e, ("stopped",), 30)
+    check(r["stop_reason"] == "axis_test" and r["home"]["homed_mask"] == 63 and not r["attached"] and r["headline"].startswith("Motion test done"), "ends stopped and homed: %s" % r["headline"])
+    check(not contradictions(r) and "waits for Start" in r["next"]["now"], "texts agree: %s" % r["next"]["now"])
+    s = link(e)
+    check(s["state"] in ("READY", "ENDED") and s["profile_game"] in (0, 1, 65000), "link at rest (%s)" % s["state"])
+    e.ok("debug_flush_board_log", tok=True)
+    tx = tx_since(board_log(e), mark)
+    check("MCA:preset:off" in tx and any(c.startswith("COM:CUE 1000 0 0 100") for c in tx), "the board got the test's cue: preset off, gain 1000, no soft limit, no low-pass")
+    tune = [c for c in tx if c.startswith("COM:TUNE ")]
+    check(tune and tune[-1].split()[3] == "10000", "the test's pose filter 10 Hz: %s" % (tune[-1] if tune else None))
+    live = [c for c in tx if c.startswith("COM:STREAM LIVE ") and " DRY " not in c]
+    check(live and int(live[-1].split()[5]) == 20833 and int(live[-1].split()[6]) == 86000, "the run's travel 20833 counts (15 deg) and speed cap 86000 pps (%s)" % (live[-1] if live else None))
+    check(any(c.startswith("COM:GOV on 1") for c in tx), "the governor is on for the test run as for games")
+    D = e.ok("debug_axis_test", tok=True)
+    pl = D["plan"]; meas = {m["step"]: m for m in D["measured"]}
+    axis_of = {"heave_slow": "heave", "heave_fast": "heave", "roll": "roll", "pitch": "pitch", "yaw": "yaw", "surge": "surge", "sway": "sway"}
+    for stp in pl["steps"]:
+        m = meas[stp["key"]]; ax = axis_of[stp["key"]]; a = pl["axes"][ax]
+        want_hi, want_lo = a["pos"]["test_value"], -a["neg"]["test_value"]
+        others = max(max(abs(m["min"][k]), abs(m["max"][k])) for k in m["min"] if k != ax)
+        print("    %-10s %s: board %+.2f .. %+.2f %s (planned %+.2f .. %+.2f); other axes within %.3f; arms %d of %d counts; peak arm %.1f deg/s (planned %.1f)" %
+              (stp["key"], ax, m["min"][ax], m["max"][ax], a["unit"], want_lo, want_hi, others, m["peak_counts"], m["window_counts"], m["peak_arm_dps"], stp["peak_arm_dps"]))
+        check(m["seen"] and abs(m["max"][ax] - want_hi) <= 0.03 * abs(want_hi) + 0.05 and abs(m["min"][ax] - want_lo) <= 0.03 * abs(want_lo) + 0.05,
+              "%s: the board's pose reached the planned excursion on %s" % (stp["key"], ax))
+        check(others < 0.2, "%s: the other axes stay at the middle (%.3f)" % (stp["key"], others))
+        check(0 < m["peak_counts"] <= m["window_counts"] * 0.96, "%s: every arm inside the travel window, at most 96 %% of it (%d of %d counts)" % (stp["key"], m["peak_counts"], m["window_counts"]))
+        lim = pl["fast_dps"] if stp["fast"] else pl["slow_dps"]
+        check(m["peak_arm_dps"] <= lim * 1.1 + 0.5, "%s: peak arm speed %.1f deg/s at most the speed asked (%.1f, +10 %%)" % (stp["key"], m["peak_arm_dps"], lim))
+    check(meas["heave_fast"]["peak_arm_dps"] > 1.5 * meas["heave_slow"]["peak_arm_dps"], "fast is faster than slow (%.1f vs %.1f deg/s)" % (meas["heave_fast"]["peak_arm_dps"], meas["heave_slow"]["peak_arm_dps"]))
+    lanes = sim_lanes(e, mark)
+    if lanes: print("  SIM:lanes of the run (peak lane speed per arm, deg/s):", lanes[-1])
+    check(lanes and max(lanes[-1]) <= 61.9, "the lanes never passed the speed cap (61.9 deg/s): %s" % (lanes[-1] if lanes else None))
+    # 5. after the test the game follows again (its profile, its own samples: nothing held back any more)
+    e.ok("follow", tok=True)
+    r = wait_phase(e, ("following", "easing_in"), 30)
+    s = link(e)
+    t0 = time.time()
+    while time.time() - t0 < 10 and s["profile_state"] != "VERIFIED": time.sleep(0.2); s = link(e)
+    check(s["profile_state"] == "VERIFIED" and s["profile_game"] == 1 and r["game"]["data_flowing"], "Start after the test: Assetto Corsa's profile, its samples flow (%s)" % r["phase"])
+    # 6. refused while following
+    x = e.call("axis_test_start", {"confirm_clear": True}, tok=True)
+    check(not x["ok"] and "following" in x["error"] and "STOP" in x["error"], "start refused while following: %s" % x.get("error"))
+    check(not phase(e)["axis_test"]["allowed"], "not allowed while following")
+    e.call("stop"); wait_phase(e, ("stopped",), 30)
+    # 7. STOP in the middle of the sequence: aborts at once, the rig back to the middle, homed, stopped
+    def stop_now(r):
+        time.sleep(1.5); e.call("stop"); return True
+    x, seen, r = axis_run(e, {"axes": ["roll", "pitch"]}, secs=120, during=stop_now)
+    at = r["axis_test"]
+    check(at["result"] == "stopped" and "Stopped by you" in at["result_text"] and any(s["state"] == "not_done" for s in at["steps"]), "STOP mid-sequence: %s" % at["result_text"])
+    r = wait_phase(e, ("stopped",), 30)
+    check(r["stop_reason"] == "you" and r["home"]["homed_mask"] == 63 and not r["attached"] and link(e)["state"] in ("READY", "ENDED"), "after STOP: stopped by you, homed, nothing armed (%s)" % r["headline"])
+    # 8. the stored settings: amplitude and speeds
+    x = e.ok("axis_test_settings_set", {"amplitude_pct": 50, "slow_dps": 5}, tok=True)
+    check(x["amplitude_pct"] == 50 and x["slow_dps"] == 5 and x["fast_dps"] == 30, "settings stored: %s" % x)
+    with open(os.path.join(e.home, "engine_settings.json")) as fp: js = json.load(fp)
+    check(js["axis_test"] == {"amplitude_pct": 50, "slow_dps": 5, "fast_dps": 30}, "in engine_settings.json: %s" % js.get("axis_test"))
+    P2 = e.ok("axis_test_plan")
+    check(abs(P2["axes"]["heave"]["pos"]["test_value"] - P["axes"]["heave"]["pos"]["value"] * 0.5) < 0.02 and P2["slow_dps"] == 5, "the plan takes them: heave up %.2f mm at 50 %%" % P2["axes"]["heave"]["pos"]["test_value"])
+    for bad in ({"amplitude_pct": 5}, {"slow_dps": 200}, {"fast_dps": "quick"}, {"wobble": 1}):
+        y = e.call("axis_test_settings_set", bad, tok=True)
+        check(not y["ok"] and y["code"] == "BAD_ARGS", "refused %s" % bad)
+    f.hz(0)
+    check(e.stop() == 0, "quit 0")
+
+
 TESTS = {"a48_homing": t_homing, "a48_autohome": t_autohome, "a48_silence": t_silence, "a48_pause": t_pause, "a48_rates": t_rates,
          "a48_lap": t_lap, "a48_old_board": t_old_board, "a48_port_loss": t_port_loss, "a48_identity": t_identity,
          "a48_autohome_end": t_autohome_end, "a48_run_end": t_run_end, "a48_follow_blocked": t_follow_blocked, "a48_undo_stack": t_undo_stack, "a48_run_window": t_run_window,
          "a48_start_refused": t_start_refused, "a48_motion_presets": t_motion_presets, "a48_lane_reason": t_lane_reason,
-         "a48_reboot_after_home": t_reboot_after_home}
+         "a48_reboot_after_home": t_reboot_after_home, "a48_axis_test": t_axis_test}

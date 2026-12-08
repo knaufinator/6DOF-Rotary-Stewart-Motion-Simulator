@@ -131,6 +131,7 @@ void EngineCore::shutdown() {
     m_quit.store(true);
     { std::lock_guard<std::mutex> g(m_qlock); m_qcv.notify_all(); }
     if (m_core.joinable()) m_core.join();
+    if (m_axt_thread.joinable()) m_axt_thread.join();   // the motion test's thread sees m_quit; the ordered stop follows below
     // The tick stops before the link closes (it touches the link's gate and profile).
     m_tick_quit.store(true); tickWake();
     if (m_tick.joinable()) m_tick.join();
@@ -247,7 +248,8 @@ void EngineCore::tickLoop() {
             // The next arm's profile follows the active plugin's game and its profile revision (as App::profileSync per frame).
             const uint32_t game = m_plugins.activeGame();
             const uint64_t rev = game ? m_profiles.rev(uint16_t(game)) : 0;
-            if (game != m_tick_synced_game || rev != m_tick_synced_rev) {
+            // The motion test arms its own profile (game 65000): the game's profile is set again by the test's end, not here.
+            if (!m_axt_on.load() && (game != m_tick_synced_game || rev != m_tick_synced_rev)) {
                 m_tick_synced_game = game; m_tick_synced_rev = rev;
                 // APP48 (= app-47 App::profileSync): the active plugin's raw_emit / iRacing rate_mode follow the profile's cue mode
                 // (setParam saves it in the profile through the hook: rev + 1, taken at the next tick).
@@ -307,6 +309,9 @@ Reply EngineCore::execute(const std::string& cmd, const std::string& args_json, 
 std::string EngineCore::stopAll(StopKind kind, const char* source) {
     const double t = qpc_seconds();
     const bool open = m_link.isOpen();
+    if (m_axt_on.load() && !(source && !strncmp(source, "axis test", 9))) {   // the motion test ends with any stop (its thread sees this)
+        std::lock_guard<std::mutex> g(m_axt_lock); m_axt_abort_src = source ? source : "?"; m_axt_abort.store(true);
+    }
     m_motion.store(false);
     {   // APP48: a homing in hand (the engine's, or the board's own auto-home) stops at once: COM:STOP (the board drops the reference)
         const R14LinkStatus hs = m_link.status();
@@ -674,6 +679,18 @@ Reply EngineCore::read(const std::string& cmd, cJSON* a) {
 
 // ── state-changing / motion verbs (core thread) ─────────────────────
 Reply EngineCore::handle(const std::string& cmd, cJSON* a) {
+    if (m_axt_on.load()) {
+        // The motion test owns the motion while it runs: whatever would start, arm, home, change the board or switch the game waits
+        // for its end. STOP (any stop verb) is never queued here: it always goes straight through stopAll and ends the test.
+        static const char* kBusy[] = {"follow", "home", "profile_resend", "session_arm", "r14_arm", "r14_open", "r14_close", "board_status_open",
+                                      "motion", "plugin", "game_activate", "motion_preset_apply", "motion_preset_clear", "rig_load_set", "gear_confirm",
+                                      "pause_resume", "pause_calibrate", "board_approve", "board_forget", "tick_set", "axis_test_start", "debug_feed"};
+        for (const char* b : kBusy) if (cmd == b)
+            return err_of("REFUSED", cmd == "axis_test_start" ? "The motion test is already running." :
+                                     "The motion test is running. Press STOP to end it (or wait for it to finish), then try again.");
+    }
+    if (cmd == "axis_test_settings_set") return axisTestSettings(a);
+    if (cmd == "debug_axis_test") { if (!m_opt.test_seams) return err_of("REFUSED", "test seams are off"); return axisTestDebug(); }
     if (cmd == "board_status_open") return openBoardStatus();
     if (cmd == "r14_open") {
         R14LinkConfig c; std::string err;
@@ -1030,8 +1047,10 @@ static void stream_sink(void* ctx, const HostSample& h) {
 // UI2: the same, plus the rig model's plot ring (ctx = the EngineCore).
 static void stream_sink_ui2(void* ctx, const HostSample& h) {
     EngineCore* e = static_cast<EngineCore*>(ctx);
+    if (!e->sinkEnter()) return;   // the motion test feeds the link now (one producer): the game's sample is held back
     e->onStreamSample(h);
     stream_sink(e->linkPtr(), h);
+    e->sinkLeave();
 }
 
 void EngineCore::startStreamThread() {

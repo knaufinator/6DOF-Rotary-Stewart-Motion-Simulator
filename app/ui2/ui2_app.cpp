@@ -352,7 +352,8 @@ void App::handleReply(const Reply& r) {
         arr("t", m_cmp_t); arr("game", m_cmp_g); arr("before", m_cmp_b); arr("after", m_cmp_a);
         m_cmp_axis = (int)jn(res, "axis"); m_cmp_change = js(res, "change");
     }
-    else if (r.cmd == "stop") setToast("Stopping: the rig stops following the game and is easing back to the middle.", 0);
+    else if (r.cmd == "stop") setToast(js(m_rig, "phase") == "axis_test" ? "Stopping the motion test: the rig eases back to the middle and stays homed."
+                                                                         : "Stopping: the rig stops following the game and is easing back to the middle.", 0);
     else if (r.cmd == "home") setToast("Homing started. " + js(res, "after_home"), 0);
     else if (r.cmd == "rig_load_set") setToast("Rig setup stored on the rig controller: " + load_words(js(res, "rig_load")) + ".", 0);
     else if (r.cmd == "follow") setToast("Start accepted. " + js(res, "next"), 0);
@@ -363,6 +364,8 @@ void App::handleReply(const Reply& r) {
     else if (r.cmd == "pause_resume") setToast("Resuming: the rig eases back in.", 0);
     else if (r.cmd == "profile_resend") setToast("Settings sent again. " + js(m_rig, "next.now"), 0);
     else if (r.cmd == "rig_settings_set") setToast("Saved: " + what + ".", 0);
+    else if (r.cmd == "axis_test_start") setToast("Motion test started: about " + std::to_string((int)jn(res, "total_s")) + " s. STOP ends it at once.", 0);
+    else if (r.cmd == "axis_test_settings_set") setToast("Saved: " + what + ". Taken at the next motion test.", 0);
     else if (!what.empty()) setToast("Done: " + what + ".", 0);
     if (res) cJSON_Delete(res);
 }
@@ -886,7 +889,8 @@ void App::pageDrive() {
     const bool flowing = jb(m_rig, "game.data_flowing"), following = jb(m_rig, "game.rig_following"), attached = jb(m_rig, "attached");
     const int hz = (int)jn(m_rig, "game.data_hz"), rpeak = (int)jn(m_rig, "game.rig_peak_pct");
     std::string dval, dsub; ImVec4 dcol = C_DIM;
-    if (flowing && js(m_rig, "phase") == "easing_in") { dval = "Easing in"; dsub = "gently at first; game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }   // round 5: no number the preview cannot know
+    if (js(m_rig, "phase") == "axis_test") { dval = "Motion test"; dsub = "no game: the rig software moves the rig, step " + std::to_string((int)jn(m_rig, "axis_test.step_index")) + " of " + std::to_string((int)jn(m_rig, "axis_test.steps_total")); dcol = C_INFO; }
+    else if (flowing && js(m_rig, "phase") == "easing_in") { dval = "Easing in"; dsub = "gently at first; game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }   // round 5: no number the preview cannot know
     // The peak comes rounded to 5 %: 0 means under 2.5 % (a parked car, a menu with data). "Rig moving, up to 0 %" read as a
     // contradiction on the rig (screenshot 03_following); say what is true instead.
     else if (flowing && following && rpeak < 5) { dval = "Following, nearly still"; dsub = "under 3 % of its range (last 2 s); game sends " + std::to_string(hz) + "/s"; dcol = C_OK; }
@@ -1417,6 +1421,7 @@ void App::pageRig() {
         ImGui::SameLine(); if (Btn("Change in Settings >##ra", ImVec2(0, 36))) go(Settings);
     }
     CardEnd();
+    axisTestCard();   // "Test the motion": next to homing, where a person checks that the rig works
     // The arm travel a game run may use (engine setting run_window_deg, between runs). -1 at once; +1 asks for a second click.
     if (CardBegin("##travel")) {
         const double deg = jn(m_rig, "settings.run_window_deg", -1), mx = jn(m_rig, "settings.run_window_max_deg", 60);
@@ -1479,6 +1484,98 @@ void App::pageRig() {
         }
         ImGui::PopFont();
         ImGui::EndGroup();
+    }
+    CardEnd();
+}
+
+// The motion test (docs/AXIS_TEST.md): the rig walks through its six motions one at a time with no game, so the owner sees every
+// axis work. One Start (after the "nobody in the seat" tick), the steps with a mark each, the progress; the settings under Options.
+void App::axisTestCard() {
+    cJSON* at = jget(m_rig, "axis_test");
+    if (!at) return;
+    const bool running = jb(at, "running"), allowed = jb(at, "allowed");
+    if (CardBegin("##axistest", running ? C_INFO : ImVec4(0, 0, 0, 0))) {
+        ImGui::TextUnformatted("Test the motion");
+        SmallDim("The rig moves through its six motions one at a time, with no game: up and down (slowly, then fast), tilt left and right, "
+                 "tilt forward and back, turn left and right, forward and back, side to side. Each move starts and ends in the middle.");
+        // the steps, each with its mark: done (tick), now (blue dot), next (grey ring), not done (orange dash)
+        cJSON* st = jget(at, "steps");
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImGui::PushFont(g_small);
+        if (cJSON_IsArray(st)) for (cJSON* x = st->child; x; x = x->next) {
+            const std::string state = js(x, "state");
+            const ImVec2 p = ImGui::GetCursorScreenPos(); const float h = ImGui::GetTextLineHeight(), cx = p.x + 9, cy = p.y + h * 0.5f;
+            if (state == "done") { const ImU32 c = ImGui::GetColorU32(C_OK); dl->AddLine(ImVec2(cx - 6, cy), ImVec2(cx - 2, cy + 4), c, 2.5f); dl->AddLine(ImVec2(cx - 2, cy + 4), ImVec2(cx + 6, cy - 5), c, 2.5f); }
+            else if (state == "now") dl->AddCircleFilled(ImVec2(cx, cy), 5.5f, ImGui::GetColorU32(C_INFO));
+            else if (state == "not_done") dl->AddLine(ImVec2(cx - 5, cy), ImVec2(cx + 5, cy), ImGui::GetColorU32(C_WARN), 2.5f);
+            else dl->AddCircle(ImVec2(cx, cy), 5.0f, ImGui::GetColorU32(C_DIM), 16, 1.5f);
+            ImGui::SetCursorScreenPos(ImVec2(p.x + 24, p.y));
+            const ImVec4 col = state == "now" ? C_INFO : state == "done" ? C_TEXT : C_DIM;
+            if (state == "now" && !js(at, "move").empty()) ImGui::TextColored(col, "%s  -  %s", js(x, "title").c_str(), js(at, "move").c_str());
+            else ImGui::TextColored(col, "%s", js(x, "title").c_str());
+        }
+        ImGui::PopFont();
+        if (running) {
+            char ov[96]; snprintf(ov, sizeof(ov), "%d of %d s", (int)jn(at, "elapsed_s"), (int)jn(at, "total_s"));
+            ImGui::ProgressBar(float(jn(at, "progress_pct") / 100.0), ImVec2(-1, 24), ov);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(C_INFO, "Keep out of the seat and clear of the rig.");
+            ImGui::SameLine();
+            if (Btn("STOP the test##axs", ImVec2(220, 46), K_DANGER)) send("stop", "{}", false, "stop");
+            rect("axis_test_stop");
+            SmallDim("STOP (here or at the top) ends the test at once: the rig eases back to the middle and stays homed.");
+        } else {
+            const std::string res = js(at, "result"), rt = js(at, "result_text");
+            if (res == "done") ImGui::TextColored(C_OK, "Last test: done, all steps. The rig is back in the middle.");
+            else if (!res.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, C_WARN); ImGui::TextWrapped("Last test: %s", rt.c_str()); ImGui::PopStyleColor(); }
+            bool any = false; for (bool b : m_axt_axes) any = any || b;
+            Check("Nobody is in the seat and the area around the rig is clear##axc", &m_axt_clear, allowed);
+            rect("axis_test_clear");
+            const bool can = allowed && m_axt_clear && any && !busy("axis_test_start");
+            if (Btn(busy("axis_test_start") ? "Starting...##axt" : "Start the motion test##axt", ImVec2(300, 50), K_PRIMARY, can)) {
+                static const char* keys[6] = {"heave", "roll", "pitch", "yaw", "surge", "sway"};
+                std::string ax; bool all = true;
+                for (int i = 0; i < 6; ++i) { if (m_axt_axes[i]) ax += std::string(ax.empty() ? "" : ",") + "\"" + keys[i] + "\""; else all = false; }
+                send("axis_test_start", all ? std::string("{\"confirm_clear\":true}") : "{\"confirm_clear\":true,\"axes\":[" + ax + "]}", true, "start the motion test");
+                m_axt_clear = false;
+            }
+            rect("axis_test_start");
+            ImGui::SameLine(); ImGui::AlignTextToFramePadding();
+            const std::string why = js(at, "why_not"), fix = js(at, "fix");
+            ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX());
+            if (!allowed) SmallDim("Not now: %s%s%s", why.c_str(), fix.empty() ? "" : " ", fix.c_str());
+            else if (!any) SmallDim("Choose at least one motion under Options.");
+            else if (!m_axt_clear) SmallDim("Tick the box above first. About %d s; STOP ends it at any time.", (int)jn(at, "plan.total_s"));
+            else SmallDim("About %d s. STOP ends it at any time; at the end the rig is back in the middle and waits for Start.", (int)jn(at, "plan.total_s"));
+            ImGui::PopTextWrapPos();
+        }
+        // Options: how far, how fast, which motions (stored in the rig software; the motions chosen here are for this app's Start)
+        if (Btn(m_axt_opts ? "Hide options##axo" : "Options >##axo", ImVec2(0, 34))) m_axt_opts = !m_axt_opts;
+        rect("axis_test_options");
+        if (m_axt_opts) {
+            const int amp = (int)jn(at, "settings.amplitude_pct", 100);
+            const double slow = jn(at, "settings.slow_dps", 10), fast = jn(at, "settings.fast_dps", 30);
+            const bool ok = !running && !busy("axis_test_settings_set");
+            auto set = [&](const char* k, double v, const char* what) { char b[96]; snprintf(b, sizeof(b), "{\"%s\":%g}", k, v); send("axis_test_settings_set", b, true, what); };
+            ImGui::AlignTextToFramePadding(); ImGui::Text("How far: %d %% of each motion's full travel", amp);
+            ImGui::SameLine(430);
+            if (Btn("-10##axa", ImVec2(64, 40), K_NORMAL, ok && amp > 10)) set("amplitude_pct", std::max(10, amp - 10), "how far the motion test goes");
+            ImGui::SameLine(); if (Btn("+10##axa", ImVec2(64, 40), K_NORMAL, ok && amp < 100)) set("amplitude_pct", std::min(100, amp + 10), "how far the motion test goes");
+            ImGui::AlignTextToFramePadding(); ImGui::Text("Slow speed: %g \xC2\xB0/s at the arms", slow);
+            ImGui::SameLine(430);
+            if (Btn("-##axsl", ImVec2(64, 40), K_NORMAL, ok && slow > 1)) set("slow_dps", std::max(1.0, slow - (slow > 10 ? 5 : 1)), "the motion test's slow speed");
+            ImGui::SameLine(); if (Btn("+##axsl", ImVec2(64, 40), K_NORMAL, ok && slow < 120)) set("slow_dps", std::min(120.0, slow + (slow >= 10 ? 5 : 1)), "the motion test's slow speed");
+            ImGui::AlignTextToFramePadding(); ImGui::Text("Fast speed: %g \xC2\xB0/s at the arms", fast);
+            ImGui::SameLine(430);
+            if (Btn("-##axfa", ImVec2(64, 40), K_NORMAL, ok && fast > 1)) set("fast_dps", std::max(1.0, fast - 5), "the motion test's fast speed");
+            ImGui::SameLine(); if (Btn("+##axfa", ImVec2(64, 40), K_NORMAL, ok && fast < 120)) set("fast_dps", std::min(120.0, fast + 5), "the motion test's fast speed");
+            const double cap = jn(at, "plan.speed_cap_dps"), lim = jn(at, "plan.speed_limit_dps");
+            if (cap > 0) SmallDim("Speeds are the fastest an arm turns. The speed cap of game runs is %.0f \xC2\xB0/s now, so the test uses at most %.0f \xC2\xB0/s "
+                                  "(now: slow %g, fast %g). The fast speed is used for the second up-and-down only.", cap, lim, jn(at, "plan.slow_dps"), jn(at, "plan.fast_dps"));
+            ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Motions:");
+            static const char* names[6] = {"Up/down##ax0", "Roll##ax1", "Pitch##ax2", "Turn##ax3", "Fwd/back##ax4", "Side##ax5"};
+            for (int i = 0; i < 6; ++i) { SameLineIfFits(150); Check(names[i], &m_axt_axes[i], !running); }
+        }
     }
     CardEnd();
 }

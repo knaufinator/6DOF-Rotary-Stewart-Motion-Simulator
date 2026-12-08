@@ -60,6 +60,12 @@ Settings load_settings(const std::string& path, std::string& note) {
     dbl("run_window_deg", s.run_window_deg, kRunWindowDegMin, kRunWindowDegMax);
     str("motion_preset", s.motion_preset); bol("motion_preset_bench", s.motion_preset_bench);
     str("game", s.game);
+    if (const cJSON* at = cJSON_GetObjectItem(r, "axis_test"); cJSON_IsObject(at)) {   // the motion test's settings (docs/AXIS_TEST.md)
+        const cJSON* x;
+        if ((x = cJSON_GetObjectItem(at, "amplitude_pct")) && cJSON_IsNumber(x) && x->valueint >= kAxisTestAmplitudeMin && x->valueint <= kAxisTestAmplitudeMax) s.axis_test_amplitude_pct = x->valueint;
+        if ((x = cJSON_GetObjectItem(at, "slow_dps")) && cJSON_IsNumber(x) && x->valuedouble >= kAxisTestDpsMin && x->valuedouble <= kAxisTestDpsMax) s.axis_test_slow_dps = x->valuedouble;
+        if ((x = cJSON_GetObjectItem(at, "fast_dps")) && cJSON_IsNumber(x) && x->valuedouble >= kAxisTestDpsMin && x->valuedouble <= kAxisTestDpsMax) s.axis_test_fast_dps = x->valuedouble;
+    }
     if (const cJSON* ln = cJSON_GetObjectItem(r, "lane"); cJSON_IsObject(ln)) {   // the preset's lane rules (checked again at every arm)
         const cJSON* v = cJSON_GetObjectItem(ln, "vmax"); const cJSON* a = cJSON_GetObjectItem(ln, "w20"); const cJSON* b = cJSON_GetObjectItem(ln, "w100");
         if (cJSON_IsNumber(v) && cJSON_IsNumber(a) && cJSON_IsNumber(b) && v->valueint >= 0 && v->valueint <= 500000 && a->valueint >= 0 && b->valueint >= 0) {
@@ -102,6 +108,8 @@ bool save_settings(const std::string& path, const Settings& s, std::string& err)
     cJSON_AddStringToObject(r, "motion_preset", s.motion_preset.c_str());
     cJSON_AddBoolToObject(r, "motion_preset_bench", s.motion_preset_bench);
     cJSON_AddStringToObject(r, "game", s.game.c_str());
+    { cJSON* at = cJSON_AddObjectToObject(r, "axis_test"); cJSON_AddNumberToObject(at, "amplitude_pct", s.axis_test_amplitude_pct);
+      cJSON_AddNumberToObject(at, "slow_dps", s.axis_test_slow_dps); cJSON_AddNumberToObject(at, "fast_dps", s.axis_test_fast_dps); }
     { cJSON* ln = cJSON_AddObjectToObject(r, "lane"); cJSON_AddNumberToObject(ln, "vmax", s.lane_vmax); cJSON_AddNumberToObject(ln, "w20", s.lane_w20); cJSON_AddNumberToObject(ln, "w100", s.lane_w100); }
     char* t = cJSON_Print(r); cJSON_Delete(r);
     if (!t) { err = "print failed"; return false; }

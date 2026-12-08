@@ -587,6 +587,7 @@ static NextUp next_up(const RigModel& R, const BoardView& b, bool mismatch = fal
     else if (b.homed_all && !R.want_follow && R.stop_reason == "restart") fp = "waits for Start now (the rig software restarted)";
     else if (b.homed_all && !R.want_follow && R.stop_reason == "board_home") fp = "waits for Start now (the rig controller homed by itself)";
     else if (b.homed_all && !R.want_follow && R.stop_reason == "lost") fp = "waits for Start now (the connection was lost)";
+    else if (b.homed_all && !R.want_follow && R.stop_reason == "axis_test") fp = "waits for Start now (the motion test finished)";
     else if (b.homed_all && !R.want_follow && R.stop_reason == "run_ended") fp = "waits for Start now (the rig controller ended the run twice within a minute)";
     else if (b.homed_all && !R.want_follow) fp = R.settings.auto_follow ? "waits for Start now" : "waits for Start now (automatic follow is off)";
     else if (!R.settings.auto_follow) fp = "waits for Start after homing";
@@ -659,6 +660,143 @@ static const char* level_words(int level) {
                      case 42: return "build 42"; case 41: return "build 41"; default: return "an older build"; }
 }
 
+// ── the motion test (docs/AXIS_TEST.md; the plan and the run thread: engine_axistest.cpp) ──
+// "" when the test may start now; else why not (words) and what to do. Caller holds R.lock. Only from a stopped, homed rig: never
+// while following or about to (Start in hand), homing, paused, with an alarm, the motor power off, or a run of the board's own.
+static std::string axis_test_why_not(const R14LinkStatus& s, const BoardView& b, const RigModel& R, const Settings& st, bool motion, std::string& fix) {
+    const TrayState t = tray_state_of(s);
+    const bool moving = t == TrayState::Streaming || t == TrayState::Holding;
+    auto no = [&](const std::string& w, const std::string& f) { fix = f; return w; };
+    fix.clear();
+    if (!b.connected) return no("The rig controller is not connected.", "Check its USB cable and power.");
+    if (!b.full || !b.profile_caps) return no(reason_text("FIRMWARE_TOO_OLD"), reason_todo("FIRMWARE_TOO_OLD"));
+    if (b.dry) return no("The rig controller runs in dry test mode (no motors), so there is no motion to test.", "");
+    if (b.power_off) return no("The motor power is off.", "Switch on the motor power supply, then home the rig.");
+    if (b.alarm_mask) return no(motor(b.alarm_axis) + " reports a motor driver alarm.", "Switch the motor power off and back on, then home the rig.");
+    if (b.rig_load != "loaded" && b.rig_load != "unloaded") return no(reason_text("RIG_LOAD_UNSET"), reason_todo("RIG_LOAD_UNSET"));
+    if (b.homing_pc || b.homing_board) return no("The rig is homing.", "Wait for it to finish.");
+    if (!b.homed_all) return no("The rig is not homed.", "Press \"Home the rig\" first: the test starts from the homed middle.");
+    if (b.gear_known && b.gear_confirmed == 0) return no(reason_text("GEAR_NEVER_CONFIRMED"), reason_todo("GEAR_NEVER_CONFIRMED"));
+    if (moving || motion || R.arming) return no("The rig is following the game.", "Press STOP first: the test starts only from a stopped, homed rig.");
+    if (R.want_follow) return no("The rig is about to follow the game (Start is in hand).", "Press STOP first.");
+    if (b.paused || b.resuming || b.reref || b.es_stopping || (!b.es_state.empty() && b.es_state != "NONE"))
+        return no("The Pause (E-stop) button is in use.", "Release it and wait until the rig is ready.");
+    if (s.board_state == 11) return no("An earlier run is still on the rig controller.", "Press STOP to end it.");
+    if (s.state != "READY" && s.state != "ENDED" && s.state != "FAULT") return no("The rig controller is busy (" + s.state + ").", "Try again in a moment.");
+    const std::string bw = bench_preset_refusal(st, b);
+    if (!bw.empty()) return no(bw, "Feel page: choose a motion preset made for the mounted platform.");
+    return std::string();
+}
+
+// The limits in force for the test: the board's gear, the travel window of game runs (run_window_deg at the board's gear, at most its
+// travel limit), the speed cap of game runs (the motion preset's lane vmax, else the session recipe's) and the board's ease-in.
+// Callers hold m_axt_lock (the recipe's vmax is cached in two members).
+bool EngineCore::axisTestLimits(const R14LinkStatus& s, axt::Limits& l, std::string& why) const {
+    const bool gk = s.ppd_milli == 1388889 || s.ppd_milli == 694444;
+    const RunWindow w = run_window(s, m_opt.settings.run_window_deg);
+    if (!gk || !w.known) { why = "The rig controller's gear and travel limit have not been read yet."; return false; }
+    l.gear = s.ppd_milli == 694444 ? 2 : 1;
+    l.window_counts = w.counts;
+    int32_t vmax = m_opt.settings.lane_vmax;
+    if (vmax <= 0) {
+        const double now = qpc_seconds();
+        if (now - m_lane_vmax_t > 5.0) { const LaneBounds b = sessionLaneBounds(); m_lane_vmax_recipe = b.ok ? b.live.vmax : 0; m_lane_vmax_t = now; }
+        vmax = m_lane_vmax_recipe;
+    }
+    if (vmax <= 0) { why = "The speed cap of game runs is not known (the session recipe could not be read)."; return false; }
+    l.cap_dps = double(vmax) / (double(s.ppd_milli) / 1000.0);
+    l.in_ms = axisTestProfile().tune[10];
+    return true;
+}
+
+// axis_test_start {confirm_clear: true, axes?: [heave roll pitch yaw surge sway], amplitude_pct?, slow_dps?, fast_dps? (this test only)}
+Reply EngineCore::axisTestStart(cJSON* a) {
+    if (!jbool(a, "confirm_clear", false))
+        return rerr("REFUSED", "First confirm that nobody is in the seat and the area around the rig is clear. Tick the confirmation, then start the test. [code: AXIS_TEST_NOT_CONFIRMED]");
+    axt::Want w = axisTestWant();
+    if (cJSON* ax = a ? cJSON_GetObjectItem(a, "axes") : nullptr) {
+        if (!cJSON_IsArray(ax)) return rerr("BAD_ARGS", "axes: an array of heave, roll, pitch, yaw, surge, sway");
+        for (cJSON* x = ax->child; x; x = x->next) {
+            const std::string k = cJSON_IsString(x) ? x->valuestring : "";
+            if (k != "heave" && k != "roll" && k != "pitch" && k != "yaw" && k != "surge" && k != "sway") return rerr("BAD_ARGS", "axes: heave, roll, pitch, yaw, surge, sway (\"" + k + "\" is none of them)");
+            w.axes.push_back(k);
+        }
+        if (w.axes.empty()) return rerr("BAD_ARGS", "axes: at least one");
+    }
+    if (cJSON* v = a ? cJSON_GetObjectItem(a, "amplitude_pct") : nullptr) {
+        if (!cJSON_IsNumber(v) || !(v->valuedouble >= kAxisTestAmplitudeMin && v->valuedouble <= kAxisTestAmplitudeMax)) return rerr("BAD_ARGS", "amplitude_pct: 10..100");
+        w.amplitude_pct = int(v->valuedouble);
+    }
+    for (const char* k : {"slow_dps", "fast_dps"}) if (cJSON* v = a ? cJSON_GetObjectItem(a, k) : nullptr) {
+        if (!cJSON_IsNumber(v) || !(v->valuedouble >= kAxisTestDpsMin && v->valuedouble <= kAxisTestDpsMax)) return rerr("BAD_ARGS", std::string(k) + ": 1..120 degrees per second");
+        (!strcmp(k, "slow_dps") ? w.slow_dps : w.fast_dps) = v->valuedouble;
+    }
+    const R14LinkStatus s0 = m_link.status();
+    const BoardView b = view_of(s0);
+    std::string why, fix;
+    { std::lock_guard<std::mutex> g(m_rig.lock); why = axis_test_why_not(s0, b, m_rig, m_opt.settings, m_motion.load(), fix); }
+    if (why.empty() && m_axt_on.load()) why = "The motion test is already running.";
+    if (!why.empty()) return refuse(why, fix);
+    axt::Limits l; std::string lw; bool lk;
+    { std::lock_guard<std::mutex> g(m_axt_lock); lk = axisTestLimits(s0, l, lw); }
+    if (!lk) return refuse(lw, "Try again in a moment.");
+    const axt::Plan p = axt::make_plan(w, l);
+    if (!p.ok) return refuse("The motion test cannot be planned: " + p.why, "");
+    const R14ProfileArm arm = axisTestArm(axisTestProfile());
+    if (!arm.refusal.empty()) return rerr("REFUSED", "The rig controller would not take the test's settings (" + arm.refusal + ").");
+    if (m_axt_thread.joinable()) m_axt_thread.join();   // the previous test's thread has ended (m_axt_on was false)
+    // The link's samples come from the test from now on (R14Link::push has one producer): the game stream's are held back.
+    m_axt_abort.store(false); m_axt_on.store(true); m_axt_owns.store(true);
+    for (int i = 0; i < 5000 && m_sink_busy.load(); ++i) SwitchToThread();
+    {
+        std::lock_guard<std::mutex> g(m_axt_lock);
+        m_axt_plan = p; m_axt_abort_src.clear();
+        const uint64_t runs = m_axt.runs + 1;
+        m_axt = AxtState(); m_axt.runs = runs; m_axt.stage = "arming";
+        m_axt.step_state.assign(p.steps.size(), 0); m_axt.meas.assign(p.steps.size(), AxtMeas());
+    }
+    { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.arming = true; m_rig.want_follow = false; ++m_rig.change; }
+    std::string err;
+    if (s0.open && s0.state == "FAULT" && !s0.port_lost) { m_link.faultClear(err); for (int i = 0; i < 100 && m_link.status().state == "FAULT"; ++i) Sleep(10); }
+    m_motion.store(true); m_link.setGate(true); tickWake();
+    setThrottling(true);
+    m_link.setProfile(arm);
+    for (int i = 0; i < 300 && m_link.status().home_op == "busy"; ++i) Sleep(10);   // a board read in hand ends first
+    m_link.setRunWindow(int32_t(l.window_counts));
+    m_link.setRawNextRun(true);
+    m_log.write("axis_test", "start: %d steps (%s), %.1f s; amplitude %d %%; slow %.1f / fast %.1f deg/s (set %.1f / %.1f, cap %.1f); travel %ld counts (usable %.0f); "
+                "profile %s digest %08x", int(p.steps.size()), w.axes.empty() ? "all six" : "chosen axes", p.total_s, w.amplitude_pct, p.slow_dps, p.fast_dps,
+                w.slow_dps, w.fast_dps, l.cap_dps, l.window_counts, p.usable_counts, arm.key.c_str(), unsigned(arm.digest));
+    for (int ax = 0; ax < 6; ++ax)
+        m_log.write("axis_test", "  %s: +%.2f %% (%.1f %s, arms %.2f deg) / -%.2f %% (%.1f %s, arms %.2f deg)", axt::kAxisKey[ax], p.pos[ax].pct, p.pos[ax].value, ax < 3 ? "mm" : "deg",
+                    p.pos[ax].arm_deg, p.neg[ax].pct, p.neg[ax].value, ax < 3 ? "mm" : "deg", p.neg[ax].arm_deg);
+    if (!m_link.arm(err)) {
+        m_link.setRawNextRun(false); m_motion.store(false); m_link.setGate(false);
+        m_link.setProfile(profileArm(uint16_t(m_plugins.activeGame())));
+        m_axt_owns.store(false);
+        { std::lock_guard<std::mutex> g(m_axt_lock); m_axt.stage.clear(); m_axt.result = "failed"; m_axt.result_text = "The motion test could not start: " + err + "."; m_axt.step_state.assign(p.steps.size(), 3); }
+        m_axt_on.store(false);
+        { std::lock_guard<std::mutex> g(m_rig.lock); m_rig.arming = false; ++m_rig.change; }
+        housekeeping();
+        const std::string c = reason_code_in(err);
+        m_log.write("axis_test", "start refused by the link: %s", err.c_str());
+        return refuse("The motion test could not start: " + (c.empty() || !reason_find(c) ? err : reason_text(c)), "");
+    }
+    {
+        std::lock_guard<std::mutex> g(m_rig.lock);
+        const double now = qpc_seconds();
+        m_rig.arming = false; m_rig.last_arm_try = now; m_rig.samples_at_arm = m_link.status().samples_in; m_rig.stop_reason.clear();
+        m_rig.last_stop_source.clear(); m_rig.arm_ok_t = now; m_rig.follow_error.clear(); m_rig.board_lost = false; ++m_rig.change;
+    }
+    m_axt_thread = std::thread([this] { axisTestThread(); });
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "started", true);
+    cJSON_AddNumberToObject(o, "steps", double(p.steps.size()));
+    cJSON_AddNumberToObject(o, "total_s", std::round(p.total_s));
+    cJSON_AddItemToObject(o, "plan", axt::plan_json(p));
+    return rok(o);
+}
+
 // ── rig_state ───────────────────────────────────────────────────────
 cJSON* EngineCore::rigStateJson() const {
     const double now = qpc_seconds();
@@ -709,6 +847,13 @@ cJSON* EngineCore::rigStateJson() const {
         cJSON_AddStringToObject(b, "fix", f.c_str()); cJSON_AddItemToArray(blockers, b);
     };
     const NextUp nx = next_up(R, bv, s.profile_state == "MISMATCH" || s.profile_state == "REFUSED");
+    const bool axt_on = m_axt_on.load();
+    std::string axt_title, axt_move; int axt_step = 0, axt_n = 0;
+    if (axt_on) {
+        std::lock_guard<std::mutex> ga(m_axt_lock);
+        axt_n = int(m_axt_plan.steps.size()); axt_move = m_axt.move;
+        if (m_axt.step >= 0 && m_axt.step < axt_n) { axt_step = m_axt.step + 1; axt_title = m_axt_plan.steps[size_t(m_axt.step)].title; }
+    }
     std::string ah_code;   // the board's own homing attempt that did not home, when it is the reason on the card
     static const std::string kRestarted = "The rig controller restarted (a reset or a dip in its power), so it no longer knows where the arms are.";
     const std::string seat = bv.rig_load == "loaded" ? " Keep out of the seat while it homes: the platform first settles to the bottom, then lifts." : "";
@@ -831,6 +976,15 @@ cJSON* EngineCore::rigStateJson() const {
             fix = "Nothing to do."; now_next = "Then it eases back in to the game (about 5 s from the release)."; }
         else if (bv.reref) { phase = "re_referencing"; head = "Re-finding home after the pause..."; shrt = "Re-finding home"; detail = "After the pause the rig controller re-finds the exact home of all six arms by itself (pause setting \"re-home\"), so the position stays exact. Keep out of the seat."; fix = "Nothing to do."; now_next = "Then it eases back in to the game."; }
         else { phase = "stopping"; head = "Stopping: back to the middle..."; shrt = "Stopping..."; detail = "You stopped during the pause; the rig walks back to the middle."; fix = "Nothing to do."; now_next = "Then it holds in the middle and waits for Start."; }
+    } else if (axt_on) {
+        // The motion test (docs/AXIS_TEST.md): its own card; STOP ends it at once (the rig eases back to the middle).
+        phase = "axis_test"; level = "info"; actions.push_back("stop");
+        head = axt_title.empty() ? std::string("Motion test: starting...") : "Motion test: " + axt_title;
+        shrt = axt_title.empty() ? std::string("Motion test: starting") : "Motion test " + std::to_string(axt_step) + " of " + std::to_string(axt_n);
+        detail = (axt_move.empty() ? std::string("Starting") : axt_move) + (axt_step > 0 ? " (step " + std::to_string(axt_step) + " of " + std::to_string(axt_n) + ")." : ".") +
+                 " The rig walks through its motions one at a time, each from the middle and back.";
+        fix = "Keep out of the seat and clear of the rig. Press STOP to end the test.";
+        now_next = "After the last step the rig is back in the middle and waits for Start. STOP ends the test at once: the rig eases back to the middle.";
     } else if (moving && (s.state == "SETUP" || s.state == "ARMING" || s.state == "STARTING") && !applying) {
         // APP48: the arm in hand (settings sent, the handshake, the arm): "Starting", never "following" before the run streams
         phase = "starting"; level = "info"; head = "Starting..."; shrt = "Starting..."; actions.push_back("stop");
@@ -907,6 +1061,7 @@ cJSON* EngineCore::rigStateJson() const {
             const std::string fc = reason_code_in(R.fault_why);
             detail = (reason_find(fc) ? reason_text(fc) : std::string("The rig controller stopped with a fault earlier.")) + in;
             if (reason_find(fc)) fix = reason_todo(fc); }
+        else if (R.stop_reason == "axis_test") { head = "Motion test done: press Start"; shrt = "Test done: press Start"; detail = "The motion test finished all its steps. The rig is back in the middle (the homed position) and stays homed." + in; why = "the motion test finished"; }
         else if (R.stop_reason == "board_home") { head = "Homed by itself: press Start"; shrt = "Homed: press Start"; detail = "The rig controller homed all six by itself when the motor power came on." + in; why = "after the rig controller homes by itself it waits for you"; }
         else if (R.stop_reason == "lost") { head = "Connected again: press Start"; shrt = "Homed: press Start"; detail = "The connection was lost and is back; the rig controller kept its state." + in; why = "after a lost connection it always waits for you"; }
         else if (R.stop_reason == "restart") { head = "Homed: press Start"; shrt = "Homed: press Start";
@@ -1050,6 +1205,10 @@ cJSON* EngineCore::rigStateJson() const {
         cJSON_AddBoolToObject(st, "motion_preset_bench", es.motion_preset_bench);
         cJSON_AddNumberToObject(st, "lane_vmax", es.lane_vmax);
     }
+    {   // the motion test (docs/AXIS_TEST.md): may it start now, its steps, its progress, the newest one's end, its settings
+        std::string tfix; const std::string twhy = axis_test_why_not(s, bv, R, m_opt.settings, m_motion.load(), tfix);
+        cJSON_AddItemToObject(o, "axis_test", axisTestJson(s, twhy, tfix));
+    }
     cJSON* undo = cJSON_AddArrayToObject(o, "undo");
     for (auto& kv : R.undo) { cJSON* u = cJSON_CreateObject(); cJSON_AddStringToObject(u, "key", kv.first.c_str()); cJSON_AddStringToObject(u, "what", R.undo_what[kv.first].c_str());
                               cJSON_AddStringToObject(u, "label", R.undo_what[kv.first].c_str()); cJSON_AddStringToObject(u, "kind", R.undo_kind[kv.first].c_str());
@@ -1079,6 +1238,13 @@ cJSON* EngineCore::rigStateJson() const {
 // ── read verbs ──────────────────────────────────────────────────────
 bool EngineCore::rigRead(const std::string& cmd, cJSON* a, Reply& r) {
     if (cmd == "rig_state") { r = rok(rigStateJson()); return true; }
+    if (cmd == "axis_test_plan") {   // the motion test with today's settings and limits (nothing moves)
+        const R14LinkStatus s = m_link.status();
+        axt::Limits l; std::string why; bool lk;
+        { std::lock_guard<std::mutex> g(m_axt_lock); lk = axisTestLimits(s, l, why); }
+        axt::Plan p; if (lk) p = axt::make_plan(axisTestWant(), l); else { p.why = why; p.want = axisTestWant(); }
+        r = rok(axt::plan_json(p)); return true;
+    }
     if (cmd == "cue_compare") {
         const std::string key = jstr(a, "key", "");
         const int ax = (int)jnum(a, "axis", 1); const double secs = std::min(20.0, std::max(2.0, jnum(a, "secs", 10)));
@@ -1287,6 +1453,7 @@ bool EngineCore::rigHandle(const std::string& cmd, cJSON* a, Reply& r) {
         cJSON_AddStringToObject(o, "confirm", confirm.c_str()); cJSON_AddStringToObject(o, "how", s.below_source.c_str());
         add_next(o); r = rok(o); return true;
     }
+    if (cmd == "axis_test_start") { r = axisTestStart(a); return true; }
     if (cmd == "follow") {
         std::string why, fix, code;
         if (!bv.connected && !moving) { why = "The rig controller is not connected."; fix = "Check its USB cable and power."; }

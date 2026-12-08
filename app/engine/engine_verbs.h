@@ -96,6 +96,11 @@ inline const VerbDef* verb_table(int* n) {
         {"motion_presets", VerbClass::Read, "presets: the motion presets (shipped + the user's file), each with its words, speed cap, travel, strength, pose filter, offline figures, bench only, allowed now; the one in force"},
         {"motion_preset_apply", VerbClass::State, "presets: {name, key?} take a motion preset at the next Start (refused while following; bench-only presets only with arms bare)"},
         {"motion_preset_clear", VerbClass::State, "presets: back to the session recipe's lane speed rules (strength, pose filter, arm travel stay)"},
+        // the motion test (docs/AXIS_TEST.md): the rig walks through its six motions, one at a time, from a stopped, homed rig
+        {"axis_test_start", VerbClass::Motion, "{confirm_clear: true (nobody in the seat, the area clear), axes?: [heave roll pitch yaw surge sway], amplitude_pct? 10..100, slow_dps? / fast_dps? 1..120 (this test only)}: start the motion test; refused unless homed and stopped; its progress is rig_state.axis_test; any STOP ends it"},
+        {"axis_test_stop", VerbClass::Stop, "= stop: ends the motion test at once (the rig eases back to the middle the normal way)"},
+        {"axis_test_settings_set", VerbClass::State, "{amplitude_pct 10..100, slow_dps 1..120, fast_dps 1..120}: the motion test's stored settings (engine_settings.json \"axis_test\"), taken at the next test"},
+        {"axis_test_plan", VerbClass::Read, "the motion test's plan with today's settings and limits: each axis's full extension (percent, mm / deg, arm degrees), the speeds used, the steps and their times"},
         {"logs_export", VerbClass::State, "UI2: copy the newest logs, profiles, settings and the state into <data>\\exports\\support-<time>"},
         {"board_command", VerbClass::State, "UI2: a raw board line (refused NOT_IN_ENGINE until M4: nothing is sent)"},
         // later (core verbs of the app that the engine does not carry yet)
@@ -135,6 +140,7 @@ inline const VerbDef* verb_table(int* n) {
         {"debug_cue_trace", VerbClass::Test, "UI2 r4: the samples since the newest cue-preview restart (seq, t_us, game, preview) and its profile"},
         {"debug_games", VerbClass::Test, "{processes: [exe...] | null, foreground: free|busy|real, watch}: fake the game process detection / the foreground check, run the other-game watch now; the entries and every note given"},
         {"debug_tray", VerbClass::Test, "{menu, command: id, chooser}: the tray menu as drawn, a menu command through the menu's mapping (game_activate's path), whether the chooser would open by itself at a start"},
+        {"debug_axis_test", VerbClass::Test, "the newest motion test's plan and, on the simulated board, what its motion chain did in each step (pose min / max per axis, peak arm counts and speed)"},
         {"debug_sim_cued", VerbClass::Test, "{clear}: the simulated profile board's record of every COM:RAW it took (cued, tag, order)"},
     };
     *n = int(sizeof(t) / sizeof(t[0]));

@@ -213,6 +213,10 @@ void LiveChain::blocks_to(int64_t T) {
 }
 
 LiveChain::RunStats LiveChain::run_stats() const { RunStats r = m->rs; r.ppd = m->ik.geo.steps_per_degree; return r; }
+void LiveChain::probe(float pose[6], int64_t counts[6], int32_t& window, int64_t& t_us) const {
+    for (int i = 0; i < 6; ++i) { pose[i] = m->st.l[i]; counts[i] = m->P[i]; }
+    window = m->pt.window; t_us = m->now;
+}
 void LiveChain::live_set(const r14::CueLiveValues& v) { if (m_on) m->cs().live_set(v); }
 r14::CueLiveValues LiveChain::live_now() const { return m->cs().live_now(); }
 r14::CueLiveValues LiveChain::live_arm() const { return m->cs().live_arm; }

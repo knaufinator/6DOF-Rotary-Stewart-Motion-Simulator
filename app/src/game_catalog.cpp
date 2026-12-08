@@ -1,6 +1,7 @@
 // Game plugin packages (game_catalog.h, docs/GAME_PLUGIN_FORMAT.md).
 #include "game_catalog.h"
 #include "cJSON.h"
+#include "plugin_game.h"   // the registry of game ids (65000: the motion test, never a package)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -200,6 +201,7 @@ bool parse_manifest(const std::string& text, const std::string& dir, GameManifes
         cJSON* g = cJSON_GetObjectItemCaseSensitive(r, "game_id");
         if (!cJSON_IsNumber(g) || g->valuedouble != std::floor(g->valuedouble) || g->valueint < 1 || g->valueint > 65535) { err = "game.json: game_id 1..65535"; return false; }
         m.game_id = uint16_t(g->valueint);
+        if (m.game_id == STEWART_GAME_AXIS_TEST) { err = "game.json: game_id 65000 is reserved for the rig software's motion test"; return false; }
     }
     cJSON* pl = cJSON_GetObjectItemCaseSensitive(r, "plugin");
     if (!cJSON_IsObject(pl)) { err = "game.json: plugin {file, sha256, name, rate_hz} missing"; return false; }

@@ -189,6 +189,11 @@ void r14_sim_pose_trace(std::vector<R14SimPoseRow>& out, R14SimPoseStats* stats 
 struct R14SimCued { uint32_t n = 0, tag = 0, bound = 0; bool cued = false; };
 void r14_sim_cued(std::vector<R14SimCued>& out);
 void r14_sim_cued_clear();
+// The engine's motion test (tests, SIMULATION): the simulated board's motion chain (tune::LiveChain) as of its newest COM:RAW frame:
+// the pose given to the IK (device order x y z mm, roll pitch yaw rad), the six lanes' positions (counts from home), the lanes'
+// travel window (counts) and the frame count of the run. false: no chain runs (no LIVE6 run on a build 36 / 37 simulated board).
+struct R14SimProbe { uint64_t frames = 0; float pose[6] = {}; long long counts[6] = {}; long long window = 0; long long t_us = 0; };   // t_us: the chain's clock
+bool r14_sim_chain_probe(R14SimProbe& out);
 // A lying board: the simulated profile board holds canon field `field` (R14Profile.h order) one higher than it was sent
 // (-1: none). Its own digest then differs and the handshake must refuse (PROFILE_MISMATCH).
 void r14_sim_profile_corrupt(int field);
@@ -578,6 +583,9 @@ public:
         std::lock_guard<std::mutex> g(m_lane_lock);
         if (vmax > 0) { m_lane_req.vmax = vmax; m_lane_req.w20 = w20; m_lane_req.w100 = w100; } else m_lane_req = LaneReq();
     }
+    // The engine's motion test (docs/AXIS_TEST.md): the NEXT run sends its samples exactly as given, without the session recipe's
+    // every-arm shaping (r14_open "shape"). One-shot like setAxisShaping: the run that starts next takes it and clears it.
+    void setRawNextRun(bool on = true) { m_raw_next.store(on); }   // false: withdrawn (the arm it was meant for was refused)
 
     // Tuning wizard (app/src/tune): the app-side per-axis gain and low-pass (tune::AxisShape) for the NEXT arm only, applied
     // to every plugin sample before the sign/gain normalisation, stepped on the frame index as the board's cue stage steps
@@ -988,6 +996,7 @@ private:
     bool m_gov_match = false;            // link thread (under m_stat_lock in onLine): a GOV: reply equal to m_gov_sent came
     bool m_shape_on = false;             // link thread only: this run shapes its samples
     bool m_shape_prev = false;           // link thread only: the previous run of this open was shaped (R1: log the identity)
+    std::atomic<bool> m_raw_next{false}; // setRawNextRun: the next run without the recipe's shaping (taken at its start)
     mutable std::mutex m_stat_lock;   // guards m_stat (copied out by status(); short holds only)
     R14LinkStatus m_stat;
     // APP_PERFORMANCE_PLAN stage 1: wake counters of the link thread and the heartbeat thread.

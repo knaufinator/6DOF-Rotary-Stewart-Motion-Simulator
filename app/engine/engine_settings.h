@@ -57,7 +57,13 @@ struct Settings {
     // The game the driver chose (tray "Game" menu, the game chooser, game_activate): its package key ("" = never chosen; the
     // session recipe's game is then the default and the chooser is offered once at start). Never switched automatically.
     std::string game;
+    // The motion test (docs/AXIS_TEST.md): how far each axis goes (percent of the largest excursion inside the limits in force) and
+    // the two speeds (peak arm speed, degrees per second; each is also held under the speed cap in force at the start).
+    int axis_test_amplitude_pct = 100;
+    double axis_test_slow_dps = 10.0, axis_test_fast_dps = 30.0;
 };
+constexpr int kAxisTestAmplitudeMin = 10, kAxisTestAmplitudeMax = 100;
+constexpr double kAxisTestDpsMin = 1.0, kAxisTestDpsMax = 120.0;
 constexpr double kRunWindowDegMin = 1.0, kRunWindowDegMax = 60.0;
 constexpr long kRunWindowMaxCounts = 41000;   // the link's LIVE ceiling (firmware kLiveLimitMax)
 

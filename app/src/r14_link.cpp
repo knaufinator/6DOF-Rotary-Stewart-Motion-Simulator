@@ -399,6 +399,9 @@ std::atomic<bool> g_sim_poll_hint{true};   // stage 1: r14_test_sim_poll_hint
 std::mutex g_sim_cued_lock;
 std::vector<R14SimCued> g_sim_cued;
 std::atomic<int> g_sim_prof_corrupt{-1};
+// The engine's motion test (r14_sim_chain_probe): the newest frame's chain read-out of the simulated board.
+std::mutex g_sim_probe_lock;
+R14SimProbe g_sim_probe; bool g_sim_probe_on = false;
 bool sim_nvs_set(const char* k, int32_t v) { if (g_sim_nvs_fail_at >= 0 && g_sim_nvs_writes++ == g_sim_nvs_fail_at) return false; sim_nvs()[k] = v; return true; }
 // APP48: the simulated board's stored build 46 / 47 settings (its NVS keys ah_flags / ah_* / home_aft / es_*), process-wide.
 struct SimAh { bool on_power = false, at_boot = false, params = false, far_ = true; std::string load = "unset"; long speed = 6000, appr = 500, travel = 110000, reps = 1, tmo = 120; bool stored = false, dry = false, sim = false; int sim_mask = 0x3f; };
@@ -1371,6 +1374,12 @@ private:
         int32_t x[6]; for (int i = 0; i < 6; ++i) x[i] = int32_t(v[i]);
         if (m_chain.tick_mode()) m_chain.frame_at(m_rawt_t, x); else m_chain.frame(uint32_t(n), x);   // build 44: a TICK run by time
         m_last_n = uint32_t(n);
+        {   // r14_sim_chain_probe (the engine's motion test): what the chain made of this frame
+            float p[6]; int64_t c[6]; int32_t w = 0; int64_t tu = 0; m_chain.probe(p, c, w, tu);
+            std::lock_guard<std::mutex> g(g_sim_probe_lock);
+            g_sim_probe_on = true; ++g_sim_probe.frames; g_sim_probe.window = w; g_sim_probe.t_us = tu;
+            for (int i = 0; i < 6; ++i) { g_sim_probe.pose[i] = p[i]; g_sim_probe.counts[i] = c[i]; }
+        }
         if (m_chain.div_end() && !m_stopping) { m_stopping = true; m_t_stop = now; m_end = "LIVE_DIVERGENCE"; }
     }
     void cueenv(const std::string& c) {
@@ -2123,6 +2132,7 @@ long r14_sim_last_max_s() { return g_sim_last_max_s.load(); }
 unsigned long long r14_sim_max_s_refusals() { return g_sim_max_s_refusals.load(); }
 void r14_sim_cued(std::vector<R14SimCued>& out) { std::lock_guard<std::mutex> g(g_sim_cued_lock); out = g_sim_cued; }
 void r14_sim_cued_clear() { std::lock_guard<std::mutex> g(g_sim_cued_lock); g_sim_cued.clear(); }
+bool r14_sim_chain_probe(R14SimProbe& out) { std::lock_guard<std::mutex> g(g_sim_probe_lock); out = g_sim_probe; return g_sim_probe_on; }
 void r14_sim_profile_corrupt(int field) { g_sim_prof_corrupt.store(field); }
 void r14_sim_estop(bool on) { g_sim_estop.store(on); }
 void r14_sim_mute(bool on) { g_sim_mute.store(on); }
@@ -2712,7 +2722,9 @@ void R14Link::beginShapeRun() {
     // REVIEW R1: one-shot. This run takes the next shape and the next is identity again.
     tune::AxisShape s;
     { std::lock_guard<std::mutex> g(m_shape_lock); s = m_shape_next; m_shape_next = tune::AxisShape(); }
-    if (!s.any() && m_cfg.shape_each_arm) s = m_cfg.shape;   // the session recipe's shaping, every arm
+    const bool raw = m_raw_next.exchange(false);   // the engine's motion test: this run's samples go as they are (no recipe shaping)
+    if (raw) s = tune::AxisShape();
+    else if (!s.any() && m_cfg.shape_each_arm) s = m_cfg.shape;   // the session recipe's shaping, every arm
     m_shape_on = s.any();
     m_shaper.start(s, 100);
     if (m_shape_on) log("EV shape %s", s.text().c_str());
@@ -4943,6 +4955,9 @@ void R14Link::pass(double now) {
             break;
         }
         m_index.reset(); beginShapeRun(); beginGovRun(); m_t_run0 = now; m_t_last_sample = now; m_t_last_keep = now; m_got_end = false; m_t_end = 0; m_end_phase = -1;
+        // Each run takes its source's sample order afresh ("never older" holds within a run): the engine's motion test numbers its own
+        // samples, and a game's samples after it (or a restarted plugin's) must not be held back as "older" than the run before.
+        m_last_seq = 0;
         m_tick_n = 0; m_tick_last_tx = 0; m_tick_have_prev = false; m_tick_pending = false; m_tick_q.clear(); m_tick_tok_t = 0; m_tick_tokens = 0; m_tick_in = 0;   // build 44(b)
         { std::lock_guard<std::mutex> g(m_stat_lock); m_stat.tick_run = m_tick_run; m_stat.tick_tx = 0; m_stat.tick_capped = 0; m_stat.tick_in = 0; m_stat.tick_order_err = 0;
           m_stat.tick_cap = m_tick_run ? m_prof_run.send_cap : 0; }

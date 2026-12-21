@@ -15,6 +15,9 @@
 #include "serial_port.h"
 #include "udp_transport.h"
 #include "cJSON.h"
+#ifdef COBRA_SIL_FIXTURE
+extern cJSON* CobraReport();
+#endif
 
 #include <string>
 #include <vector>
@@ -335,6 +338,11 @@ std::string handle(const std::string& line) {
         return err_resp(id, "sequence file export is disabled in documentation mode");
     }
 
+#ifdef COBRA_SIL_FIXTURE
+    if (!strcmp(cmd,"cobra_report") && IsDocumentationMode()) {
+        RESULT(CobraReport());
+    } else
+#endif
     if (!strcmp(cmd, "ping")) {
         cJSON* r = cJSON_CreateObject();
         cJSON_AddStringToObject(r, "app", "stewart-platform");

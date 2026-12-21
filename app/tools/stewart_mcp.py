@@ -380,6 +380,12 @@ def stewart_quit() -> dict:
 
 
 @mcp.tool()
+def stewart_cobra_report() -> dict:
+    """Read input counts and software cueing results from the isolated Cobra test build."""
+    return _call("cobra_report")
+
+
+@mcp.tool()
 def stewart_raw(cmd: str, args: dict | None = None) -> dict:
     """Call a command listed in capabilities; app safety-mode guards still apply.
 

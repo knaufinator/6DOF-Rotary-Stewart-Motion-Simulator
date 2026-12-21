@@ -171,6 +171,10 @@ static void glfw_error_callback(int error, const char* description) {
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
 }
 
+#ifdef COBRA_SIL_FIXTURE
+extern "C" int stewart_plugin_init(float);
+extern "C" void stewart_plugin_shutdown();
+#endif
 int main(int, char**) {
     // ── GLFW Init ───────────────────────────────────────────────────
     glfwSetErrorCallback(glfw_error_callback);
@@ -186,6 +190,11 @@ int main(int, char**) {
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
 
     const bool documentation = IsDocumentationMode();
+#ifdef COBRA_SIL_FIXTURE
+    if (!documentation) return 3;
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+#endif
     int initial_width = windowDimension("STEWART_WINDOW_WIDTH", documentation ? 1920 : 1600, 640, 4096);
     int initial_height = windowDimension("STEWART_WINDOW_HEIGHT", documentation ? 1080 : 900, 480, 2160);
     GLFWwindow* window = glfwCreateWindow(initial_width, initial_height,
@@ -403,6 +412,9 @@ int main(int, char**) {
 #endif
 
     // ── Main Loop ───────────────────────────────────────────────────
+#ifdef COBRA_SIL_FIXTURE
+    if (stewart_plugin_init(1000.f)) return 4;
+#endif
     while (!glfwWindowShouldClose(window) && g_app.running) {
         glfwPollEvents();
         doFrame();
@@ -410,6 +422,9 @@ int main(int, char**) {
 
     // ── Cleanup ─────────────────────────────────────────────────────
     g_ctrl.stop();
+#ifdef COBRA_SIL_FIXTURE
+    stewart_plugin_shutdown();
+#endif
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImPlot::DestroyContext();

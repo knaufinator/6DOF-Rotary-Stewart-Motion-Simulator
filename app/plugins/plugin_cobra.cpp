@@ -1,0 +1,184 @@
+// Cobra 27 telemetry. This receiver has no motor, serial, or controller interface.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <windows.h>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <chrono>
+#include <cmath>
+#include <algorithm>
+#include <cstring>
+#include <cstdio>
+#include "plugin_api.h"
+#ifdef COBRA_SIL_FIXTURE
+#include "MotionCueing.h"
+#include "cJSON.h"
+#endif
+namespace {
+using U=unsigned long long;
+struct Row { U seq,stamp; double d[51]; };
+struct Packet { U magic,epoch,hz; Row row; };
+struct Page { U magic,epoch,hz,mode,published,frequency,paused,pid; Row rows[4096]; };
+static_assert(sizeof(Row)==424&&sizeof(Packet)==448&&offsetof(Page,rows)==64);
+U now(){ LARGE_INTEGER q; QueryPerformanceCounter(&q);return q.QuadPart; }
+U frequency(){ LARGE_INTEGER q; QueryPerformanceFrequency(&q);return q.QuadPart; }
+U acquire(const U& v){ U n=*reinterpret_cast<const volatile U*>(&v);MemoryBarrier();return n; }
+std::atomic<bool> running{false};
+std::atomic<int> selected{0};
+std::mutex lock;
+std::thread worker;
+struct Feed {
+    U epoch=0,rate=0,last=0,tick=0,count=0,miss=0,old=0,bad=0,frames=0,stamp=0,first=0,received=0,resets=0;
+    double sum=0,peak=0;
+    float axes[6]{};
+#ifdef COBRA_SIL_FIXTURE
+    U processed=0;
+    MotionCueingConfig mca{};
+    float output[6]{};
+    FILE* stream=nullptr;
+#endif
+    void take(U id,U hz,const Row& r){
+        const U t=now(),f=frequency();
+        if(!id||!r.seq||!(hz==100||hz==250||hz==500||hz==1000)||r.stamp>t||t-r.stamp>f/2){++bad;return;}
+        for(double x:r.d)if(!std::isfinite(x)){++bad;return;}
+        if(r.d[0]<1||r.d[0]>1e12||r.d[0]!=std::floor(r.d[0])){++bad;return;}
+        if(epoch!=id){
+            if(epoch&&id<epoch){++old;return;}
+            epoch=id;rate=hz;last=0;stamp=0;tick=0;
+        }
+        if(hz!=rate||r.seq<=last||r.stamp<stamp){++old;return;}
+        const bool discontinuity=r.seq!=last+1||U(r.d[0])!=tick+1000/hz||!stamp||r.stamp-stamp>f/5;
+        if(discontinuity)++resets;
+        miss+=r.seq-last-1;
+        last=r.seq;stamp=r.stamp;tick=U(r.d[0]);received=t;
+        if(!count)first=t;
+        ++count;
+        double delay=1000.*double(t-stamp)/f;
+        sum+=delay;peak=(std::max)(peak,delay);
+        // Input convention: body accelerations and angular velocities.
+        // +/-2 g or +/- pi rad/s reaches full scale. Never send a platform pose.
+        for(int i=0;i<6;++i)axes[i]=float(100.*std::clamp(r.d[i<3?20+i:23+i]/(i<3?19.6133:3.141592653589793),-1.,1.));
+#ifdef COBRA_SIL_FIXTURE
+        if(discontinuity||!processed)initMotionCueing(&mca,float(hz));
+        float raw[6]{};
+        processMotionCueing(&mca,axes,raw);
+        mcaApplyOutputStage(&mca,raw,output);
+        for(float x:output)if(!std::isfinite(x)){++bad;return;}
+        ++processed;
+        if(stream)fwrite(&r,sizeof(r),1,stream);
+#endif
+    }
+    void snapshot(float* out){
+        ++frames;
+        if(stamp&&now()-stamp<frequency()/10)memcpy(out,axes,sizeof(axes));
+        else memset(out,0,sizeof(axes));
+    }
+};
+Feed bus[2];
+bool udpReady=false;
+void receive(){
+    WSADATA w{};
+    bool ok=WSAStartup(MAKEWORD(2,2),&w)==0;
+    SOCKET s=ok?socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP):INVALID_SOCKET;
+    if(s!=INVALID_SOCKET){
+        sockaddr_in a{};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=htons(47727);
+        u_long nonblock=1;int size=1<<20;
+        setsockopt(s,SOL_SOCKET,SO_RCVBUF,(const char*)&size,sizeof(size));
+        if(bind(s,(sockaddr*)&a,sizeof(a))||ioctlsocket(s,FIONBIO,&nonblock)){closesocket(s);s=INVALID_SOCKET;}
+    }
+    {std::lock_guard<std::mutex> hold(lock);udpReady=s!=INVALID_SOCKET;}
+    HANDLE file=nullptr;const Page* p=nullptr;
+    U epoch=0,next=1;
+    while(running){
+        if(!p){
+            file=OpenFileMappingW(FILE_MAP_READ,FALSE,L"Local\\CobraPhysics150");
+            if(file)p=(const Page*)MapViewOfFile(file,FILE_MAP_READ,0,0,sizeof(Page));
+            if(file&&!p){CloseHandle(file);file=nullptr;}
+        }
+        if(p&&acquire(p->magic)==15001&&(acquire(p->mode)&1)){
+            const U e=acquire(p->epoch),hz=acquire(p->hz),end=acquire(p->published);
+            if(epoch!=e){epoch=e;next=1;}
+            if(end>=next+4096)next=end-4095;
+            for(unsigned k=0;next<=end&&k<512;++k){
+                const auto& src=p->rows[(next-1)%4096];
+                if(acquire(src.seq)!=next)break;
+                Row r=src;
+                MemoryBarrier();
+                if(acquire(src.seq)!=next||acquire(p->epoch)!=e||acquire(p->magic)!=15001)break;
+                std::lock_guard<std::mutex> hold(lock);
+                bus[0].take(e,hz,r);++next;
+            }
+        }
+        if(s!=INVALID_SOCKET)for(int i=0;i<512;++i){
+            Packet pkt{};
+            int n=recv(s,(char*)&pkt,sizeof(pkt),0);
+            if(n<0)break;
+            std::lock_guard<std::mutex> hold(lock);
+            if(n==sizeof(pkt)&&pkt.magic==15001)bus[1].take(pkt.epoch,pkt.hz,pkt.row);
+            else ++bus[1].bad;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if(p)UnmapViewOfFile(p);
+    if(file)CloseHandle(file);
+    if(s!=INVALID_SOCKET)closesocket(s);
+    if(ok)WSACleanup();
+}
+const StewartParamDef param={"transport","Transport","Local input",STEWART_PARAM_ENUM,0,0,1,"Shared memory\0UDP 47727\0"};
+const StewartPluginInfo info={STEWART_PLUGIN_API_VERSION,"Cobra 27","Cobra Lab","1.0","Local telemetry. Body acceleration and angular velocity.",1000,6,{},1,&param};
+}
+extern "C" {
+STEWART_EXPORT const StewartPluginInfo* stewart_plugin_info(){return &info;}
+STEWART_EXPORT int stewart_plugin_init(float){
+    if(running.exchange(true))return -1;
+    bus[0]=Feed{};bus[1]=Feed{};
+#ifdef COBRA_SIL_FIXTURE
+    bus[0].stream=fopen("memory.bin","wb");
+    bus[1].stream=fopen("udp.bin","wb");
+#endif
+    worker=std::thread(receive);return 0;
+}
+STEWART_EXPORT void stewart_plugin_shutdown(){
+    running=false;
+    if(worker.joinable())worker.join();
+#ifdef COBRA_SIL_FIXTURE
+    for(auto& b:bus)if(b.stream){fclose(b.stream);b.stream=nullptr;}
+#endif
+}
+STEWART_EXPORT void stewart_plugin_set_param(const char* name,float value){
+    if(name&&!strcmp(name,"transport")&&(value==0||value==1))selected=int(value);
+}
+STEWART_EXPORT int stewart_plugin_process(StewartPluginContext* ctx){
+    std::lock_guard<std::mutex> hold(lock);bus[selected.load()].snapshot(ctx->output);return 0;
+}
+}
+#ifdef COBRA_SIL_FIXTURE
+// The isolated test build runs two independent copies of the software cueing
+// algorithm. Neither is connected to the active source selector or HIL.
+cJSON* CobraReport(){
+    std::lock_guard<std::mutex> hold(lock);
+    auto out=cJSON_CreateObject();
+    cJSON_AddBoolToObject(out,"udp_bound",udpReady);
+    cJSON_AddBoolToObject(out,"fixture_running",running);
+    for(int i=0;i<2;++i){
+        const auto& b=bus[i];auto o=cJSON_AddObjectToObject(out,i?"udp":"memory");
+        if(b.stream)fflush(b.stream);
+        cJSON_AddNumberToObject(o,"count",double(b.count));
+        cJSON_AddNumberToObject(o,"processed",double(b.processed));
+        cJSON_AddNumberToObject(o,"rate_hz",double(b.rate));
+        cJSON_AddNumberToObject(o,"missing",double(b.miss));
+        cJSON_AddNumberToObject(o,"invalid",double(b.bad));
+        cJSON_AddNumberToObject(o,"reordered",double(b.old));
+        cJSON_AddNumberToObject(o,"resets",double(b.resets));
+        cJSON_AddNumberToObject(o,"tick",double(b.tick));
+        cJSON_AddNumberToObject(o,"mean_ms",b.count?b.sum/b.count:0.);
+        cJSON_AddNumberToObject(o,"max_ms",b.peak);
+        cJSON_AddNumberToObject(o,"last_age_ms",b.stamp?1000.*double(now()-b.stamp)/frequency():-1.);
+        cJSON_AddItemToObject(o,"last_axes",cJSON_CreateFloatArray(b.axes,6));
+        cJSON_AddItemToObject(o,"last_cue",cJSON_CreateFloatArray(b.output,6));
+    }
+    return out;
+}
+#endif

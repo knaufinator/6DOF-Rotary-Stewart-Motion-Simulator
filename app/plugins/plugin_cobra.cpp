@@ -32,9 +32,49 @@ std::atomic<bool> running{false};
 std::atomic<int> selected{0};
 std::mutex lock;
 std::thread worker;
+// The event is a wake hint. Commit sequence and epoch still own delivery.
+// A legacy publisher or an unavailable event keeps the original timed poll.
+struct Notice {
+    HANDLE handle=nullptr;
+    U epoch=0;
+    ~Notice(){if(handle)CloseHandle(handle);}
+    void attach(U e){
+        if(epoch==e)return;
+        if(handle)CloseHandle(handle);
+        epoch=e;
+        wchar_t name[96]{};
+#ifdef COBRA_MONITOR
+        constexpr int reader=0;
+#else
+        constexpr int reader=1;
+#endif
+        swprintf_s(name,L"Local\\CobraReady162_%llu_%d",e,reader);
+        handle=OpenEventW(SYNCHRONIZE,FALSE,name);
+    }
+};
+#ifdef COBRA_MONITOR
+// Low-overhead diagnostics in an isolated documentation session only.
+// Flushed after join, never in the receiver loop.
+struct Timing {U seq,stamp,awake,copied,received,finished,signaled,backlog;};
+Timing timing[60000];
+size_t samples=0;
+bool record=false;
+#endif
 struct Feed {
     U epoch=0,rate=0,last=0,tick=0,count=0,miss=0,old=0,bad=0,frames=0,stamp=0,first=0,received=0,resets=0;
     double sum=0,peak=0;
+#ifdef COBRA_MONITOR
+    U us[2049]{},over=0,batches=0,wakes=0;
+    double percentile(U rank)const{
+        if(!count)return 0.;
+        U n=0;
+        for(int i=0;i<=2048;++i){
+            n+=us[i];
+            if(n*1000>=rank*count)return i==2048?-1.:i*2.;
+        }
+        return -1.;
+    }
+#endif
     float axes[6]{};
 #ifdef COBRA_MONITOR
     CobraCue preview;
@@ -63,6 +103,10 @@ struct Feed {
         ++count;
         double delay=1000.*double(t-stamp)/f;
         sum+=delay;peak=(std::max)(peak,delay);
+#ifdef COBRA_MONITOR
+        ++us[(std::min)(U(2048),U(std::ceil(delay*500.)))];
+        if(delay>=1.)++over;
+#endif
         // Input convention: body accelerations and angular velocities.
         // +/-2 g or +/- pi rad/s reaches full scale. Never send a platform pose.
         for(int i=0;i<6;++i)axes[i]=float(100.*std::clamp(r.d[i<3?20+i:23+i]/(i<3?19.6133:3.141592653589793),-1.,1.));
@@ -102,7 +146,11 @@ void receive(){
     {std::lock_guard<std::mutex> hold(lock);udpReady=s!=INVALID_SOCKET;}
     HANDLE file=nullptr;const Page* p=nullptr;
     U epoch=0,next=1;
+    Notice notice;
+    bool signaled=false;
     while(running){
+        const U awake=now();
+        bool more=false;
         if(!p){
             file=OpenFileMappingW(FILE_MAP_READ,FALSE,L"Local\\CobraPhysics150");
             if(file)p=(const Page*)MapViewOfFile(file,FILE_MAP_READ,0,0,sizeof(Page));
@@ -110,7 +158,7 @@ void receive(){
         }
         if(p&&acquire(p->magic)==15001&&(acquire(p->mode)&1)){
             const U e=acquire(p->epoch),hz=acquire(p->hz),end=acquire(p->published);
-            if(epoch!=e){epoch=e;next=1;}
+            if(epoch!=e){epoch=e;next=1;notice.attach(e);}
             if(end>=next+4096)next=end-4095;
             for(unsigned k=0;next<=end&&k<512;++k){
                 const auto& src=p->rows[(next-1)%4096];
@@ -118,8 +166,18 @@ void receive(){
                 Row r=src;
                 MemoryBarrier();
                 if(acquire(src.seq)!=next||acquire(p->epoch)!=e||acquire(p->magic)!=15001)break;
+                const U copied=now();
                 std::lock_guard<std::mutex> hold(lock);
-                bus[0].take(e,hz,r);++next;
+                bus[0].take(e,hz,r);
+#ifdef COBRA_MONITOR
+                if(!k){
+                    ++bus[0].batches;
+                    if(signaled)++bus[0].wakes;
+                }
+                if(record&&samples<60000)timing[samples++]={r.seq,r.stamp,awake,copied,bus[0].received,now(),U(signaled),end-next};
+#endif
+                ++next;
+                more=k==511&&next<=end;
             }
         }
         if(s!=INVALID_SOCKET)for(int i=0;i<512;++i){
@@ -129,6 +187,15 @@ void receive(){
             std::lock_guard<std::mutex> hold(lock);
             if(n==sizeof(pkt)&&pkt.magic==15001)bus[1].take(pkt.epoch,pkt.hz,pkt.row);
             else ++bus[1].bad;
+        }
+        signaled=false;
+        if(more)continue;
+        if(notice.handle){
+            // A short watchdog keeps UDP, shutdown and a lost wake bounded.
+            const DWORD result=WaitForSingleObject(notice.handle,1);
+            if(result==WAIT_OBJECT_0){signaled=true;continue;}
+            if(result==WAIT_TIMEOUT)continue;
+            CloseHandle(notice.handle);notice.handle=nullptr;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -151,6 +218,10 @@ const char* StartCobraPreview(int entity){
             b=Feed{};
             b.preview.cfg=e.config;
         }
+        samples=0;
+        char docs[8]{},trace[8]{};
+        record=GetEnvironmentVariableA("STEWART_DOCUMENTATION_MODE",docs,sizeof(docs))==1&&docs[0]=='1'&&
+               GetEnvironmentVariableA("STEWART_COBRA_TIMING",trace,sizeof(trace))==1&&trace[0]=='1';
         previewId=e.id;
         snprintf(profile,sizeof(profile),"%s",e.name);
         udpReady=false;
@@ -164,6 +235,12 @@ const char* StartCobraPreview(int entity){
 void StopCobraPreview(){
     running=false;
     if(worker.joinable())worker.join();
+    if(record&&samples){
+        if(auto* f=fopen("cobra-timing.bin","wbx")){
+            fwrite(timing,sizeof(Timing),samples,f);fclose(f);
+        }
+    }
+    record=false;
     udpReady=false;
 }
 #else
@@ -216,6 +293,13 @@ cJSON* CobraReport(){
     for(int i=0;i<2;++i){
         const auto& b=bus[i];auto o=cJSON_AddObjectToObject(out,i?"udp":"memory");
 #ifdef COBRA_MONITOR
+        // 2 us upper bin edges. -1 means the percentile exceeded 4094 us.
+        cJSON_AddNumberToObject(o,"p50_us",b.percentile(500));
+        cJSON_AddNumberToObject(o,"p99_us",b.percentile(990));
+        cJSON_AddNumberToObject(o,"p999_us",b.percentile(999));
+        cJSON_AddNumberToObject(o,"at_least_1ms",double(b.over));
+        cJSON_AddNumberToObject(o,"event_batches",double(b.wakes));
+        cJSON_AddNumberToObject(o,"batches",double(b.batches));
         const auto& cue=b.preview;
         char sig[20]{};
         snprintf(sig,sizeof(sig),"%016llx",cue.signature);

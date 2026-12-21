@@ -55,6 +55,8 @@ void DrawCobraPreview(){
             ImGui::Text("Mean %.2f ms   Peak %.2f ms   Missing %.0f   Rejected %.0f",
                 value(data,"mean_ms"),value(data,"max_ms"),value(data,"missing"),
                 value(data,"invalid")+value(data,"reordered"));
+            ImGui::Text("P99 %.0f us   >= 1 ms %.0f   Event wakes %.0f",
+                value(data,"p99_us"),value(data,"at_least_1ms"),value(data,"event_batches"));
             ImGui::Text("Outside workspace %.0f   Peak cue %.1f%%",value(data,"limited"),value(data,"peak_pct"));
             const char* labels[]={"Surge","Sway","Heave","Roll","Pitch","Yaw"};
             if(ImGui::BeginTable(stream,6,ImGuiTableFlags_SizingStretchSame)){

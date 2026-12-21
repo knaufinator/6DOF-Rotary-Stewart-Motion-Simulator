@@ -41,3 +41,11 @@ V152 exercises the normal release executable in documentation mode through MCP w
 In Cobra select 1,000 Hz with shared memory on this PC, or Both to compare transports. In the Stewart preview, a 1,000 Hz filter consumes each 1 ms simulation step even when the game renders at 60 fps. Windows can deliver several samples together. Compare processed counts and signatures after pausing, and check the missing, invalid and reordered counters. The live input callback still samples once per application frame. A preview rate does not indicate the update rate of a physical controller.
 
 The Cobra repository includes simulator/verification/profiles156.json. It covers a two-car Ring drive with tire pressure changes, rotating heat sectors and resets, then a deck drive with a focus interruption and wall impacts. The 51 values belong to the driver's car. Use Cobra MCP cobra_tire_telemetry for the second car or more detailed tire data. The preview does not need either the tire mapping or the steering queue.
+
+## Garage event receiver
+
+The V166 Garage uses the V162 receiver with the existing 15001 packet format. Choose Shared memory and 1,000 Hz on this PC. The game signals a session-specific Windows event after committing samples. The reader drains the sequence queue, so one wake may account for several packets. A 1 ms timeout keeps servicing UDP and shutdown. When an event is unavailable the receiver polls the mapping. Windows scheduling can extend either wait.
+
+Use the Cobra software preview for per-sample checks with physical outputs disarmed. Compare processed to received after stopping and check missing, reordered and invalid counters. Receiver latency measures publication to software receipt on this computer. The live plugin callback still returns the latest values at the app's frame rate. It does not command a 1 kHz motion platform. The Garage dashboard is independent of this packet and can be disabled while the preview is running.
+
+Cobra's simulator/tools/receiver166.py verifies the tested release executable, backs up the previous build, and checks signed axes and stale neutral on both transports. The normal offscreen Garage verification uses the installed Release app in documentation mode and compares it with game logs in simulator/verification/garage166.json.

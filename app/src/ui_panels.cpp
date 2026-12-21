@@ -1,4 +1,7 @@
 #include "ui_panels.h"
+#ifdef COBRA_MONITOR
+#include "cobra_monitor.h"
+#endif
 #include "automation.h"
 #include "serial_port.h"
 #include "udp_transport.h"
@@ -664,6 +667,9 @@ static void DrawMainMenuBar() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
+#ifdef COBRA_MONITOR
+            ImGui::MenuItem("Cobra telemetry",nullptr,&ShowCobraPreview);
+#endif
             ImGui::MenuItem("Input",        nullptr, &s_show_input);
             ImGui::MenuItem("Console",      nullptr, &s_show_console);
             ImGui::MenuItem("Data Streams", nullptr, &s_show_data_streams);
@@ -7289,6 +7295,9 @@ void DrawUI() {
     DrawMainMenuBar();
     DrawToolbar();
     DrawInputStrip();
+#ifdef COBRA_MONITOR
+    DrawCobraPreview();
+#endif
 
     // Explicit full-window dockspace with a FIXED string ID.
     // DockSpaceOverViewport() derives its ID from viewport WorkPos/WorkSize,

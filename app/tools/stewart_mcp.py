@@ -380,8 +380,16 @@ def stewart_quit() -> dict:
 
 
 @mcp.tool()
+def stewart_cobra_monitor(action: str, entity: int = -1) -> dict:
+    """Start or stop the read-only Cobra preview while motion is stopped. Uses a snapshot of an enabled SIL entity, defaulting to the first."""
+    if action not in ("start", "stop") or entity < -1:
+        raise ValueError("Expected start or stop and an optional SIL entity ID")
+    return _call("cobra_monitor", {"action":action,"entity":entity})
+
+
+@mcp.tool()
 def stewart_cobra_report() -> dict:
-    """Read input counts and software cueing results from the isolated Cobra test build."""
+    """Read local Cobra receiver counts and software preview results."""
     return _call("cobra_report")
 
 

@@ -28,6 +28,9 @@
 
 // Application
 #include "app.h"
+#ifdef COBRA_MONITOR
+#include "cobra_monitor.h"
+#endif
 #include "test_harness_panel.h"
 #include "ui_panels.h"
 #include "control_server.h"
@@ -194,6 +197,12 @@ int main(int, char**) {
     if (!documentation) return 3;
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+#elif defined(COBRA_MONITOR)
+    const char* hidden=std::getenv("STEWART_DOCS_HIDDEN");
+    if (documentation && hidden && !std::strcmp(hidden,"1")) {
+        glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUSED,GLFW_FALSE);
+    }
 #endif
     int initial_width = windowDimension("STEWART_WINDOW_WIDTH", documentation ? 1920 : 1600, 640, 4096);
     int initial_height = windowDimension("STEWART_WINDOW_HEIGHT", documentation ? 1080 : 900, 480, 2160);
@@ -422,6 +431,9 @@ int main(int, char**) {
 
     // ── Cleanup ─────────────────────────────────────────────────────
     g_ctrl.stop();
+#ifdef COBRA_MONITOR
+    StopCobraPreview();
+#endif
 #ifdef COBRA_SIL_FIXTURE
     stewart_plugin_shutdown();
 #endif

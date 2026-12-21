@@ -15,7 +15,9 @@
 #include "serial_port.h"
 #include "udp_transport.h"
 #include "cJSON.h"
-#ifdef COBRA_SIL_FIXTURE
+#ifdef COBRA_MONITOR
+#include "cobra_monitor.h"
+#elif defined(COBRA_SIL_FIXTURE)
 extern cJSON* CobraReport();
 #endif
 
@@ -338,7 +340,23 @@ std::string handle(const std::string& line) {
         return err_resp(id, "sequence file export is disabled in documentation mode");
     }
 
-#ifdef COBRA_SIL_FIXTURE
+#ifdef COBRA_MONITOR
+    if (!strcmp(cmd,"cobra_report")) {
+        RESULT(CobraReport());
+    } else if (!strcmp(cmd,"cobra_monitor")) {
+        const char* action=strarg(a,"action","");
+        if(!strcmp(action,"start")){
+            const double entity=num(a,"entity",-1);
+            if(!(entity>=-1&&entity<=2147483647&&entity==std::floor(entity)))ERR("Invalid entity");
+            else if(const char* fail=StartCobraPreview(int(entity)))ERR(fail);
+            else { ShowCobraPreview=true; RESULT(CobraReport()); }
+        } else if(!strcmp(action,"stop")){
+            StopCobraPreview();
+            ShowCobraPreview=false;
+            RESULT(CobraReport());
+        } else ERR("Expected start or stop");
+    } else
+#elif defined(COBRA_SIL_FIXTURE)
     if (!strcmp(cmd,"cobra_report") && IsDocumentationMode()) {
         RESULT(CobraReport());
     } else
@@ -355,6 +373,11 @@ std::string handle(const std::string& line) {
     }
     else if (!strcmp(cmd, "capabilities")) {
         static const char* commands[] = {
+#ifdef COBRA_MONITOR
+            "cobra_report", "cobra_monitor",
+#elif defined(COBRA_SIL_FIXTURE)
+            "cobra_report",
+#endif
             "ping", "status", "capabilities", "ui_get", "ui_set", "window_get", "window_set",
             "docs_fixture", "screenshot", "log_tail", "recordings_list", "recordings_reload",
             "play", "stop", "playback_status", "playback_seek", "playback_speed", "playback_loop",

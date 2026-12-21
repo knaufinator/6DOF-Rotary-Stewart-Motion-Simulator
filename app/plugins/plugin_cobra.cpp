@@ -12,6 +12,9 @@
 #include <cstring>
 #include <cstdio>
 #include "plugin_api.h"
+#ifdef COBRA_MONITOR
+#include "cobra_monitor.h"
+#endif
 #ifdef COBRA_SIL_FIXTURE
 #include "MotionCueing.h"
 #include "cJSON.h"
@@ -33,6 +36,9 @@ struct Feed {
     U epoch=0,rate=0,last=0,tick=0,count=0,miss=0,old=0,bad=0,frames=0,stamp=0,first=0,received=0,resets=0;
     double sum=0,peak=0;
     float axes[6]{};
+#ifdef COBRA_MONITOR
+    CobraCue preview;
+#endif
 #ifdef COBRA_SIL_FIXTURE
     U processed=0;
     MotionCueingConfig mca{};
@@ -61,13 +67,18 @@ struct Feed {
         // +/-2 g or +/- pi rad/s reaches full scale. Never send a platform pose.
         for(int i=0;i<6;++i)axes[i]=float(100.*std::clamp(r.d[i<3?20+i:23+i]/(i<3?19.6133:3.141592653589793),-1.,1.));
 #ifdef COBRA_SIL_FIXTURE
-        if(discontinuity||!processed)initMotionCueing(&mca,float(hz));
+        if(discontinuity||!processed){
+            initMotionCueing(&mca,float(hz));
+            setMotionCueingPreset(&mca,MCA_RACE_PRO);
+        }
         float raw[6]{};
         processMotionCueing(&mca,axes,raw);
         mcaApplyOutputStage(&mca,raw,output);
         for(float x:output)if(!std::isfinite(x)){++bad;return;}
         ++processed;
         if(stream)fwrite(&r,sizeof(r),1,stream);
+#elif defined(COBRA_MONITOR)
+        if(!preview.step(unsigned(hz),discontinuity,axes))++bad;
 #endif
     }
     void snapshot(float* out){
@@ -126,6 +137,36 @@ void receive(){
     if(s!=INVALID_SOCKET)closesocket(s);
     if(ok)WSACleanup();
 }
+#ifdef COBRA_MONITOR
+int previewId=-1;
+char profile[64]{};
+}
+const char* StartCobraPreview(int entity){
+    if(running)return "Stop the current preview first";
+    if(g_app.motion_started||g_app.plugin_mgr.activeIndex()>=0)return "Stop motion and the live plugin first";
+    if(entity < -1)return "Invalid entity";
+    for(const auto& e:g_app.entities){
+        if(!e.enabled||e.type!=EntityType::SIL||(entity!=-1&&e.id!=entity))continue;
+        for(auto& b:bus){
+            b=Feed{};
+            b.preview.cfg=e.config;
+        }
+        previewId=e.id;
+        snprintf(profile,sizeof(profile),"%s",e.name);
+        udpReady=false;
+        running=true;
+        try {worker=std::thread(receive);}
+        catch(...){running=false;return "Cannot start the receiver";}
+        return nullptr;
+    }
+    return "Select an enabled software entity";
+}
+void StopCobraPreview(){
+    running=false;
+    if(worker.joinable())worker.join();
+    udpReady=false;
+}
+#else
 const StewartParamDef param={"transport","Transport","Local input",STEWART_PARAM_ENUM,0,0,1,"Shared memory\0UDP 47727\0"};
 const StewartPluginInfo info={STEWART_PLUGIN_API_VERSION,"Cobra 27","Cobra Lab","1.0","Local telemetry. Body acceleration and angular velocity.",1000,6,{},1,&param};
 }
@@ -154,19 +195,45 @@ STEWART_EXPORT int stewart_plugin_process(StewartPluginContext* ctx){
     std::lock_guard<std::mutex> hold(lock);bus[selected.load()].snapshot(ctx->output);return 0;
 }
 }
-#ifdef COBRA_SIL_FIXTURE
+#endif
+#if defined(COBRA_SIL_FIXTURE) || defined(COBRA_MONITOR)
 // The isolated test build runs two independent copies of the software cueing
 // algorithm. Neither is connected to the active source selector or HIL.
 cJSON* CobraReport(){
     std::lock_guard<std::mutex> hold(lock);
     auto out=cJSON_CreateObject();
     cJSON_AddBoolToObject(out,"udp_bound",udpReady);
+#ifdef COBRA_MONITOR
+    cJSON_AddBoolToObject(out,"monitor_running",running);
+    cJSON_AddBoolToObject(out,"physical_output",false);
+    cJSON_AddNumberToObject(out,"entity",previewId);
+    cJSON_AddStringToObject(out,"profile",profile);
+    cJSON_AddBoolToObject(out,"mca_enabled",bus[0].preview.cfg.mca.enabled);
+    cJSON_AddBoolToObject(out,"input_filter_enabled",bus[0].preview.cfg.input_filter.enabled);
+#else
     cJSON_AddBoolToObject(out,"fixture_running",running);
+#endif
     for(int i=0;i<2;++i){
         const auto& b=bus[i];auto o=cJSON_AddObjectToObject(out,i?"udp":"memory");
+#ifdef COBRA_MONITOR
+        const auto& cue=b.preview;
+        char sig[20]{};
+        snprintf(sig,sizeof(sig),"%016llx",cue.signature);
+        cJSON_AddStringToObject(o,"signature",sig);
+        cJSON_AddNumberToObject(o,"processed",double(cue.processed));
+        cJSON_AddNumberToObject(o,"changed",double(cue.changed));
+        cJSON_AddNumberToObject(o,"limited",double(cue.limited));
+        cJSON_AddNumberToObject(o,"peak_pct",cue.peak);
+        cJSON_AddNumberToObject(o,"filter_hz",cue.cfg.mca.sample_rate);
+        cJSON_AddItemToObject(o,"last_cue",cJSON_CreateFloatArray(cue.pct,6));
+        cJSON_AddItemToObject(o,"last_angles_rad",cJSON_CreateFloatArray(cue.angles,6));
+        cJSON_AddBoolToObject(o,"fresh",running&&b.stamp&&now()-b.stamp<frequency()/10);
+#else
         if(b.stream)fflush(b.stream);
-        cJSON_AddNumberToObject(o,"count",double(b.count));
         cJSON_AddNumberToObject(o,"processed",double(b.processed));
+        cJSON_AddItemToObject(o,"last_cue",cJSON_CreateFloatArray(b.output,6));
+#endif
+        cJSON_AddNumberToObject(o,"count",double(b.count));
         cJSON_AddNumberToObject(o,"rate_hz",double(b.rate));
         cJSON_AddNumberToObject(o,"missing",double(b.miss));
         cJSON_AddNumberToObject(o,"invalid",double(b.bad));
@@ -177,7 +244,6 @@ cJSON* CobraReport(){
         cJSON_AddNumberToObject(o,"max_ms",b.peak);
         cJSON_AddNumberToObject(o,"last_age_ms",b.stamp?1000.*double(now()-b.stamp)/frequency():-1.);
         cJSON_AddItemToObject(o,"last_axes",cJSON_CreateFloatArray(b.axes,6));
-        cJSON_AddItemToObject(o,"last_cue",cJSON_CreateFloatArray(b.output,6));
     }
     return out;
 }

@@ -1,6 +1,6 @@
 # Cobra 27 input
 
-The Windows plugin accepts the driver’s SI telemetry from the V150 and V151 Cobra builds. The normal application discovers plugin_cobra.dll in its plugins directory. The default source is shared memory. The transport selector also offers UDP at 127.0.0.1 port 47727. The installer leaves the current input selection, motion state and hardware configuration alone.
+The Windows plugin accepts the driver’s SI telemetry from the Cobra builds using the V150 wire format, including V156. The normal application discovers plugin_cobra.dll in its plugins directory. The default source is shared memory. The transport selector also offers UDP at 127.0.0.1 port 47727. The installer leaves the current input selection, motion state and hardware configuration alone.
 
 A background receiver drains each source independently. It checks the stream ID, rate, packet order, age and finite values. The ordinary Stewart input callback sees the latest sample once per application frame. The callback returns neutral after 100 ms without fresh data. The six inputs are surge, sway, heave, roll rate, pitch rate and yaw rate. Full scale is ±2 g for translations and ±π rad/s for rotations. Those are preview scales with no physical calibration. The plugin does not open a controller or arm motion.
 
@@ -34,3 +34,10 @@ The Cobra repository stores the two-car game test and deck collision results in 
 
 
 V152 exercises the normal release executable in documentation mode through MCP with the Race Pro preset. Build stewart-platform and stewart-cobra-tests with BUILD_TESTING=ON and COBRA_SIL_FIXTURE=OFF. The test target checks the input filter, gains, inversion, washout, reset and Stewart math using one-sample impulses at 100, 250, 500 and 1,000 Hz. The Cobra repository stores measured results and software intensity sweeps in simulator/verification/monitor152.json.
+
+
+## V156 setup verification
+
+In Cobra select 1,000 Hz with shared memory on this PC, or Both to compare transports. In the Stewart preview, a 1,000 Hz filter consumes each 1 ms simulation step even when the game renders at 60 fps. Windows can deliver several samples together. Compare processed counts and signatures after pausing, and check the missing, invalid and reordered counters. The live input callback still samples once per application frame. A preview rate does not indicate the update rate of a physical controller.
+
+The Cobra repository includes simulator/verification/profiles156.json. It covers a two-car Ring drive with tire pressure changes, rotating heat sectors and resets, then a deck drive with a focus interruption and wall impacts. The 51 values belong to the driver's car. Use Cobra MCP cobra_tire_telemetry for the second car or more detailed tire data. The preview does not need either the tire mapping or the steering queue.

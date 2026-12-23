@@ -1,0 +1,30 @@
+{
+  "format": "stewart-game",
+  "version": 1,
+  "kind": "game",
+  "key": "cobra27",
+  "name": "Cobra 27",
+  "game_id": 27,
+  "package_version": "2.0.0",
+  "plugin": {
+    "name": "Cobra 27",
+    "file": "plugin_cobra27.dll",
+    "sha256": "",
+    "rate_hz": 100
+  },
+  "detect": {
+    "process": [
+      "CobraLab.exe",
+      "CobraLab-Win64-Shipping.exe"
+    ]
+  },
+  "default_profile": "profile.json",
+  "cue_mode_params": [
+    {
+      "name": "raw_emit",
+      "per_frame": 0,
+      "fixed_tick": 1
+    }
+  ],
+  "notes": "The Cobra 27 simulator through its shared physics page (plugin_cobra27.c), 1000 samples a second on the car's own clock. Not tested on the rig yet."
+}

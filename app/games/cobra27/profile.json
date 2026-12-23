@@ -1,0 +1,145 @@
+{
+	"format": "stewart-game-profile",
+	"version": 2,
+	"game_id": 27,
+	"key": "cobra27",
+	"name": "Cobra 27",
+	"verified": false,
+	"note": "Cobra simulator (cobra-assetto). Starts from the Assetto Corsa profile's cue settings. Signs from the simulator's own trajectory; not yet tried on the rig",
+	"plugin_params": {
+		"fade_ms": 500,
+		"heave_ch": 3,
+		"heave_inv": 0,
+		"heave_max": 1,
+		"heave_min": -1,
+		"pitch_ch": 5,
+		"pitch_inv": 0,
+		"pitch_max": 0.5,
+		"pitch_min": -0.5,
+		"roll_ch": 4,
+		"roll_inv": 0,
+		"roll_max": 0.5,
+		"roll_min": -0.5,
+		"surge_ch": 1,
+		"surge_inv": 0,
+		"surge_max": 1,
+		"surge_min": -1.5,
+		"sway_ch": 2,
+		"sway_inv": 0,
+		"sway_max": 1.5,
+		"sway_min": -1.5,
+		"timeout_ms": 250,
+		"yaw_ch": 8,
+		"yaw_inv": 0,
+		"yaw_max": 1.5,
+		"yaw_min": -1.5
+	},
+	"cue": {
+		"preset": "moderate",
+		"gain_milli": 450,
+		"lim_mpct": 100000,
+		"in_lp_mhz": 0,
+		"hz": 100,
+		"tune": [
+			20000,
+			10500,
+			40000,
+			707,
+			1,
+			8,
+			0,
+			0,
+			0,
+			0,
+			3000,
+			3000,
+			100,
+			50000,
+			500000
+		],
+		"tilt": {
+			"level": 0,
+			"levels": 4,
+			"k_surge_milli": 70,
+			"k_sway_milli": 70,
+			"lp_mhz": 500,
+			"rate_mdps": 3000,
+			"max_mdeg": 4000,
+			"hp_mhz": 0
+		},
+		"cueax": {
+			"gain_milli": [
+				1000,
+				1000,
+				1000,
+				1000,
+				1000,
+				1000
+			],
+			"lp_mhz": [
+				-1,
+				-1,
+				-1,
+				-1,
+				-1,
+				-1
+			]
+		},
+		"washout": {
+			"custom": false,
+			"hp_mhz": [
+				800,
+				800,
+				1000,
+				500,
+				500,
+				800
+			],
+			"lp_mhz": [
+				12000,
+				12000,
+				10000,
+				8000,
+				8000,
+				10000
+			],
+			"gain_milli": [
+				1000,
+				1000,
+				1200,
+				1000,
+				1000,
+				800
+			],
+			"hp_q_milli": [
+				600,
+				600,
+				600,
+				500,
+				500,
+				600
+			],
+			"lp_q_milli": [
+				707,
+				707,
+				707,
+				707,
+				707,
+				707
+			],
+			"tilt": [
+				1,
+				500,
+				707,
+				150,
+				150
+			]
+		},
+		"cue_mode": {
+			"mode": "per_frame",
+			"tick_hz": 500,
+			"send_cap": 500,
+			"playout": false
+		}
+	}
+}

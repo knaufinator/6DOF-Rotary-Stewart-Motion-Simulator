@@ -18,7 +18,7 @@ if(WIN32)
 
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
-        set(GAME_PACKAGES assetto_corsa:plugin_ac_raw iracing:plugin_iracing simtools_udp:plugin_simtools_udp
+        set(GAME_PACKAGES assetto_corsa:plugin_ac_raw iracing:plugin_iracing cobra27:plugin_cobra27 simtools_udp:plugin_simtools_udp
                           sine_demo:plugin_sine_demo manual_sliders:plugin_manual_sliders test_signal:plugin_test_signal)
         set(_cmds)
         set(_deps)

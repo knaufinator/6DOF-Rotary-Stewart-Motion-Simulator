@@ -277,6 +277,7 @@ endif()
 enable_testing()
 include(plugins/ac_raw.cmake)
 include(plugins/iracing.cmake)
+include(plugins/cobra27.cmake)
 # Game plugin packages (*.simgame, docs/GAME_PLUGIN_FORMAT.md): every shipped game / input plugin as one file in <config>/plugins
 include(games/games.cmake)
 

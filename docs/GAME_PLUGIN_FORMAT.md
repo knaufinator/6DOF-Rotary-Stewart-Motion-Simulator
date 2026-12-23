@@ -51,7 +51,7 @@ The layout:
 | `kind` | `"game"` (default): a game with its own id and profile. `"input"`: a plain input plugin without a game (test signal, sine, sliders, SimTools UDP); its samples carry no game, so a profile-checking board refuses them, exactly as before |
 | `key` | 1..48 of `a-z 0-9 _`; unique; names the profile file (`<profiles>\<key>.json`). Never change it once released |
 | `name` | what the app shows |
-| `game_id` | kind game: 1..65535, unique, never reused (the board's profile digest includes it and every sample carries it). Shipped: 1 Assetto Corsa, 2 iRacing. Pick 1000 or above for your own |
+| `game_id` | kind game: 1..65535, unique, never reused (the board's profile digest includes it and every sample carries it). Shipped: 1 Assetto Corsa, 2 iRacing, 27 Cobra 27. Pick 1000 or above for your own |
 | `package_version` | the package's own version (letters, digits `. - _`); part of the cache folder's name |
 | `plugin.file` | the DLL's file name inside the package (no folders). Name it uniquely (`plugin_<key>.dll`): a loose DLL of the same name in a plugins folder is treated as an old copy and not loaded |
 | `plugin.sha256` | the DLL's SHA-256, lower-case hex. Required in a package; `pack_game.py` fills it in |

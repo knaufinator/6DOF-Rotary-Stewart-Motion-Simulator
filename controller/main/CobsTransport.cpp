@@ -58,6 +58,10 @@ void cobs_transport_init(int baud_rate) {
     ucfg.tx_buffer_size = 4096;
     usb_serial_jtag_driver_install(&ucfg);
     usb_serial_jtag_vfs_use_driver();
+    // COBS code and payload bytes can contain CR/LF. Preserve them exactly
+    // instead of applying the console's default text line-ending conversion.
+    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
+    usb_serial_jtag_vfs_set_tx_line_endings(ESP_LINE_ENDINGS_LF);
     (void)baud_rate;   // USB CDC has no baud rate
 #else
     // Set baud rate at runtime (sdkconfig defaults can be wrong after fullclean)

@@ -275,7 +275,7 @@ def t_tray_choice():
     m = e.ok("debug_tray", {"chooser": True}, tok=True)
     print("  menu:", [(i["level"], i["text"], i["checked"]) for i in m["menu"] if not i["separator"]])
     mg = menu_games(m)
-    check([k for k, _, _ in mg] == ["assetto_corsa", "iracing"], "the Game submenu lists the real games only (no test / input plugins): %s" % [t for _, t, _ in mg])
+    check([k for k, _, _ in mg] == ["assetto_corsa", "cobra27", "iracing"], "the Game submenu lists the real games only (no test / input plugins): %s" % [t for _, t, _ in mg])
     check([k for k, _, c in mg if c] == ["assetto_corsa"] and m["menu"][0]["submenu"] and m["menu"][0]["text"] == "Game: Assetto Corsa",
           "a check mark on the game the rig is set to (the session recipe's, nothing chosen yet); the submenu says it")
     check(not any("running" in t for _, t, _ in mg), "no game marked running (none runs)")

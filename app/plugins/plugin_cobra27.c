@@ -134,7 +134,7 @@ static DWORD WINAPI reader(LPVOID arg) {
     HANDLE file = NULL, ready = NULL;
     const CobraPage* p = NULL;
     U64 epoch = 0, next = 1;
-    double next_open = 0.0, rate_t = now_s();
+    double next_open = 0.0, next_pid = 0.0, rate_t = now_s();
     U64 rate_n = 0;
     (void)arg;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -145,8 +145,23 @@ static DWORD WINAPI reader(LPVOID arg) {
             file = OpenFileMappingA(FILE_MAP_READ, FALSE, s_page_name);
             if (file) p = (const CobraPage*)MapViewOfFile(file, FILE_MAP_READ, 0, 0, sizeof(CobraPage));
             if (file && !p) { CloseHandle(file); file = NULL; }
-            next_open = t + 0.5;
+            next_open = t + 0.5; next_pid = 0.0;
             epoch = 0;
+        }
+        if (p) {
+            /* A page kept alive only by its readers: the game's process is gone. Asked before the first row is read, then every second. */
+            if (t >= next_pid) {
+                HANDLE g = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)acquire(&p->pid));
+                DWORD code = STILL_ACTIVE;
+                int gone = !g ? GetLastError() == ERROR_INVALID_PARAMETER : (GetExitCodeProcess(g, &code) && code != STILL_ACTIVE);
+                if (g) CloseHandle(g);
+                next_pid = t + 1.0;
+                if (gone) {
+                    UnmapViewOfFile(p); p = NULL; CloseHandle(file); file = NULL;
+                    if (ready) { CloseHandle(ready); ready = NULL; }
+                    EnterCriticalSection(&s_lock); s_open = 0; LeaveCriticalSection(&s_lock);
+                }
+            }
         }
         if (p && acquire(&p->magic) == COBRA_MAGIC) {
             U64 e = acquire(&p->epoch), hz = acquire(&p->hz), end = acquire(&p->published);
@@ -187,22 +202,6 @@ static DWORD WINAPI reader(LPVOID arg) {
             UnmapViewOfFile(p); p = NULL; CloseHandle(file); file = NULL;
             if (ready) { CloseHandle(ready); ready = NULL; }
             EnterCriticalSection(&s_lock); s_open = 0; LeaveCriticalSection(&s_lock);
-        }
-        if (p) {
-            /* A page kept alive only by its readers: the game's process is gone. */
-            static double next_pid = 0.0;
-            if (t >= next_pid) {
-                HANDLE g = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)acquire(&p->pid));
-                DWORD code = STILL_ACTIVE;
-                int gone = !g ? GetLastError() == ERROR_INVALID_PARAMETER : (GetExitCodeProcess(g, &code) && code != STILL_ACTIVE);
-                if (g) CloseHandle(g);
-                next_pid = t + 1.0;
-                if (gone) {
-                    UnmapViewOfFile(p); p = NULL; CloseHandle(file); file = NULL;
-                    if (ready) { CloseHandle(ready); ready = NULL; }
-                    EnterCriticalSection(&s_lock); s_open = 0; LeaveCriticalSection(&s_lock);
-                }
-            }
         }
         if (t - rate_t >= 1.0) {
             EnterCriticalSection(&s_lock);

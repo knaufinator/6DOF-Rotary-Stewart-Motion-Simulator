@@ -59,7 +59,7 @@ def main():
         while t<first+seconds*1000:
             k+=1;end=min(first+int(seconds*1000),first+int(k*1000/60));page.write(range(t,end),truth);t=end
             c=Ctx();d.stewart_plugin_process(C.byref(c));time.sleep(max(0,t0+k/60-time.perf_counter()))
-        time.sleep(.03);return t,list(c.output)
+        time.sleep(.03);d.stewart_plugin_process(C.byref(c));return t,list(c.output)
     def check(ok,what):
         print(('ok    ' if ok else 'FAIL  ')+what,flush=True);bad.append(what) if not ok else None
     bad=[];assert d.stewart_plugin_init(100.)==0;th=threading.Thread(target=reader,daemon=True);th.start();time.sleep(.3)
